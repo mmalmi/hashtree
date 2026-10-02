@@ -1,6 +1,8 @@
 //! Content-addressed B-tree indexes backed by hashtree.
 
+mod link_diff;
 mod search;
+pub use link_diff::{LinkComparisonLimits, LinkComparisonReport, LinkTreeVerifier};
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};

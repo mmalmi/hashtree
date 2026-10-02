@@ -368,13 +368,40 @@ async fn cli_resume_requires_durable_coverage_and_never_refetches_committed_pref
 
 #[cfg(feature = "lmdb")]
 async fn damaged_note_fixture(target_index: usize) -> (TempDir, String, Vec<String>, Event) {
+    damaged_note_fixture_with_order(target_index, false).await
+}
+
+#[cfg(feature = "lmdb")]
+async fn damaged_note_fixture_with_order(
+    target_index: usize,
+    wide: bool,
+) -> (TempDir, String, Vec<String>, Event) {
     use hashtree_cli::HashtreeStore;
     use hashtree_config::StorageBackend;
     use hashtree_core::{nhash_decode, nhash_encode_full, Cid, NHashData};
     use hashtree_index::{BTree, BTreeOptions};
-    use hashtree_nostr::{NostrEventIndex, NostrEventStore};
+    use hashtree_nostr::{
+        NostrEventIndex, NostrEventStore, NostrEventStoreOptions, StoredNostrEvent,
+    };
     let temp = TempDir::new().unwrap();
     let (authors, mut old, _, _) = fixture();
+    if wide {
+        let keys = Keys::parse(&format!("{:064x}", target_index + 1)).unwrap();
+        old[target_index] = EventBuilder::new(Kind::TextNote, "retained tagged target")
+            .custom_created_at(Timestamp::from_secs(target_index as u64 + 1))
+            .tags([nostr::Tag::parse(["t", "wide-fixture"]).unwrap()])
+            .sign_with_keys(&keys)
+            .unwrap();
+        for ordinal in 0..180 {
+            old.push(
+                EventBuilder::new(Kind::TextNote, format!("retained tagged note {ordinal}"))
+                    .custom_created_at(Timestamp::from_secs(100 + ordinal))
+                    .tags([nostr::Tag::parse(["t", "wide-fixture"]).unwrap()])
+                    .sign_with_keys(&keys)
+                    .unwrap(),
+            );
+        }
+    }
     let target = old[if target_index == usize::MAX {
         0
     } else {
@@ -391,6 +418,15 @@ async fn damaged_note_fixture(target_index: usize) -> (TempDir, String, Vec<Stri
                 .unwrap(),
         );
     }
+    if wide {
+        assert_eq!(old.len(), 188);
+        assert_eq!(
+            old.iter()
+                .filter(|event| event.kind == Kind::TextNote && !event.tags.is_empty())
+                .count(),
+            181
+        );
+    }
     let original = seed(&temp, &old, &authors).await;
     let decoded = nhash_decode(&original).unwrap();
     let original = Cid {
@@ -405,7 +441,22 @@ async fn damaged_note_fixture(target_index: usize) -> (TempDir, String, Vec<Stri
         &StorageBackend::Lmdb,
     )
     .unwrap();
-    let events = NostrEventStore::new(backing.store_arc());
+    let events = NostrEventStore::with_options(
+        backing.store_arc(),
+        NostrEventStoreOptions {
+            btree_order: wide.then_some(64),
+            ..Default::default()
+        },
+    );
+    let original = if wide {
+        let signed = old.iter().map(|event| {
+            serde_json::from_value::<StoredNostrEvent>(serde_json::to_value(event).unwrap())
+                .unwrap()
+        });
+        events.build(None, signed).await.unwrap().unwrap()
+    } else {
+        original
+    };
     let tree =
         hashtree_core::HashTree::new(hashtree_core::HashTreeConfig::new(backing.store_arc()));
     let entries = tree.list_directory_required(&original).await.unwrap();
@@ -496,7 +547,9 @@ async fn catchup_reconciles_pre_window_ids_with_zero_fetched_event_delta() {
 #[cfg(feature = "lmdb")]
 #[tokio::test]
 async fn native_repair_witness_resumes_exact_coverage_once_then_becomes_inert() {
-    let (temp, root, _, target) = damaged_note_fixture(1).await;
+    // Realistic producer mismatch: 188 signed events (181 tagged notes) built at order64, then
+    // the actual previous repair executable upserts at its default order32.
+    let (temp, root, _, target) = damaged_note_fixture_with_order(1, true).await;
     let relay = Relay::new(Vec::new(), false).await;
     let sha = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
     let mut first = catchup(&temp, &root, &[&relay]);
@@ -549,6 +602,41 @@ async fn native_repair_witness_resumes_exact_coverage_once_then_becomes_inert() 
         ])
         .arg(&native_file);
     let native = success(output(repair).await);
+    {
+        use hashtree_cli::HashtreeStore;
+        use hashtree_config::StorageBackend;
+        use hashtree_core::{nhash_decode, Cid};
+        let decode = |text: &str| {
+            let value = nhash_decode(text).unwrap();
+            Cid {
+                hash: value.hash,
+                key: value.decrypt_key,
+            }
+        };
+        let backing = HashtreeStore::with_options_and_backend(
+            temp.path().join("data"),
+            None,
+            1024 * 1024 * 1024,
+            false,
+            &StorageBackend::Lmdb,
+        )
+        .unwrap();
+        let events = hashtree_nostr::NostrEventStore::new(backing.store_arc());
+        let old = events
+            .get_canonical_manifest(&decode(before["root"].as_str().unwrap()))
+            .await
+            .unwrap();
+        let repaired = events
+            .get_canonical_manifest(&decode(native["afterRoot"].as_str().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(old.metadata_cid, repaired.metadata_cid);
+        assert_ne!(
+            old.manifest.by_author_kind_time, repaired.manifest.by_author_kind_time,
+            "wide real repair must exercise structural rewrite rejected by the old witness"
+        );
+        assert_ne!(old.manifest.by_tag, repaired.manifest.by_tag);
+    }
     assert_eq!(
         checkpoint_bytes(&temp),
         before_bytes,
@@ -672,6 +760,22 @@ async fn native_repair_witness_resumes_exact_coverage_once_then_becomes_inert() 
     ]);
     assert_eq!(success(output(later).await)["next_author"], 3);
     assert_eq!(std::fs::read(&before_file).unwrap(), before_bytes);
+    if !cfg!(debug_assertions) {
+        // Fleet binds this real release-profile fixture result to both exact
+        // executables; flags are emitted only after production witness resume.
+        println!(
+            "{}",
+            json!({
+                "format":"hashtree/native-repair-interop@2", "passed":true,
+                "testName":"native_repair_witness_resumes_exact_coverage_once_then_becomes_inert",
+                "releaseBinary":true, "legacyOrder64":true, "fixtureOrder":64,
+                "fixtureEventCount":188, "fixtureTaggedNoteCount":181,
+                "singleByIdInsertionVerified":true, "nonByIdMappingsUnchanged":true,
+                "repairBinarySha256":witness["tool"]["binarySha256"],
+                "successorBinarySha256":sha(&std::fs::read(env!("CARGO_BIN_EXE_htree")).unwrap())
+            })
+        );
+    }
 }
 
 #[cfg(feature = "lmdb")]

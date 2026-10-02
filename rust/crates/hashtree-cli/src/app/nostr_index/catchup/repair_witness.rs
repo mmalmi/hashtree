@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::super::parse_root_text;
 use anyhow::{ensure, Context, Result};
 use hashtree_core::Store;
-use hashtree_index::{BTree, BTreeOptions};
+use hashtree_index::{BTree, BTreeOptions, LinkComparisonLimits, LinkTreeVerifier};
 use hashtree_nostr::catchup::{CatchupSourceMode, CatchupState};
 use hashtree_nostr::{
     nostr_event_index_entries, NostrEventIndex, NostrEventStore, StoredNostrEvent,
@@ -238,19 +238,69 @@ impl RepairWitness {
         let after_root = parse_root_text(&self.after.state.root)?;
         let before = events.get_canonical_manifest(&before_root).await?;
         let after = events.get_canonical_manifest(&after_root).await?;
-        let mut expected_manifest = before.clone();
-        expected_manifest
-            .manifest
-            .by_id
-            .clone_from(&after.manifest.by_id);
         ensure!(
-            before.manifest.by_id != after.manifest.by_id && expected_manifest == after,
-            "repair witness changed an index other than by-ID"
+            before.metadata_cid == after.metadata_cid
+                && before.manifest.by_id != after.manifest.by_id,
+            "repair witness changed collection metadata or did not repair by-ID"
         );
         let cid = parse_root_text(&self.event_cid)?;
         let stored =
             VerifiedStoredNostrEvent::try_from(events.load_event_blob(&cid).await?)?.into_stored();
         ensure!(stored == self.event, "repair witness stored event differs");
+        // The old repair command re-upserts every event projection. A tree
+        // built at order64 can therefore be rechunked at its default order32
+        // without changing any mapping. Prove the complete logical delta,
+        // retaining exact metadata and strict canonical manifest validation.
+        let mut verifier = LinkTreeVerifier::new(backing.clone(), LinkComparisonLimits::default());
+        for (name, old, new) in [
+            ("by-id", &before.manifest.by_id, &after.manifest.by_id),
+            (
+                "by-author-time",
+                &before.manifest.by_author_time,
+                &after.manifest.by_author_time,
+            ),
+            (
+                "by-author-kind-time",
+                &before.manifest.by_author_kind_time,
+                &after.manifest.by_author_kind_time,
+            ),
+            (
+                "by-kind-time",
+                &before.manifest.by_kind_time,
+                &after.manifest.by_kind_time,
+            ),
+            (
+                "by-kind-time-author",
+                &before.manifest.by_kind_time_author,
+                &after.manifest.by_kind_time_author,
+            ),
+            ("by-time", &before.manifest.by_time, &after.manifest.by_time),
+            ("by-tag", &before.manifest.by_tag, &after.manifest.by_tag),
+            (
+                "replaceable",
+                &before.manifest.replaceable,
+                &after.manifest.replaceable,
+            ),
+            (
+                "parameterized-replaceable",
+                &before.manifest.parameterized_replaceable,
+                &after.manifest.parameterized_replaceable,
+            ),
+        ] {
+            // An identical full projection CID preserves the accepted baseline
+            // verbatim; do not turn this delta proof into an archive count scan.
+            if name != "by-id" && old == new {
+                continue;
+            }
+            verifier
+                .compare(
+                    old.as_ref().context("missing original projection")?,
+                    new.as_ref().context("missing repaired projection")?,
+                    (name == "by-id").then_some((stored.id.as_str(), &cid)),
+                )
+                .await
+                .with_context(|| format!("repair witness logical {name} comparison"))?;
+        }
         let index = BTree::new(backing, BTreeOptions::default());
         let author_key = nostr_event_index_entries(&stored, &cid)
             .into_iter()
