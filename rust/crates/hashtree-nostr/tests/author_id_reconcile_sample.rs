@@ -91,6 +91,30 @@ impl Fixture {
             author: notes[0].pubkey.clone(),
             notes,
         };
+        // Note-only builds legitimately omit these optional projections. Give
+        // the fixture real empty roots so its strict canonical-manifest checks
+        // exercise the same ten-link contract as the published archive.
+        let mut roots = f.roots(&f.original).await;
+        let empty = HashTree::new(HashTreeConfig::new(f.store.clone()))
+            .put_directory(Vec::new())
+            .await
+            .unwrap();
+        for name in [
+            NostrEventIndex::ByTag,
+            NostrEventIndex::Replaceable,
+            NostrEventIndex::ParameterizedReplaceable,
+        ] {
+            assert!(roots[&name].is_none());
+            roots.insert(name, Some(empty.clone()));
+        }
+        f.original = f
+            .events
+            .write_bulk_index_manifest(&roots)
+            .await
+            .unwrap()
+            .unwrap();
+        f.events.get_canonical_manifest(&f.original).await.unwrap();
+        f.root = f.original.clone();
         if !missing.is_empty() {
             let mut roots = f.roots(&f.original).await;
             roots.insert(
