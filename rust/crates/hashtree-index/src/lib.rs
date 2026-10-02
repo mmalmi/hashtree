@@ -243,7 +243,24 @@ impl<S: Store> BTree<S> {
         if keys.is_empty() {
             return Ok(BTreeMap::new());
         }
-        self.get_links_recursive(root.clone(), &keys.into_iter().collect::<Vec<_>>())
+        self.get_links_recursive(root.clone(), &keys.into_iter().collect::<Vec<_>>(), false)
+            .await
+    }
+
+    /// Resolve link keys without interpreting unavailable existing nodes as misses.
+    pub async fn get_links_required<I>(
+        &self,
+        root: &Cid,
+        keys: I,
+    ) -> Result<BTreeMap<String, Cid>, BTreeError>
+    where
+        I: IntoIterator<Item = String>,
+    {
+        let keys = keys.into_iter().collect::<BTreeSet<_>>();
+        if keys.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        self.get_links_recursive(root.clone(), &keys.into_iter().collect::<Vec<_>>(), true)
             .await
     }
 
@@ -275,7 +292,7 @@ impl<S: Store> BTree<S> {
         let Some(root) = root else {
             return Ok(Vec::new());
         };
-        self.range_link_traverse_limited(root.clone(), None, None, limit)
+        self.range_link_traverse_limited(root.clone(), None, None, limit, false)
             .await
     }
 
@@ -393,7 +410,7 @@ impl<S: Store> BTree<S> {
             return Ok(Vec::new());
         }
         let end = increment_prefix(prefix);
-        self.range_link_traverse_limited(root.clone(), Some(prefix.to_string()), end, limit)
+        self.range_link_traverse_limited(root.clone(), Some(prefix.to_string()), end, limit, false)
             .await
     }
 
@@ -417,6 +434,7 @@ impl<S: Store> BTree<S> {
             start.map(ToOwned::to_owned),
             end.map(ToOwned::to_owned),
             limit,
+            false,
         )
         .await
     }
@@ -442,11 +460,41 @@ impl<S: Store> BTree<S> {
                 after.map(ToOwned::to_owned),
                 end.map(ToOwned::to_owned),
                 fetch_limit,
+                false,
             )
             .await?;
         Ok(page
             .into_iter()
             .filter(|(key, _)| after.is_none_or(|after| key.as_str() > after))
+            .take(limit)
+            .collect())
+    }
+
+    /// Read a bounded link page while requiring every visited node to exist.
+    /// `after` switches the inclusive start into an exclusive continuation.
+    pub async fn range_links_required(
+        &self,
+        root: &Cid,
+        start: &str,
+        end: &str,
+        limit: usize,
+        after: bool,
+    ) -> Result<Vec<(String, Cid)>, BTreeError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let page = self
+            .range_link_traverse_limited(
+                root.clone(),
+                Some(start.to_owned()),
+                Some(end.to_owned()),
+                limit.saturating_add(usize::from(after)),
+                true,
+            )
+            .await?;
+        Ok(page
+            .into_iter()
+            .filter(|(key, _)| !after || key.as_str() > start)
             .take(limit)
             .collect())
     }
@@ -1229,9 +1277,17 @@ impl<S: Store> BTree<S> {
         &'a self,
         root: Cid,
         keys: &'a [String],
+        required: bool,
     ) -> BTreeFuture<'a, BTreeMap<String, Cid>> {
         Box::pin(async move {
-            let entries = sort_entries(self.tree.list_directory(&root).await?);
+            let entries = sort_entries(if required {
+                self.tree.list_directory_required(&root).await?
+            } else {
+                self.tree.list_directory(&root).await?
+            });
+            if required {
+                validate_required_link_node(&entries)?;
+            }
             if is_leaf_node(&entries) {
                 let links = entries
                     .into_iter()
@@ -1255,8 +1311,12 @@ impl<S: Store> BTree<S> {
                     .unwrap_or(keys.len());
                 if key_start < key_end {
                     found.extend(
-                        self.get_links_recursive(entry_cid(entry), &keys[key_start..key_end])
-                            .await?,
+                        self.get_links_recursive(
+                            entry_cid(entry),
+                            &keys[key_start..key_end],
+                            required,
+                        )
+                        .await?,
                     );
                 }
                 key_start = key_end;
@@ -1733,10 +1793,18 @@ impl<S: Store> BTree<S> {
         start: Option<String>,
         end: Option<String>,
         limit: usize,
+        required: bool,
     ) -> BTreeFuture<'a, Vec<(String, Cid)>> {
         Box::pin(async move {
-            let entries = self.tree.list_directory(&node).await?;
+            let entries = if required {
+                self.tree.list_directory_required(&node).await?
+            } else {
+                self.tree.list_directory(&node).await?
+            };
             let sorted = sort_entries(entries);
+            if required {
+                validate_required_link_node(&sorted)?;
+            }
             let mut out = Vec::new();
 
             if is_leaf_node(&sorted) {
@@ -1784,6 +1852,7 @@ impl<S: Store> BTree<S> {
                         start.clone(),
                         end.clone(),
                         remaining,
+                        required,
                     )
                     .await?,
                 );
@@ -2029,6 +2098,22 @@ fn increment_prefix(value: &str) -> Option<String> {
 
 fn cid_equals(left: &Cid, right: &Cid) -> bool {
     left.hash == right.hash && left.key == right.key
+}
+
+fn validate_required_link_node(entries: &[TreeEntry]) -> Result<(), BTreeError> {
+    if !(entries
+        .iter()
+        .all(|entry| entry.link_type == LinkType::File)
+        || entries.iter().all(|entry| entry.link_type == LinkType::Dir))
+        || entries
+            .windows(2)
+            .any(|pair| unescape_key(&pair[0].name) >= unescape_key(&pair[1].name))
+    {
+        return Err(BTreeError::InvalidLinkTree(
+            "invalid node in required link traversal".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn is_leaf_node(entries: &[TreeEntry]) -> bool {

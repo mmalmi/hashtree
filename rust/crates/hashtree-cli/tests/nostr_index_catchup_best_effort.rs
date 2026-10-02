@@ -365,3 +365,339 @@ async fn cli_resume_requires_durable_coverage_and_never_refetches_committed_pref
         .iter()
         .all(|a| !authors[..2].contains(a)));
 }
+
+#[cfg(feature = "lmdb")]
+async fn damaged_note_fixture(target_index: usize) -> (TempDir, String, Vec<String>, Event) {
+    use hashtree_cli::HashtreeStore;
+    use hashtree_config::StorageBackend;
+    use hashtree_core::{nhash_decode, nhash_encode_full, Cid, NHashData};
+    use hashtree_index::{BTree, BTreeOptions};
+    use hashtree_nostr::{NostrEventIndex, NostrEventStore};
+    let temp = TempDir::new().unwrap();
+    let (authors, mut old, _, _) = fixture();
+    let target = old[if target_index == usize::MAX {
+        0
+    } else {
+        target_index
+    }]
+    .clone();
+    let keys = Keys::parse(&format!("{:064x}", 1)).unwrap();
+    for kind in [0u16, 3, 30023] {
+        old.push(
+            EventBuilder::new(Kind::from(kind), "retained metadata")
+                .custom_created_at(Timestamp::from_secs(2))
+                .tags([nostr::Tag::parse(["d", "fixture"]).unwrap()])
+                .sign_with_keys(&keys)
+                .unwrap(),
+        );
+    }
+    let original = seed(&temp, &old, &authors).await;
+    let decoded = nhash_decode(&original).unwrap();
+    let original = Cid {
+        hash: decoded.hash,
+        key: decoded.decrypt_key,
+    };
+    let backing = HashtreeStore::with_options_and_backend(
+        temp.path().join("data"),
+        None,
+        1024 * 1024 * 1024,
+        false,
+        &StorageBackend::Lmdb,
+    )
+    .unwrap();
+    let events = NostrEventStore::new(backing.store_arc());
+    let tree =
+        hashtree_core::HashTree::new(hashtree_core::HashTreeConfig::new(backing.store_arc()));
+    let entries = tree.list_directory_required(&original).await.unwrap();
+    let mut roots = NostrEventIndex::ALL
+        .into_iter()
+        .map(|name| {
+            let cid = entries
+                .iter()
+                .find(|entry| entry.name == name.name())
+                .map(|entry| Cid {
+                    hash: entry.hash,
+                    key: entry.key,
+                });
+            (name, cid)
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let index = BTree::new(backing.store_arc(), BTreeOptions::default());
+    let by_id = index
+        .update_links(
+            roots[&NostrEventIndex::ById].as_ref(),
+            [(target.id.to_hex(), None)],
+        )
+        .await
+        .unwrap();
+    roots.insert(NostrEventIndex::ById, by_id);
+    if target_index == usize::MAX {
+        let empty = tree.put_directory(Vec::new()).await.unwrap();
+        roots = NostrEventIndex::ALL
+            .into_iter()
+            .map(|name| (name, Some(empty.clone())))
+            .collect();
+    }
+    let root = events
+        .write_bulk_index_manifest(&roots)
+        .await
+        .unwrap()
+        .unwrap();
+    events.get_canonical_manifest(&root).await.unwrap();
+    backing.force_sync().unwrap();
+    let root = nhash_encode_full(&NHashData {
+        hash: root.hash,
+        decrypt_key: root.key,
+    })
+    .unwrap();
+    (temp, root, authors, target)
+}
+
+#[cfg(feature = "lmdb")]
+#[tokio::test]
+async fn catchup_reconciles_pre_window_ids_with_zero_fetched_event_delta() {
+    let (temp, root, _, target) = damaged_note_fixture(0).await;
+    let relay = Relay::new(Vec::new(), false).await;
+    let mut cmd = catchup(&temp, &root, &[&relay]);
+    cmd.args(["--max-authors-per-run", "1"]);
+    let result = success(output(cmd).await);
+    assert_eq!(result["events_received"], 0);
+    assert_eq!(result["next_author"], 1);
+    assert_ne!(result["root"], root);
+    let saved = checkpoint(&temp);
+    let head = saved["coverage_head"].as_str().unwrap();
+    let proof: Value = serde_json::from_slice(
+        &std::fs::read(
+            temp.path()
+                .join(format!("data/nostr-index/catchup-coverage/{head}.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(proof["before_root"], root);
+    assert_eq!(proof["after_root"], result["root"]);
+    assert_eq!(proof["events_received"], 0);
+    let mut query = command(&temp);
+    query.args([
+        "nostr-index",
+        "query",
+        "--root",
+        result["root"].as_str().unwrap(),
+        "--filter",
+        &json!({"ids":[target.id.to_hex()]}).to_string(),
+        "--limit",
+        "1",
+    ]);
+    let found = success(output(query).await);
+    assert_eq!(found["count"], 1);
+    assert_eq!(found["events"][0]["id"], target.id.to_hex());
+}
+
+#[cfg(feature = "lmdb")]
+#[tokio::test]
+async fn native_repair_witness_resumes_exact_coverage_once_then_becomes_inert() {
+    let (temp, root, _, target) = damaged_note_fixture(1).await;
+    let relay = Relay::new(Vec::new(), false).await;
+    let sha = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+    let mut first = catchup(&temp, &root, &[&relay]);
+    first.args(["--max-authors-per-run", "1"]);
+    success(output(first).await);
+    let before_bytes = checkpoint_bytes(&temp);
+    let before: Value = serde_json::from_slice(&before_bytes).unwrap();
+    let before_file = temp.path().join("before-checkpoint.json");
+    std::fs::write(&before_file, &before_bytes).unwrap();
+    let event_file = temp.path().join("repair-event.json");
+    let event_bytes = serde_json::to_vec(&target).unwrap();
+    std::fs::write(&event_file, &event_bytes).unwrap();
+    let native_file = temp.path().join("native-repair.json");
+    // Fleet sets this to the exact previous ff63 artifact: the fixture then
+    // exercises the already-deployed repair command and the successor resume.
+    let repair_bin = std::fs::canonicalize(
+        std::env::var_os("IRIS_CATCHUP_REPAIR_BIN")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_htree").into()),
+    )
+    .unwrap();
+    let base = command(&temp);
+    let mut repair = Command::new(&repair_bin);
+    repair.args(base.get_args());
+    for (key, value) in base.get_envs() {
+        if let Some(value) = value {
+            repair.env(key, value);
+        } else {
+            repair.env_remove(key);
+        }
+    }
+    repair
+        .args([
+            "nostr-index",
+            "repair-id",
+            "--root",
+            before["root"].as_str().unwrap(),
+            "--event",
+        ])
+        .arg(&event_file)
+        .args([
+            "--expected-id",
+            &target.id.to_hex(),
+            "--expected-event-sha256",
+            &sha(&event_bytes),
+            "--expected-checkpoint-sha256",
+            &sha(&before_bytes),
+            "--min-free-bytes",
+            "0",
+            "--receipt",
+        ])
+        .arg(&native_file);
+    let native = success(output(repair).await);
+    assert_eq!(
+        checkpoint_bytes(&temp),
+        before_bytes,
+        "standalone repair must not rewrite coverage or checkpoint"
+    );
+    let mut after = before.clone();
+    after["root"] = native["afterRoot"].clone();
+    let mut after_bytes = serde_json::to_vec(&after).unwrap();
+    after_bytes.push(b'\n');
+    std::fs::write(
+        temp.path().join("data/nostr-index/catchup-state.json"),
+        &after_bytes,
+    )
+    .unwrap();
+    let witness = json!({
+        "format":"iris-social/archive-projection-repair@1", "completed":true,"exitCode":0,
+        "nativeAuthoritySha256":"a".repeat(64),"nativeRunReceiptSha256":"b".repeat(64),
+        "nativeRepairReceiptFile":native_file,"nativeRepairReceiptSha256":sha(&std::fs::read(&native_file).unwrap()),
+        "tool":{"sourceCommit":"b8c165c26f39daf71e34cbfc48d1d69527d1f030", "binaryFile":repair_bin,
+            "binarySha256":sha(&std::fs::read(&repair_bin).unwrap())},
+        "before":{"state":before,"checkpointFile":before_file,"checkpointSha256":sha(&before_bytes)},
+        "after":{"state":after,"checkpointSha256":sha(&after_bytes)},
+        "originalAndPoolPinsUnchanged":true,"eventFile":event_file,"eventFileSha256":sha(&event_bytes),
+        "event":target,"eventCid":native["eventCid"]
+    });
+    let witness_file = temp.path().join("repair-witness.json");
+    let witness_bytes = serde_json::to_vec(&witness).unwrap();
+    std::fs::write(&witness_file, &witness_bytes).unwrap();
+    let mut absent = catchup(&temp, &root, &[&relay]);
+    absent.args(["--max-authors-per-run", "1"]);
+    assert!(!output(absent).await.status.success());
+    assert_eq!(checkpoint_bytes(&temp), after_bytes);
+    // Pinning an input does not turn malformed evidence into a valid repair.
+    for field in ["checkpoint", "native-proof", "binary", "signature"] {
+        let mut invalid = witness.clone();
+        match field {
+            "checkpoint" => invalid["after"]["checkpointSha256"] = json!("0".repeat(64)),
+            "native-proof" => invalid["nativeRepairReceiptSha256"] = json!("0".repeat(64)),
+            "binary" => invalid["tool"]["binarySha256"] = json!("0".repeat(64)),
+            "signature" => invalid["event"]["content"] = json!("changed signed content"),
+            _ => unreachable!(),
+        }
+        let bytes = serde_json::to_vec(&invalid).unwrap();
+        std::fs::write(&witness_file, &bytes).unwrap();
+        let mut cmd = catchup(&temp, &root, &[&relay]);
+        cmd.arg("--repair-witness").arg(&witness_file).args([
+            "--repair-witness-sha256",
+            &sha(&bytes),
+            "--max-authors-per-run",
+            "1",
+        ]);
+        assert!(
+            !output(cmd).await.status.success(),
+            "accepted invalid {field}"
+        );
+        assert_eq!(checkpoint_bytes(&temp), after_bytes);
+    }
+    // Even an explicitly repinned witness cannot authorize a count/frontier change.
+    let mut forged = witness.clone();
+    forged["after"]["state"]["events_received"] = json!(10);
+    let forged_bytes = serde_json::to_vec(&forged).unwrap();
+    std::fs::write(&witness_file, &forged_bytes).unwrap();
+    let mut invalid = catchup(&temp, &root, &[&relay]);
+    invalid.arg("--repair-witness").arg(&witness_file).args([
+        "--repair-witness-sha256",
+        &sha(&forged_bytes),
+        "--max-authors-per-run",
+        "1",
+    ]);
+    assert!(!output(invalid).await.status.success());
+    assert_eq!(checkpoint_bytes(&temp), after_bytes);
+    std::fs::write(&witness_file, &witness_bytes).unwrap();
+    relay.failing.store(true, Ordering::SeqCst);
+    let mut failed_resume = catchup(&temp, &root, &[&relay]);
+    failed_resume
+        .arg("--repair-witness")
+        .arg(&witness_file)
+        .args([
+            "--repair-witness-sha256",
+            &sha(&witness_bytes),
+            "--max-authors-per-run",
+            "1",
+        ]);
+    assert!(!output(failed_resume).await.status.success());
+    assert_eq!(
+        checkpoint_bytes(&temp),
+        after_bytes,
+        "failed first resume must preserve exact witness-bound bytes"
+    );
+    relay.failing.store(false, Ordering::SeqCst);
+    let mut resumed = catchup(&temp, &root, &[&relay]);
+    resumed.arg("--repair-witness").arg(&witness_file).args([
+        "--repair-witness-sha256",
+        &sha(&witness_bytes),
+        "--max-authors-per-run",
+        "1",
+    ]);
+    let result = success(output(resumed).await);
+    assert_eq!(result["next_author"], 2);
+    assert_eq!(result["events_received"], 0);
+    assert_eq!(result["root"], after["root"]);
+    let saved = checkpoint(&temp);
+    let head = saved["coverage_head"].as_str().unwrap();
+    assert_ne!(head, before["coverage_head"].as_str().unwrap());
+    let new_proof: Value = serde_json::from_slice(
+        &std::fs::read(
+            temp.path()
+                .join(format!("data/nostr-index/catchup-coverage/{head}.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(new_proof["before_root"], after["root"]);
+    assert_eq!(new_proof["previous_head"], before["coverage_head"]);
+    let mut later = catchup(&temp, &root, &[&relay]);
+    later.arg("--repair-witness").arg(&witness_file).args([
+        "--repair-witness-sha256",
+        &sha(&witness_bytes),
+        "--max-authors-per-run",
+        "1",
+    ]);
+    assert_eq!(success(output(later).await)["next_author"], 3);
+    assert_eq!(std::fs::read(&before_file).unwrap(), before_bytes);
+}
+
+#[cfg(feature = "lmdb")]
+#[tokio::test]
+async fn best_effort_accepts_an_existing_canonical_empty_archive() {
+    let (temp, root, _, _) = damaged_note_fixture(usize::MAX).await;
+    let keys = Keys::parse(&format!("{:064x}", 1)).unwrap();
+    let fresh = event(&keys, 20, "first archived note");
+    let relay = Relay::new(vec![fresh.clone()], false).await;
+    let mut cmd = catchup(&temp, &root, &[&relay]);
+    cmd.args(["--max-authors-per-run", "1"]);
+    let result = success(output(cmd).await);
+    assert_eq!(result["next_author"], 1);
+    assert_eq!(result["events_received"], 1);
+    let mut cmd = command(&temp);
+    cmd.args([
+        "nostr-index",
+        "query",
+        "--root",
+        result["root"].as_str().unwrap(),
+        "--filter",
+        &json!({"ids":[fresh.id.to_hex()]}).to_string(),
+        "--limit",
+        "1",
+    ]);
+    let found = success(output(cmd).await);
+    assert_eq!(found["count"], 1);
+    assert_eq!(found["events"][0]["id"], fresh.id.to_hex());
+}

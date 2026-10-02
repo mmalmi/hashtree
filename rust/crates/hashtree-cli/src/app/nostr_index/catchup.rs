@@ -17,6 +17,7 @@ use super::{cid_to_nhash, parse_root_text, persist_json_atomic, CrawlStateLock, 
 mod coverage;
 mod pipeline;
 mod relay;
+mod repair_witness;
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct CatchupArgs {
@@ -59,6 +60,11 @@ pub(crate) struct CatchupArgs {
     fetch_timeout_secs: u64,
     #[arg(long, default_value_t = 256)]
     index_commit_batch_size: usize,
+    /// Explicit pinned projection-repair lineage for an immutable old coverage head.
+    #[arg(long, requires = "repair_witness_sha256")]
+    repair_witness: Option<PathBuf>,
+    #[arg(long, requires = "repair_witness")]
+    repair_witness_sha256: Option<String>,
     /// Physical free-space floor checked at each local write (not resume policy).
     #[arg(long, default_value_t = 10 * 1024 * 1024 * 1024u64)]
     min_free_bytes: u64,
@@ -139,16 +145,40 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     // Share the existing writer lock while preserving the original crawl state.
     let _lock = CrawlStateLock::acquire(&data_dir)?;
     let state_file = data_dir.join(INDEX_DIR).join("catchup-state.json");
+    let mut saved_bytes = Vec::new();
     let saved = match std::fs::read(&state_file) {
-        Ok(bytes) => Some(
-            serde_json::from_slice::<CatchupState>(&bytes).context("read catchup checkpoint")?,
-        ),
+        Ok(bytes) => {
+            let saved = serde_json::from_slice::<CatchupState>(&bytes)
+                .context("read catchup checkpoint")?;
+            saved_bytes = bytes;
+            Some(saved)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).context("read catchup checkpoint"),
     };
     let coverage_directory = data_dir.join(INDEX_DIR).join("catchup-coverage");
+    let repair_witness = args
+        .repair_witness
+        .as_ref()
+        .map(|path| {
+            repair_witness::RepairWitness::load(
+                path,
+                args.repair_witness_sha256
+                    .as_deref()
+                    .context("missing repair witness digest")?,
+            )
+        })
+        .transpose()?;
+    let mut repair_bridge_active = false;
     if let Some(saved) = &saved {
-        coverage::validate_head(&coverage_directory, saved, &authors)?;
+        if let Err(original_error) = coverage::validate_head(&coverage_directory, saved, &authors) {
+            let Some(witness) = &repair_witness else {
+                return Err(original_error);
+            };
+            let before = witness.original_state(saved, &saved_bytes)?;
+            coverage::validate_head(&coverage_directory, before, &authors)?;
+            repair_bridge_active = true;
+        }
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -168,6 +198,13 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
             ..Default::default()
         },
     );
+    if repair_bridge_active {
+        repair_witness
+            .as_ref()
+            .expect("active repair witness")
+            .validate_archive(store.store_arc())
+            .await?;
+    }
     // An unreadable supplied root is fatal. Never silently start an empty index.
     event_store
         .validate_index_root(Some(&base_root))
@@ -178,8 +215,13 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
         .validate_index_root(Some(&root))
         .await
         .context("validate catchup checkpoint root")?;
-    store.admit_checkpoint_write(&state_file, serde_json::to_vec(&state)?.len() + 1)?;
-    persist_json_atomic(&state_file, &state, "Nostr catchup checkpoint")?;
+    // The witness binds exact repaired checkpoint bytes. Keep those bytes
+    // untouched until the first new coverage/checkpoint pair commits, so a
+    // source failure (or crash after preparing a new pass) remains resumable.
+    if !repair_bridge_active {
+        store.admit_checkpoint_write(&state_file, serde_json::to_vec(&state)?.len() + 1)?;
+        persist_json_atomic(&state_file, &state, "Nostr catchup checkpoint")?;
+    }
     let end = args
         .max_authors_per_run
         .map(|count| state.next_author.saturating_add(count).min(authors.len()))
@@ -229,8 +271,12 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                 anyhow::ensure!(ordinal == state.next_author, "catchup author order changed");
                 let received = fetched.events.len() as u64;
                 let append_started = Instant::now();
+                let reconciliation = event_store
+                    .reconcile_author_note_ids(&root, author, 256)
+                    .await
+                    .with_context(|| format!("reconcile retained note IDs for author {author}"))?;
                 let report = event_store
-                    .build_with_superseded_nodes(Some(&root), fetched.events)
+                    .build_with_superseded_nodes(Some(&reconciliation.root), fetched.events)
                     .await
                     .with_context(|| {
                         format!(
@@ -264,13 +310,15 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                 // Do not delete superseded nodes: published roots and rollback readers
                 // may still depend on them. Publication owns eventual root-aware GC.
                 eprintln!(
-                    "Nostr catchup checkpoint: authors={}/{} interval={}..{} events_received={} author_events={} fetch_ms={} append_ms={} validate_ms={} sync_ms={} checkpoint_ms={} elapsed_ms={}",
+                    "Nostr catchup checkpoint: authors={}/{} interval={}..{} events_received={} author_events={} ids_scanned={} ids_restored={} fetch_ms={} append_ms={} validate_ms={} sync_ms={} checkpoint_ms={} elapsed_ms={}",
                     state.next_author,
                     author_count,
                     state.pass_since,
                     state.pass_until,
                     state.events_received,
                     received,
+                    reconciliation.entries_scanned,
+                    reconciliation.ids_restored,
                     fetch_ms,
                     append_ms,
                     validate_ms,

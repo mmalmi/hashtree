@@ -1,5 +1,8 @@
 //! Hashtree-native Nostr event indexes.
 
+mod id_reconcile;
+pub use id_reconcile::NostrIdReconciliation;
+
 pub mod catchup;
 pub mod crawl;
 pub mod tree_event_snapshots;
