@@ -805,3 +805,216 @@ async fn best_effort_accepts_an_existing_canonical_empty_archive() {
     assert_eq!(found["count"], 1);
     assert_eq!(found["events"][0]["id"], fresh.id.to_hex());
 }
+
+#[cfg(feature = "lmdb")]
+async fn bounded_note_fixture(missing_body: bool) -> (TempDir, String, Vec<String>, Event) {
+    use hashtree_cli::HashtreeStore;
+    use hashtree_config::StorageBackend;
+    use hashtree_core::{nhash_decode, nhash_encode_full, Cid, NHashData};
+    use hashtree_index::{BTree, BTreeOptions};
+    use hashtree_nostr::{NostrEventIndex, NostrEventStore};
+    let temp = TempDir::new().unwrap();
+    let (authors, mut old, _, _) = fixture();
+    let unsampled = old[0].clone();
+    let keys = Keys::parse(&format!("{:064x}", 1)).unwrap();
+    for i in 0..300 {
+        old.push(event(&keys, 1000 + i, "prolific retained history"));
+    }
+    let selected = old[old.len() - 3..]
+        .iter()
+        .chain(std::iter::once(&old[1]))
+        .map(|event| event.id.to_hex())
+        .collect::<Vec<_>>();
+    let original = seed(&temp, &old, &authors).await;
+    let decoded = nhash_decode(&original).unwrap();
+    let original = Cid {
+        hash: decoded.hash,
+        key: decoded.decrypt_key,
+    };
+    let backing = HashtreeStore::with_options_and_backend(
+        temp.path().join("data"),
+        None,
+        1024 * 1024 * 1024,
+        false,
+        &StorageBackend::Lmdb,
+    )
+    .unwrap();
+    let events = NostrEventStore::new(backing.store_arc());
+    let index = BTree::new(backing.store_arc(), BTreeOptions::default());
+    let tree =
+        hashtree_core::HashTree::new(hashtree_core::HashTreeConfig::new(backing.store_arc()));
+    let entries = tree.list_directory_required(&original).await.unwrap();
+    let mut roots = NostrEventIndex::ALL
+        .into_iter()
+        .map(|name| {
+            (
+                name,
+                entries
+                    .iter()
+                    .find(|entry| entry.name == name.name())
+                    .map(|entry| Cid {
+                        hash: entry.hash,
+                        key: entry.key,
+                    }),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let target_body = index
+        .get_link(roots[&NostrEventIndex::ById].as_ref(), &selected[0])
+        .await
+        .unwrap()
+        .unwrap();
+    let missing = selected
+        .iter()
+        .cloned()
+        .chain(std::iter::once(unsampled.id.to_hex()));
+    roots.insert(
+        NostrEventIndex::ById,
+        index
+            .update_links(
+                roots[&NostrEventIndex::ById].as_ref(),
+                missing.map(|id| (id, None)),
+            )
+            .await
+            .unwrap(),
+    );
+    let damaged = events
+        .write_bulk_index_manifest(&roots)
+        .await
+        .unwrap()
+        .unwrap();
+    if missing_body {
+        use hashtree_core::Store;
+        backing.store_arc().delete(&target_body.hash).await.unwrap();
+    }
+    backing.force_sync().unwrap();
+    let root = nhash_encode_full(&NHashData {
+        hash: damaged.hash,
+        decrypt_key: damaged.key,
+    })
+    .unwrap();
+    (temp, root, selected, unsampled)
+}
+
+#[cfg(feature = "lmdb")]
+fn bounded_catchup(temp: &TempDir, root: &str, relay: &Relay, since: &str, until: &str) -> Command {
+    let mut cmd = command(temp);
+    cmd.args(["nostr-index", "catch-up", "--root", root, "--authors-file"])
+        .arg(temp.path().join("authors.txt"))
+        .args([
+            "--source-mode",
+            "best-effort",
+            "--min-free-bytes",
+            "0",
+            "--since",
+            since,
+            "--until",
+            until,
+            "--kind",
+            "1",
+            "--kind",
+            "5",
+            "--page-size",
+            "4",
+            "--fetch-timeout-secs",
+            "2",
+            "--relay",
+            &relay.url,
+        ]);
+    cmd
+}
+
+#[cfg(feature = "lmdb")]
+#[tokio::test]
+async fn catchup_bounds_prolific_history_and_advances_other_authors_with_exact_retention() {
+    for refetch_old in [false, true] {
+        let (temp, root, selected, unsampled) = bounded_note_fixture(false).await;
+        let relay = Relay::new(
+            if refetch_old {
+                vec![unsampled.clone()]
+            } else {
+                Vec::new()
+            },
+            false,
+        )
+        .await;
+        // The empty-source case is >24h after every retained note; no date-based
+        // cutoff can satisfy the old-root newest-three retention contract.
+        let (since, until) = if refetch_old {
+            ("0", "5")
+        } else {
+            ("1000000", "1000100")
+        };
+        let run_output = output(bounded_catchup(&temp, &root, &relay, since, until)).await;
+        let stderr = String::from_utf8_lossy(&run_output.stderr).to_string();
+        let scanned = stderr
+            .lines()
+            .filter(|line| line.starts_with("Nostr catchup checkpoint:"))
+            .map(|line| {
+                line.split_whitespace()
+                    .find_map(|field| field.strip_prefix("ids_scanned="))
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            scanned,
+            vec![if refetch_old { 4 } else { 3 }, 1, 1, 1, 1],
+            "{stderr}"
+        );
+        let result = success(run_output);
+        assert_eq!(result["next_author"], 5);
+        assert_eq!(result["events_received"], u64::from(refetch_old));
+        let proofs = coverage_chain(&temp);
+        assert_eq!(proofs.len(), 5);
+        assert_eq!(
+            proofs
+                .iter()
+                .map(|proof| proof["events_received"].as_u64().unwrap())
+                .sum::<u64>(),
+            u64::from(refetch_old)
+        );
+        let mut query = command(&temp);
+        let wanted = selected
+            .iter()
+            .cloned()
+            .chain(std::iter::once(unsampled.id.to_hex()))
+            .collect::<Vec<_>>();
+        query.args([
+            "nostr-index",
+            "query",
+            "--root",
+            result["root"].as_str().unwrap(),
+            "--filter",
+            &json!({"ids":wanted}).to_string(),
+            "--limit",
+            "5",
+        ]);
+        let found = success(output(query).await);
+        assert_eq!(found["count"], if refetch_old { 5 } else { 4 });
+        let found = found["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["id"].as_str().unwrap())
+            .collect::<BTreeSet<_>>();
+        assert!(selected.iter().all(|id| found.contains(id.as_str())));
+        assert_eq!(found.contains(unsampled.id.to_hex().as_str()), refetch_old);
+    }
+}
+
+#[cfg(feature = "lmdb")]
+#[tokio::test]
+async fn catchup_selected_missing_body_preserves_author_frontier_and_old_root() {
+    let (temp, root, _, _) = bounded_note_fixture(true).await;
+    let relay = Relay::new(Vec::new(), false).await;
+    let result = output(bounded_catchup(&temp, &root, &relay, "1000000", "1000100")).await;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("reconcile retained note IDs"));
+    let saved = checkpoint(&temp);
+    assert_eq!(saved["next_author"], 0);
+    assert_eq!(saved["root"], root);
+    assert_eq!(saved["events_received"], 0);
+    assert!(saved["coverage_head"].is_null());
+}

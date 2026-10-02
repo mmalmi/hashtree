@@ -272,7 +272,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                 let received = fetched.events.len() as u64;
                 let append_started = Instant::now();
                 let reconciliation = event_store
-                    .reconcile_author_note_ids(&root, author, 256)
+                    .reconcile_author_note_ids_for_append(&root, author, &fetched.events)
                     .await
                     .with_context(|| format!("reconcile retained note IDs for author {author}"))?;
                 let report = event_store
