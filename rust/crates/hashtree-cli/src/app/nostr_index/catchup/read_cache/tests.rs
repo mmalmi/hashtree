@@ -4,6 +4,9 @@ use hashtree_nostr::{stored_event_from_nostr_sdk_event, NostrEventStore, NostrEv
 use nostr::{EventBuilder, Keys, Kind, Timestamp};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+#[cfg(feature = "lmdb")]
+mod append_io;
+
 #[derive(Default)]
 struct CountedStore {
     store: MemoryStore,
