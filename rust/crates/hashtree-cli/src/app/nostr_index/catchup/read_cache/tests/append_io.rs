@@ -1,7 +1,7 @@
 //! A bounded diagnostic through the unchanged append/cache/Pool implementations.
 //! Root-read markers identify projection intervals without production hooks.
 //! Interval wall time includes following flush/manifest work until the next root;
-//! summed store latency can overlap during parallel tag updates. No OS cache purge.
+//! summed store latency can overlap during parallel tag updates. No global cache purge.
 use super::*;
 use hashtree_core::Cid;
 use hashtree_index::{BTree, BTreeOptions};
@@ -13,6 +13,12 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
+#[cfg(target_os = "linux")]
+mod cold_files;
+#[cfg(target_os = "linux")]
+mod cold_pool;
+mod os_io;
+
 #[derive(Clone, Default, Serialize)]
 struct Counts {
     wall_us: u64,
@@ -22,6 +28,8 @@ struct Counts {
     backing_get_us: u64,
     first_hash_reads: u64,
     repeated_hash_reads: u64,
+    first_hash_read_us: u64,
+    repeated_hash_read_us: u64,
     read_after_write: u64,
     has_calls: u64,
     has_us: u64,
@@ -29,6 +37,9 @@ struct Counts {
     write_blobs: u64,
     write_bytes: u64,
     write_us: u64,
+    read_thread_io: Option<os_io::Work>,
+    write_thread_io: Option<os_io::Work>,
+    process_io: Option<os_io::ProcessIo>,
 }
 
 struct Trace {
@@ -40,6 +51,7 @@ struct Trace {
     phases: BTreeMap<String, Counts>,
     seen: HashSet<Hash>,
     written: HashSet<Hash>,
+    process_sample: Option<os_io::ProcessIo>,
 }
 impl Trace {
     fn new(manifest: NostrEventManifest) -> Self {
@@ -55,13 +67,26 @@ impl Trace {
             phases: BTreeMap::new(),
             seen: HashSet::new(),
             written: HashSet::new(),
+            process_sample: None,
         }
     }
     fn phase(&mut self, next: &str) {
+        let sample = os_io::ProcessIo::sample();
         if self.enabled {
+            if let Some((after, before)) = sample.zip(self.process_sample) {
+                os_io::ProcessIo::accumulate(
+                    &mut self
+                        .phases
+                        .entry(self.phase.clone())
+                        .or_default()
+                        .process_io,
+                    after.delta(before),
+                );
+            }
             self.phases.entry(self.phase.clone()).or_default().wall_us +=
                 self.started.elapsed().as_micros() as u64;
         }
+        self.process_sample = sample;
         self.phase = next.into();
         self.started = Instant::now();
     }
@@ -94,7 +119,9 @@ impl<S: Store> Store for Measured<S> {
     async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
         let phase = self.trace.lock().unwrap().phase.clone();
         let start = Instant::now();
+        let resource = os_io::ThreadStart::start();
         let result = self.base.get(hash).await;
+        let resource = resource.finish();
         let elapsed = start.elapsed().as_micros() as u64;
         let bytes = result
             .as_ref()
@@ -106,11 +133,17 @@ impl<S: Store> Store for Measured<S> {
             let first = trace.seen.insert(*hash);
             let written = trace.written.contains(hash);
             trace.add(&phase, |row| {
+                os_io::Work::accumulate(&mut row.read_thread_io, resource);
                 row.backing_gets += 1;
                 row.backing_get_bytes += bytes;
                 row.backing_get_us += elapsed;
                 row.first_hash_reads += u64::from(first);
                 row.repeated_hash_reads += u64::from(!first);
+                if first {
+                    row.first_hash_read_us += elapsed;
+                } else {
+                    row.repeated_hash_read_us += elapsed;
+                }
                 row.read_after_write += u64::from(written);
             });
         }
@@ -130,13 +163,16 @@ impl<S: Store> Store for Measured<S> {
             .map(|(_, bytes)| bytes.len() as u64)
             .sum::<u64>();
         let start = Instant::now();
+        let resource = os_io::ThreadStart::start();
         let result = self.base.put_many_optimistic(items).await;
+        let resource = resource.finish();
         let elapsed = start.elapsed().as_micros() as u64;
         let mut trace = self.trace.lock().unwrap();
         if trace.enabled && result.is_ok() {
             trace.written.extend(&hashes);
         }
         trace.add(&phase, |row| {
+            os_io::Work::accumulate(&mut row.write_thread_io, resource);
             row.write_calls += 1;
             row.write_blobs += hashes.len() as u64;
             row.write_bytes += bytes;
@@ -264,6 +300,7 @@ async fn measure<S: Store>(
     incoming: Vec<StoredNostrEvent>,
     backend: &str,
     tags: usize,
+    prepare: impl FnOnce() -> serde_json::Value,
 ) -> (Cid, serde_json::Value) {
     let manifest = NostrEventStore::new(seed.clone())
         .get_manifest(Some(root))
@@ -288,6 +325,7 @@ async fn measure<S: Store>(
         },
     )
     .with_index_write_buffer_bytes(8 * 1024 * 1024);
+    let preparation = prepare();
     {
         let mut t = trace.lock().unwrap();
         t.phase("reconciliation");
@@ -347,7 +385,7 @@ async fn measure<S: Store>(
     let result = serde_json::json!({ "backend": backend, "events": incoming.len(), "tags_per_event": tags,
         "historical_events": historical.len(), "append_us": elapsed, "hits": hits, "misses": misses,
         "root_hash": hex::encode(next.hash),
-        "cache_bytes": bytes, "cache_entries": entries, "phases": phases, "retained_history_verified": true });
+        "cache_bytes": bytes, "cache_entries": entries, "phases": phases, "preparation": preparation, "retained_history_verified": true });
     eprintln!("append-io-measurement {result}");
     (next, result)
 }
@@ -401,6 +439,7 @@ async fn append_io_attribution_49_events() {
             incoming.clone(),
             "memory",
             tags,
+            || serde_json::Value::Null,
         )
         .await;
         all.push(row);
@@ -428,6 +467,7 @@ async fn append_io_attribution_49_events() {
             incoming,
             "lmdb-pool",
             tags,
+            || serde_json::Value::Null,
         )
         .await;
         assert_eq!(

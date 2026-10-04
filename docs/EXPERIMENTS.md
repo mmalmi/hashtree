@@ -2,6 +2,62 @@
 
 This file records performance and behavior experiments without identifying data. Do not store pubkeys, secrets, IP addresses, private hostnames, exact private repo names, or raw content hashes here unless explicitly requested.
 
+## 2026-10-04 - Prepare File-Scoped Cold Pool Attribution
+
+The earlier fixture counted first hash reads but seeded its Pool immediately
+before measuring it. Those reads could still hit the operating system's page
+cache. A diagnostic-only extension adds Linux warm/cold pairs using disposable
+synthetic Pools and the unchanged production append, reconciliation, read-cache
+and write-coalescing implementations. The parallel-update trigger remains 256.
+
+Each case syncs and closes its newly seeded Pool. Warm controls read both data
+files sequentially; cold cases request eviction only for that temporary Pool's
+catalog and member files. No production path or global cache-clearing interface
+is accepted. Files must be regular, singly linked, owned by the process and
+inside the test-created directory; symlink targets are rejected. `mincore`
+must show zero resident pages after cold preparation and at most 10% after
+reopening, immediately before the timed append. Warm controls must retain at
+least 95% residency. Unsuccessful eviction or missing attributable storage
+reads fails the diagnostic rather than yielding a purported cold result.
+
+Per-projection counters now distinguish first-hash and repeated-read time,
+thread-local faults/input/output blocks around actual Pool gets and writes,
+and process storage bytes across non-overlapping projection intervals. This
+attributes internal catalog/member reads during writes to the write operation.
+It avoids subtracting overlapping process counters around concurrent reads.
+Unsupported platforms report unavailable OS counters, not zero storage work.
+
+The cold test defaults to 8,192 signed historical notes and accepts only 32,768
+as an optional larger dataset through `HTREE_APPEND_IO_HISTORY`. It appends 49
+notes with timestamps spread through the history and either zero or 32 tags.
+Warm/cold pairs must produce identical roots, cache counters, submitted blobs
+and bytes, all nine logical projections and all retained event signatures.
+Rebuild and signature verification stay outside timing. Pool capacity is
+bounded to a 128 MiB catalog and 2 GiB member, with the existing 10 GiB physical
+free-space guard; outer host guards remain separately required.
+
+This is an instrumentation proposal, not a measured speedup or production fix.
+Seven local tests pass, including the original four append measurements and
+all retained signatures. Their roots, cache and submitted-I/O counts match the
+earlier frozen baseline. Formatting and patch checks pass. Linux-specific
+residency/isolation checks are not exercised by that macOS verification.
+Linux compilation, residency admission and the cold pairs are still pending a
+resource-owner-approved test window. Run the exact cold test alone in a fresh
+process; other tests in the same process would contaminate process I/O counters.
+First run `disposable_files_can_be_warmed_evicted_and_measured_without_changing_bytes`,
+then `append_io_cold_pool_first_reads`, using an optimized source-linked harness
+or the CLI test binary. Only after the default case passes should the optional
+larger dataset be considered under CPU, memory, disk and interference guards.
+
+The counters add instrumentation cost and cannot establish device latency.
+File eviction does not clear controller caches or reproduce production memory
+reclaim, placement, fragmentation or archive size. Process write bytes describe
+attributed work, not completion of all physical writes. Reopen/setup, final
+checkpoint syncing and correctness verification are outside append timing.
+The eviction/residency mechanism follows the Linux man-pages descriptions of
+[posix_fadvise](https://man7.org/linux/man-pages/man2/posix_fadvise.2.html) and
+[mincore](https://man7.org/linux/man-pages/man2/mincore.2.html).
+
 ## 2026-10-04 - Attribute Small Catch-up Appends to Index and Pool Work
 
 A diagnostic-only fixture uses the production append, reconciliation, 64 MiB
