@@ -15,6 +15,7 @@ use std::time::Instant;
 
 #[cfg(target_os = "linux")]
 mod cold_files;
+mod cold_mappings;
 #[cfg(target_os = "linux")]
 mod cold_pool;
 mod os_io;

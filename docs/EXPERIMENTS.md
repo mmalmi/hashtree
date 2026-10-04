@@ -4,6 +4,33 @@ This file records performance and behavior experiments without identifying data.
 
 ## 2026-10-04 - Prepare File-Scoped Cold Pool Attribution
 
+The first native Linux qualification compiled successfully and passed both
+file-safety/eviction tests, but failed before accepting a cold append. Although
+initial eviction succeeded, reopening the Pool made 80 of 652 catalog pages
+resident (12.27%), exceeding the original 10% allowance. The failed receipt is
+retained; its warm row is not a cold result. `PoolStore::open` opens catalog
+databases, initializes the cleanup index and refreshes member stores, so reads
+between eviction and the append were expected; the fixture's ordering was wrong.
+
+The correction records reopen time, I/O and residency, then syncs the quiescent
+synthetic Pool and resets resident pages in its exact file mappings before
+file-scoped eviction. Mapping selection requires the held file's device/inode,
+one read-only shared mapping, zero file offset, page-aligned bounds and at most
+2 GiB. Writable, private, ambiguous and unmatched mappings are rejected. No
+transactions, workers or concurrent close/resize may run during this test-only
+reset. The append boundary now requires zero resident pages, stricter than the
+original allowance. This uses [MADV_DONTNEED for shared file mappings](https://man7.org/linux/man-pages/man2/madvise.2.html)
+followed by the existing file-only eviction; backing data and virtual mappings
+remain intact. It does not target other files or processes.
+
+Eight focused local tests pass, including two portable mapping-selection tests.
+The unchanged long warm-append fixture was not repeated for this Linux setup
+correction. Formatting and patch checks pass. New Linux regressions reproduce
+reopen warming with live mappings, require a zero-page reset, reread unchanged
+bytes through those same mappings, verify an unrelated mapping stays resident,
+and reject a writable owned mapping. Their Linux execution and the corrected
+warm/cold Pool comparison remain pending; no corrected cold result is claimed.
+
 The earlier fixture counted first hash reads but seeded its Pool immediately
 before measuring it. Those reads could still hit the operating system's page
 cache. A diagnostic-only extension adds Linux warm/cold pairs using disposable
@@ -15,8 +42,8 @@ files sequentially; cold cases request eviction only for that temporary Pool's
 catalog and member files. No production path or global cache-clearing interface
 is accepted. Files must be regular, singly linked, owned by the process and
 inside the test-created directory; symlink targets are rejected. `mincore`
-must show zero resident pages after cold preparation and at most 10% after
-reopening, immediately before the timed append. Warm controls must retain at
+must show zero resident pages after cold preparation and the post-reopen reset,
+and again immediately before the timed append. Warm controls must retain at
 least 95% residency. Unsuccessful eviction or missing attributable storage
 reads fails the diagnostic rather than yielding a purported cold result.
 
@@ -41,8 +68,10 @@ Seven local tests pass, including the original four append measurements and
 all retained signatures. Their roots, cache and submitted-I/O counts match the
 earlier frozen baseline. Formatting and patch checks pass. Linux-specific
 residency/isolation checks are not exercised by that macOS verification.
-Linux compilation, residency admission and the cold pairs are still pending a
-resource-owner-approved test window. Run the exact cold test alone in a fresh
+Linux compilation and two original file-helper checks subsequently passed;
+the failed cold admission and proposed correction are recorded above. The revised
+Linux helpers and cold pairs still need a resource-owner-approved window.
+Run the exact cold test alone in a fresh
 process; other tests in the same process would contaminate process I/O counters.
 First run `disposable_files_can_be_warmed_evicted_and_measured_without_changing_bytes`,
 then `append_io_cold_pool_first_reads`, using an optimized source-linked harness

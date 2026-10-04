@@ -6,6 +6,8 @@ use std::io::{self, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
+mod mapped_tests;
+
 #[derive(Debug, Serialize)]
 pub(super) struct Residency {
     pub bytes: u64,
@@ -77,10 +79,9 @@ impl OwnedFiles {
         let rows = self.sample();
         for row in &rows {
             if cold {
-                // Reopening the Pool necessarily reads a few metadata pages.
-                assert!(
-                    row.resident_pages * 100 <= row.pages * 10,
-                    "reopen/preparation warmed too much data for a cold measurement: {row:?}"
+                assert_eq!(
+                    row.resident_pages, 0,
+                    "append boundary retained cached data: {row:?}"
                 );
             } else {
                 assert!(
@@ -92,7 +93,24 @@ impl OwnedFiles {
         rows
     }
 
-    fn sample(&self) -> Vec<Residency> {
+    /// Caller must keep the disposable Pool quiescent for this entire reset:
+    /// no transactions, workers, map resize/close or external users.
+    pub(super) unsafe fn reset_reopened(&mut self) -> serde_json::Value {
+        let before = self.sample();
+        for file in &self.0 {
+            file.sync_all().unwrap();
+        }
+        let discarded = self
+            .0
+            .iter()
+            .map(|file| unsafe { super::cold_mappings::discard_resident_pages(file) })
+            .collect::<Vec<_>>();
+        let after = self.prepare(true);
+        serde_json::json!({ "before_mapping_reset": before,
+            "discarded_mapping_bytes": discarded, "after_mapping_reset": after })
+    }
+
+    pub(super) fn sample(&self) -> Vec<Residency> {
         self.0.iter().map(residency).collect()
     }
 }

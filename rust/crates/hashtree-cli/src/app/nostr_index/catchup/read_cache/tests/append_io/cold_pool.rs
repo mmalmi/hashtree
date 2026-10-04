@@ -111,7 +111,21 @@ async fn append_io_cold_pool_first_reads() {
             drop(pool); // Release all LMDB mappings before file-scoped eviction.
             let mut files = OwnedFiles::open(&directory);
             let prepared = files.prepare(cold);
+            let reopen_start = Instant::now();
+            let reopen_io = os_io::ProcessIo::sample().unwrap();
             let pool = Arc::new(PoolStore::open(&catalog, config()).unwrap());
+            let reopen_us = reopen_start.elapsed().as_micros() as u64;
+            let reopen_io = os_io::ProcessIo::sample().unwrap().delta(reopen_io);
+            let reopened = files.sample();
+            pool.force_sync().unwrap();
+            // No transactions/workers exist: Pool reopen and sync have returned,
+            // relocation is disabled, and this sole owner has not started reads.
+            assert_eq!(Arc::strong_count(&pool), 1);
+            let reset = if cold {
+                unsafe { files.reset_reopened() }
+            } else {
+                serde_json::Value::Null
+            };
             let mode = if cold {
                 "lmdb-pool-cold"
             } else {
@@ -130,6 +144,10 @@ async fn append_io_cold_pool_first_reads() {
                         "cache_mode": mode,
                         "files": ["catalog", "member"],
                         "after_preparation": prepared,
+                        "after_reopen": reopened,
+                        "reopen_us": reopen_us,
+                        "reopen_process_io": reopen_io,
+                        "reopen_reset": reset,
                         "at_append_boundary": files.ready(cold),
                     })
                 },
