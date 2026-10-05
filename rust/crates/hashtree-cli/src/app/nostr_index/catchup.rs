@@ -72,6 +72,7 @@ pub(crate) struct CatchupArgs {
     /// Log content-free append phase starts and batch counts to stderr.
     /// Diagnostic only; batch completion is not an author checkpoint.
     /// At most 40 rows per event batch, plus six rows per author.
+    /// At most 16 MiB per invocation, including one budget-exhausted marker.
     #[arg(long)]
     trace_append: bool,
     /// Explicit pinned projection-repair lineage for an immutable old coverage head.
@@ -86,6 +87,7 @@ pub(crate) struct CatchupArgs {
 
 pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     let trace_append = args.trace_append;
+    let trace_budget = progress::TraceBudget::default();
     if args.max_authors_per_run == Some(0) {
         anyhow::bail!("--max-authors-per-run must be greater than zero");
     }
@@ -286,13 +288,14 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
             let state_file = &state_file;
             let coverage_directory = &coverage_directory;
             let author_count = authors.len();
+            let trace_budget = &trace_budget;
             async move {
                 // Fetches may finish out of order, but there is exactly one
                 // writer and its next author must match the saved frontier.
                 anyhow::ensure!(ordinal == state.next_author, "catchup author order changed");
                 let received = fetched.events.len() as u64;
                 let append_started = Instant::now();
-                let trace = progress::AppendTrace::new(trace_append, ordinal);
+                let trace = progress::AppendTrace::new(trace_append, ordinal, trace_budget);
                 trace.phase(progress::AuthorPhase::Reconcile, read_cache);
                 let reconciliation = event_store
                     .reconcile_author_note_ids_for_append(&root, author, &fetched.events)
