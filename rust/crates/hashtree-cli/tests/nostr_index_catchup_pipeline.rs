@@ -301,6 +301,71 @@ fn fixture() -> (Vec<String>, Vec<Event>, Vec<Event>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_append_trace_preserves_checkpoint_and_exposes_numeric_phases() {
+    let (authors, historical, incoming) = fixture();
+    let plain = TempDir::new().unwrap();
+    let traced = TempDir::new().unwrap();
+    let root = seed(&plain, &historical, &authors).await;
+    assert_eq!(seed(&traced, &historical, &authors).await, root);
+    let relay = Relay::new(incoming.clone(), authors.clone()).await;
+    relay.disable_barrier();
+    let mut plain_command = catchup(&plain, &root, &relay);
+    plain_command.args(["--source-mode", "best-effort"]);
+    let plain_output = output(plain_command).await;
+    assert!(!String::from_utf8_lossy(&plain_output.stderr).contains("Nostr catchup phase:"));
+    let plain_result = success(plain_output);
+    let plain_filters = sorted_filters(relay.filters());
+    relay.state.filters.lock().unwrap().clear();
+    let mut command = catchup(&traced, &root, &relay);
+    command.args(["--source-mode", "best-effort", "--trace-append"]);
+    let traced_output = output(command).await;
+    let stderr = String::from_utf8_lossy(&traced_output.stderr).into_owned();
+    let traced_result = success(traced_output);
+    assert_eq!(traced_result, plain_result);
+    assert_eq!(checkpoint_bytes(&traced), checkpoint_bytes(&plain));
+    assert_eq!(sorted_filters(relay.filters()), plain_filters);
+    let phases = stderr
+        .lines()
+        .filter(|line| line.starts_with("Nostr catchup phase:"))
+        .collect::<Vec<_>>();
+    assert!(phases.len() > authors.len());
+    assert!(phases.iter().any(|line| line.contains("phase=Reconcile")));
+    assert!(phases.iter().any(|line| line.contains("phase=LookupIds")));
+    assert!(phases
+        .iter()
+        .any(|line| line.contains("UpdateIndex { index: 6,")));
+    assert!(phases.iter().any(|line| line.contains("phase=FlushCommit")));
+    assert!(phases.iter().any(|line| line.contains("phase=Sync")));
+    assert!(phases.iter().any(|line| line.contains("phase=Checkpoint")));
+    assert!(phases
+        .iter()
+        .any(|line| line.contains("completed_batches=1")));
+    // This fixture has one event batch per author. No row is emitted per
+    // event, blob, B-tree node, read, write or timer tick.
+    assert!(phases.len() <= authors.len() * 46);
+    println!(
+        "append-phase-cli-evidence {}",
+        json!({
+            "authors": authors.len(), "events": incoming.len(),
+            "phase_rows": phases.len(),
+            "phase_bytes": phases.iter().map(|line| line.len() + 1).sum::<usize>(),
+            "largest_phase_row_bytes": phases.iter().map(|line| line.len() + 1).max().unwrap(),
+            "same_checkpoint_bytes": true, "same_result": true, "same_source_filters": true,
+            "source_mode": "best-effort",
+        })
+    );
+    for line in phases {
+        for event in historical.iter().chain(&incoming) {
+            assert!(!line.contains(&event.id.to_hex()));
+            assert!(!line.contains(&event.pubkey.to_hex()));
+            assert!(!line.contains(&event.content));
+        }
+        assert!(!line.contains(&root));
+        assert!(!line.contains(&relay.url));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_fetches_two_authors_concurrently_with_sequential_root_and_history() {
     let (authors, historical, incoming) = fixture();
     let parallel = TempDir::new().unwrap();

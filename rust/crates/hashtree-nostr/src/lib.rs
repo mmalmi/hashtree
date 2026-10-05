@@ -2,6 +2,8 @@
 
 mod id_reconcile;
 pub use id_reconcile::NostrIdReconciliation;
+mod append_progress;
+pub use append_progress::{NostrAppendObserver, NostrAppendPhase, NostrAppendProgress};
 
 pub mod catchup;
 pub mod crawl;
@@ -1511,6 +1513,21 @@ impl<S: Store> NostrEventStore<S> {
     where
         I: IntoIterator<Item = StoredNostrEvent>,
     {
+        self.build_with_superseded_nodes_and_observer(root, events, None)
+            .await
+    }
+
+    /// Observe bounded append phases without changing the returned root or
+    /// adding store reads. Observations do not acknowledge an author checkpoint.
+    pub async fn build_with_superseded_nodes_and_observer<I>(
+        &self,
+        root: Option<&Cid>,
+        events: I,
+        observer: Option<&NostrAppendObserver<'_>>,
+    ) -> Result<NostrEventBuildReport, NostrEventStoreError>
+    where
+        I: IntoIterator<Item = StoredNostrEvent>,
+    {
         let mut events: Vec<StoredNostrEvent> = events.into_iter().collect();
         if events.is_empty() {
             return Ok(NostrEventBuildReport {
@@ -1532,14 +1549,31 @@ impl<S: Store> NostrEventStore<S> {
             .max(1);
         let mut current_root = root.cloned();
         let mut superseded_nodes = Vec::new();
+        let batches = events.len().div_ceil(batch_size);
+        let mut completed_batches = 0;
         let mut pending = events.into_iter();
         loop {
             let batch = pending.by_ref().take(batch_size).collect::<Vec<_>>();
             if batch.is_empty() {
                 break;
             }
+            let events = batch.len();
+            let observe = |phase| {
+                if let Some(observer) = observer {
+                    observer(NostrAppendProgress {
+                        batch: completed_batches + 1,
+                        batches,
+                        events,
+                        completed_batches: completed_batches
+                            + usize::from(phase == NostrAppendPhase::Complete),
+                        phase,
+                    });
+                }
+            };
+            let phase_observer: Option<&(dyn Fn(NostrAppendPhase) + Send + Sync)> =
+                observer.map(|_| &observe as _);
             let report = self
-                .build_index_commit(current_root.as_ref(), batch)
+                .build_index_commit(current_root.as_ref(), batch, phase_observer)
                 .await?;
             current_root = report.root;
             superseded_nodes.extend(report.superseded_nodes);
@@ -1548,6 +1582,8 @@ impl<S: Store> NostrEventStore<S> {
             // the remaining commits in a large author, defeating the bounded
             // commit size and eventually exhausting a crawler cgroup.
             trim_index_commit_allocations();
+            observe(NostrAppendPhase::Complete);
+            completed_batches += 1;
         }
         let mut seen_superseded = HashSet::new();
         superseded_nodes.retain(|candidate| seen_superseded.insert(candidate.hash));
@@ -1633,7 +1669,13 @@ impl<S: Store> NostrEventStore<S> {
         &self,
         root: Option<&Cid>,
         events: Vec<StoredNostrEvent>,
+        observer: Option<&(dyn Fn(NostrAppendPhase) + Send + Sync)>,
     ) -> Result<NostrEventBuildReport, NostrEventStoreError> {
+        let observe = |phase| {
+            if let Some(observer) = observer {
+                observer(phase);
+            }
+        };
         let buffered_store = Arc::new(
             BufferedStore::new_optimistic(Arc::clone(&self.store))
                 .with_flush_threshold(self.index_write_buffer_bytes),
@@ -1643,15 +1685,19 @@ impl<S: Store> NostrEventStore<S> {
         let mut obsolete_event_cids = Vec::new();
         let mut superseded_nodes = Vec::new();
         let next_root = if root.is_none() {
+            observe(NostrAppendPhase::BuildInitial);
             buffered_writer.build_manifest_from_events(events).await?
         } else {
+            observe(NostrAppendPhase::ReadManifest);
             let mut manifest = buffered_writer.get_manifest(root).await?;
+            observe(NostrAppendPhase::ValidateEvents);
             let mut normalized_events = Vec::with_capacity(events.len());
             for (sequence, event) in events.into_iter().enumerate() {
                 let normalized = buffered_writer.validate_event(event).await?;
                 normalized_events.push((sequence, normalized));
             }
 
+            observe(NostrAppendPhase::LookupIds);
             let existing_by_id = buffered_writer
                 .index
                 .get_links(
@@ -1665,6 +1711,7 @@ impl<S: Store> NostrEventStore<S> {
                         .map(|(_, event)| event.id.clone()),
                 )
                 .await?;
+            observe(NostrAppendPhase::LookupReplaceable);
             let existing_replaceable = buffered_writer
                 .index
                 .get_links(
@@ -1675,6 +1722,7 @@ impl<S: Store> NostrEventStore<S> {
                         .map(|(_, event)| replaceable_key(&event.pubkey, event.kind)),
                 )
                 .await?;
+            observe(NostrAppendPhase::LookupParameterized);
             let existing_parameterized = buffered_writer
                 .index
                 .get_links(
@@ -1701,6 +1749,7 @@ impl<S: Store> NostrEventStore<S> {
                 .map(|(_, event)| event.id.clone())
                 .collect::<BTreeSet<_>>();
 
+            observe(NostrAppendPhase::ReadPreviousEvents);
             let mut prepared_events = Vec::with_capacity(normalized_events.len());
             for (sequence, normalized) in normalized_events {
                 let existing_cid = if is_replaceable_kind(normalized.kind) {
@@ -1743,27 +1792,36 @@ impl<S: Store> NostrEventStore<S> {
                     .push(buffered_writer.prepare_event_blob(sequence, normalized, previous)?);
             }
 
+            observe(NostrAppendPhase::BufferEvents);
             let indexed_events = buffered_writer
                 .put_prepared_event_blobs_parallel(prepared_events)
                 .await?;
-            buffered_store.flush_pending_if_needed().await.map_err(|err| {
-                NostrEventStoreError::HashTree(HashTreeError::Store(err.to_string()))
-            })?;
+            observe(NostrAppendPhase::FlushPayload);
+            buffered_store
+                .flush_pending_if_needed()
+                .await
+                .map_err(|err| {
+                    NostrEventStoreError::HashTree(HashTreeError::Store(err.to_string()))
+                })?;
             if !indexed_events.is_empty() {
                 let mut collection = buffered_writer.collection_writer_from_manifest(&manifest);
+                let collection_observer = |phase| observe(NostrAppendPhase::Collection(phase));
                 collection
-                    .put_batch_with_known_absent_ids(
+                    .put_batch_with_known_absent_ids_and_observer(
                         indexed_events.into_iter().map(
                             |(_sequence, event, event_cid, previous)| (event, event_cid, previous),
                         ),
                         known_absent_by_id,
+                        observer.map(|_| &collection_observer as _),
                     )
                     .await?;
                 superseded_nodes.extend(collection.take_superseded_index_nodes());
                 manifest = nostr_manifest_from_collection_state(collection.state());
             }
+            observe(NostrAppendPhase::WriteManifest);
             buffered_writer.write_manifest(&manifest).await?
         };
+        observe(NostrAppendPhase::FlushCommit);
         buffered_store
             .flush()
             .await

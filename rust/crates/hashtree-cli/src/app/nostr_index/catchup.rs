@@ -16,6 +16,7 @@ use super::{cid_to_nhash, parse_root_text, persist_json_atomic, CrawlStateLock, 
 
 mod coverage;
 mod pipeline;
+mod progress;
 mod read_cache;
 mod relay;
 mod repair_witness;
@@ -68,6 +69,11 @@ pub(crate) struct CatchupArgs {
     /// Runtime tuning only; every event commit still flushes before checkpointing.
     #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u16).range(0..=64))]
     index_write_buffer_mib: u16,
+    /// Log content-free append phase starts and batch counts to stderr.
+    /// Diagnostic only; batch completion is not an author checkpoint.
+    /// At most 40 rows per event batch, plus six rows per author.
+    #[arg(long)]
+    trace_append: bool,
     /// Explicit pinned projection-repair lineage for an immutable old coverage head.
     #[arg(long, requires = "repair_witness_sha256")]
     repair_witness: Option<PathBuf>,
@@ -79,6 +85,7 @@ pub(crate) struct CatchupArgs {
 }
 
 pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
+    let trace_append = args.trace_append;
     if args.max_authors_per_run == Some(0) {
         anyhow::bail!("--max-authors-per-run must be greater than zero");
     }
@@ -285,12 +292,19 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                 anyhow::ensure!(ordinal == state.next_author, "catchup author order changed");
                 let received = fetched.events.len() as u64;
                 let append_started = Instant::now();
+                let trace = progress::AppendTrace::new(trace_append, ordinal);
+                trace.phase(progress::AuthorPhase::Reconcile, read_cache);
                 let reconciliation = event_store
                     .reconcile_author_note_ids_for_append(&root, author, &fetched.events)
                     .await
                     .with_context(|| format!("reconcile retained note IDs for author {author}"))?;
+                trace.phase(progress::AuthorPhase::Append, read_cache);
+                let observer = |row| trace.batch(row, read_cache);
                 let report = event_store
-                    .build_with_superseded_nodes(Some(&reconciliation.root), fetched.events)
+                    .build_with_superseded_nodes_and_observer(
+                        Some(&reconciliation.root), fetched.events,
+                        trace_append.then_some(&observer),
+                    )
                     .await
                     .with_context(|| {
                         format!(
@@ -303,12 +317,15 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                 let next_root = report
                     .root
                     .context("catchup writer discarded its nonempty base root")?;
+                trace.phase(progress::AuthorPhase::Validate, read_cache);
                 let validate_started = Instant::now();
                 event_store.validate_index_root(Some(&next_root)).await?;
                 let validate_ms = validate_started.elapsed().as_millis();
+                trace.phase(progress::AuthorPhase::Sync, read_cache);
                 let sync_started = Instant::now();
                 store.force_sync().context("force-sync catchup blocks")?;
                 let sync_ms = sync_started.elapsed().as_millis();
+                trace.phase(progress::AuthorPhase::Checkpoint, read_cache);
                 let checkpoint_started = Instant::now();
                 let mut next = state.clone();
                 next.root = cid_to_nhash(&next_root)?;
@@ -321,6 +338,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                     persist_json_atomic(&state_file, &next, "Nostr catchup checkpoint")?;
                 }
                 let state = next;
+                trace.phase(progress::AuthorPhase::Saved, read_cache);
                 // Do not delete superseded nodes: published roots and rollback readers
                 // may still depend on them. Publication owns eventual root-aware GC.
                 let (read_hits, read_misses, cache_bytes, cache_entries) = read_cache.read_stats();
