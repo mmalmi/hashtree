@@ -1115,46 +1115,62 @@ impl<S: Store> BTree<S> {
         work: Vec<(BuiltNode, usize, usize)>,
         changes: &[(String, Option<Cid>)],
     ) -> Result<LinkNodeUpdate, BTreeError> {
-        let worker_count = self.update_child_concurrency.min(work.len()).max(1);
-        let work_per_worker = work.len().div_ceil(worker_count);
-        std::thread::scope(|scope| {
-            let handles = work
+        // Reused children perform no reads. Partition only changed subtrees:
+        // adjacent changes otherwise land on one worker while its peers are
+        // handed large chunks containing only unchanged children.
+        let touched = work
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, start, end))| start != end)
+            .collect::<Vec<_>>();
+        let worker_count = self.update_child_concurrency.min(touched.len()).max(1);
+        let work_per_worker = touched.len().div_ceil(worker_count);
+        let changed = std::thread::scope(|scope| {
+            let handles = touched
                 .chunks(work_per_worker)
                 .map(|work_chunk| {
                     scope.spawn(move || {
-                        let mut update = LinkNodeUpdate::default();
-                        for (child, change_start, change_end) in work_chunk {
-                            if change_start == change_end {
-                                update.nodes.push(child.clone());
-                            } else {
-                                let child_update =
-                                    futures::executor::block_on(self.update_link_node(
-                                        child.cid.clone(),
-                                        &changes[*change_start..*change_end],
-                                        false,
-                                    ))?;
-                                update.nodes.extend(child_update.nodes);
-                                update
-                                    .superseded_nodes
-                                    .extend(child_update.superseded_nodes);
-                            }
+                        let mut updates = Vec::with_capacity(work_chunk.len());
+                        for (ordinal, (child, change_start, change_end)) in work_chunk {
+                            let update = futures::executor::block_on(self.update_link_node(
+                                child.cid.clone(),
+                                &changes[*change_start..*change_end],
+                                false,
+                            ))?;
+                            updates.push((*ordinal, update));
                         }
-                        Ok::<_, BTreeError>(update)
+                        Ok::<_, BTreeError>(updates)
                     })
                 })
                 .collect::<Vec<_>>();
-            let mut update = LinkNodeUpdate::default();
+            let mut changed = Vec::with_capacity(touched.len());
             for handle in handles {
-                let child_update = handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+                changed.extend(
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
+                );
+            }
+            Ok::<_, BTreeError>(changed)
+        })?;
+        let mut changed = changed.into_iter();
+        let mut update = LinkNodeUpdate::default();
+        for (ordinal, (child, start, end)) in work.into_iter().enumerate() {
+            if start == end {
+                update.nodes.push(child);
+            } else {
+                // Chunks and joins retain the original child order. This
+                // preserves exact roots and superseded-node ordering.
+                let (changed_ordinal, child_update) =
+                    changed.next().expect("changed child scheduled");
+                debug_assert_eq!(ordinal, changed_ordinal);
                 update.nodes.extend(child_update.nodes);
                 update
                     .superseded_nodes
                     .extend(child_update.superseded_nodes);
             }
-            Ok(update)
-        })
+        }
+        Ok(update)
     }
 
     async fn update_link_leaf(

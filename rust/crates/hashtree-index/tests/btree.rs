@@ -854,6 +854,53 @@ fn dense_link_changes_honor_single_worker_limit() {
 }
 
 #[test]
+fn adjacent_sparse_link_changes_share_the_existing_worker_budget() {
+    block_on(async {
+        let store = Arc::new(ConcurrentReadStore::default());
+        let btree = BTree::new(Arc::clone(&store), BTreeOptions { order: Some(32) });
+        let root = btree
+            .build_links((0..29_791).map(|index| (format!("key:{index:05}"), cid_from_seed(index))))
+            .await
+            .unwrap()
+            .expect("initial root");
+        // The root has 31 children, but only its first two contain changes.
+        // Partitioning all children into four static chunks puts both changed
+        // children on one worker and gives the others only reused subtrees.
+        let changes = (0..128)
+            .chain(961..1_089)
+            .map(|index| {
+                (
+                    format!("key:{index:05}"),
+                    Some(cid_from_seed(index + 40_000)),
+                )
+            })
+            .collect::<Vec<_>>();
+        store.start_probe();
+        let parallel = btree
+            .update_links_with_superseded(Some(&root), changes.clone())
+            .await
+            .expect("sparse update");
+        let peak = store.max_active_gets.load(Ordering::SeqCst);
+        assert!(
+            peak >= 2,
+            "two changed root children used only {peak} read worker"
+        );
+        assert!(peak <= 4, "existing worker budget exceeded: {peak}");
+        store.probe_enabled.store(false, Ordering::SeqCst);
+        let sequential = BTree::new(Arc::clone(&store), BTreeOptions { order: Some(32) })
+            .with_update_concurrency(1)
+            .update_links_with_superseded(Some(&root), changes)
+            .await
+            .expect("single-worker reference");
+        assert_eq!(
+            parallel.root, sequential.root,
+            "worker scheduling changed the exact root"
+        );
+        assert_eq!(parallel.superseded_nodes, sequential.superseded_nodes);
+    });
+}
+
+#[test]
 fn clustered_link_changes_find_deeper_parallel_subtrees() {
     block_on(async {
         let store = Arc::new(ConcurrentReadStore::default());
