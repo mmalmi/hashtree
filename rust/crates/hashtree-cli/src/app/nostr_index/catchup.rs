@@ -262,7 +262,9 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     let pass_since = state.pass_since;
     let pass_until = state.pass_until;
     let run_sources = CatchupRunSources::default();
-    let sources = std::array::from_fn(|_| {
+    // Four total authors includes the writer and buffered results, and fits the
+    // existing four-subscription P2P budget without shortening observations.
+    let sources: [_; 4] = std::array::from_fn(|_| {
         relay::RelaySource::new(policy.fetch_timeout_secs, policy.max_bytes_per_author)
     });
     let pubsub_timeout =
