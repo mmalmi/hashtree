@@ -216,6 +216,141 @@ fn narrow_root_still_uses_independent_descendant_reads() {
 }
 
 #[test]
+fn narrow_root_bulk_update_preserves_order_and_uses_available_workers() {
+    block_on(async {
+        let store = Arc::new(LocalStore::default());
+        let serial = BTree::new(store.clone(), BTreeOptions::default()).with_update_concurrency(1);
+        let root = serial
+            .build_links((0..32768).map(|n| (format!("k{n:05}"), target(n))))
+            .await
+            .unwrap()
+            .unwrap();
+        let changes = (0..32768)
+            .step_by(63)
+            .take(512)
+            .map(|n| (format!("k{n:05}"), (n % 5 != 0).then(|| target(n + 50000))))
+            .collect::<Vec<_>>();
+        store.reads.store(0, Ordering::SeqCst);
+        let expected = serial
+            .update_links_with_superseded(Some(&root), changes.clone())
+            .await
+            .unwrap();
+        let expected_reads = store.reads.load(Ordering::SeqCst);
+        for workers in [1, 2, 4, 8, 16] {
+            store.reads.store(0, Ordering::SeqCst);
+            store.peak.store(0, Ordering::SeqCst);
+            store.probing.store(true, Ordering::SeqCst);
+            let started = std::time::Instant::now();
+            let result = BTree::new(store.clone(), BTreeOptions::default())
+                .with_update_concurrency(workers)
+                .update_links_with_superseded(Some(&root), changes.clone())
+                .await
+                .unwrap();
+            store.probing.store(false, Ordering::SeqCst);
+            assert_eq!(result.root, expected.root);
+            assert_eq!(result.superseded_nodes, expected.superseded_nodes);
+            assert_eq!(store.reads.load(Ordering::SeqCst), expected_reads);
+            assert_eq!(store.active.load(Ordering::SeqCst), 0);
+            let peak = store.peak.load(Ordering::SeqCst);
+            assert!(
+                (workers.min(4)..=workers).contains(&peak),
+                "{workers} workers reached only {peak} despite independent descendants"
+            );
+            println!("update frontier: workers={workers} reads={expected_reads} peak={peak} elapsed_ms={}", started.elapsed().as_millis());
+        }
+    });
+}
+
+#[test]
+fn parallel_update_frontier_preserves_splits_empty_and_unchanged_nodes() {
+    block_on(async {
+        let store = Arc::new(LocalStore::default());
+        let serial =
+            BTree::new(store.clone(), BTreeOptions { order: Some(8) }).with_update_concurrency(1);
+        let root = serial
+            .build_links((0..1024).map(|n| (format!("k{n:05}"), target(n))))
+            .await
+            .unwrap()
+            .unwrap();
+        let cases = [
+            (0..1024)
+                .map(|n| (format!("k{n:05}"), Some(target(n))))
+                .collect::<Vec<_>>(),
+            (0..1024).map(|n| (format!("k{n:05}"), None)).collect(),
+            (0..1024)
+                .map(|n| (format!("k{n:05}:new"), Some(target(n + 2000))))
+                .collect(),
+        ];
+        for changes in cases {
+            store.reads.store(0, Ordering::SeqCst);
+            let expected = serial
+                .update_links_with_superseded(Some(&root), changes.clone())
+                .await
+                .unwrap();
+            let reads = store.reads.load(Ordering::SeqCst);
+            for workers in [2, 4, 8, 16] {
+                store.reads.store(0, Ordering::SeqCst);
+                let actual = BTree::new(store.clone(), BTreeOptions { order: Some(8) })
+                    .with_update_concurrency(workers)
+                    .update_links_with_superseded(Some(&root), changes.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(actual.root, expected.root);
+                assert_eq!(actual.superseded_nodes, expected.superseded_nodes);
+                assert_eq!(store.reads.load(Ordering::SeqCst), reads);
+                assert_eq!(store.active.load(Ordering::SeqCst), 0);
+            }
+        }
+    });
+}
+
+#[test]
+fn parallel_update_missing_descendant_joins_workers_and_preserves_old_root() {
+    block_on(async {
+        let store = Arc::new(LocalStore::default());
+        let index = BTree::new(store.clone(), BTreeOptions { order: Some(8) });
+        let root = index
+            .build_links((0..4096).map(|n| (format!("k{n:05}"), target(n))))
+            .await
+            .unwrap()
+            .unwrap();
+        let tree = HashTree::new(HashTreeConfig::new(store.clone()));
+        let original_root = store.get(&root.hash).await.unwrap();
+        let mut leaf = root.clone();
+        loop {
+            let entries = tree.list_directory_required(&leaf).await.unwrap();
+            if entries[0].link_type != LinkType::Dir {
+                break;
+            }
+            let entry = &entries[entries.len() / 2];
+            leaf = Cid {
+                hash: entry.hash,
+                key: entry.key,
+            };
+        }
+        store.delete(&leaf.hash).await.unwrap();
+        for workers in [2, 4, 8, 16] {
+            store.probing.store(true, Ordering::SeqCst);
+            assert!(BTree::new(store.clone(), BTreeOptions { order: Some(8) })
+                .with_update_concurrency(workers)
+                .update_links_with_superseded(
+                    Some(&root),
+                    (0..4096).map(|n| (format!("k{n:05}"), Some(target(n + 5000))))
+                )
+                .await
+                .is_err());
+            assert_eq!(
+                store.active.load(Ordering::SeqCst),
+                0,
+                "error must join all workers"
+            );
+            store.probing.store(false, Ordering::SeqCst);
+            assert_eq!(store.get(&root.hash).await.unwrap(), original_root);
+        }
+    });
+}
+
+#[test]
 fn required_parallel_lookup_never_turns_a_missing_branch_into_partial_success() {
     block_on(async {
         let store = Arc::new(LocalStore::default());

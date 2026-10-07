@@ -72,15 +72,47 @@ These artificial timings prove overlap, not physical-disk or production
 throughput. All workers finish before return; duplicates, absent keys, missing
 branches and empty inputs retain their behavior. The corrected lookup passed
 69 local index/collection checks and the focused Nostr append/replay/history/
-root/blob/read-count parity test. Native qualification and production
-measurement of this follow-up remain pending.
+root/blob/read-count parity test. The exact candidate then passed 122 native
+Linux checks and was deployed at a natural batch boundary. Two subsequent
+watchdog checks and two newer signed public heads/readbacks passed. Sampled
+ID-lookup cost fell from approximately 21–26 to 9–10 ms per cache miss across
+different cohorts; this is directional evidence, not a controlled speedup.
 
 Separately, light batches consistently spent about 5.5 seconds fetching each
 author, matching the configured observation window. A four-slot fetch candidate
 keeps that window and the existing four-subscription cap, payload bounds,
 ordered durable commits, cancellation and backpressure. It passed 116 native
 Linux checks, including interrupted append and disk-capacity recovery. Its
-natural-boundary handoff is pending; no four-slot production gain is claimed.
+natural-boundary handoff completed, followed by multiple watchdog intervals and
+signed public readback. Light 64-author batches took 104–131 seconds versus a
+previous approximately 204-second observation, with different authors. Four
+slots halve the fetch-only theoretical floor from 176 to 88 seconds; heavy
+indexing and durable flushes still dominate some batches.
+
+### Update-worker assignment below a narrow root
+
+After the lookup fix, one 355-event batch still took 483 seconds: 195 seconds
+updating indexes, 120 flushing indexes, and 55 flushing commits. One author
+with 60 events caused 1,833 tag-index changes and about 142 seconds rebuilding
+that projection. Natural CPU and memory pressure were negligible while I/O
+wait remained substantial. The lookup repair does not fix this distinct cost.
+
+The update path had the same root-width scheduling restriction: four requested
+workers reached only two. A regression reproduced this with 32,768 keys and
+512 spread-out replacements/deletions. The repair expands oversized changed
+subtrees before assigning one bounded queue, then reconstructs the original
+ancestor boundaries in order. It preserves exact roots, superseded-node order
+and read counts, without recursive worker multiplication or concurrent commits.
+The existing four-worker default and 256-change threshold remain unchanged.
+
+On the artificial two-millisecond blocking store, 1/2/4/8/16 workers reached
+the requested peaks and took 2372/1147/546/324/205 ms, always reading 549 nodes.
+These figures establish bounded overlap, not physical-storage performance.
+All 72 local index/collection checks pass, including unchanged nodes, splits,
+deletion to empty and missing-descendant errors with every worker joined. The
+production append/reopen/replay/history/root/blob/read-count parity test also
+passes. Native qualification and production measurement of this update repair
+remain pending; the separate durable-flush bottleneck remains open.
 
 ## 2026-10-04 - Prepare File-Scoped Cold Pool Attribution
 
