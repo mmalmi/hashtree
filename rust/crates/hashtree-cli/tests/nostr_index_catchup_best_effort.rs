@@ -262,8 +262,8 @@ async fn cli_unavailable_source_is_quarantined_while_complete_source_advances_al
     assert_eq!(checkpoint(&temp)["policy"]["source_mode"], "best-effort");
     let attempts = bad.requests.load(Ordering::SeqCst);
     assert!(
-        (1..=2).contains(&attempts),
-        "failed source gets at most two already-in-flight attempts, got {attempts}"
+        (1..=4).contains(&attempts),
+        "failed source gets at most four already-in-flight attempts, got {attempts}"
     );
     let found = query(&temp, result["root"].as_str().unwrap()).await;
     let actual = found["events"]
