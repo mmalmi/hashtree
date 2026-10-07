@@ -98,6 +98,86 @@ fn required_bulk_lookup_overlaps_blocking_reads_without_amplifying_them() {
 }
 
 #[test]
+fn optional_bulk_lookup_used_by_append_precheck_honors_read_workers() {
+    block_on(async {
+        let store = Arc::new(LocalStore::default());
+        let serial = BTree::new(store.clone(), BTreeOptions { order: Some(8) });
+        let root = serial
+            .build_links((0..2048).map(|n| (format!("k{n:05}"), target(n))))
+            .await
+            .unwrap()
+            .unwrap();
+        let keys = (0..2048)
+            .step_by(7)
+            .map(|n| format!("k{n:05}"))
+            .chain(["missing".into(), "k00000".into()])
+            .collect::<Vec<_>>();
+        store.reads.store(0, Ordering::SeqCst);
+        let expected = serial.get_links(Some(&root), keys.clone()).await.unwrap();
+        let reads = store.reads.load(Ordering::SeqCst);
+        for workers in [1, 2, 4, 8, 16] {
+            store.peak.store(0, Ordering::SeqCst);
+            store.reads.store(0, Ordering::SeqCst);
+            store.probing.store(true, Ordering::SeqCst);
+            let started = std::time::Instant::now();
+            let result = BTree::new(store.clone(), BTreeOptions { order: Some(8) })
+                .with_read_concurrency(workers)
+                .get_links(Some(&root), keys.clone())
+                .await
+                .unwrap();
+            let peak = store.peak.load(Ordering::SeqCst);
+            assert_eq!(result, expected);
+            assert_eq!(
+                store.reads.load(Ordering::SeqCst),
+                reads,
+                "no additional tree reads"
+            );
+            assert_eq!(store.active.load(Ordering::SeqCst), 0);
+            assert!(
+                peak <= workers && (workers == 1 || peak >= 2),
+                "append precheck requested {workers} workers but reached {peak}"
+            );
+            println!(
+                "optional lookup: workers={workers} reads={reads} peak={peak} elapsed_ms={}",
+                started.elapsed().as_millis()
+            );
+        }
+    });
+}
+
+#[test]
+fn optional_parallel_lookup_preserves_absent_branch_and_empty_root_semantics() {
+    block_on(async {
+        let store = Arc::new(LocalStore::default());
+        let serial = BTree::new(store.clone(), BTreeOptions { order: Some(8) });
+        let root = serial
+            .build_links((0..512).map(|n| (format!("k{n:05}"), target(n))))
+            .await
+            .unwrap()
+            .unwrap();
+        let tree = HashTree::new(HashTreeConfig::new(store.clone()));
+        let first = tree.list_directory_required(&root).await.unwrap().remove(0);
+        store.delete(&first.hash).await.unwrap();
+        let keys = (0..512).map(|n| format!("k{n:05}")).collect::<Vec<_>>();
+        let expected = serial.get_links(Some(&root), keys.clone()).await.unwrap();
+        assert!(!expected.is_empty() && expected.len() < keys.len());
+        let parallel =
+            BTree::new(store.clone(), BTreeOptions { order: Some(8) }).with_read_concurrency(8);
+        assert_eq!(
+            parallel.get_links(Some(&root), keys.clone()).await.unwrap(),
+            expected
+        );
+        assert!(parallel.get_links(None, keys).await.unwrap().is_empty());
+        assert!(parallel
+            .get_links(Some(&root), Vec::new())
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(store.active.load(Ordering::SeqCst), 0);
+    });
+}
+
+#[test]
 fn narrow_root_still_uses_independent_descendant_reads() {
     block_on(async {
         let store = Arc::new(LocalStore::default());

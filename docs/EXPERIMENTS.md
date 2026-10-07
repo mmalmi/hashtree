@@ -49,8 +49,38 @@ append resume/reopen, payload and policy boundaries, strict missing history,
 parallel parity, and real disk-full recovery in a disposable bounded filesystem.
 The isolated TLS fixture now addresses its bound loopback listener directly and
 bounds acceptance, avoiding an unrelated host-name lookup hang in a networkless
-test namespace. Staged production measurement remains pending; no deployed
-speedup is claimed.
+test namespace. The eight-reader candidate subsequently completed five natural
+64-author batches with unchanged source policy and pins, two later watchdog
+checks and independent signed public readback. The authors and event counts
+differ, so these observations establish continued operation, not a controlled
+production speedup.
+
+Follow-up attribution found another serial path: the ordinary `get_links`
+method used by the append ID precheck explicitly disabled the worker queue.
+During a large append, the mirrored disk was about 98% busy on approximately
+145 small reads per second while the archive had no CPU quota throttling.
+The required-lookup-only tests had missed this caller. A new regression using
+the actual ordinary method failed on the previous implementation: requesting
+two readers still peaked at one. The fix honors its existing opt-in worker
+setting while leaving the default at one and preserving optional missing-node
+behavior.
+
+A synthetic store with a two-millisecond blocking read returned identical
+results and exactly 342 reads at every worker count. The 1/2/4/8/16-worker
+rows took 967/490/333/155/88 ms and reached peaks of 1/2/4/8/16 readers.
+These artificial timings prove overlap, not physical-disk or production
+throughput. All workers finish before return; duplicates, absent keys, missing
+branches and empty inputs retain their behavior. The corrected lookup passed
+69 local index/collection checks and the focused Nostr append/replay/history/
+root/blob/read-count parity test. Native qualification and production
+measurement of this follow-up remain pending.
+
+Separately, light batches consistently spent about 5.5 seconds fetching each
+author, matching the configured observation window. A four-slot fetch candidate
+keeps that window and the existing four-subscription cap, payload bounds,
+ordered durable commits, cancellation and backpressure. It passed 116 native
+Linux checks, including interrupted append and disk-capacity recovery. Its
+natural-boundary handoff is pending; no four-slot production gain is claimed.
 
 ## 2026-10-04 - Prepare File-Scoped Cold Pool Attribution
 

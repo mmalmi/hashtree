@@ -260,7 +260,7 @@ impl<S: Store> BTree<S> {
             root.clone(),
             &keys.into_iter().collect::<Vec<_>>(),
             false,
-            false,
+            true,
         )
         .await
     }
