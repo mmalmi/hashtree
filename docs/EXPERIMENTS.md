@@ -2,6 +2,56 @@
 
 This file records performance and behavior experiments without identifying data. Do not store pubkeys, secrets, IP addresses, private hostnames, exact private repo names, or raw content hashes here unless explicitly requested.
 
+## 2026-10-07 - Bounded required-read parallelism for catch-up
+
+A heavy catch-up batch spent 858 of 1,010 seconds appending, including 362
+seconds reconciling. CPU throttling was negligible; independent synchronous
+local-store reads were serialized. Light batches can instead be fetch-bound,
+so a lookup speedup is not an end-to-end catch-up speedup.
+
+The opt-in required-lookup implementation preserves selected-node read counts,
+strict missing-node errors and deterministic roots. Scoped workers share one
+queue and join before returning. An initial root-only split accidentally capped
+parallelism at two on a recently split tree. A regression reproduced that
+limit. Expanding oversized key ranges before worker assignment fixes it without
+reading a node twice or creating recursively multiplying worker pools.
+
+A native Linux test used 32,768 synthetic keys and 256 spread-out lookups on a
+disposable Pool on physical mirrored storage, under natural co-load. Each cold
+row required zero resident pages in the test-owned catalog/member immediately
+before lookup and positive process-attributed disk reads. Warm rows required
+at least 95% residency. The test resets only its own quiescent mappings/files;
+it never clears global caches or accesses application data. Ascending and
+descending sweeps gave these paired times:
+
+| Workers | Cold lookup ms | Warm lookup ms |
+| ---: | ---: | ---: |
+| 1 | 56.66 / 36.01 | 12.21 / 11.45 |
+| 2 | 35.33 / 25.80 | 6.41 / 6.17 |
+| 4 | 31.55 / 20.95 | 3.35 / 3.66 |
+| 8 | 20.49 / 22.64 | 2.32 / 2.81 |
+| 16 | 23.52 / 22.50 | 2.24 / 2.24 |
+
+All 20 rows returned identical results; every cold row read 6,078,464 physical
+bytes and every warm row read zero. Eight workers improve the paired cold
+average 2.15 times, with no further cold gain at 16. These are small synthetic
+lookup measurements, not production throughput or latency claims. Local-only
+CLI catch-up selects eight; optional remote storage retains one. Fetch
+parallelism, transaction/checkpoint/publication ordering and storage limits are
+unchanged.
+
+Validation so far: 67 index/collection tests, 149 Nostr tests on the initial
+implementation, the eight-worker descendant regression, rechecked Nostr
+append/reopen/duplicate/history/root/blob/read-count parity at 1/2/4/8/16, and
+nine native file-safety/measurement tests. The exact candidate also passed 116
+native Linux CLI/Nostr checks, including pipeline cancellation/backpressure,
+append resume/reopen, payload and policy boundaries, strict missing history,
+parallel parity, and real disk-full recovery in a disposable bounded filesystem.
+The isolated TLS fixture now addresses its bound loopback listener directly and
+bounds acceptance, avoiding an unrelated host-name lookup hang in a networkless
+test namespace. Staged production measurement remains pending; no deployed
+speedup is claimed.
+
 ## 2026-10-04 - Prepare File-Scoped Cold Pool Attribution
 
 The first native Linux qualification compiled successfully and passed both

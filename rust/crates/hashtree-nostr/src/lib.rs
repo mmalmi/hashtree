@@ -465,6 +465,7 @@ pub struct NostrEventStore<S: Store> {
     index: BTree<S>,
     options: NostrEventStoreOptions,
     index_write_buffer_bytes: usize,
+    index_read_concurrency: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -950,6 +951,7 @@ impl<S: Store> NostrEventStore<S> {
             index,
             options,
             index_write_buffer_bytes: 0,
+            index_read_concurrency: 1,
         }
     }
 
@@ -959,6 +961,16 @@ impl<S: Store> NostrEventStore<S> {
     /// root. Zero preserves the default per-projection flush behavior.
     pub fn with_index_write_buffer_bytes(mut self, bytes: usize) -> Self {
         self.index_write_buffer_bytes = bytes;
+        self
+    }
+
+    /// Opt into bounded bulk-read workers for synchronous local stores.
+    /// The same limit follows buffered writers and collection lookups.
+    pub fn with_index_read_concurrency(mut self, concurrency: usize) -> Self {
+        self.index_read_concurrency = concurrency.clamp(1, 16);
+        self.index = self
+            .index
+            .with_read_concurrency(self.index_read_concurrency);
         self
     }
 
@@ -1438,7 +1450,8 @@ impl<S: Store> NostrEventStore<S> {
     ) -> Result<Cid, NostrEventStoreError> {
         let buffered_store = Arc::new(BufferedStore::new_optimistic(Arc::clone(&self.store)));
         let buffered_writer =
-            NostrEventStore::with_options(Arc::clone(&buffered_store), self.options.clone());
+            NostrEventStore::with_options(Arc::clone(&buffered_store), self.options.clone())
+                .with_index_read_concurrency(self.index_read_concurrency);
         let normalized = {
             let _profile = ProfileGuard::new("nostr.add.validate_event");
             buffered_writer.validate_event(event).await?
@@ -1608,7 +1621,8 @@ impl<S: Store> NostrEventStore<S> {
     {
         let buffered_store = Arc::new(BufferedStore::new_optimistic(Arc::clone(&self.store)));
         let buffered_writer =
-            NostrEventStore::with_options(Arc::clone(&buffered_store), self.options.clone());
+            NostrEventStore::with_options(Arc::clone(&buffered_store), self.options.clone())
+                .with_index_read_concurrency(self.index_read_concurrency);
         let mut manifest = buffered_writer.get_manifest(Some(root)).await?;
         let mut prepared_events = Vec::new();
         for (sequence, event) in events.into_iter().enumerate() {
@@ -1676,7 +1690,8 @@ impl<S: Store> NostrEventStore<S> {
                 .with_flush_threshold(self.index_write_buffer_bytes),
         );
         let buffered_writer =
-            NostrEventStore::with_options(Arc::clone(&buffered_store), self.options.clone());
+            NostrEventStore::with_options(Arc::clone(&buffered_store), self.options.clone())
+                .with_index_read_concurrency(self.index_read_concurrency);
         let mut obsolete_event_cids = Vec::new();
         let mut superseded_nodes = Vec::new();
         let next_root = if root.is_none() {
@@ -1849,7 +1864,8 @@ impl<S: Store> NostrEventStore<S> {
         let manifest = self.get_manifest(Some(root)).await?;
         let buffered_store = Arc::new(BufferedStore::new_optimistic(Arc::clone(&self.store)));
         let buffered_writer =
-            NostrEventStore::with_options(Arc::clone(&buffered_store), self.options.clone());
+            NostrEventStore::with_options(Arc::clone(&buffered_store), self.options.clone())
+                .with_index_read_concurrency(self.index_read_concurrency);
 
         let Some(next_manifest) = buffered_writer
             .upgrade_manifest_with_missing_indexes(&manifest)
@@ -2783,7 +2799,8 @@ impl<S: Store> NostrEventStore<S> {
             Arc::clone(&self.store),
             nostr_collection_definition(),
             nostr_collection_options(&self.options),
-        );
+        )
+        .with_read_concurrency(self.index_read_concurrency);
         collection.rebuild(indexed_events).await?;
         collection.write_root().await.map_err(Into::into)
     }
@@ -2929,6 +2946,7 @@ impl<S: Store> NostrEventStore<S> {
             collection_state_from_nostr_manifest(manifest),
             nostr_collection_options(&self.options),
         )
+        .with_read_concurrency(self.index_read_concurrency)
     }
 
     async fn validate_event(

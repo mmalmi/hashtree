@@ -225,6 +225,9 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
             ..Default::default()
         },
     )
+    // The local router performs synchronous reads. Eight bounded workers won
+    // the cold-Pool sweep; keep optional remote storage on its existing path.
+    .with_index_read_concurrency(if config.storage.s3.is_none() { 8 } else { 1 })
     .with_index_write_buffer_bytes(usize::from(args.index_write_buffer_mib) * 1024 * 1024);
     if repair_bridge_active {
         repair_witness

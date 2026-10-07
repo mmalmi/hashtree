@@ -86,6 +86,12 @@ impl<S: Store, T> CollectionWriter<S, T> {
         }
     }
 
+    /// Opt into scoped bulk-read workers for synchronous local stores.
+    pub fn with_read_concurrency(mut self, concurrency: usize) -> Self {
+        self.index = self.index.with_read_concurrency(concurrency);
+        self
+    }
+
     pub async fn from_root(
         store: Arc<S>,
         definition: CollectionDefinition<T>,

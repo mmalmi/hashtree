@@ -1,6 +1,7 @@
 //! Content-addressed B-tree indexes backed by hashtree.
 
 mod link_diff;
+mod link_lookup;
 mod search;
 pub use link_diff::{LinkComparisonLimits, LinkComparisonReport, LinkTreeVerifier};
 
@@ -96,6 +97,7 @@ pub struct BTree<S: Store> {
     tree: HashTree<S>,
     max_keys: usize,
     update_child_concurrency: usize,
+    read_child_concurrency: usize,
 }
 
 /// Incremental builder for an already sorted CID-link stream.
@@ -126,6 +128,7 @@ impl<S: Store> BTree<S> {
             tree: HashTree::new(HashTreeConfig::new(store)),
             max_keys: order - 1,
             update_child_concurrency: UPDATE_CHILD_CONCURRENCY,
+            read_child_concurrency: 1,
         }
     }
 
@@ -136,6 +139,14 @@ impl<S: Store> BTree<S> {
     /// a tight memory cgroup trade throughput for a lower peak working set.
     pub fn with_update_concurrency(mut self, concurrency: usize) -> Self {
         self.update_child_concurrency = concurrency.max(1);
+        self
+    }
+
+    /// Bound scoped workers for bulk required reads from a synchronous local store.
+    /// Defaults to one; opt in only when store futures can run on scoped workers.
+    /// Descendant reads share this bound rather than spawning at every depth.
+    pub fn with_read_concurrency(mut self, concurrency: usize) -> Self {
+        self.read_child_concurrency = concurrency.clamp(1, 16);
         self
     }
 
@@ -245,8 +256,13 @@ impl<S: Store> BTree<S> {
         if keys.is_empty() {
             return Ok(BTreeMap::new());
         }
-        self.get_links_recursive(root.clone(), &keys.into_iter().collect::<Vec<_>>(), false)
-            .await
+        self.get_links_recursive(
+            root.clone(),
+            &keys.into_iter().collect::<Vec<_>>(),
+            false,
+            false,
+        )
+        .await
     }
 
     /// Resolve link keys without interpreting unavailable existing nodes as misses.
@@ -262,8 +278,13 @@ impl<S: Store> BTree<S> {
         if keys.is_empty() {
             return Ok(BTreeMap::new());
         }
-        self.get_links_recursive(root.clone(), &keys.into_iter().collect::<Vec<_>>(), true)
-            .await
+        self.get_links_recursive(
+            root.clone(),
+            &keys.into_iter().collect::<Vec<_>>(),
+            true,
+            true,
+        )
+        .await
     }
 
     pub async fn entries(&self, root: Option<&Cid>) -> Result<Vec<(String, String)>, BTreeError> {
@@ -1288,58 +1309,6 @@ impl<S: Store> BTree<S> {
 
             let child = find_child(&entries, &key);
             self.get_link_recursive(entry_cid(&child), key).await
-        })
-    }
-
-    fn get_links_recursive<'a>(
-        &'a self,
-        root: Cid,
-        keys: &'a [String],
-        required: bool,
-    ) -> BTreeFuture<'a, BTreeMap<String, Cid>> {
-        Box::pin(async move {
-            let entries = sort_entries(if required {
-                self.tree.list_directory_required(&root).await?
-            } else {
-                self.tree.list_directory(&root).await?
-            });
-            if required {
-                validate_required_link_node(&entries)?;
-            }
-            if is_leaf_node(&entries) {
-                let links = entries
-                    .into_iter()
-                    .map(|entry| (unescape_key(&entry.name), entry_cid(&entry)))
-                    .collect::<BTreeMap<_, _>>();
-                return Ok(keys
-                    .iter()
-                    .filter_map(|key| links.get(key).cloned().map(|cid| (key.clone(), cid)))
-                    .collect());
-            }
-
-            let mut found = BTreeMap::new();
-            let mut key_start = 0;
-            for (child_index, entry) in entries.iter().enumerate() {
-                let key_end = entries
-                    .get(child_index + 1)
-                    .map(|next| {
-                        let next_key = unescape_key(&next.name);
-                        key_start + keys[key_start..].partition_point(|key| key < &next_key)
-                    })
-                    .unwrap_or(keys.len());
-                if key_start < key_end {
-                    found.extend(
-                        self.get_links_recursive(
-                            entry_cid(entry),
-                            &keys[key_start..key_end],
-                            required,
-                        )
-                        .await?,
-                    );
-                }
-                key_start = key_end;
-            }
-            Ok(found)
         })
     }
 

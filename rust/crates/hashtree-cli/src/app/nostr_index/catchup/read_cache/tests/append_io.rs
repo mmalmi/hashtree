@@ -19,6 +19,8 @@ mod cold_mappings;
 #[cfg(target_os = "linux")]
 mod cold_pool;
 mod os_io;
+#[cfg(target_os = "linux")]
+mod parallel_lookup;
 
 #[derive(Clone, Default, Serialize)]
 struct Counts {
