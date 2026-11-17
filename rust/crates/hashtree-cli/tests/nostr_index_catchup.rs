@@ -13,6 +13,8 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 #[path = "nostr_index_catchup/forward.rs"]
 mod forward;
+#[path = "nostr_index_catchup/rollback.rs"]
+mod rollback;
 
 struct Relay {
     url: String,

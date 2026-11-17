@@ -1,7 +1,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
-fn canonical(value: &Value) -> String {
+pub(super) fn canonical(value: &Value) -> String {
     match value {
         Value::Object(map) => {
             let mut keys = map.keys().collect::<Vec<_>>();
@@ -26,7 +26,7 @@ fn canonical(value: &Value) -> String {
     }
 }
 
-fn forward(temp: &TempDir, digest: &str) -> Command {
+pub(super) fn forward(temp: &TempDir, digest: &str) -> Command {
     let mut cmd = command(temp);
     cmd.args(["nostr-index", "append-forward", "--batch"])
         .arg(temp.path().join("forward.json"))
