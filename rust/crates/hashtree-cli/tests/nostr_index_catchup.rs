@@ -11,6 +11,9 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
+#[path = "nostr_index_catchup/forward.rs"]
+mod forward;
+
 struct Relay {
     url: String,
     events: Arc<Mutex<Vec<Event>>>,

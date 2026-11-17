@@ -16,6 +16,7 @@ use super::{cid_to_nhash, parse_root_text, persist_json_atomic, CrawlStateLock, 
 
 mod append_checkpoint;
 mod coverage;
+pub(crate) mod forward;
 mod pipeline;
 mod progress;
 mod pubsub;
@@ -163,6 +164,10 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     }
     // Share the existing writer lock while preserving the original crawl state.
     let _lock = CrawlStateLock::acquire(&data_dir)?;
+    // A forward transaction may have synced its blocks and replaced the root
+    // before the process stopped. Finish its durable acknowledgement before
+    // reading or advancing the historical checkpoint.
+    forward::recover_if_pending(&data_dir, &author_bytes, args.min_free_bytes).await?;
     let state_file = data_dir.join(INDEX_DIR).join("catchup-state.json");
     let mut saved_bytes = Vec::new();
     let saved = match std::fs::read(&state_file) {
