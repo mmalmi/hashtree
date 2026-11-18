@@ -11,6 +11,10 @@ use super::{bridge::Bridge, input};
 
 const FORMAT: &str = "hashtree/nostr-index-forward-receipt@1";
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Disposition {
@@ -25,6 +29,8 @@ pub(super) struct Counts {
     pub input: usize,
     pub indexed: usize,
     pub superseded: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub withdrawn: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +58,10 @@ impl Receipt {
             .iter()
             .filter(|event| event.status == "indexed")
             .count();
+        let withdrawn = events
+            .iter()
+            .filter(|row| row.status == "withdrawn")
+            .count();
         Ok(Self {
             format: FORMAT.into(),
             batch_sha256: bridge.batch_sha256.clone(),
@@ -62,7 +72,8 @@ impl Receipt {
             counts: Counts {
                 input: events.len(),
                 indexed,
-                superseded: events.len() - indexed,
+                superseded: events.len() - indexed - withdrawn,
+                withdrawn,
             },
             events,
             coverage_bridge: bridge,
@@ -102,9 +113,15 @@ impl Receipt {
             ensure!(
                 disposition.id == event.id
                     && match disposition.status.as_str() {
-                        "indexed" => disposition.retained_id == event.id,
+                        "withdrawn" =>
+                            super::mute_privacy::is_witness(event)
+                                && disposition.retained_id == event.id,
+                        "indexed" =>
+                            !super::mute_privacy::is_witness(event)
+                                && disposition.retained_id == event.id,
                         "superseded" =>
-                            super::super::coverage::is_sha(&disposition.retained_id)
+                            !super::mute_privacy::is_witness(event)
+                                && super::super::coverage::is_sha(&disposition.retained_id)
                                 && disposition.retained_id != event.id
                                 && nostr_replaceable_slot(event).is_some(),
                         _ => false,
@@ -117,12 +134,18 @@ impl Receipt {
             .iter()
             .filter(|row| row.status == "indexed")
             .count();
+        let withdrawn = self
+            .events
+            .iter()
+            .filter(|row| row.status == "withdrawn")
+            .count();
         ensure!(
             self.counts
                 == Counts {
                     input: events.len(),
                     indexed,
-                    superseded: events.len() - indexed
+                    superseded: events.len() - indexed - withdrawn,
+                    withdrawn,
                 },
             "forward receipt counts differ"
         );
@@ -140,6 +163,26 @@ pub(super) async fn dispositions<S: Store>(
 ) -> Result<Vec<Disposition>> {
     let mut rows = Vec::with_capacity(events.len());
     for event in events {
+        if super::mute_privacy::is_witness(event) {
+            let current = store
+                .get_replaceable(Some(root), &event.pubkey, event.kind)
+                .await?;
+            ensure!(
+                store
+                    .get_verified_by_id(Some(root), &event.id)
+                    .await?
+                    .is_none()
+                    && current.is_none_or(|winner| winner.content.is_empty()
+                        && compare_nostr_replaceable_events(&winner, event) == Ordering::Greater),
+                "private mute-list withdrawal left an obsolete record"
+            );
+            rows.push(Disposition {
+                id: event.id.clone(),
+                status: "withdrawn".into(),
+                retained_id: event.id.clone(),
+            });
+            continue;
+        }
         let (status, retained_id) = match store.get_verified_by_id(Some(root), &event.id).await? {
             Some(retained) => {
                 ensure!(

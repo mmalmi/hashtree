@@ -9,7 +9,7 @@ use std::{
 };
 
 use super::super::{cid_to_nhash, parse_root_text, persist_json_atomic, CrawlStateLock, INDEX_DIR};
-use super::coverage;
+use super::{coverage, mute_privacy};
 
 pub(super) mod bridge;
 mod input;
@@ -164,9 +164,17 @@ async fn append(
     // Copy-on-write build returns obsolete blocks, but none are reclaimed:
     // published/rollback roots and historical coverage remain readable.
     let built = writer
-        .build_with_superseded_nodes(Some(&root), events.to_vec())
+        .build_with_superseded_nodes(
+            Some(&root),
+            events.iter().filter(|event| !mute_privacy::is_witness(event)).cloned(),
+        )
         .await?;
-    let after_root = built.root.context("forward append returned no root")?;
+    let public_root = built.root.context("forward append returned no root")?;
+    let withdrawals = events.iter().filter(|event| mute_privacy::is_witness(event));
+    let after_root = writer.withdraw_private_mute_lists(&public_root, withdrawals.clone()).await?;
+    for witness in withdrawals {
+        mute_privacy::remember(store, directory, witness)?;
+    }
     writer.validate_index_root(Some(&after_root)).await?;
     let dispositions = receipt::dispositions(&writer, &after_root, events).await?;
     let bridge = bridge::Bridge::new(

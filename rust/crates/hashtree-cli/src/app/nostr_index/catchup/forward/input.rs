@@ -71,6 +71,7 @@ pub(super) fn validate(
         .as_secs()
         .saturating_add(60);
     let mut ids = BTreeSet::new();
+    let mut mute_authors = BTreeSet::new();
     let events = batch
         .events
         .into_iter()
@@ -87,6 +88,7 @@ pub(super) fn validate(
             ensure!(
                 (if graph {
                     durable_public(&event)
+                        || (retention && super::super::mute_privacy::is_witness(&event))
                 } else {
                     KINDS.contains(&event.kind)
                 }) && (event.created_at >= since
@@ -97,6 +99,10 @@ pub(super) fn validate(
             ensure!(
                 ids.insert(event.id.clone()),
                 "duplicate forward batch event ID"
+            );
+            ensure!(
+                !retention || event.kind != 10_000 || mute_authors.insert(event.pubkey.clone()),
+                "duplicate mute-list coordinate in a forward retention batch"
             );
             let verified = VerifiedStoredNostrEvent::try_from(event.clone())
                 .context("verify forward event ID and signature")?;

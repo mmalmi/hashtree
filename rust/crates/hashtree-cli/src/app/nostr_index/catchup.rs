@@ -16,6 +16,7 @@ use super::{cid_to_nhash, parse_root_text, persist_json_atomic, CrawlStateLock, 
 
 mod append_checkpoint;
 mod coverage;
+mod mute_privacy;
 pub(crate) mod forward;
 mod pipeline;
 mod progress;
@@ -212,6 +213,8 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
         .as_secs();
     let state = CatchupState::prepare(saved, policy, args.until, now)?;
     let resume_author = state.next_author;
+    let protect_mute_lists = std::env::var_os("HTREE_ARCHIVE_PRIVATE_MUTE_WATERMARKS").is_some();
+    let archive_directory = data_dir.join(INDEX_DIR);
     let config = Config::load()?;
     let store = Arc::new(HashtreeStore::with_catchup_physical_space(
         &data_dir,
@@ -336,12 +339,17 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
             let trace_budget = &trace_budget;
             let append_checkpoint = &append_checkpoint;
             let append_checkpoint_file = &append_checkpoint_file;
+            let archive_directory = &archive_directory;
             async move {
                 // Fetches may finish out of order, but there is exactly one
                 // writer and its next author must match the saved frontier.
                 anyhow::ensure!(ordinal == state.next_author, "catchup author order changed");
                 let received = fetched.events.len() as u64;
-                let events = prepare_append_events(fetched.events);
+                let mut input = fetched.events;
+                if protect_mute_lists {
+                    mute_privacy::filter_history(archive_directory, &mut input)?;
+                }
+                let events = prepare_append_events(input);
                 let append_started = Instant::now();
                 let trace = progress::AppendTrace::new(trace_append, ordinal, trace_budget);
                 let resumed = append_checkpoint.as_ref().filter(|_| ordinal == resume_author);

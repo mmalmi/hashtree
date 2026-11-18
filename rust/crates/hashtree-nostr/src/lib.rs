@@ -1604,6 +1604,42 @@ impl<S: Store> NostrEventStore<S> {
         })
     }
 
+    /// Withdraw an obsolete mute list after verifying a newer encrypted update.
+    /// Neither the update nor a public marker is stored in the resulting tree.
+    pub async fn withdraw_private_mute_lists<'a>(
+        &self,
+        root: &Cid,
+        witnesses: impl IntoIterator<Item = &'a StoredNostrEvent>,
+    ) -> Result<Cid, NostrEventStoreError> {
+        let mut collection = None;
+        for witness in witnesses {
+            let verified = VerifiedStoredNostrEvent::try_from(witness.clone())?;
+            let witness = verified.as_stored();
+            if witness.kind != 10_000 || witness.content.is_empty() {
+                continue;
+            }
+            let Some(current) = self.get_replaceable(Some(root), &witness.pubkey, 10_000).await?
+            else {
+                continue;
+            };
+            if current.id != witness.id
+                && compare_nostr_replaceable_events(witness, &current) != std::cmp::Ordering::Greater
+            {
+                continue;
+            }
+            if collection.is_none() {
+                let manifest = self.get_manifest(Some(root)).await?;
+                collection = Some(self.collection_writer_from_manifest(&manifest));
+            }
+            if let Some(writer) = collection.as_mut() {
+                writer.delete(&current).await?;
+            }
+        }
+        let Some(writer) = collection else { return Ok(root.clone()) };
+        let manifest = nostr_manifest_from_collection_state(writer.state());
+        Ok(self.write_manifest(&manifest).await?.unwrap_or_else(|| root.clone()))
+    }
+
     /// Restore event blobs that are referenced by an existing collection but
     /// missing from physical storage. The recovered logical event is supplied
     /// as both the previous and replacement item so every derived index is

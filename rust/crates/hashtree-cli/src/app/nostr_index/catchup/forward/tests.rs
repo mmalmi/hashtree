@@ -201,7 +201,7 @@ fn retained_metadata_can_predate_the_forward_cutoff() {
     );
     assert!(validate(&v3(public_mute)).is_ok());
     assert!(validate(&v3(event(1, 9, 2))).is_err());
-    assert!(validate(&v3(event(10_000, 9, 2))).is_err());
+    assert!(validate(&v3(event(10_000, 9, 2))).is_ok());
 }
 
 #[tokio::test]
