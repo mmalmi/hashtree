@@ -240,6 +240,47 @@ async fn graph_batch_validates_authors_and_indexes_regular_notes_and_replaceable
 }
 
 #[tokio::test]
+async fn private_mute_witness_removes_only_the_old_public_projection() {
+    let key = Keys::parse(&format!("{:064x}", 2)).unwrap();
+    let public = stored_event_from_nostr_sdk_event(
+        &EventBuilder::new(Kind::from(10_000u16), "")
+            .custom_created_at(Timestamp::from_secs(12))
+            .build(key.public_key())
+            .sign_with_ctx(SECP256K1, &mut StdRng::seed_from_u64(12), &key)
+            .unwrap(),
+    );
+    let sealed = event(10_000, 21, 2);
+    let authors = format!("{}\t1\n", public.pubkey);
+    let batch = |event: &StoredNostrEvent| {
+        let original = graph_batch(&[event.clone()], authors.as_bytes());
+        let mut value: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        value["format"] = serde_json::json!("iris-social/archive-forward-batch@3");
+        coverage::canonical(&value).unwrap().into_bytes()
+    };
+    let mut fixture = Fixture::new(vec![public.clone()]).await;
+    fixture.bytes = batch(&public);
+    fixture.args.batch_sha256 = coverage::sha(&fixture.bytes);
+    let first: receipt::Receipt = serde_json::from_slice(&fixture.append().await.unwrap()).unwrap();
+    fixture.bytes = batch(&sealed);
+    fixture.events = vec![sealed.clone()];
+    fixture.args.batch_sha256 = coverage::sha(&fixture.bytes);
+    let next: receipt::Receipt = serde_json::from_slice(&fixture.append().await.unwrap()).unwrap();
+    assert_eq!(next.counts.withdrawn, 1);
+    assert_eq!(next.events[0].status, "withdrawn");
+    let archive = NostrEventStore::new(fixture.store.store_arc());
+    let old = parse_root_text(&first.after.root).unwrap();
+    let live = parse_root_text(&next.after.root).unwrap();
+    assert!(archive.get_by_id(Some(&old), &public.id).await.unwrap().is_some());
+    assert!(archive.get_by_id(Some(&live), &public.id).await.unwrap().is_none());
+    assert!(archive.get_by_id(Some(&live), &sealed.id).await.unwrap().is_none());
+    assert!(archive.get_by_id(Some(&live), &event(1, 1, 1).id).await.unwrap().is_some());
+    assert!(archive.get_replaceable(Some(&live), &public.pubkey, 10_000).await.unwrap().is_none());
+    let mut historical = vec![public, sealed];
+    mute_privacy::filter_history(&fixture.directory, &mut historical).unwrap();
+    assert!(historical.is_empty());
+}
+
+#[tokio::test]
 async fn preserves_history_and_authenticates_replaceable_dispositions() {
     let mut events = input::KINDS
         .iter()
