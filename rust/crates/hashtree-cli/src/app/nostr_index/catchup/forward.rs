@@ -131,7 +131,8 @@ async fn append(
             index_commit_batch_size: Some(32),
             ..Default::default()
         },
-    );
+    )
+    .with_index_write_buffer_bytes(8 * 1024 * 1024);
     writer.validate_index_root(Some(&root)).await?;
     let batch_path = journal::batch_path(directory, &args.batch_sha256)?;
     coverage::persist_bytes(store, batch_path.parent().unwrap(), &batch_path, batch)?;
