@@ -23,6 +23,7 @@ struct Batch {
 
 pub(super) struct ValidatedBatch {
     pub(super) events: Vec<StoredNostrEvent>,
+    pub(super) retention: bool,
     pub(super) graph_authors_sha256: Option<String>,
 }
 
@@ -115,6 +116,7 @@ pub(super) fn validate(
         .collect::<Result<_>>()?;
     Ok(ValidatedBatch {
         events,
+        retention,
         graph_authors_sha256: batch.graph_authors_sha256,
     })
 }

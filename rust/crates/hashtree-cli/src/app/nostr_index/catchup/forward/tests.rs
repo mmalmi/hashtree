@@ -181,6 +181,7 @@ fn graph_batch(events: &[StoredNostrEvent], authors: &[u8]) -> Vec<u8> {
 #[test]
 fn retained_metadata_can_predate_the_forward_cutoff() {
     let authors = b"fixture";
+    let validate = |bytes: &[u8]| input::validate(bytes, &coverage::sha(bytes), &"c".repeat(64), 10);
     let v3 = |item: StoredNostrEvent| {
         let bytes = graph_batch(&[item], authors);
         let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();

@@ -84,6 +84,10 @@ pub(crate) async fn run(data_dir: PathBuf, args: AppendForwardArgs) -> Result<()
         (None, None, None) => {}
         _ => anyhow::bail!("forward batch and graph authority differ"),
     }
+    ensure!(
+        !validated.retention || std::env::var_os("HTREE_ARCHIVE_PRIVATE_MUTE_WATERMARKS").is_some(),
+        "forward retention requires the historical mute-list watermark guard"
+    );
     let author_bytes = coverage::read_bounded(&args.authors_file, 64 * 1024 * 1024)?;
     let directory = data_dir.join(INDEX_DIR);
     // This command only appends to an established catch-up archive.
