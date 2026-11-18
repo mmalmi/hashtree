@@ -186,14 +186,20 @@ async fn graph_batch_validates_authors_and_indexes_regular_notes_and_replaceable
     let validate =
         |bytes: &[u8]| input::validate(bytes, &coverage::sha(bytes), &"c".repeat(64), 10);
     let listing = event(30402, 20, 3);
-    let events = vec![note.clone(), listing, event(0, 21, 2), event(0, 22, 2)];
+    let events = vec![
+        note.clone(),
+        listing,
+        event(0, 21, 2),
+        event(0, 22, 2),
+        event(30023, 22, 2),
+    ];
     let bytes = graph_batch(&events, authors);
     let validated = validate(&bytes).unwrap();
     input::verify_graph_authors(&validated, authors, &coverage::sha(authors)).unwrap();
     assert!(input::verify_graph_authors(&validated, b"wrong", &coverage::sha(authors)).is_err());
     let outside = validate(&graph_batch(&[event(1, 20, 3)], authors)).unwrap();
     assert!(input::verify_graph_authors(&outside, authors, &coverage::sha(authors)).is_err());
-    for kind in [4, 1059, 20_001] {
+    for kind in [4, 1059, 1234, 7375, 20_001, 30003, 31234] {
         assert!(validate(&graph_batch(&[event(kind, 20, 2)], authors)).is_err());
     }
 

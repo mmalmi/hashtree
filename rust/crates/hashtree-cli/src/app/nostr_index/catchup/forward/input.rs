@@ -114,16 +114,66 @@ fn durable_public(event: &StoredNostrEvent) -> bool {
         && !(20_000..30_000).contains(&event.kind)
         && !matches!(
             event.kind,
-            4 | 13 | 14 | 15 | 44 | 1059 | 1060 | 21059 | 21111 | 30064 | 30078 | 37368
+            4 | 13
+                | 14
+                | 15
+                | 44
+                | 1059
+                | 1060
+                | 1234
+                | 7375
+                | 7376
+                | 10013
+                | 17375
+                | 30024
+                | 30064
+                | 30078
+                | 31234
+                | 37368
         )
         && !event.tags.iter().any(|tag| {
             matches!(
                 tag.first().map(String::as_str),
                 Some("h" | "private" | "encrypted" | "-")
-            )
+            ) || (event.kind == 9734 && tag.first().map(String::as_str) == Some("anon"))
         })
         && (event.content.is_empty()
-            || !(10_000..11_000).contains(&event.kind) && !(30_000..30_100).contains(&event.kind))
+            || !matches!(
+                event.kind,
+                10000
+                    | 10001
+                    | 10003
+                    | 10004
+                    | 10005
+                    | 10006
+                    | 10007
+                    | 10009
+                    | 10012
+                    | 10015
+                    | 10017
+                    | 10018
+                    | 10020
+                    | 10021
+                    | 10030
+                    | 10050
+                    | 10054
+                    | 10063
+                    | 10064
+                    | 10101
+                    | 10102
+                    | 10992
+                    | 30000
+                    | 30002
+                    | 30003
+                    | 30004
+                    | 30005
+                    | 30006
+                    | 30007
+                    | 30008
+                    | 30015
+                    | 30030
+                    | 30063
+            ))
 }
 
 pub(super) fn verify_graph_authors(
