@@ -53,9 +53,14 @@ pub(super) fn validate(
         batch.config_sha256 == config_sha && batch.since == since,
         "forward batch configuration differs"
     );
+    let retention = batch.format == "iris-social/archive-forward-batch@3";
     let graph = match (batch.format.as_str(), batch.graph_authors_sha256.as_deref()) {
         ("iris-social/archive-forward-batch@1", None) => false,
-        ("iris-social/archive-forward-batch@2", Some(sha)) if coverage::is_sha(sha) => true,
+        ("iris-social/archive-forward-batch@2" | "iris-social/archive-forward-batch@3", Some(sha))
+            if coverage::is_sha(sha) =>
+        {
+            true
+        }
         _ => anyhow::bail!("invalid forward batch format or graph pin"),
     };
     ensure!(
@@ -85,7 +90,7 @@ pub(super) fn validate(
                     durable_public(&event)
                 } else {
                     KINDS.contains(&event.kind)
-                }) && event.created_at >= since
+                }) && (event.created_at >= since || (retention && matches!(event.kind, 0 | 3 | 10_000)))
                     && event.created_at <= latest,
                 "forward event outside kind or time policy"
             );
