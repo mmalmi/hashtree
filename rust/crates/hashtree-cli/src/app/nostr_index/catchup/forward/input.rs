@@ -1,5 +1,5 @@
-use anyhow::{Context, Result, ensure};
-use hashtree_nostr::{StoredNostrEvent, VerifiedStoredNostrEvent, catchup::CatchupState};
+use anyhow::{ensure, Context, Result};
+use hashtree_nostr::{catchup::CatchupState, StoredNostrEvent, VerifiedStoredNostrEvent};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 
