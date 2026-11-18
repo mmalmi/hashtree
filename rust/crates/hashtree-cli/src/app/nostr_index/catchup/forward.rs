@@ -29,6 +29,11 @@ pub(crate) struct AppendForwardArgs {
     config_sha256: String,
     #[arg(long)]
     since: u64,
+    /// Required for graph-based forward batches.
+    #[arg(long, requires = "graph_authors_sha256")]
+    graph_authors_file: Option<PathBuf>,
+    #[arg(long, requires = "graph_authors_file")]
+    graph_authors_sha256: Option<String>,
     /// Existing historical author census, checked against the saved policy.
     /// Forward event authors are not restricted to this census.
     #[arg(long)]
@@ -66,7 +71,19 @@ pub(super) async fn recover_if_pending(
 pub(crate) async fn run(data_dir: PathBuf, args: AppendForwardArgs) -> Result<()> {
     // Fully authenticate and bound input before opening any writable namespace.
     let batch = coverage::read_bounded(&args.batch, input::MAX_BATCH)?;
-    let events = input::validate(&batch, &args.batch_sha256, &args.config_sha256, args.since)?;
+    let validated = input::validate(&batch, &args.batch_sha256, &args.config_sha256, args.since)?;
+    match (
+        &args.graph_authors_file,
+        &args.graph_authors_sha256,
+        &validated.graph_authors_sha256,
+    ) {
+        (Some(path), Some(sha), Some(_)) => {
+            let bytes = coverage::read_bounded(path, input::MAX_GRAPH_AUTHORS)?;
+            input::verify_graph_authors(&validated, &bytes, sha)?;
+        }
+        (None, None, None) => {}
+        _ => anyhow::bail!("forward batch and graph authority differ"),
+    }
     let author_bytes = coverage::read_bounded(&args.authors_file, 64 * 1024 * 1024)?;
     let directory = data_dir.join(INDEX_DIR);
     // This command only appends to an established catch-up archive.
@@ -100,7 +117,15 @@ pub(crate) async fn run(data_dir: PathBuf, args: AppendForwardArgs) -> Result<()
         // never restore its old checkpoint or append those events again.
         bytes
     } else {
-        append(&store, &directory, &batch, &events, &author_bytes, &args).await?
+        append(
+            &store,
+            &directory,
+            &batch,
+            &validated.events,
+            &author_bytes,
+            &args,
+        )
+        .await?
     };
     std::io::stdout()
         .lock()

@@ -82,7 +82,8 @@ impl Receipt {
         batch: &[u8],
         authors: &[u8],
     ) -> Result<Vec<StoredNostrEvent>> {
-        let events = input::validate(batch, &self.batch_sha256, &self.config_sha256, self.since)?;
+        let events =
+            input::validate(batch, &self.batch_sha256, &self.config_sha256, self.since)?.events;
         ensure!(
             self.format == FORMAT
                 && self.before == self.coverage_bridge.before
@@ -164,10 +165,16 @@ pub(super) async fn dispositions<S: Store>(
                         _ => None,
                     })
                     .unwrap_or("");
-                let winner = store
-                    .get_parameterized_replaceable(Some(root), &event.pubkey, event.kind, d_tag)
-                    .await?
-                    .context("forward event has no retained replacement")?;
+                let winner = if (30_000..40_000).contains(&event.kind) {
+                    store
+                        .get_parameterized_replaceable(Some(root), &event.pubkey, event.kind, d_tag)
+                        .await?
+                } else {
+                    store
+                        .get_replaceable(Some(root), &event.pubkey, event.kind)
+                        .await?
+                }
+                .context("forward event has no retained replacement")?;
                 let winner = VerifiedStoredNostrEvent::try_from(winner)?.into_stored();
                 ensure!(
                     nostr_replaceable_slot(&winner) == nostr_replaceable_slot(event)

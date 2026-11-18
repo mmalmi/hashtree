@@ -108,6 +108,8 @@ impl Fixture {
             batch_sha256: coverage::sha(&bytes),
             config_sha256: "c".repeat(64),
             since: 10,
+            graph_authors_file: None,
+            graph_authors_sha256: None,
             authors_file: temp.path().join("authors.txt"),
             min_free_bytes: 0,
         };
@@ -143,7 +145,7 @@ fn batch_authenticates_exact_bytes_signatures_kinds_and_bounds() {
     let bytes = batch(&[good.clone()]);
     let validate =
         |bytes: &[u8]| input::validate(bytes, &coverage::sha(bytes), &"c".repeat(64), 10);
-    assert_eq!(validate(&bytes).unwrap(), [good.clone()]);
+    assert_eq!(validate(&bytes).unwrap().events, [good.clone()]);
     assert!(input::validate(&bytes, &"a".repeat(64), &"c".repeat(64), 10).is_err());
     assert!(input::validate(&bytes, &coverage::sha(&bytes), &"d".repeat(64), 10).is_err());
     assert!(input::validate(&bytes, &coverage::sha(&bytes), &"c".repeat(64), 11).is_err());
@@ -165,6 +167,44 @@ fn batch_authenticates_exact_bytes_signatures_kinds_and_bounds() {
     oversized.content = "x".repeat(128 * 1024);
     assert!(validate(&batch(&[oversized])).is_err());
     assert!(validate(&vec![b' '; input::MAX_BATCH + 1]).is_err());
+}
+
+fn graph_batch(events: &[StoredNostrEvent], authors: &[u8]) -> Vec<u8> {
+    coverage::canonical(&serde_json::json!({
+        "format": "iris-social/archive-forward-batch@2", "configSha256": "c".repeat(64),
+        "graphAuthorsSha256": coverage::sha(authors), "since": 10, "events": events,
+    }))
+    .unwrap()
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn graph_batch_validates_authors_and_indexes_regular_notes_and_replaceables() {
+    let note = event(1, 20, 2);
+    let authors = format!("{}\t1\n", note.pubkey);
+    let authors = authors.as_bytes();
+    let validate =
+        |bytes: &[u8]| input::validate(bytes, &coverage::sha(bytes), &"c".repeat(64), 10);
+    let listing = event(30402, 20, 3);
+    let events = vec![note.clone(), listing, event(0, 21, 2), event(0, 22, 2)];
+    let bytes = graph_batch(&events, authors);
+    let validated = validate(&bytes).unwrap();
+    input::verify_graph_authors(&validated, authors, &coverage::sha(authors)).unwrap();
+    assert!(input::verify_graph_authors(&validated, b"wrong", &coverage::sha(authors)).is_err());
+    let outside = validate(&graph_batch(&[event(1, 20, 3)], authors)).unwrap();
+    assert!(input::verify_graph_authors(&outside, authors, &coverage::sha(authors)).is_err());
+    for kind in [4, 1059, 20_001] {
+        assert!(validate(&graph_batch(&[event(kind, 20, 2)], authors)).is_err());
+    }
+
+    let mut fixture = Fixture::new(events).await;
+    fixture.args.batch_sha256 = coverage::sha(&bytes);
+    fixture.bytes = bytes;
+    let receipt: receipt::Receipt =
+        serde_json::from_slice(&fixture.append().await.unwrap()).unwrap();
+    assert_eq!(receipt.events[0].retained_id, note.id);
+    assert_eq!(receipt.events[2].status, "superseded");
+    assert_eq!(receipt.events[2].retained_id, fixture.events[3].id);
 }
 
 #[tokio::test]
