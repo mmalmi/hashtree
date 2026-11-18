@@ -1,12 +1,13 @@
 use super::*;
 use hashtree_nostr::{
+    StoredNostrEvent,
     catchup::{
         CatchupPolicy, CatchupSourceCoverage, CatchupSourceMode, CatchupSourceStatus, CatchupState,
     },
-    stored_event_from_nostr_sdk_event, StoredNostrEvent,
+    stored_event_from_nostr_sdk_event,
 };
-use nostr::secp256k1::rand::{rngs::StdRng, SeedableRng};
-use nostr::{EventBuilder, Keys, Kind, Timestamp, SECP256K1};
+use nostr::secp256k1::rand::{SeedableRng, rngs::StdRng};
+use nostr::{EventBuilder, Keys, Kind, SECP256K1, Timestamp};
 
 fn event(kind: u16, at: u64, signer: u64) -> StoredNostrEvent {
     let key = Keys::parse(&format!("{signer:064x}")).unwrap();
@@ -178,6 +179,23 @@ fn graph_batch(events: &[StoredNostrEvent], authors: &[u8]) -> Vec<u8> {
     .into_bytes()
 }
 
+#[test]
+fn retained_metadata_can_predate_the_forward_cutoff() {
+    let authors = b"fixture";
+    let v3 = |item: StoredNostrEvent| {
+        let bytes = graph_batch(&[item], authors);
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        value["format"] = json!("iris-social/archive-forward-batch@3");
+        coverage::canonical(&value).unwrap().into_bytes()
+    };
+    for kind in [0, 3] {
+        assert!(validate(&graph_batch(&[event(kind, 9, 2)], authors)).is_err());
+        assert!(validate(&v3(event(kind, 9, 2))).is_ok());
+    }
+    assert!(validate(&v3(event(1, 9, 2))).is_err());
+    assert!(validate(&v3(event(10_000, 9, 2))).is_err());
+}
+
 #[tokio::test]
 async fn graph_batch_validates_authors_and_indexes_regular_notes_and_replaceables() {
     let note = event(1, 20, 2);
@@ -243,16 +261,20 @@ async fn preserves_history_and_authenticates_replaceable_dispositions() {
         .unwrap();
     let writer = NostrEventStore::new(f.store.store_arc());
     let old_root = parse_root_text(&f.before.root).unwrap();
-    assert!(writer
-        .get_verified_by_id(Some(&old_root), &event(1, 1, 1).id)
-        .await
-        .unwrap()
-        .is_some());
-    assert!(writer
-        .get_by_id(Some(&old_root), &f.events[0].id)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        writer
+            .get_verified_by_id(Some(&old_root), &event(1, 1, 1).id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        writer
+            .get_by_id(Some(&old_root), &f.events[0].id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(!journal::present(&f.directory.join(journal::PENDING)).unwrap());
 }
 
@@ -345,9 +367,11 @@ async fn corrupt_pending_or_changed_frontier_cannot_replace_checkpoint() {
                 .unwrap();
         }
         let before = coverage::read(&f.directory.join("catchup-state.json")).unwrap();
-        assert!(journal::recover(&f.store, &f.directory, &f.authors)
-            .await
-            .is_err());
+        assert!(
+            journal::recover(&f.store, &f.directory, &f.authors)
+                .await
+                .is_err()
+        );
         assert_eq!(
             coverage::read(&f.directory.join("catchup-state.json")).unwrap(),
             before
@@ -393,9 +417,11 @@ async fn bridge_collapses_across_forward_batches_and_saved_rollover() {
         .unwrap();
     let mut forged = bridge.after().unwrap();
     forged.next_author = 1;
-    assert!(bridge
-        .validate(&f.directory.join("catchup-coverage"), &forged, &authors)
-        .is_err());
+    assert!(
+        bridge
+            .validate(&f.directory.join("catchup-coverage"), &forged, &authors)
+            .is_err()
+    );
 }
 
 #[tokio::test]
