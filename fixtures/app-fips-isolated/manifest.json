@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "purpose": "Qualify ordinary snapshot projection in existing projection module; unchanged budgets and complete gates.",
+  "purpose": "Fix first-frame collapsed note expansion shift; exact deployed baseline, negative regression, full gates and unchanged performance budgets.",
   "image": "mcr.microsoft.com/playwright@sha256:eac9b0a5312cdab40ee8c2429df5bf19bffdccf8f3bf3c42268e173f97541645",
   "imageTagForProvenance": "v1.59.1-noble",
   "imageIndexSha256": "b0ab6f3cb99aa7803adbc14d9027ec1785fc6e433b97e134e0f8fe61683b6b53",
@@ -11,9 +11,9 @@
   "apps": [
     {
       "id": "social",
-      "commit": "7940c664a4637e9d4a370b59c4ec17c03c019e4e",
+      "commit": "cd8d1b579c8597c5f914c64a268e6621496fb0bc",
       "archive": "archives/social-source.tar.gz",
-      "archiveSha256": "a9e47718fedc2c8d5fc69092dafdea8597197e3c1a26c84655f7af0c1914d9ba",
+      "archiveSha256": "eb484a77d29b503e5d77228530afc052c484c124d3727449988c21f3a5b1df37",
       "lockSha256": "63191e4be55d3b02d627e9ca84ac15d370430749273ab6cfaf014c6ca121e93a",
       "packageManager": "pnpm@10.28.2",
       "configSha256": "5cc874b3351e5f62d5aad018f4b50f20a07717a50b242004f725186de9183dcf",
@@ -52,7 +52,9 @@
         "tests/app-route-state.spec.ts": "e50933400186da5cc5af0b836748e185548a8acbde5ade4f3b2d29b7d4b7efa0",
         "tests/home-feed-stability-ui.spec.ts": "9c5d6e8fed85a02e05a1ee8ee744d9d5bfd6961ff70941c238a4f0d0111c4cbf",
         "tests/social-data-plane-projection.spec.ts": "f999a4806b9563a641df4560d2fc18b8eba1016abdb65bebefd28bca4e9929c2",
-        "tests/reactive-state.spec.ts": "96cc9037ca0a6354014dc4a44173bee99b6528076be3734c5dd941ca727d160e"
+        "tests/reactive-state.spec.ts": "96cc9037ca0a6354014dc4a44173bee99b6528076be3734c5dd941ca727d160e",
+        "tests/note-text-ui.spec.ts": "78a5567e24b5f5c02cd40c5dcf8f0fc174b8cab63e9f4d735d8d50e82e64d66b",
+        "playwright.browser-tests.ts": "3e759edd1c5415dfc2cf1a6abcf9c04bb75768a5e002d8eed1f7bdbef8854c93"
       },
       "expectedProjects": [
         "chromium",
@@ -68,14 +70,14 @@
         "VITE_PROFILE_SEARCH_INDEX": "npub1yscmnnadrmvape0mvgzfx9uyl267klnhzy8znsr6ysl8wtxngpqsnx6dm0/profile-search",
         "IRIS_ALLOW_UNCONFIGURED_POST_SEARCH": "1"
       },
-      "baseline": "d43ec80d178def1906fd3f64f2dd8bafee0e2896",
+      "baseline": "7940c664a4637e9d4a370b59c4ec17c03c019e4e",
       "retainedFullEvidenceRun": 46089680516
     }
   ],
   "baseline": {
-    "commit": "d43ec80d178def1906fd3f64f2dd8bafee0e2896",
+    "commit": "7940c664a4637e9d4a370b59c4ec17c03c019e4e",
     "archive": "archives/social-baseline.tar.gz",
-    "archiveSha256": "c20f43cac1b08b876766530514c73722238208f754849d46ee9e121d6e114a6b",
+    "archiveSha256": "a9e47718fedc2c8d5fc69092dafdea8597197e3c1a26c84655f7af0c1914d9ba",
     "lockSha256": "63191e4be55d3b02d627e9ca84ac15d370430749273ab6cfaf014c6ca121e93a"
   },
   "cohortMapSHA256": "55375833a85330d5ad332c67261ddd58861cbdbc4b1f19fe8ebcc0206d67ccc9",
@@ -90,5 +92,11 @@
     "sha256": "2ea6a1ff49969786b83a9aa73d5ea3da9cfed7eb651365bf68781c253d41df61",
     "testFile": "tests/home-feed-stability-ui.spec.ts",
     "testSHA256": "9c5d6e8fed85a02e05a1ee8ee744d9d5bfd6961ff70941c238a4f0d0111c4cbf"
+  },
+  "noteTextNegative": {
+    "source": "7940c664a4637e9d4a370b59c4ec17c03c019e4e",
+    "testFile": "tests/note-text-ui.spec.ts",
+    "testSHA256": "78a5567e24b5f5c02cd40c5dcf8f0fc174b8cab63e9f4d735d8d50e82e64d66b",
+    "expectedFailures": 2
   }
 }

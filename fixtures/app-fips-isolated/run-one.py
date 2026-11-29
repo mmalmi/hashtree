@@ -26,6 +26,20 @@ assert any('toBeVisible' in s and 'data-note-id' in s for s in messages(report))
 (evidence/'negative-control.json').write_text(json.dumps({'expectedFailure':True,**json.loads((stage/'procedure/manifest.json').read_text())['retainedScrollNegative']},indent=2)+'\n')
 assert run(['pnpm','exec','playwright','test','--config='+config.name,case,'--grep','scrolling during a retained profile'],'retained-scroll-regression')==0
 assert run(['pnpm','exec','playwright','test','--config='+config.name,'tests/note-mentions-ui.spec.ts','tests/profile-sections.spec.ts','tests/navigation-shell.spec.ts','tests/page-scroll-shell.spec.ts'],'mention-and-profile-regression')==0
+
+# Run the same first-frame geometry probe against the deployed source first.
+text_case='tests/note-text-ui.spec.ts';prior=stage/'apps/baseline'
+(prior/text_case).write_bytes((root/text_case).read_bytes())
+negative_config=prior/'playwright.note-text-negative.config.ts'
+negative_config.write_text(config.read_text().replace('...original,workers:1',"...original,projects:[{name:'negative',use:original.projects[0].use}],testMatch:'**/note-text-ui.spec.ts',workers:1"))
+assert run(['pnpm','run','build'],'note-text-negative-build',prior)==0
+assert run(['pnpm','exec','playwright','test','--config='+negative_config.name,text_case],'note-text-negative',prior,extra={'PLAYWRIGHT_PORT':'4185','PLAYWRIGHT_RUNTIME_PORT':'4186'})==1
+negative_report=json.loads((evidence/'note-text-negative.json').read_text())
+assert negative_report['stats']['unexpected']==2 and not negative_report['errors']
+assert sum('The post and next row must stay stable before expansion' in s for s in messages(negative_report))>=2,'Unrelated negative-control failure'
+(evidence/'note-text-negative-control.json').write_text(json.dumps({'expectedFailure':True,**json.loads((stage/'procedure/manifest.json').read_text())['noteTextNegative']},indent=2)+'\n')
+assert run(['pnpm','exec','playwright','test','--config='+config.name,text_case],'note-text-regression')==0
+
 for label,cwd in [('baseline',stage/'apps/baseline'),('candidate',root)]:
  if label=='baseline':assert run(['pnpm','run','build'],label+'-build',cwd)==0
  config=cwd/'playwright.matched.config.ts';config.write_text("import {defineConfig,devices} from '@playwright/test';import original from './playwright.config';export default defineConfig({...original,workers:1,retries:0,projects:[{name:'matched',use:{...devices['Desktop Chrome']}}],outputDir:'/stage/evidence/social/'+process.env.QUALIFICATION_NAME+'-output',reporter:[['list'],['json',{outputFile:process.env.QUALIFICATION_REPORT}]],use:{...original.use,trace:'off',"+launch+"}});")
