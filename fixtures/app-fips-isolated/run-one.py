@@ -35,8 +35,8 @@ negative_config.write_text(config.read_text().replace('...original,workers:1',".
 assert run(['pnpm','run','build'],'note-text-negative-build',prior)==0
 assert run(['pnpm','exec','playwright','test','--config='+negative_config.name,text_case],'note-text-negative',prior,extra={'PLAYWRIGHT_PORT':'4185','PLAYWRIGHT_RUNTIME_PORT':'4186'})==1
 negative_report=json.loads((evidence/'note-text-negative.json').read_text())
-assert negative_report['stats']['unexpected']==2 and not negative_report['errors']
-assert sum('The post and next row must stay stable before expansion' in s for s in messages(negative_report))>=2,'Unrelated negative-control failure'
+assert negative_report['stats']['unexpected']==4 and not negative_report['errors']
+assert sum('The post and next row must stay stable before expansion' in s for s in messages(negative_report))>=4,'Unrelated negative-control failure'
 (evidence/'note-text-negative-control.json').write_text(json.dumps({'expectedFailure':True,**json.loads((stage/'procedure/manifest.json').read_text())['noteTextNegative']},indent=2)+'\n')
 assert run(['pnpm','exec','playwright','test','--config='+config.name,text_case],'note-text-regression')==0
 
