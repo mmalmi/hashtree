@@ -3714,7 +3714,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-cli"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5473,9 +5473,9 @@ dependencies = [
 
 [[package]]
 name = "nostr-pubsub"
-version = "0.1.20"
+version = "0.1.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7615308044527a935027210cf62720d1ce36e49ae1fe888c0dd705c6359d4a8"
+checksum = "aaf0527b041e92a7c1c5a404e07457cd917e85644dae2f1ca43b9f5c2ea498f5"
 dependencies = [
  "async-trait",
  "nostr",
@@ -5486,9 +5486,9 @@ dependencies = [
 
 [[package]]
 name = "nostr-pubsub-fips"
-version = "0.6.6"
+version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65a202b9198f979184b476ecb1b5614be02ac059e91901212ff3df7e4d9f19af"
+checksum = "b18f9e50b9fd71fd6a05f19f47cc5d17d93856432e5d2fe1e7876dea5cc40e7d"
 dependencies = [
  "async-trait",
  "nostr",
@@ -5526,9 +5526,9 @@ dependencies = [
 
 [[package]]
 name = "nostr-pubsub-social-graph"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f7f5d8b5ae252baf6bba6f1fafcd4d0df80a2a9b31eaccc3786016e35f25abd"
+checksum = "d5f30fb3320c0c24c66763a2aafa06b79f300611003e733f5268fbe5c5c00539"
 dependencies = [
  "async-trait",
  "nostr",
@@ -5536,6 +5536,7 @@ dependencies = [
  "nostr-social-graph",
  "nostr-social-memory",
  "thiserror 2.0.18",
+ "uuid",
 ]
 
 [[package]]
@@ -5573,9 +5574,9 @@ dependencies = [
 
 [[package]]
 name = "nostr-social-graph"
-version = "0.2.1"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c791a910d0dfe97088bb9ebac2b0551e21102ae4f272ad2a8b20cec27e188402"
+checksum = "ee3e7350ed6ccd5c0442cf1a8d97a5cbcbd659c1739cd1690473ae1bdaeddb1d"
 dependencies = [
  "hex",
  "indexmap 2.14.0",
@@ -5727,9 +5728,9 @@ dependencies = [
 
 [[package]]
 name = "nvpn-fips-core"
-version = "0.4.123"
+version = "0.4.125"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b23ab830c7abdd3510dd2586688a0b29f4a34646d524e7937145df70903599c"
+checksum = "4139abf9f2073f0370b28119586ea937f633b2967ff1ef35581f0d1fe40f60df"
 dependencies = [
  "async-wsocket",
  "base64 0.22.1",
@@ -5799,9 +5800,9 @@ checksum = "299df22559c4af63e7d276fcb90cf000f2f1cd5546c213f17d8860154c1383d7"
 
 [[package]]
 name = "nvpn-fips-tcp-endpoint"
-version = "0.2.57"
+version = "0.2.59"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f3fa2f912e0d105a7ee4166c15df11ac5179d453a152b339e351868ecb871eb"
+checksum = "422c57265927c070395277defd4b791d7091efd55de725b88856a94f5369d07d"
 dependencies = [
  "nvpn-fips-core",
  "nvpn-fips-tcp",
