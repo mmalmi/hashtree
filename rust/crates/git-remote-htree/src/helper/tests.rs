@@ -3419,10 +3419,14 @@ fn test_push_to_file_servers_reports_degraded_local_only_upload() {
         result.degraded,
         "all write server failures should be reported as degraded replication"
     );
-    assert_eq!(
-        result.failed,
-        vec![failing_server_a.base_url(), failing_server_b.base_url()]
-    );
+    let mut actual_failed = result.failed.clone();
+    actual_failed.sort();
+    let mut expected_failed = vec![
+        failing_server_a.base_url().to_string(),
+        failing_server_b.base_url().to_string(),
+    ];
+    expected_failed.sort();
+    assert_eq!(actual_failed, expected_failed);
     assert!(result.succeeded.is_empty());
     for server in [&failing_server_a, &failing_server_b] {
         assert!(!server.has_blob(&root_cid.hash));

@@ -1578,6 +1578,29 @@ fn prepare_root_controller_systemd(
 }
 
 #[cfg(target_os = "linux")]
+fn cached_stripped_binary(
+    slot: &'static OnceLock<PathBuf>,
+    label: &str,
+    source: &Path,
+) -> &'static Path {
+    slot.get_or_init(|| {
+        let dest = std::env::temp_dir().join(format!(
+            "hashtree-pool-migration-{label}-{}",
+            std::process::id()
+        ));
+        let status = Command::new("/usr/bin/install")
+            .args(["-s", "-m", "0755"])
+            .arg(source)
+            .arg(&dest)
+            .status()
+            .expect("strip cached migration binary");
+        assert!(status.success(), "failed to strip {label} binary");
+        dest
+    })
+    .as_path()
+}
+
+#[cfg(target_os = "linux")]
 fn prepare_root_controller_with_binary(
     scenario: &MigrationScenario,
     fixture_binary: Option<&Path>,
@@ -1657,6 +1680,10 @@ UMask=0027\nStandardOutput=append:{}\nStandardError=append:{}\n",
         stderr_path.display(),
     );
     write_file(&local_fragment, template.as_bytes());
+    static STRIPPED_HTREE: OnceLock<PathBuf> = OnceLock::new();
+    static STRIPPED_CONTROLLER: OnceLock<PathBuf> = OnceLock::new();
+    let stripped_htree =
+        cached_stripped_binary(&STRIPPED_HTREE, "htree", Path::new(&scenario.args[0]));
     sudo_success(&[
         "/usr/bin/install",
         "-o",
@@ -1665,10 +1692,12 @@ UMask=0027\nStandardOutput=append:{}\nStandardError=append:{}\n",
         "root",
         "-m",
         "0555",
-        &scenario.args[0],
+        stripped_htree.to_str().expect("UTF-8 stripped htree"),
         installed_binary.to_str().expect("UTF-8 installed binary"),
     ]);
     if let Some(fixture_binary) = fixture_binary {
+        let stripped_controller =
+            cached_stripped_binary(&STRIPPED_CONTROLLER, "controller", fixture_binary);
         sudo_success(&[
             "/usr/bin/install",
             "-o",
@@ -1677,7 +1706,9 @@ UMask=0027\nStandardOutput=append:{}\nStandardError=append:{}\n",
             "root",
             "-m",
             "0555",
-            fixture_binary.to_str().expect("fixture controller binary"),
+            stripped_controller
+                .to_str()
+                .expect("UTF-8 stripped controller"),
             controller_binary
                 .to_str()
                 .expect("installed fixture controller"),
