@@ -39,7 +39,7 @@ const PLAYABLE_MEDIA_EXTENSION_SET = new Set([
   '.opus',
 ]);
 
-const MIME_TYPES: Record<string, string> = {
+const MIME_TYPES: Record<string, string> = Object.assign(Object.create(null), {
   mp4: 'video/mp4',
   m4v: 'video/mp4',
   webm: 'video/webm',
@@ -59,7 +59,18 @@ const MIME_TYPES: Record<string, string> = {
   jpeg: 'image/jpeg',
   png: 'image/png',
   webp: 'image/webp',
-};
+});
+
+function sanitizeDownloadFilename(rawPath: string | undefined): string {
+  const leaf = (rawPath || '').split(/[\\/]/).pop() || '';
+  const cleaned = leaf
+    .replace(/[\r\n\u0000-\u001f\u007f"\\;]/g, '_')
+    .trim();
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    return 'file';
+  }
+  return cleaned;
+}
 
 /**
  * SW FileRequest format (from service worker)
@@ -1464,13 +1475,14 @@ async function streamSwResponse(
   // Build headers
   const headers: Record<string, string> = {
     'Content-Type': mimeType,
+    'X-Content-Type-Options': 'nosniff',
     'Accept-Ranges': 'bytes',
     'Cache-Control': cacheControl,
     'Content-Length': String(contentLength),
   };
 
   if (download) {
-    const filename = path || 'file';
+    const filename = sanitizeDownloadFilename(path);
     headers['Content-Disposition'] = `attachment; filename="${filename}"`;
   }
 
@@ -1544,12 +1556,13 @@ async function streamUnknownSizeSwResponse(
 
   const headers: Record<string, string> = {
     'Content-Type': mimeType,
+    'X-Content-Type-Options': 'nosniff',
     'Accept-Ranges': 'bytes',
     'Cache-Control': cacheControl,
   };
 
   if (download) {
-    headers['Content-Disposition'] = `attachment; filename="${path || 'file'}"`;
+    headers['Content-Disposition'] = `attachment; filename="${sanitizeDownloadFilename(path)}"`;
   }
 
   mediaPort.postMessage({
@@ -1611,12 +1624,13 @@ function sendBufferedSwResponse(
 
   const headers: Record<string, string> = {
     'Content-Type': mimeType,
+    'X-Content-Type-Options': 'nosniff',
     'Content-Length': String(data.length),
     'Cache-Control': cacheControl,
   };
 
   if (download) {
-    headers['Content-Disposition'] = `attachment; filename="${path || 'file'}"`;
+    headers['Content-Disposition'] = `attachment; filename="${sanitizeDownloadFilename(path)}"`;
   }
 
   mediaPort.postMessage({

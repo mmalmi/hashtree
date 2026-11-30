@@ -280,9 +280,17 @@ function decodeEventText(value: unknown): string {
   return eventTextDecoder.decode(value);
 }
 
+const NOSTR_EVENT_MSGPACK_DECODE_OPTIONS = {
+  maxArrayLength: 100_000,
+  maxMapLength: 100_000,
+  maxStrLength: 16 * 1024 * 1024,
+  maxBinLength: 16 * 1024 * 1024,
+  maxExtLength: 0,
+} as const;
+
 export function decodeStoredNostrEventMsgpack(data: Uint8Array): StoredNostrEvent {
   const bytes = new Uint8Array(data);
-  const decoded = decode(bytes);
+  const decoded = decode(bytes, NOSTR_EVENT_MSGPACK_DECODE_OPTIONS);
   if (!Array.isArray(decoded) || decoded.length !== 8) {
     throw new Error('Invalid Nostr event envelope');
   }
@@ -316,7 +324,7 @@ export function decodeStoredNostrEventMsgpack(data: Uint8Array): StoredNostrEven
   // MessagePack's default UTF-8 fast path strips leading U+FEFF. Decode the
   // original string bytes only after checking their types: rawStrings alone
   // cannot distinguish a MessagePack string from a binary value.
-  const raw = decode(bytes, { rawStrings: true }) as unknown[];
+  const raw = decode(bytes, { ...NOSTR_EVENT_MSGPACK_DECODE_OPTIONS, rawStrings: true }) as unknown[];
   const rawTags = raw[5] as unknown[][];
 
   return validateEventShape({

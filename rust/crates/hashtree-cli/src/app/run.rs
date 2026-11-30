@@ -1077,10 +1077,30 @@ fn run_command(
             // Check if it's a directory
             let listing = store.get_directory_listing_by_cid(&cid)?;
 
+            fn validate_safe_entry_name(name: &str) -> Result<&str> {
+                if name.is_empty()
+                    || name == "."
+                    || name == ".."
+                    || name.contains(['/', '\\', '\0'])
+                {
+                    anyhow::bail!("Refusing unsafe path segment in tree entry: {:?}", name);
+                }
+                let mut components = std::path::Path::new(name).components();
+                match (components.next(), components.next()) {
+                    (Some(std::path::Component::Normal(_)), None) => Ok(name),
+                    _ => anyhow::bail!("Refusing unsafe path segment in tree entry: {:?}", name),
+                }
+            }
+
             // Handle path: nhash/path/to/file.ext
             if let Some(path) = resolved.path.as_deref() {
-                let filename = path.rsplit('/').next().unwrap_or(path);
-                let out_path = output.unwrap_or_else(|| PathBuf::from(filename));
+                let out_path = match output {
+                    Some(explicit) => explicit,
+                    None => {
+                        let filename = path.rsplit('/').next().unwrap_or(path);
+                        PathBuf::from(validate_safe_entry_name(filename)?)
+                    }
+                };
 
                 store.write_file_by_cid(&target_cid, &out_path)?;
                 println!("{} -> {}", to_hex(&target_cid.hash), out_path.display());
@@ -1099,7 +1119,8 @@ fn run_command(
                     let listing = store.get_directory_listing_by_cid(cid)?;
                     if let Some(listing) = listing {
                         for entry in listing.entries {
-                            let entry_path = dir.join(&entry.name);
+                            let safe_name = validate_safe_entry_name(&entry.name)?;
+                            let entry_path = dir.join(safe_name);
                             let entry_cid = Cid::parse(&entry.cid)
                                 .map_err(|e| anyhow::anyhow!("Invalid CID: {}", e))?;
                             if entry.is_directory {

@@ -104,6 +104,17 @@ export function buildTreeEventSnapshotPermalink(
   return `${prefix}${normalized.snapshotNhash}${encodedPath ? `/${encodedPath}` : ''}?${query.toString()}`;
 }
 
+function isSafePermalinkSegment(segment: string): boolean {
+  return (
+    segment.length > 0 &&
+    segment !== '.' &&
+    segment !== '..' &&
+    !segment.includes('/') &&
+    !segment.includes('\\') &&
+    !segment.includes('\0')
+  );
+}
+
 export function parseTreeEventSnapshotPermalink(input: string | URL): TreeEventSnapshotPermalink | null {
   const candidate = extractPermalinkCandidate(input);
   if (!candidate) {
@@ -128,6 +139,10 @@ export function parseTreeEventSnapshotPermalink(input: string | URL): TreeEventS
 
   const normalizedSnapshotNhash = normalizeSnapshotNhash(snapshotNhash);
   if (!normalizedSnapshotNhash) {
+    return null;
+  }
+
+  if (parts.some((part) => !isSafePermalinkSegment(part))) {
     return null;
   }
 

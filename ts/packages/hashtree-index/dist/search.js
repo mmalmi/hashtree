@@ -13,6 +13,7 @@ const DEFAULT_STOP_WORDS = new Set([
     'out', 'off', 'through', 'during', 'under', 'again', 'further', 'once',
 ]);
 const DEFAULT_MIN_KEYWORD_LENGTH = 2;
+const MAX_EXPANSION_WORD_LENGTH = 256;
 export class SearchIndex {
     btree;
     stopWords;
@@ -52,8 +53,11 @@ export class SearchIndex {
         if (normalized) {
             variants.add(normalized);
         }
+        if (rawWord.length > MAX_EXPANSION_WORD_LENGTH) {
+            return [...variants];
+        }
         const splitWord = rawWord
-            .replace(/([\p{Lu}]+)([\p{Lu}][\p{Ll}])/gu, '$1 $2')
+            .replace(/(?<=\p{Lu})(?=\p{Lu}\p{Ll})/gu, ' ')
             .replace(/([\p{Ll}\p{N}])([\p{Lu}])/gu, '$1 $2')
             .replace(/([\p{L}])(\p{N})/gu, '$1 $2')
             .replace(/(\p{N})([\p{L}])/gu, '$1 $2');

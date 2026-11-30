@@ -69,7 +69,7 @@ const POOL_AUDIT_READ_ONLY_REASON_HEADER: &str = "x-hashtree-maintenance-reason"
 #[cfg(not(test))]
 const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(test)]
-const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_millis(200);
+const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_LISTEN_BACKLOG: i32 = 1_024;
@@ -161,12 +161,25 @@ pub fn register_virtual_tree_host(host: &str, internal_root: &str) {
 }
 
 pub fn resolve_virtual_tree_host(host: &str) -> Option<String> {
+    resolve_virtual_tree_host_for_request(host, true)
+}
+
+pub(super) fn resolve_virtual_tree_host_for_request(
+    host: &str,
+    is_localhost: bool,
+) -> Option<String> {
     let normalized_host = normalize_virtual_tree_host(host)?;
     let configured = virtual_tree_hosts()
         .read()
         .ok()
         .and_then(|hosts| hosts.get(&normalized_host).cloned());
-    configured.or_else(|| resolve_iris_localhost_tree_root(&normalized_host))
+    configured.or_else(|| {
+        if is_localhost {
+            resolve_iris_localhost_tree_root(&normalized_host)
+        } else {
+            None
+        }
+    })
 }
 
 fn resolve_iris_localhost_tree_root(host: &str) -> Option<String> {

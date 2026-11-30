@@ -754,7 +754,14 @@ impl TcpBlobActor {
     async fn accept_connections(&mut self, now_ms: u64) {
         while let Some(connection) = self.tcp.accept() {
             let admitted = self.tcp.peer(connection).filter(|peer| {
-                self.servers.len() < MAX_SERVER_CONNECTIONS && (self.inbound_policy)(*peer)
+                let peer_count = self
+                    .servers
+                    .values()
+                    .filter(|server| server.peer == *peer)
+                    .count();
+                self.servers.len() < MAX_SERVER_CONNECTIONS
+                    && peer_count < (MAX_SERVER_CONNECTIONS / 2).max(8)
+                    && (self.inbound_policy)(*peer)
             });
             let Some(peer) = admitted else {
                 let _ = self.tcp.close(connection, now_ms).await;
@@ -1002,7 +1009,7 @@ async fn drive_active_get(
                     Ok(BlobReplyHeader::Data(size)) => {
                         active.phase = ClientPhase::ReadingBody {
                             size,
-                            bytes: Vec::with_capacity(size),
+                            bytes: Vec::with_capacity(size.min(64 * 1024)),
                         };
                     }
                     Err(error) => return ClientDrive::Failed(error),

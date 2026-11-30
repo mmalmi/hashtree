@@ -153,7 +153,13 @@ async function loadCachedRoot(cacheKey: string): Promise<CachedRoot | null> {
     if (!data) return null;
 
     try {
-      const cached = decode(data) as CachedRoot;
+      const cached = decode(data, {
+        maxArrayLength: 1000,
+        maxMapLength: 100,
+        maxStrLength: 65536,
+        maxBinLength: 4096,
+        maxExtLength: 0,
+      }) as CachedRoot;
       memoryCache.set(cacheKey, cached);
       return cached;
     } catch {

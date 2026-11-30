@@ -259,7 +259,7 @@ pub struct StorageConfig {
 }
 
 /// S3-compatible storage configuration (works with AWS S3, Cloudflare R2, MinIO, etc.)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct S3Config {
     /// S3 endpoint URL (e.g., "https://<account_id>.r2.cloudflarestorage.com" for R2)
     pub endpoint: String,
@@ -280,6 +280,26 @@ pub struct S3Config {
     /// Public URL for serving blobs (optional, for generating public URLs)
     #[serde(default)]
     pub public_url: Option<String>,
+}
+
+impl std::fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Config")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("region", &self.region)
+            .field(
+                "access_key",
+                &self.access_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "secret_key",
+                &self.secret_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("public_url", &self.public_url)
+            .finish()
+    }
 }
 
 fn default_s3_region() -> String {
@@ -909,25 +929,35 @@ fn seed_identity_defaults_if_needed(data_dir: Option<&Path>, config: Option<&Con
     }
 }
 
-fn write_keys_to_path(keys_path: &Path, keys: &Keys) -> Result<()> {
-    if let Some(parent) = keys_path.parent() {
+fn write_secret_file(path: &Path, content: &[u8]) -> Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(content)?;
+    file.sync_all()?;
+    Ok(())
+}
 
+fn write_keys_to_path(keys_path: &Path, keys: &Keys) -> Result<()> {
     let nsec = keys
         .secret_key()
         .to_bech32()
         .context("Failed to encode nsec")?;
-    fs::write(keys_path, &nsec)?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(keys_path, perms)?;
-    }
-
-    Ok(())
+    write_secret_file(keys_path, nsec.as_bytes())
 }
 
 /// Generate and save auth cookie if it doesn't exist
@@ -1091,17 +1121,9 @@ pub fn generate_auth_cookie() -> Result<(String, String)> {
         })
         .collect();
 
-    // Save to file
+    // Save to file atomically with 0600 permissions
     let content = format!("{}:{}", username, password);
-    fs::write(&cookie_path, content)?;
-
-    // Set permissions to 0600 (owner read/write only)
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(&cookie_path, perms)?;
-    }
+    write_secret_file(&cookie_path, content.as_bytes())?;
 
     Ok((username, password))
 }

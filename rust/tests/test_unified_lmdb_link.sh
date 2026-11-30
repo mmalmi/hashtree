@@ -5,6 +5,22 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 rust_dir="$(cd "${script_dir}/.." && pwd)"
 core_version="$(awk -F '"' '/^version = / { print $2; exit }' "${rust_dir}/crates/hashtree-core/Cargo.toml")"
 : "${core_version:?missing hashtree-core package version}"
+config_version="$(awk -F '"' '/^version = / { print $2; exit }' "${rust_dir}/crates/hashtree-config/Cargo.toml")"
+: "${config_version:?missing hashtree-config package version}"
+fs_version="$(awk -F '"' '/^version = / { print $2; exit }' "${rust_dir}/crates/hashtree-fs/Cargo.toml")"
+: "${fs_version:?missing hashtree-fs package version}"
+resolver_version="$(awk -F '"' '/^version = / { print $2; exit }' "${rust_dir}/crates/hashtree-resolver/Cargo.toml")"
+: "${resolver_version:?missing hashtree-resolver package version}"
+client_version="$(awk -F '"' '/^version = / { print $2; exit }' "${rust_dir}/crates/hashtree-client/Cargo.toml")"
+: "${client_version:?missing hashtree-client package version}"
+index_version="$(awk -F '"' '/^version = / { print $2; exit }' "${rust_dir}/crates/hashtree-index/Cargo.toml")"
+: "${index_version:?missing hashtree-index package version}"
+collection_version="$(awk -F '"' '/^version = / { print $2; exit }' "${rust_dir}/crates/hashtree-collection/Cargo.toml")"
+: "${collection_version:?missing hashtree-collection package version}"
+nostr_version="$(awk -F '"' '/^version = / { print $2; exit }' "${rust_dir}/crates/hashtree-nostr/Cargo.toml")"
+: "${nostr_version:?missing hashtree-nostr package version}"
+nostr_pubsub_version="$(awk -F '"' '/^version = / { print $2; exit }' "${rust_dir}/crates/hashtree-nostr-pubsub/Cargo.toml")"
+: "${nostr_pubsub_version:?missing hashtree-nostr-pubsub package version}"
 git_remote_version="$(awk -F '"' '/^version = / { print $2; exit }' "${rust_dir}/crates/git-remote-htree/Cargo.toml")"
 : "${git_remote_version:?missing git-remote-htree package version}"
 blossom_version="$(awk -F '"' '/^version = / { print $2; exit }' "${rust_dir}/crates/hashtree-blossom/Cargo.toml")"
@@ -84,9 +100,17 @@ CARGO_TARGET_DIR="$package_target" cargo package \
     -p hashtree-lmdb-master-sys \
     -p hashtree-heed \
     -p hashtree-nostr-social-graph-heed \
+    -p hashtree-config \
     -p hashtree-core \
     -p hashtree-lmdb \
+    -p hashtree-fs \
     -p hashtree-blossom \
+    -p hashtree-resolver \
+    -p hashtree-client \
+    -p hashtree-index \
+    -p hashtree-collection \
+    -p hashtree-nostr \
+    -p hashtree-nostr-pubsub \
     -p git-remote-htree
 
 package_dir="$downstream_dir/packages"
@@ -95,9 +119,17 @@ for archive in \
     "hashtree-lmdb-master-sys-${lmdb_master_sys_version}.crate" \
     "hashtree-heed-${heed_version}.crate" \
     "hashtree-nostr-social-graph-heed-${social_graph_heed_version}.crate" \
+    "hashtree-config-${config_version}.crate" \
     "hashtree-core-${core_version}.crate" \
     "hashtree-lmdb-${lmdb_version}.crate" \
+    "hashtree-fs-${fs_version}.crate" \
     "hashtree-blossom-${blossom_version}.crate" \
+    "hashtree-resolver-${resolver_version}.crate" \
+    "hashtree-client-${client_version}.crate" \
+    "hashtree-index-${index_version}.crate" \
+    "hashtree-collection-${collection_version}.crate" \
+    "hashtree-nostr-${nostr_version}.crate" \
+    "hashtree-nostr-pubsub-${nostr_pubsub_version}.crate" \
     "git-remote-htree-${git_remote_version}.crate"
 do
     test -f "$package_target/package/$archive"
@@ -120,10 +152,18 @@ git-remote-htree = { path = "${package_dir}/git-remote-htree-${git_remote_versio
 
 [patch.crates-io]
 hashtree-blossom = { path = "${package_dir}/hashtree-blossom-${blossom_version}" }
+hashtree-client = { path = "${package_dir}/hashtree-client-${client_version}" }
+hashtree-collection = { path = "${package_dir}/hashtree-collection-${collection_version}" }
+hashtree-config = { path = "${package_dir}/hashtree-config-${config_version}" }
 hashtree-core = { path = "${package_dir}/hashtree-core-${core_version}" }
+hashtree-fs = { path = "${package_dir}/hashtree-fs-${fs_version}" }
 hashtree-heed = { path = "${package_dir}/hashtree-heed-${heed_version}" }
+hashtree-index = { path = "${package_dir}/hashtree-index-${index_version}" }
 hashtree-lmdb = { path = "${package_dir}/hashtree-lmdb-${lmdb_version}" }
 hashtree-lmdb-master-sys = { path = "${package_dir}/hashtree-lmdb-master-sys-${lmdb_master_sys_version}" }
+hashtree-nostr = { path = "${package_dir}/hashtree-nostr-${nostr_version}" }
+hashtree-nostr-pubsub = { path = "${package_dir}/hashtree-nostr-pubsub-${nostr_pubsub_version}" }
+hashtree-resolver = { path = "${package_dir}/hashtree-resolver-${resolver_version}" }
 EOF
 cat >"$downstream_dir/src/main.rs" <<'EOF'
 use hashtree_lmdb::LmdbBlobStore;

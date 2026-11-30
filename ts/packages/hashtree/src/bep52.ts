@@ -61,9 +61,14 @@ export interface Bep52Config {
  * Compute the number of leaves needed (rounds up to power of 2)
  */
 export function merkleNumLeafs(blocks: number): number {
-  if (blocks <= 0) return 0;
+  if (!Number.isSafeInteger(blocks) || blocks <= 0) return 0;
   let n = 1;
-  while (n < blocks) n <<= 1;
+  while (n < blocks) {
+    if (n > Number.MAX_SAFE_INTEGER / 2) {
+      throw new RangeError('Block count exceeds safe merkle leaf bound');
+    }
+    n *= 2;
+  }
   return n;
 }
 
@@ -108,6 +113,9 @@ export function merkleNumNodes(numLeafs: number): number {
  * Compute hash of two concatenated hashes (parent = H(left || right))
  */
 export async function merkleHashPair(left: Hash, right: Hash): Promise<Hash> {
+  if (left.length !== 32 || right.length !== 32) {
+    throw new RangeError('Merkle hashes must be 32 bytes');
+  }
   const combined = new Uint8Array(64);
   combined.set(left, 0);
   combined.set(right, 32);
@@ -250,13 +258,40 @@ export async function merkleVerifyProof(
   root: Hash,
   numLeafs: number,
 ): Promise<boolean> {
+  if (
+    !Number.isSafeInteger(numLeafs) ||
+    numLeafs < 1 ||
+    !Number.isSafeInteger(leafIndex) ||
+    leafIndex < 0 ||
+    leafIndex >= numLeafs
+  ) {
+    return false;
+  }
+  // Ensure numLeafs is an exact power of 2 without 32-bit bitwise truncation.
+  let expectedDepth = 0;
+  let pow = 1;
+  while (pow < numLeafs) {
+    if (pow > Number.MAX_SAFE_INTEGER / 2) return false;
+    pow *= 2;
+    expectedDepth += 1;
+  }
+  if (pow !== numLeafs || proof.length !== expectedDepth) {
+    return false;
+  }
+  if (leaf.length !== 32 || root.length !== 32) {
+    return false;
+  }
+
   let hash = leaf;
   let idx = merkleFirstLeaf(numLeafs) + leafIndex;
 
   for (const uncle of proof) {
+    if (uncle.length !== 32 || idx <= 0) {
+      return false;
+    }
     // In flat tree: children of parent P are at 2P+1 (left) and 2P+2 (right)
     // So odd indices are LEFT children, even indices are RIGHT children
-    if (idx & 1) {
+    if (idx % 2 === 1) {
       // Odd index - we're on the left, uncle is on right
       hash = await merkleHashPair(hash, uncle);
     } else {
@@ -266,7 +301,7 @@ export async function merkleVerifyProof(
     idx = merkleGetParent(idx);
   }
 
-  return hashEquals(hash, root);
+  return idx === 0 && hashEquals(hash, root);
 }
 
 /**

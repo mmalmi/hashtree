@@ -140,7 +140,14 @@ fetch() {
     fetch_out=\$2
     fetch_host=\$(url_host "\$fetch_url")
     fetch_rc=0
-    fetch_http=\$(curl -fSL -o "\$fetch_out" -w '%{http_code}' "\$fetch_url") || fetch_rc=\$?
+    case "\$fetch_url" in
+        https://*)
+            fetch_http=\$(curl -fSL --proto '=https' --tlsv1.2 -o "\$fetch_out" -w '%{http_code}' "\$fetch_url") || fetch_rc=\$?
+            ;;
+        *)
+            fetch_http=\$(curl -fSL -o "\$fetch_out" -w '%{http_code}' "\$fetch_url") || fetch_rc=\$?
+            ;;
+    esac
 
     if [ "\$fetch_rc" -eq 0 ]; then
         return 0

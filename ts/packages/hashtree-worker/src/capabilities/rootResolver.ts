@@ -1,6 +1,7 @@
 import type { CID, HashTree } from '@hashtree/core';
 import { HASHTREE_ROOT_KINDS, parseHashtreeRootEvent, type NostrEvent } from '@hashtree/nostr';
 import { nip19 } from 'nostr-tools';
+import { verifyEvent } from 'nostr-tools/pure';
 import type { NostrFilter, NostrRuntime } from 'nostr-pubsub';
 
 export type RootNostrSubscribe = NostrRuntime['subscribe'];
@@ -210,7 +211,15 @@ function openRelaySubscriptions(
       }
 
       if (message[0] === 'EVENT' && message[2] && typeof message[2] === 'object') {
-        handlers.onEvent?.(message[2] as NostrEvent, relay);
+        const candidate = message[2] as NostrEvent;
+        try {
+          if (!verifyEvent(candidate as Parameters<typeof verifyEvent>[0])) {
+            return;
+          }
+        } catch {
+          return;
+        }
+        handlers.onEvent?.(candidate, relay);
         return;
       }
 
@@ -323,8 +332,11 @@ async function queryLatestTreeRoot(
       limit: MAX_TREE_ROOT_EVENTS,
     }, {
       onEvent(event) {
+        if (event.pubkey !== pubkey) {
+          return;
+        }
         const parsed = parseHashtreeRootEvent(event as Parameters<typeof parseHashtreeRootEvent>[0]);
-        if (!parsed || parsed.treeName !== treeName) {
+        if (!parsed || parsed.event.pubkey !== pubkey || parsed.treeName !== treeName) {
           return;
         }
 
@@ -489,8 +501,11 @@ export async function watchRootPathFromRelays(
     limit: MAX_TREE_ROOT_EVENTS,
   }, {
     onEvent(event) {
+      if (event.pubkey !== pubkey) {
+        return;
+      }
       const parsed = parseHashtreeRootEvent(event as Parameters<typeof parseHashtreeRootEvent>[0]);
-      if (!parsed || parsed.treeName !== treeName) {
+      if (!parsed || parsed.event.pubkey !== pubkey || parsed.treeName !== treeName) {
         return;
       }
 

@@ -182,7 +182,7 @@ jobs:
       # Source tests run in rust-tests; keep the standalone package build here.
       - name: Compile the locked indexing library package
         working-directory: rust
-        run: cargo package --locked -p hashtree-nostr
+        run: cargo package --locked -p hashtree-core -p hashtree-index -p hashtree-collection -p hashtree-nostr
       - name: Preserve the verified library package
         uses: actions/upload-artifact@v4
         with:
@@ -203,7 +203,7 @@ jobs:
       - name: Install package build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libdbus-1-dev libfuse3-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
       - name: Cache package dependencies
         uses: actions/cache@v4
@@ -223,7 +223,12 @@ jobs:
         working-directory: rust
         run: |
           rm -f target/package/git-remote-htree-*.crate
-          cargo package --locked -p git-remote-htree
+          cargo package --locked \
+            -p hashtree-config -p hashtree-core -p hashtree-blossom \
+            -p hashtree-lmdb-master-sys -p hashtree-heed -p hashtree-lmdb \
+            -p hashtree-fs -p hashtree-resolver -p hashtree-client \
+            -p hashtree-index -p hashtree-collection -p hashtree-nostr \
+            -p hashtree-nostr-pubsub -p git-remote-htree
       - name: Preserve the verified Git helper package
         uses: actions/upload-artifact@v4
         with:
@@ -234,8 +239,16 @@ jobs:
         working-directory: rust
         run: |
           rm -f target/package/hashtree-cli-*.crate
-          cargo package --locked -p hashtree-cli -p git-remote-htree \
-            -p hashtree-fips-credit-link -p hashtree-peer-payments -p hashtree-paid-retrieval
+          cargo package --locked \
+            -p hashtree-config -p hashtree-core -p hashtree-blossom \
+            -p hashtree-lmdb-master-sys -p hashtree-heed -p hashtree-lmdb \
+            -p hashtree-nostr-social-graph-heed -p hashtree-fs -p hashtree-resolver \
+            -p hashtree-client -p hashtree-index -p hashtree-collection \
+            -p hashtree-nostr -p hashtree-nostr-pubsub -p git-remote-htree \
+            -p hashtree-bittorrent -p hashtree-fuser -p hashtree-fuse \
+            -p hashtree-network -p hashtree-fips-transport -p hashtree-updater \
+            -p hashtree-peer-payments -p hashtree-fips-credit-link \
+            -p hashtree-paid-retrieval -p hashtree-cli
       - name: Preserve the verified package
         uses: actions/upload-artifact@v4
         with:

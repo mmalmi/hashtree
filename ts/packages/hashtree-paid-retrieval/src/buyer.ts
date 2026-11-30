@@ -215,6 +215,10 @@ export class PaidBuyer {
    */
   quoted(request: InFlight, quote: Quote): boolean {
     const { core } = this;
+    if (quote.priceMsat > priceMsat(core.policy.maxTariff, quote.size)) {
+      core.stats.declinedPrice += 1;
+      return false;
+    }
     core.noteBalance(quote.balanceMsat, request);
     core.terms = {
       mints: [...quote.mints],
@@ -222,10 +226,6 @@ export class PaidBuyer {
       minTopupSat: quote.minTopupSat,
       lock: quote.lock === null ? null : quote.lock.slice(),
     };
-    if (quote.priceMsat > priceMsat(core.policy.maxTariff, quote.size)) {
-      core.stats.declinedPrice += 1;
-      return false;
-    }
     return true;
   }
 

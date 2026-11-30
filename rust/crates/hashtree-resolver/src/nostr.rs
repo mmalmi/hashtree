@@ -204,6 +204,14 @@ fn is_matching_tree_event(event: &VerifiedEvent, tree_name: &str) -> bool {
         && is_hashtree_event(event)
 }
 
+fn is_matching_tree_event_for(
+    event: &VerifiedEvent,
+    expected_pubkey: PublicKey,
+    tree_name: &str,
+) -> bool {
+    event.as_event().pubkey == expected_pubkey && is_matching_tree_event(event, tree_name)
+}
+
 async fn await_publish_result<F, T, E>(future: F) -> Result<T, ResolverError>
 where
     F: Future<Output = Result<T, E>> + Send + 'static,
@@ -287,7 +295,10 @@ impl NostrRootResolver {
     /// Create a new NostrRootResolver
     pub async fn new(config: NostrResolverConfig) -> Result<Self, ResolverError> {
         let keys = config.secret_key.clone().unwrap_or_else(Keys::generate);
-        let client = Client::new(keys);
+        let client = Client::builder()
+            .signer(keys)
+            .opts(ClientOptions::new().verify_subscriptions(true))
+            .build();
 
         // Add relays
         for relay in &config.relays {
@@ -579,7 +590,7 @@ impl NostrRootResolver {
         Ok(pick_latest_verified_event(
             events
                 .iter()
-                .filter(|event| is_matching_tree_event(event, tree_name)),
+                .filter(|event| is_matching_tree_event_for(event, pubkey, tree_name)),
         )
         .map(|event| event.created_at()))
     }
@@ -805,7 +816,7 @@ impl RootResolver for NostrRootResolver {
         let latest_event = pick_latest_verified_event(
             events
                 .iter()
-                .filter(|event| is_matching_tree_event(event, &tree_name)),
+                .filter(|event| is_matching_tree_event_for(event, pubkey, &tree_name)),
         );
 
         // Extract Cid from event tags
@@ -828,7 +839,7 @@ impl RootResolver for NostrRootResolver {
         let latest_event = pick_latest_verified_event(
             events
                 .iter()
-                .filter(|event| is_matching_tree_event(event, &tree_name)),
+                .filter(|event| is_matching_tree_event_for(event, pubkey, &tree_name)),
         );
 
         match latest_event {
@@ -877,22 +888,29 @@ impl RootResolver for NostrRootResolver {
         // Spawn subscription handler
         let client = self.client.clone();
         tokio::spawn(async move {
-            let sub_id = client.subscribe(filter, None).await;
-
-            if sub_id.is_err() {
+            let Ok(output) = client.subscribe(filter, None).await else {
                 return;
-            }
+            };
+            let sub_id = output.val;
 
             // Handle incoming events via notifications
             let mut notifications = client.notifications();
 
             while let Ok(notification) = notifications.recv().await {
-                if let RelayPoolNotification::Event { event, .. } = notification {
+                if let RelayPoolNotification::Event {
+                    subscription_id,
+                    event,
+                    ..
+                } = notification
+                {
+                    if subscription_id != sub_id {
+                        continue;
+                    }
                     let Ok(event) = VerifiedEvent::try_from(*event) else {
                         continue;
                     };
 
-                    if !is_matching_tree_event(&event, &tree_name_clone) {
+                    if !is_matching_tree_event_for(&event, pubkey, &tree_name_clone) {
                         continue;
                     }
 
@@ -1062,7 +1080,8 @@ impl RootResolver for NostrRootResolver {
         let mut entries_by_d_tag: HashMap<String, &VerifiedEvent> = HashMap::new();
 
         for event in events.iter() {
-            if !is_hashtree_event(event.as_event()) {
+            let raw = event.as_event();
+            if raw.pubkey != pubkey || !is_hashtree_kind(raw.kind) || !is_hashtree_event(raw) {
                 continue;
             }
             upsert_latest_by_d_tag(&mut entries_by_d_tag, event);
@@ -1694,9 +1713,26 @@ mod tests {
         let selected = pick_latest_verified_event(
             verified
                 .iter()
-                .filter(|event| is_matching_tree_event(event, "videos")),
+                .filter(|event| is_matching_tree_event_for(event, keys.public_key(), "videos")),
         )
         .expect("valid older event should remain selectable");
+
+        let other_keys = Keys::generate();
+        let spoofed_newer = build_hashtree_event(
+            &other_keys,
+            "videos",
+            1_700_000_020,
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "",
+        );
+        let mixed = verify_events(vec![spoofed_newer, valid_older.clone()]);
+        let filtered = pick_latest_verified_event(
+            mixed
+                .iter()
+                .filter(|event| is_matching_tree_event_for(event, keys.public_key(), "videos")),
+        )
+        .expect("legitimate author event should win over spoofed other author");
+        assert_eq!(filtered.id(), valid_older.id);
 
         assert_eq!(selected.id(), valid_older.id);
         assert_eq!(

@@ -168,18 +168,32 @@ const NostrWasm = async (z_src) => {
         return w_return;
     };
     const compute_event_id = (event) => {
-        const message = utf8.encode(`[0,"${event.pubkey}",${event.created_at},${event.kind},${JSON.stringify(event.tags)},${JSON.stringify(event.content)}]`);
+        const message = utf8.encode(JSON.stringify([
+            0,
+            event.pubkey,
+            event.created_at,
+            event.kind,
+            event.tags,
+            event.content,
+        ]));
         const ip_message = g_wasm.malloc(message.length);
-        ATU8_HEAP.set(message, ip_message);
-        g_wasm.sha256_initialize(ip_sha256);
-        g_wasm.sha256_write(ip_sha256, ip_message, message.length);
-        g_wasm.sha256_finalize(ip_sha256, ip_msg_hash);
-        g_wasm.free(ip_message);
-        return ATU8_HEAP.slice(ip_msg_hash, ip_msg_hash + 32 /* ByteLens.MSG_HASH */);
+        try {
+            ATU8_HEAP.set(message, ip_message);
+            g_wasm.sha256_initialize(ip_sha256);
+            g_wasm.sha256_write(ip_sha256, ip_message, message.length);
+            g_wasm.sha256_finalize(ip_sha256, ip_msg_hash);
+            return ATU8_HEAP.slice(ip_msg_hash, ip_msg_hash + 32 /* ByteLens.MSG_HASH */);
+        }
+        finally {
+            g_wasm.free(ip_message);
+        }
     };
     return {
         generateSecretKey: () => crypto.getRandomValues(new Uint8Array(32 /* ByteLens.PRIVATE_KEY */)),
         getPublicKey(sk) {
+            if (!(sk instanceof Uint8Array) || sk.length !== 32) {
+                throw Error('seckey must be 32 bytes');
+            }
             if (1 /* BinaryResult.SUCCESS */ !==
                 with_keypair(sk, () => g_wasm.keypair_xonly_pub(ip_ctx, ip_xonly_pubkey, null, ip_keypair))) {
                 throw Error('failed to get pubkey from keypair');
@@ -190,6 +204,9 @@ const NostrWasm = async (z_src) => {
             return ATU8_HEAP.slice(ip_pubkey_scratch, ip_pubkey_scratch + 32 /* ByteLens.XONLY_PUBKEY */);
         },
         finalizeEvent(event, seckey, ent) {
+            if (!(seckey instanceof Uint8Array) || seckey.length !== 32) {
+                throw Error('seckey must be 32 bytes');
+            }
             with_keypair(seckey, () => {
                 // get public key (as in getPublicKey function above)
                 g_wasm.keypair_xonly_pub(ip_ctx, ip_xonly_pubkey, null, ip_keypair);
@@ -199,7 +216,13 @@ const NostrWasm = async (z_src) => {
                 // compute event id
                 event.id = toHex(compute_event_id(event));
                 // copy entropy bytes into place, if they are provided
-                if (!ent && crypto.getRandomValues) {
+                if (ent instanceof Uint8Array) {
+                    if (ent.length !== 32) {
+                        throw Error('entropy must be 32 bytes');
+                    }
+                    ATU8_HEAP.set(ent, ip_ent);
+                }
+                else if (crypto.getRandomValues) {
                     ATU8_HEAP.set(crypto.getRandomValues(new Uint8Array(32)), ip_ent);
                 }
                 // perform signature (ip_msg_hash is already set from procedure above)
@@ -212,17 +235,22 @@ const NostrWasm = async (z_src) => {
             event.sig = toHex(sig);
         },
         verifyEvent(event) {
-            const id = fromHex(event.id);
+            if (!event || typeof event !== 'object') {
+                throw Error('event is invalid');
+            }
+            const id = parseFixedHex(event.id, 32, 'id');
+            const pubkey = parseFixedHex(event.pubkey, 32, 'pubkey');
+            const sig = parseFixedHex(event.sig, 64, 'signature');
             // check event hash
             const computed = compute_event_id(event);
-            for (let i = 0; i < id.length; i++) {
+            for (let i = 0; i < 32; i++) {
                 if (id[i] !== computed[i])
                     throw Error('id is invalid');
             }
             // copy event data into place
-            ATU8_HEAP.set(fromHex(event.sig), ip_sig_scratch);
-            ATU8_HEAP.set(fromHex(event.id), ip_msg_hash);
-            ATU8_HEAP.set(fromHex(event.pubkey), ip_pubkey_scratch);
+            ATU8_HEAP.set(sig, ip_sig_scratch);
+            ATU8_HEAP.set(id, ip_msg_hash);
+            ATU8_HEAP.set(pubkey, ip_pubkey_scratch);
             // parse the public key
             if (1 /* BinaryResult.SUCCESS */ !==
                 g_wasm.xonly_pubkey_parse(ip_ctx, ip_xonly_pubkey, ip_pubkey_scratch)) {
@@ -239,8 +267,15 @@ const NostrWasm = async (z_src) => {
 function toHex(bytes) {
     return bytes.reduce((hex, byte) => hex + byte.toString(16).padStart(2, '0'), '');
 }
-function fromHex(hex) {
-    return new Uint8Array(hex.length / 2).map((_, i) => parseInt(hex.slice(i * 2, i * 2 + 2), 16));
+function parseFixedHex(hex, byteLen, label) {
+    if (typeof hex !== 'string' || hex.length !== byteLen * 2 || !/^[0-9a-f]+$/i.test(hex)) {
+        throw Error(`${label} is invalid`);
+    }
+    const bytes = new Uint8Array(byteLen);
+    for (let i = 0; i < byteLen; i++) {
+        bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    }
+    return bytes;
 }
 export { NostrWasm };
 //# sourceMappingURL=nostr-wasm.js.map

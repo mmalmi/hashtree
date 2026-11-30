@@ -25,7 +25,7 @@ git-remote-htree = { version = "=0.4.4", path = "../git-remote-htree" }
 # Core hashtree crates
 hashtree-core.workspace = true
 hashtree-fs.workspace = true
-hashtree-fuse = { version = "0.3.0", path = "../fuse", optional = true, features = ["fuse"] }
+hashtree-fuse = { version = "0.3.1", path = "../fuse", optional = true, features = ["fuse"] }
 hashtree-lmdb = { workspace = true, optional = true }
 hashtree-blossom.workspace = true
 hashtree-config.workspace = true
@@ -36,7 +36,7 @@ hashtree-network.workspace = true
 hashtree-paid-retrieval = { workspace = true, features = ["cashu", "fips", "peer-credit"] }
 peer-payments = { package = "hashtree-peer-payments", path = "../../vendor/peer-payments", version = "=0.1.0" }
 fips-credit-link = { package = "hashtree-fips-credit-link", path = "../../vendor/fips-credit-link", version = "=0.1.0" }
-hashtree-bittorrent = { version = "0.2.0", path = "../hashtree-bittorrent", optional = true, features = ["libtorrent"] }
+hashtree-bittorrent = { version = "0.2.1", path = "../hashtree-bittorrent", optional = true, features = ["libtorrent"] }
 hashtree-resolver = { workspace = true, features = ["nostr"] }
 hashtree-updater = { workspace = true, features = ["nostr-pubsub"] }
 hashtree-index.workspace = true
@@ -113,10 +113,10 @@ rustls = { version = "0.23", features = ["ring"] }
 webpki-roots = "0.26"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-fuser = { package = "hashtree-fuser", version = "=0.14.0-hashtree.1", path = "../../vendor/fuser", optional = true, default-features = false }
+fuser = { package = "hashtree-fuser", version = "=0.14.0-hashtree.2", path = "../../vendor/fuser", optional = true, default-features = false }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-fuser = { package = "hashtree-fuser", version = "=0.14.0-hashtree.1", path = "../../vendor/fuser", optional = true }
+fuser = { package = "hashtree-fuser", version = "=0.14.0-hashtree.2", path = "../../vendor/fuser", optional = true }
 
 [features]
 # Opt-in synthetic archive I/O diagnostics; only referenced by test modules.

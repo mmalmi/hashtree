@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryStore, fromHex, toHex, type CID } from '@hashtree/core';
 import { createNostrRuntime } from 'nostr-pubsub';
-import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure';
+import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 import { HASHTREE_ROOT_KIND } from '@hashtree/nostr';
 
 const decodeMock = vi.hoisted(() => vi.fn());
@@ -22,7 +22,8 @@ import {
 import { clearMemoryCache, getCachedRootInfo, initTreeRootCache, setCachedRoot } from '../src/relay/treeRootCache.js';
 
 const NPUB = 'npub1g53mukxnjkcmr94fhryzkqutdz2ukq4ks0gvy5af25rgmwsl4ngq43drvk';
-const PUBKEY = '1'.repeat(64);
+const SECRET_KEY = generateSecretKey();
+const PUBKEY = getPublicKey(SECRET_KEY);
 const ROOT_HASH = '2'.repeat(64);
 const UPDATED_HASH = '3'.repeat(64);
 const LINK_KEY = '5'.repeat(64);
@@ -58,10 +59,8 @@ class FakeWebSocket {
   }
 }
 
-function makeEvent(treeName: string, hash: string, createdAt = 1_700_000_000, key?: string) {
-  return {
-    id: `${hash}${hash}`.slice(0, 64),
-    pubkey: PUBKEY,
+function makeEvent(treeName: string, hash: string, createdAt = 1_700_000_000, key?: string, secretKey = SECRET_KEY) {
+  return finalizeEvent({
     kind: HASHTREE_ROOT_KIND,
     content: '',
     tags: [
@@ -71,8 +70,7 @@ function makeEvent(treeName: string, hash: string, createdAt = 1_700_000_000, ke
       ...(key ? [['key', key]] : []),
     ],
     created_at: createdAt,
-    sig: '4'.repeat(128),
-  };
+  }, secretKey);
 }
 
 describe('rootResolver capability', () => {
@@ -336,8 +334,12 @@ describe('rootResolver capability', () => {
 
   it('resolves the lowest-id root when same-second events arrive high-id first', async () => {
     decodeMock.mockReturnValue({ type: 'npub', data: PUBKEY });
-    const highHash = 'f'.repeat(64);
-    const lowHash = '0'.repeat(64);
+    const firstEvent = makeEvent('audio-catalog', 'f'.repeat(64), 100);
+    const secondEvent = makeEvent('audio-catalog', '0'.repeat(64), 100);
+    const [lowEvent, highEvent] = firstEvent.id < secondEvent.id
+      ? [firstEvent, secondEvent]
+      : [secondEvent, firstEvent];
+    const expectedHash = lowEvent.tags.find((tag) => tag[0] === 'hash')?.[1];
     socketPlanMock.mockImplementation((socket: FakeWebSocket, url: string) => {
       if (url !== 'wss://relay.example') {
         return;
@@ -346,8 +348,8 @@ describe('rootResolver capability', () => {
         .filter(([relayUrl]) => relayUrl === 'wss://relay.example')
         .map(([, data]) => JSON.parse(data as string));
       const request = requestMessages[requestMessages.length - 1];
-      socket.emitMessage(['EVENT', request[1], makeEvent('audio-catalog', highHash, 100)]);
-      socket.emitMessage(['EVENT', request[1], makeEvent('audio-catalog', lowHash, 100)]);
+      socket.emitMessage(['EVENT', request[1], highEvent]);
+      socket.emitMessage(['EVENT', request[1], lowEvent]);
     });
 
     const resolved = await resolveRootPathFromRelays(
@@ -359,7 +361,38 @@ describe('rootResolver capability', () => {
       20,
     );
 
-    expect(toHex(resolved!.hash)).toBe(lowHash);
+    expect(toHex(resolved!.hash)).toBe(expectedHash);
+  });
+
+  it('rejects forged signatures and cross-author spoofed events from relays', async () => {
+    decodeMock.mockReturnValue({ type: 'npub', data: PUBKEY });
+    const attackerKey = generateSecretKey();
+    const spoofedAuthor = makeEvent('audio-catalog', UPDATED_HASH, 200, undefined, attackerKey);
+    const forgedSig = { ...makeEvent('audio-catalog', UPDATED_HASH, 300), sig: 'f'.repeat(128) };
+    const valid = makeEvent('audio-catalog', ROOT_HASH, 100);
+    socketPlanMock.mockImplementation((socket: FakeWebSocket, url: string) => {
+      if (url !== 'wss://relay.example') {
+        return;
+      }
+      const requestMessages = socketSendMock.mock.calls
+        .filter(([relayUrl]) => relayUrl === 'wss://relay.example')
+        .map(([, data]) => JSON.parse(data as string));
+      const request = requestMessages[requestMessages.length - 1];
+      socket.emitMessage(['EVENT', request[1], spoofedAuthor]);
+      socket.emitMessage(['EVENT', request[1], forgedSig]);
+      socket.emitMessage(['EVENT', request[1], valid]);
+    });
+
+    const resolved = await resolveRootPathFromRelays(
+      { resolvePath: vi.fn() },
+      ['wss://relay.example'],
+      NPUB,
+      'audio-catalog',
+      200,
+      20,
+    );
+
+    expect(toHex(resolved!.hash)).toBe(ROOT_HASH);
   });
 
   it('returns a cached initial root immediately for live watches', async () => {

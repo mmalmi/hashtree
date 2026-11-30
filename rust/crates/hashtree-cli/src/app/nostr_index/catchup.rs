@@ -356,6 +356,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                     None => None,
                 };
                 let (mut cursor, ids_scanned, ids_restored) = if let Some(cursor) = resumed {
+                    eprintln!("Nostr catchup resume: completed_events={}", cursor.next_event);
                     (cursor, 0, 0)
                 } else {
                     trace.phase(progress::AuthorPhase::Reconcile, read_cache);

@@ -145,6 +145,17 @@ fn build_check_options(
     })
 }
 
+fn validate_install_file_name(name: &str) -> Result<&str> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+        bail!("refusing unsafe install file name: {:?}", name);
+    }
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(name),
+        _ => bail!("refusing unsafe install file name: {:?}", name),
+    }
+}
+
 /// Default destination for plain binaries / binary-archives when the user
 /// doesn't pass --to. Picks `~/.local/bin/<asset binary name>`.
 fn default_install_path(asset: &UpdateAsset) -> Result<PathBuf> {
@@ -163,7 +174,8 @@ fn default_install_path(asset: &UpdateAsset) -> Result<PathBuf> {
             let n = n.strip_suffix(".zip").unwrap_or(n);
             n
         });
-    Ok(bin_dir.join(entry_name))
+    let safe_name = validate_install_file_name(entry_name)?;
+    Ok(bin_dir.join(safe_name))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -227,13 +239,11 @@ pub(crate) async fn run_install(
         .await?;
 
     if download_only {
-        let out_path = to.unwrap_or_else(|| PathBuf::from(&asset.name));
-        if let Some(parent) = out_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        std::fs::write(&out_path, &downloaded.bytes)?;
+        let out_path = match to {
+            Some(explicit) => explicit,
+            None => PathBuf::from(validate_install_file_name(&asset.name)?),
+        };
+        hashtree_updater::write_downloaded_asset(&out_path, &downloaded.bytes)?;
         println!(
             "Wrote {} bytes to {}",
             downloaded.bytes.len(),

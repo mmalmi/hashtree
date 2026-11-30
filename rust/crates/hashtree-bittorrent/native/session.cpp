@@ -78,8 +78,10 @@ struct engine {
     }
     void add() {
         auto p = base;
-        // No web seeds or filesystem storage are used by this adapter.
+        // No web seeds, embedded magnet peers, or filesystem storage are used by this adapter.
         p.url_seeds.clear();
+        p.http_seeds.clear();
+        p.peers.clear();
         p.dht_nodes.clear();
         if (!trackers) { p.trackers.clear(); p.tracker_tiers.clear(); }
         p.save_path = ".";

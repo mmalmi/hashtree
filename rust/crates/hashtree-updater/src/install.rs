@@ -85,16 +85,25 @@ pub fn install_binary_archive(
         .entries()
         .map_err(|err| UpdateError::Install(format!("failed to read tar archive: {err}")))?
     {
-        let mut entry = entry
+        let entry = entry
             .map_err(|err| UpdateError::Install(format!("failed to read tar entry: {err}")))?;
         let path = entry
             .path()
             .map_err(|err| UpdateError::Install(format!("entry has invalid path: {err}")))?;
+        const MAX_INSTALL_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+
         if path.to_string_lossy() == entry_name {
-            let mut buf = Vec::with_capacity(entry.header().size().unwrap_or(0) as usize);
-            entry.read_to_end(&mut buf).map_err(|err| {
+            let reserve = entry.header().size().unwrap_or(0).min(16 * 1024 * 1024) as usize;
+            let mut buf = Vec::with_capacity(reserve);
+            let mut limited = entry.take(MAX_INSTALL_DECOMPRESSED_BYTES + 1);
+            limited.read_to_end(&mut buf).map_err(|err| {
                 UpdateError::Install(format!("failed to read entry bytes: {err}"))
             })?;
+            if buf.len() as u64 > MAX_INSTALL_DECOMPRESSED_BYTES {
+                return Err(UpdateError::Install(
+                    "decompressed binary archive entry exceeds size limit".to_string(),
+                ));
+            }
             return install_binary(destination, &buf, true);
         }
     }
@@ -262,8 +271,14 @@ pub fn install_appimage(destination: &Path, bytes: &[u8]) -> Result<(), UpdateEr
 
     let mut payload = Vec::new();
     if bytes.starts_with(&[0x1f, 0x8b]) {
-        let mut gz = GzDecoder::new(Cursor::new(bytes));
-        gz.read_to_end(&mut payload)?;
+        let gz = GzDecoder::new(Cursor::new(bytes));
+        let mut limited = gz.take(512 * 1024 * 1024 + 1);
+        limited.read_to_end(&mut payload)?;
+        if payload.len() as u64 > 512 * 1024 * 1024 {
+            return Err(UpdateError::Install(
+                "decompressed AppImage exceeds size limit".to_string(),
+            ));
+        }
     } else {
         payload = bytes.to_vec();
     }

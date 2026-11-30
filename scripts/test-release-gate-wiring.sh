@@ -69,7 +69,7 @@ grep -F 'gate-fips' .github/workflows/release.yml >/dev/null
 grep -F 'pool-migration-systemd:' .github/workflows/release.yml >/dev/null
 grep -F 'os: ubuntu-24.04-arm' .github/workflows/release.yml >/dev/null
 reject grep -qF 'docker/setup-qemu-action' .github/workflows/release.yml
-grep -F -- '--asset-base-url "https://github.com/${{ github.repository }}/releases/download/${{ github.event.inputs.tag || github.ref_name }}"' .github/workflows/release.yml >/dev/null
+grep -F -- '--asset-base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"' .github/workflows/release.yml >/dev/null
 grep -F 'cargo-gate-rust-' .github/workflows/release.yml >/dev/null
 grep -F 'cargo-gate-peripheral-' .github/workflows/release.yml >/dev/null
 grep -F 'cargo-gate-fips-' .github/workflows/release.yml >/dev/null

@@ -543,7 +543,7 @@ fn test_list_blobs_requires_matching_auth() {
 
     let upload = client
         .put(format!("{}/upload", server.base_url()))
-        .header("Content-Type", "text/plain")
+        .header("Content-Type", "application/octet-stream")
         .header("Authorization", upload_auth.clone())
         .body("private blob listing probe")
         .send()

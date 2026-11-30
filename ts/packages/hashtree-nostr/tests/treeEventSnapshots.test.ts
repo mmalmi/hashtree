@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { HashTree, MemoryStore, cid, fromHex, toHex } from '@hashtree/core';
+import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 import {
   storeTreeEventSnapshot,
   fetchLatestTreeEventSnapshot,
@@ -12,6 +13,9 @@ import {
 import { HASHTREE_ROOT_KIND } from '../src/snapshot.js';
 import type { StoredNostrEvent } from '../src/events.js';
 import type { Nip19Like } from '../src/resolver/nostr.js';
+
+const TEST_SECRET_KEY = generateSecretKey();
+const TEST_PUBKEY = getPublicKey(TEST_SECRET_KEY);
 
 const nip19: Nip19Like = {
   decode(value: string) {
@@ -26,20 +30,25 @@ const nip19: Nip19Like = {
 };
 
 function makeEvent(overrides: Partial<StoredNostrEvent> = {}): StoredNostrEvent {
+  const signed = finalizeEvent(
+    {
+      created_at: overrides.created_at ?? 1_700_000_000,
+      kind: overrides.kind ?? HASHTREE_ROOT_KIND,
+      tags: overrides.tags ?? [
+        ['d', 'videos/demo'],
+        ['l', 'hashtree'],
+        ['hash', '3'.repeat(64)],
+        ['key', '4'.repeat(64)],
+      ],
+      content: overrides.content ?? '',
+    },
+    TEST_SECRET_KEY,
+  );
   return {
-    id: '1'.repeat(64),
-    pubkey: '2'.repeat(64),
-    created_at: 1_700_000_000,
-    kind: HASHTREE_ROOT_KIND,
-    tags: [
-      ['d', 'videos/demo'],
-      ['l', 'hashtree'],
-      ['hash', '3'.repeat(64)],
-      ['key', '4'.repeat(64)],
-    ],
-    content: '',
-    sig: '5'.repeat(128),
-    ...overrides,
+    ...signed,
+    ...(overrides.id !== undefined ? { id: overrides.id } : {}),
+    ...(overrides.pubkey !== undefined ? { pubkey: overrides.pubkey } : {}),
+    ...(overrides.sig !== undefined ? { sig: overrides.sig } : {}),
   };
 }
 
@@ -53,7 +62,7 @@ function makeSnapshot(overrides: Partial<TreeEventSnapshotInfo> = {}): TreeEvent
     labels: ['hashtree'],
     snapshotCid: cid(fromHex('6'.repeat(64))),
     snapshotNhash: 'nhash1snapshot',
-    npub: nip19.npubEncode('2'.repeat(64)),
+    npub: nip19.npubEncode(TEST_PUBKEY),
     ...overrides,
   };
 }
@@ -96,7 +105,6 @@ describe('tree event snapshots', () => {
         nip19,
         fetchEvents: async () => [
           makeEvent({
-            id: '1'.repeat(64),
             created_at: 10,
             tags: [
               ['d', 'videos/demo'],
@@ -106,7 +114,6 @@ describe('tree event snapshots', () => {
             ],
           }),
           makeEvent({
-            id: 'f'.repeat(64),
             created_at: 10,
             tags: [
               ['d', 'videos/demo'],
@@ -116,7 +123,6 @@ describe('tree event snapshots', () => {
             ],
           }),
           makeEvent({
-            id: 'e'.repeat(64),
             created_at: 11,
             tags: [
               ['d', 'videos/demo'],
@@ -127,7 +133,7 @@ describe('tree event snapshots', () => {
           }),
         ],
       },
-      nip19.npubEncode('2'.repeat(64)),
+      nip19.npubEncode(TEST_PUBKEY),
       'videos/demo',
     );
 
@@ -138,8 +144,7 @@ describe('tree event snapshots', () => {
   it('fetches the lowest-id snapshot when root events share a timestamp', async () => {
     const store = new MemoryStore();
     const tree = new HashTree({ store });
-    const low = makeEvent({
-      id: '0'.repeat(64),
+    const first = makeEvent({
       created_at: 10,
       tags: [
         ['d', 'videos/demo'],
@@ -148,8 +153,7 @@ describe('tree event snapshots', () => {
         ['key', '4'.repeat(64)],
       ],
     });
-    const high = makeEvent({
-      id: 'f'.repeat(64),
+    const second = makeEvent({
       created_at: 10,
       tags: [
         ['d', 'videos/demo'],
@@ -158,6 +162,8 @@ describe('tree event snapshots', () => {
         ['key', '4'.repeat(64)],
       ],
     });
+    const [low, high] = first.id < second.id ? [first, second] : [second, first];
+    const expectedHash = low.tags.find((tag) => tag[0] === 'hash')?.[1];
 
     const snapshot = await fetchLatestTreeEventSnapshot(
       {
@@ -165,12 +171,12 @@ describe('tree event snapshots', () => {
         nip19,
         fetchEvents: async () => [high, low],
       },
-      nip19.npubEncode('2'.repeat(64)),
+      nip19.npubEncode(TEST_PUBKEY),
       'videos/demo',
     );
 
     expect(snapshot?.event.id).toBe(low.id);
-    expect(toHex(snapshot!.rootCid.hash)).toBe('a'.repeat(64));
+    expect(toHex(snapshot!.rootCid.hash)).toBe(expectedHash);
   });
 
   it('watches the latest snapshot until closed', async () => {
@@ -179,7 +185,6 @@ describe('tree event snapshots', () => {
     let onEvent: ((event: StoredNostrEvent) => void) | null = null;
     let unsubscribed = false;
     const initial = makeEvent({
-      id: '1'.repeat(64),
       created_at: 10,
       tags: [
         ['d', 'videos/demo'],
@@ -189,7 +194,6 @@ describe('tree event snapshots', () => {
       ],
     });
     const newer = makeEvent({
-      id: '2'.repeat(64),
       created_at: 11,
       tags: [
         ['d', 'videos/demo'],
@@ -199,7 +203,6 @@ describe('tree event snapshots', () => {
       ],
     });
     const newest = makeEvent({
-      id: '3'.repeat(64),
       created_at: 12,
       tags: [
         ['d', 'videos/demo'],
@@ -221,7 +224,7 @@ describe('tree event snapshots', () => {
           };
         },
       },
-      nip19.npubEncode('2'.repeat(64)),
+      nip19.npubEncode(TEST_PUBKEY),
       'videos/demo',
       (snapshot) => {
         emitted.push(snapshot.event.id);

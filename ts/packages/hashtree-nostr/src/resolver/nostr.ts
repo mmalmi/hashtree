@@ -23,10 +23,12 @@ import {
   generateLinkKey,
   type TreeVisibility,
 } from '@hashtree/core';
+import { verifyEvent } from 'nostr-tools/pure';
 import {
   HASHTREE_LABEL,
   HASHTREE_ROOT_KIND,
   HASHTREE_ROOT_KINDS,
+  isHashtreeRootKind,
 } from '../snapshot.js';
 
 // Nostr event structure (minimal)
@@ -37,6 +39,32 @@ export interface NostrEvent {
   content: string;
   tags: string[][];
   created_at: number;
+  sig?: string;
+}
+
+function isAuthorizedRootEvent(event: NostrEvent, expectedPubkey: string): boolean {
+  if (event.pubkey !== expectedPubkey || !isHashtreeRootKind(event.kind)) {
+    return false;
+  }
+  if (typeof event.sig === 'string') {
+    if (typeof event.id !== 'string') {
+      return false;
+    }
+    try {
+      return verifyEvent({
+        id: event.id,
+        pubkey: event.pubkey,
+        created_at: event.created_at,
+        kind: event.kind,
+        tags: event.tags,
+        content: event.content,
+        sig: event.sig,
+      });
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Type definitions for nip19
@@ -357,6 +385,7 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
             '#d': [treeName],
           },
           (event) => {
+            if (!isAuthorizedRootEvent(event, pubkey)) return;
             const dTag = event.tags.find(t => t[0] === 'd')?.[1];
             if (dTag !== treeName) return;
             if (hasAnyLabel(event) && !hasLabel(event, HASHTREE_LABEL)) return;
@@ -456,6 +485,7 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
             '#d': [treeName],
           },
           (event) => {
+            if (!isAuthorizedRootEvent(event, pubkey)) return;
             const dTag = event.tags.find(t => t[0] === 'd')?.[1];
             if (dTag !== treeName) return;
             if (hasAnyLabel(event) && !hasLabel(event, HASHTREE_LABEL)) return;
@@ -929,6 +959,8 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
           '#l': [HASHTREE_LABEL],
         },
         (event) => {
+          if (!isAuthorizedRootEvent(event, pubkey)) return;
+          if (!hasLabel(event, HASHTREE_LABEL)) return;
           const dTag = event.tags.find(t => t[0] === 'd')?.[1];
           if (!dTag) return;
 

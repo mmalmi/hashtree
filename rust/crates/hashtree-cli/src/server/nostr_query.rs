@@ -115,7 +115,9 @@ pub(super) async fn query_events_for_local_request(
 
     if let Some(relay) = &state.nostr_relay {
         for event in &upstream_events {
-            let _ = relay.ingest_trusted_event_silent(event.clone()).await;
+            if event.verify().is_ok() {
+                let _ = relay.ingest_trusted_event_silent(event.clone()).await;
+            }
         }
     }
 

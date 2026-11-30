@@ -58,16 +58,19 @@ export function canonicalMetadata(metadata: Record<string, unknown>): Record<str
   return visit(metadata, 0) as Record<string, unknown>;
 }
 
-export function decodedIntegers(value: unknown): unknown {
+export function decodedIntegers(value: unknown, depth = 0): unknown {
+  if (depth > 100) {
+    throw new Error('Decoded MessagePack nesting limit exceeded');
+  }
   if (typeof value === 'bigint') {
     return value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER)
       ? Number(value) : value;
   }
-  if (Array.isArray(value)) return value.map(decodedIntegers);
+  if (Array.isArray(value)) return value.map(item => decodedIntegers(item, depth + 1));
   if (value !== null && typeof value === 'object' && !(value instanceof Uint8Array)) {
     for (const key of Object.keys(value)) {
       const map = value as Record<string, unknown>;
-      map[key] = decodedIntegers(map[key]);
+      map[key] = decodedIntegers(map[key], depth + 1);
     }
   }
   return value;

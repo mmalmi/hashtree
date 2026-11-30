@@ -103,8 +103,10 @@ async function fund(core: BuyerCore, quote: Quote | null, carry: boolean): Promi
   if (need <= 0n || need > U64_MAX || terms === null) return true;
 
   // Tokens of unknown fate may still be redeemed by the provider, so they
-  // count as money it holds.
-  const maxSat = satCeil(saturate(policy.maxPrepaidMsat - balance - unresolvedMsat(account)));
+  // count as money it holds. Negative reported balances must never expand the
+  // allowed prepaid ceiling above `maxPrepaidMsat`.
+  const positiveBalance = balance > 0n ? balance : 0n;
+  const maxSat = satCeil(saturate(policy.maxPrepaidMsat - positiveBalance - unresolvedMsat(account)));
   const needSat = satCeil(need);
   const minSat = needSat > terms.minTopupSat ? needSat : terms.minTopupSat;
   if (minSat > maxSat) {

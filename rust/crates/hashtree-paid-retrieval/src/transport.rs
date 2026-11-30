@@ -9,7 +9,7 @@ use hashtree_core::StoreError;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
 
-use crate::message::MAX_MESSAGE_BYTES;
+use crate::message::{MAX_HEADER_BYTES, MAX_MESSAGE_BYTES};
 use crate::provider::PaidBlobProvider;
 
 /// Delivers one encoded request to one provider and returns its encoded reply.
@@ -68,14 +68,36 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, message: &[u8]) 
 
 /// Read one message, or `None` when the peer closed between messages.
 pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
+    read_frame_limited(reader, MAX_MESSAGE_BYTES).await
+}
+
+/// Read one message up to `max_bytes`, growing the buffer lazily as bytes arrive.
+pub async fn read_frame_limited<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<Vec<u8>>> {
     let mut prefix = [0; FRAME_PREFIX_BYTES];
     match reader.read_exact(&mut prefix).await {
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(error) => return Err(error),
     }
-    let mut message = vec![0; frame_length(prefix)?];
-    reader.read_exact(&mut message).await?;
+    let length = frame_length(prefix)?;
+    if length > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "message is too large",
+        ));
+    }
+    let mut message = Vec::with_capacity(length.min(64 * 1024));
+    let mut limited = reader.take(length as u64);
+    limited.read_to_end(&mut message).await?;
+    if message.len() != length {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated frame",
+        ));
+    }
     Ok(Some(message))
 }
 
@@ -85,7 +107,7 @@ pub async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin>(
     peer: Option<&str>,
     mut stream: S,
 ) -> io::Result<()> {
-    while let Some(request) = read_frame(&mut stream).await? {
+    while let Some(request) = read_frame_limited(&mut stream, MAX_HEADER_BYTES).await? {
         let reply = provider.handle(peer, &request).await;
         write_frame(&mut stream, &reply).await?;
     }

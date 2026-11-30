@@ -244,14 +244,6 @@ fn git_pack_checkpoint_underfull_min_objects() -> usize {
         .unwrap_or(DEFAULT_GIT_PACK_CHECKPOINT_UNDERFULL_MIN_OBJECTS)
 }
 
-fn unique_git_pack_temp_dir() -> std::path::PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    std::env::temp_dir().join(format!("htree-git-pack-{}-{}", std::process::id(), nanos))
-}
-
 pub(super) async fn collect_complete_hashes<S: Store>(
     tree: &HashTree<S>,
     root: &hashtree_core::Cid,
@@ -2473,9 +2465,33 @@ impl RemoteHelper {
         tip: &str,
         exclude_tip: Option<&str>,
     ) -> Result<BTreeMap<String, Vec<u8>>> {
-        let temp_dir = unique_git_pack_temp_dir();
-        std::fs::create_dir_all(&temp_dir)
-            .with_context(|| format!("create {}", temp_dir.display()))?;
+        let temp_dir = {
+            let mut created = None;
+            for _ in 0..8 {
+                let mut rand_bytes = [0u8; 16];
+                let _ = getrandom::fill(&mut rand_bytes);
+                let candidate = std::env::temp_dir()
+                    .join(format!("htree-git-pack-{}", hex::encode(rand_bytes)));
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => {
+                        return Err(err).with_context(|| format!("create {}", candidate.display()));
+                    }
+                }
+            }
+            created
+                .ok_or_else(|| anyhow::anyhow!("failed to create unique private pack temp dir"))?
+        };
         let pack_prefix = temp_dir.join("pack");
         let pack_prefix_str = pack_prefix
             .to_str()

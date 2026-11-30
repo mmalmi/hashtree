@@ -61,6 +61,10 @@ struct ClientRoute {
 
 struct SellingSide {
     provider: PaidBlobProvider,
+    /// Separate ledger/provider for unauthenticated HTTP `POST /paid-blob`
+    /// requests so bearer accounts can never collide with FIPS peer accounts
+    /// across restarts.
+    http_provider: Option<PaidBlobProvider>,
     paying_only: bool,
     /// Also sold at `POST /paid-blob`, at most this many exchanges at once.
     http: Option<Arc<Semaphore>>,
@@ -111,10 +115,13 @@ impl DaemonPaidRetrieval {
         let Some(slots) = &selling.http else {
             return HttpExchange::NotSold;
         };
+        let Some(http_provider) = &selling.http_provider else {
+            return HttpExchange::NotSold;
+        };
         let Ok(_slot) = slots.try_acquire() else {
             return HttpExchange::Busy;
         };
-        HttpExchange::Reply(selling.provider.handle(None, request).await)
+        HttpExchange::Reply(http_provider.handle(None, request).await)
     }
 
     /// Whether a read that arrives at the HTTP listener may spend money.
@@ -189,6 +196,15 @@ impl DaemonPaidRetrieval {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => tracing::warn!("failed to flush the paid ledger: {error}"),
                 Err(error) => tracing::warn!("failed to flush the paid ledger: {error}"),
+            }
+            if let Some(http_provider) = selling.http_provider.clone() {
+                match tokio::task::spawn_blocking(move || http_provider.flush()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!("failed to flush the HTTP paid ledger: {error}")
+                    }
+                    Err(error) => tracing::warn!("failed to flush the HTTP paid ledger: {error}"),
+                }
             }
         }
     }
@@ -393,13 +409,32 @@ fn open_provider(
     // Only what this node stores is sold; a sale never searches the mesh.
     let local = StoreBlobRoute::new(store.store_arc());
     let source: Arc<dyn BlobRoute> = Arc::new(BlockingStoreRoute(Arc::new(local)));
-    let provider = PaidBlobProvider::open(source, receiver, settings.config, Arc::new(ledger))
-        .context("Failed to read the paid ledger")?;
+    let provider = PaidBlobProvider::open(
+        source.clone(),
+        receiver.clone(),
+        settings.config.clone(),
+        Arc::new(ledger),
+    )
+    .context("Failed to read the paid ledger")?;
+    let http_provider = if settings.http {
+        let http_ledger_dir = settings.ledger_dir.join("http");
+        fs::create_dir_all(&http_ledger_dir).context("Failed to create the HTTP paid ledger")?;
+        keep_private(&http_ledger_dir)?;
+        let http_ledger = FileLedgerStore::open(&http_ledger_dir)
+            .context("Failed to open the HTTP paid ledger")?;
+        Some(
+            PaidBlobProvider::open(source, receiver, settings.config, Arc::new(http_ledger))
+                .context("Failed to read the HTTP paid ledger")?,
+        )
+    } else {
+        None
+    };
     let http = settings
         .http
         .then(|| Arc::new(Semaphore::new(MAX_HTTP_EXCHANGES)));
     Ok(SellingSide {
         provider,
+        http_provider,
         paying_only: settings.paying_only,
         http,
     })

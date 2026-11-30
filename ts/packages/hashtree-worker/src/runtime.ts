@@ -120,14 +120,54 @@ function getWindowHtreeBaseUrl(windowLike?: HtreeRuntimeWindowLike): string {
   return normalizeBaseUrl(runtimeWindow?.htree?.htreeBaseUrl);
 }
 
+function isSafeHttpOriginUrl(serverUrl: string): boolean {
+  try {
+    const parsed = new URL(serverUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    if (parsed.username || parsed.password) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isLoopbackQueryServerUrl(serverUrl: string): boolean {
+  try {
+    const parsed = new URL(serverUrl);
+    if (parsed.protocol !== 'http:') {
+      return false;
+    }
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return false;
+    }
+    if (parsed.pathname !== '/' && parsed.pathname !== '') {
+      return false;
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]' || hostname === '::1';
+  } catch {
+    return false;
+  }
+}
+
 export function getInjectedHtreeServerUrl(windowLike?: HtreeRuntimeWindowLike): string | null {
   const runtimeWindow = getWindowLike(windowLike);
   if (!runtimeWindow) return null;
   const override = runtimeWindow.__HTREE_SERVER_URL__;
+  if (typeof override === 'string' && override.trim()) {
+    const normalized = normalizeBaseUrl(override);
+    return normalized && isSafeHttpOriginUrl(normalized) ? normalized : null;
+  }
+  if (!isLoopbackChildRuntime(runtimeWindow) && getPageProtocol(runtimeWindow) !== 'htree:') {
+    return null;
+  }
   const fallback = getQueryParam('htree_server', runtimeWindow);
-  const candidate = typeof override === 'string' && override.trim() ? override : fallback;
-  const normalized = normalizeBaseUrl(candidate);
-  return normalized || null;
+  const normalized = normalizeBaseUrl(fallback);
+  return normalized && isLoopbackQueryServerUrl(normalized) ? normalized : null;
 }
 
 export function shouldEagerLoadMediaInNativeChildRuntime(windowLike?: HtreeRuntimeWindowLike): boolean {

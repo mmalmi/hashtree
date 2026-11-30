@@ -3,6 +3,20 @@ import { fromHex, toHex, objectKeyFromHex, decryptKeyFromLink } from '@hashtree/
 
 const HEX_32_RE = /^[0-9a-fA-F]{64}$/;
 const KEY_HEX = /^[0-9a-fA-F]{64}(?:[0-9a-fA-F]{2})?$/;
+const UNSAFE_URL_CHAR_RE = /[\u0000-\u001f\u007f\\?#]/;
+
+function assertValidHtreeUrlPart(label: string, value: string, allowSlashes: boolean): void {
+  if (!value || UNSAFE_URL_CHAR_RE.test(value)) {
+    throw new Error(`Invalid Htree URI: invalid ${label}`);
+  }
+  if (!allowSlashes && value.includes('/')) {
+    throw new Error(`Invalid Htree URI: invalid ${label}`);
+  }
+  const segments = value.split('/');
+  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
+    throw new Error(`Invalid Htree URI: invalid ${label}`);
+  }
+}
 
 
 
@@ -67,6 +81,8 @@ export function parseHtreeUrl(uri: string): HtreeUrlParts {
   if (!repo) {
     throw new Error('Invalid Htree URI: repository name is required');
   }
+  assertValidHtreeUrlPart('identifier', identifier, false);
+  assertValidHtreeUrlPart('repository name', repo, true);
 
   return {
     identifier,
@@ -81,6 +97,8 @@ export function parseHtreeUrl(uri: string): HtreeUrlParts {
  * Build htree:// clone URL for the repository.
  */
 export function buildHtreeUrl(identifier: string, repo: string, options: HtreeUrlOptions = {}): string {
+  assertValidHtreeUrlPart('identifier', identifier, false);
+  assertValidHtreeUrlPart('repository name', repo, true);
   let url = `htree://${identifier}/${repo}`;
 
   if (options.visibility === 'private') {
@@ -161,37 +179,26 @@ export async function resolveHtreeRootCid(options: ResolveHtreeRootCidOptions): 
   }
 
   const rootHash = fromHex(rootHashHex.toLowerCase());
-  const keyTag = tags.find((tag) => tag.length >= 2 && (tag[0] === 'key' || tag[0] === 'encryptedKey' || tag[0] === 'selfEncryptedKey'));
+  const visibility = parseHtreeVisibility(tags);
 
-  if (!keyTag || !keyTag[1]) {
-    return { hash: rootHash };
-  }
-
-  const keyType = keyTag[0];
-  const keyValue = keyTag[1];
-
-  if (keyType === 'key') {
-    return { hash: rootHash, key: objectKeyFromHex(keyValue) };
-  }
-
-  if (keyType === 'encryptedKey') {
+  if (visibility.encryptedKey) {
     if (!linkKey) {
       throw new Error('Htree repository requires a secret key');
     }
-    if (!KEY_HEX.test(keyValue)) throw new Error('Invalid Htree link-visible key');
-    const unmasked = await decryptKeyFromLink(fromHex(keyValue), linkKey);
+    if (!KEY_HEX.test(visibility.encryptedKey)) throw new Error('Invalid Htree link-visible key');
+    const unmasked = await decryptKeyFromLink(fromHex(visibility.encryptedKey), linkKey);
     if (!unmasked) throw new Error('Invalid Htree link-visible key');
     return { hash: rootHash, key: unmasked };
   }
 
-  if (keyType === 'selfEncryptedKey') {
+  if (visibility.selfEncryptedKey) {
     if (!requirePrivate) {
       throw new Error('Htree repository is private');
     }
     if (!decryptSelfKey) {
       throw new Error('Decrypt callback required for private Htree repositories');
     }
-    const decrypted = await decryptSelfKey(keyValue);
+    const decrypted = await decryptSelfKey(visibility.selfEncryptedKey);
     const decryptedHex = typeof decrypted === 'string' ? decrypted : toHex(decrypted);
     let keyBytes: Uint8Array;
     try {
@@ -200,6 +207,10 @@ export async function resolveHtreeRootCid(options: ResolveHtreeRootCidOptions): 
       throw new Error('Invalid decrypted Htree key', { cause });
     }
     return { hash: rootHash, key: keyBytes };
+  }
+
+  if (visibility.rootKey) {
+    return { hash: rootHash, key: objectKeyFromHex(visibility.rootKey) };
   }
 
   return { hash: rootHash };

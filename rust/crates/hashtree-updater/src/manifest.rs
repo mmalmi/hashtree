@@ -173,18 +173,42 @@ pub struct UpdateAsset {
     pub executable: Option<String>,
 }
 
+fn is_safe_single_file_name(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', '\0'])
+        || name.trim() != name
+    {
+        return false;
+    }
+    let mut components = std::path::Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
 impl UpdateAsset {
     pub fn validate(&self) -> Result<(), UpdateError> {
-        if self.name.trim().is_empty() {
-            return Err(UpdateError::InvalidManifest(
-                "asset name is required".to_string(),
-            ));
+        if !is_safe_single_file_name(&self.name) {
+            return Err(UpdateError::InvalidManifest(format!(
+                "asset name is not a safe file name: {}",
+                self.name
+            )));
         }
         if !is_safe_relative_path(&self.path) {
             return Err(UpdateError::InvalidManifest(format!(
                 "asset path is not a safe relative path: {}",
                 self.path
             )));
+        }
+        if let Some(executable) = self.executable.as_deref() {
+            if !is_safe_relative_path(executable) {
+                return Err(UpdateError::InvalidManifest(format!(
+                    "asset executable is not a safe relative path: {executable}"
+                )));
+            }
         }
         if let Some(kind) = self.kind.as_deref() {
             if AssetKind::parse(kind).is_none() {

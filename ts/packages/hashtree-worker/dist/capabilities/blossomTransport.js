@@ -163,9 +163,13 @@ export class BlossomTransport {
         return await this.inflightFetches.read(`${normalizedServerUrl}::${hashHex}`, () => this.fetchInternal(() => this.store.getFromServers(fromHex(hashHex), [normalizedServerUrl])));
     }
     async stat(hashHex) {
+        if (!/^[0-9a-f]{64}$/i.test(hashHex)) {
+            return null;
+        }
+        const normalizedHashHex = hashHex.toLowerCase();
         for (const server of this.getReadServers()) {
             try {
-                const response = await withHeadFetchSlot(async () => await fetch(`${server.url}/${hashHex}.bin`, { method: 'HEAD', signal: AbortSignal.timeout(this.fetchTimeoutMs) }));
+                const response = await withHeadFetchSlot(async () => await fetch(`${server.url}/${normalizedHashHex}.bin`, { method: 'HEAD', credentials: 'omit', signal: AbortSignal.timeout(this.fetchTimeoutMs) }));
                 if (!response.ok) {
                     continue;
                 }

@@ -97,6 +97,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ needs.source-ci.outputs.sha }}
+          persist-credentials: false
 
       - name: Run static release gate
         run: bash scripts/release-gate.sh --lane static
@@ -111,6 +112,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ needs.source-ci.outputs.sha }}
+          persist-credentials: false
 
       - name: Install FIPS transport system dependencies
         run: |
@@ -161,6 +163,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ needs.source-ci.outputs.sha }}
+          persist-credentials: false
 
       - name: Reclaim runner disk space
         run: |
@@ -207,9 +210,17 @@ jobs:
       - name: Compile the locked publishable CLI package
         working-directory: rust
         run: |
-          cargo package --locked -p hashtree-nostr
-          cargo package --locked -p hashtree-cli -p git-remote-htree \
-            -p hashtree-fips-credit-link -p hashtree-peer-payments -p hashtree-paid-retrieval
+          cargo package --locked -p hashtree-core -p hashtree-index -p hashtree-collection -p hashtree-nostr
+          cargo package --locked \
+            -p hashtree-config -p hashtree-core -p hashtree-blossom \
+            -p hashtree-lmdb-master-sys -p hashtree-heed -p hashtree-lmdb \
+            -p hashtree-nostr-social-graph-heed -p hashtree-fs -p hashtree-resolver \
+            -p hashtree-client -p hashtree-index -p hashtree-collection \
+            -p hashtree-nostr -p hashtree-nostr-pubsub -p git-remote-htree \
+            -p hashtree-bittorrent -p hashtree-fuser -p hashtree-fuse \
+            -p hashtree-network -p hashtree-fips-transport -p hashtree-updater \
+            -p hashtree-peer-payments -p hashtree-fips-credit-link \
+            -p hashtree-paid-retrieval -p hashtree-cli
 
       - name: Preserve the verified package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -228,6 +239,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ needs.source-ci.outputs.sha }}
+          persist-credentials: false
 
       - name: Reclaim runner disk space
         run: |
@@ -282,6 +294,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ needs.source-ci.outputs.sha }}
+          persist-credentials: false
 
       - name: Reclaim runner disk space
         run: |
@@ -331,6 +344,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ needs.source-ci.outputs.sha }}
+          persist-credentials: false
 
       - name: Install Linux system dependencies
         run: |
@@ -406,6 +420,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ needs.source-ci.outputs.sha }}
+          persist-credentials: false
 
       - name: Install pinned native Rust and select the recorded SDK
         if: runner.os != 'Linux'
@@ -492,6 +507,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ needs.source-ci.outputs.sha }}
+          persist-credentials: false
 
       - name: Record hosted metadata tools
         run: |
@@ -524,8 +540,8 @@ jobs:
           set -euo pipefail
           bash rust/scripts/write_release_bootstrap_installer.sh \
             --path artifacts/hashtree/install.sh \
-            --base-url "https://github.com/${{ github.repository }}/releases/download/${{ github.event.inputs.tag || github.ref_name }}" \
-            --asset-base-url "https://github.com/${{ github.repository }}/releases/download/${{ github.event.inputs.tag || github.ref_name }}"
+            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}" \
+            --asset-base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"
 
       - name: Bind the staged assets to source and reviewed inputs
         shell: bash
@@ -565,6 +581,8 @@ jobs:
       - name: Prepare release assets and notes
         id: release_assets
         shell: bash
+        env:
+          RELEASE_COMMIT: ${{ steps.release_commit.outputs.sha }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -588,12 +606,12 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
 
           node scripts/render_repo_release_notes.mjs \
-            --tag "${{ github.event.inputs.tag || github.ref_name }}" \
-            --commit "${{ steps.release_commit.outputs.sha }}" \
+            --tag "${RELEASE_TAG}" \
+            --commit "${RELEASE_COMMIT}" \
             --cli-dir artifacts/hashtree \
             --changelog-file rust/CHANGELOG.md \
             --output-file release-body.md \
-            --install-url "https://github.com/${{ github.repository }}/releases/download/${{ github.event.inputs.tag || github.ref_name }}/install.sh"
+            --install-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/install.sh"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65

@@ -1,5 +1,6 @@
 import { objectKeyFromHex } from '@hashtree/core';
 import { HashTree, cid, fromHex, type CID, type Store, type TreeVisibility } from '@hashtree/core';
+import { verifyEvent } from 'nostr-tools/pure';
 import type { StoredNostrEvent } from './events.js';
 
 const HEX_64 = /^[0-9a-f]{64}$/;
@@ -97,7 +98,7 @@ export function normalizeSignedNostrEvent(event: StoredNostrEvent): StoredNostrE
     throw new Error('Nostr event sig must be a lowercase 128-character hex string');
   }
 
-  return {
+  const normalized: StoredNostrEvent = {
     id,
     pubkey,
     created_at,
@@ -106,6 +107,12 @@ export function normalizeSignedNostrEvent(event: StoredNostrEvent): StoredNostrE
     content,
     sig,
   };
+
+  if (!verifyEvent(normalized)) {
+    throw new Error('Invalid Nostr event id or signature');
+  }
+
+  return normalized;
 }
 
 export function encodeSignedNostrEventJson(event: StoredNostrEvent): Uint8Array {
@@ -164,7 +171,12 @@ function hasAnyLabel(event: Pick<StoredNostrEvent, 'tags'>): boolean {
 }
 
 export function parseHashtreeRootEvent(event: StoredNostrEvent): ParsedHashtreeRootEvent | null {
-  const normalized = normalizeSignedNostrEvent(event);
+  let normalized: StoredNostrEvent;
+  try {
+    normalized = normalizeSignedNostrEvent(event);
+  } catch {
+    return null;
+  }
   if (!isHashtreeRootKind(normalized.kind)) {
     return null;
   }

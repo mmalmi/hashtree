@@ -117,7 +117,13 @@ async function loadCachedRoot(cacheKey) {
         if (!data)
             return null;
         try {
-            const cached = decode(data);
+            const cached = decode(data, {
+                maxArrayLength: 1000,
+                maxMapLength: 100,
+                maxStrLength: 65536,
+                maxBinLength: 4096,
+                maxExtLength: 0,
+            });
             memoryCache.set(cacheKey, cached);
             return cached;
         }

@@ -368,7 +368,10 @@ async fn regular_push_uses_signed_plain_upload_after_batch_refusal_even_when_hea
     assert_eq!(counts, (2, 0));
     assert_eq!(
         *received.lock().unwrap(),
-        bodies.iter().map(|body| sha256(body)).collect()
+        bodies
+            .iter()
+            .map(|body| sha256(body))
+            .collect::<HashSet<_>>()
     );
     for server in servers {
         server.abort();

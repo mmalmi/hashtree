@@ -1434,6 +1434,7 @@ impl RemoteHelper {
                     let status = tokio::task::spawn_blocking(move || {
                         Command::new("git")
                             .arg("index-pack")
+                            .arg("--")
                             .arg(&index_pack_path)
                             .status()
                     })

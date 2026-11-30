@@ -108,10 +108,12 @@ pub(super) async fn run(command: CreditCommands, config: &Config, data_dir: &Pat
                     .await??;
                     if confirmed {
                         let state = match receive_rpc {
-                            Some(rpc) => link.confirm_cashout(&invoice, &quote, rpc).await,
-                            None => link.confirm_invoice(&invoice, &quote).await,
-                        }
-                        .map_err(anyhow::Error::msg)?;
+                            Some(rpc) => confirm_cashout(&link, &invoice, &quote, rpc).await?,
+                            None => link
+                                .confirm_invoice(&invoice, &quote)
+                                .await
+                                .map_err(anyhow::Error::msg)?,
+                        };
                         report_payment(&link, &quote.payment_hash, state, receive_rpc.as_deref())
                             .await?;
                     } else {
@@ -131,10 +133,12 @@ pub(super) async fn run(command: CreditCommands, config: &Config, data_dir: &Pat
                 receive_rpc,
             } => {
                 let state = match receive_rpc {
-                    Some(rpc) => link.resume_cashout(&payment_hash, &rpc).await,
-                    None => link.resume_invoice(&payment_hash).await,
-                }
-                .map_err(anyhow::Error::msg)?;
+                    Some(rpc) => resume_cashout(&link, &payment_hash, &rpc).await?,
+                    None => link
+                        .resume_invoice(&payment_hash)
+                        .await
+                        .map_err(anyhow::Error::msg)?,
+                };
                 println!("{}", serde_json::to_string(&state)?);
             }
             CreditCommands::Reconcile { provider, hash } => {
@@ -219,8 +223,8 @@ async fn report_payment(
             for delay in [1, 2, 4] {
                 tokio::time::sleep(Duration::from_secs(delay)).await;
                 let check = match receive_rpc {
-                    Some(rpc) => link.resume_cashout(hash, rpc).await,
-                    None => link.resume_invoice(hash).await,
+                    Some(rpc) => resume_cashout(link, hash, rpc).await,
+                    None => link.resume_invoice(hash).await.map_err(anyhow::Error::msg),
                 };
                 if let Ok(updated) = check {
                     state = updated;
@@ -244,4 +248,46 @@ async fn report_payment(
         );
     }
     Ok(())
+}
+
+#[cfg(unix)]
+async fn confirm_cashout(
+    link: &fips_credit_link::CreditLink,
+    invoice: &str,
+    quote: &fips_credit_link::InvoiceQuote,
+    rpc: &Path,
+) -> Result<fips_credit_link::PaymentState> {
+    link.confirm_cashout(invoice, quote, rpc)
+        .await
+        .map_err(anyhow::Error::msg)
+}
+
+#[cfg(not(unix))]
+async fn confirm_cashout(
+    _link: &fips_credit_link::CreditLink,
+    _invoice: &str,
+    _quote: &fips_credit_link::InvoiceQuote,
+    _rpc: &Path,
+) -> Result<fips_credit_link::PaymentState> {
+    anyhow::bail!("Local Core Lightning wallet cashout requires a Unix socket")
+}
+
+#[cfg(unix)]
+async fn resume_cashout(
+    link: &fips_credit_link::CreditLink,
+    payment_hash: &str,
+    rpc: &Path,
+) -> Result<fips_credit_link::PaymentState> {
+    link.resume_cashout(payment_hash, rpc)
+        .await
+        .map_err(anyhow::Error::msg)
+}
+
+#[cfg(not(unix))]
+async fn resume_cashout(
+    _link: &fips_credit_link::CreditLink,
+    _payment_hash: &str,
+    _rpc: &Path,
+) -> Result<fips_credit_link::PaymentState> {
+    anyhow::bail!("Local Core Lightning wallet cashout requires a Unix socket")
 }

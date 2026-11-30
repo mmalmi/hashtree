@@ -116,7 +116,8 @@ pub async fn serve_root_or_virtual_host(
     headers: axum::http::HeaderMap,
     connect_info: ConnectInfo<std::net::SocketAddr>,
 ) -> impl IntoResponse {
-    let Some(virtual_root) = request_virtual_tree_root(&headers) else {
+    let is_localhost = is_direct_loopback(connect_info.0.ip(), &headers);
+    let Some(virtual_root) = request_virtual_tree_root(&headers, is_localhost) else {
         return serve_root().await.into_response();
     };
 
@@ -459,7 +460,8 @@ pub async fn serve_virtual_host_fallback(
     headers: axum::http::HeaderMap,
     connect_info: ConnectInfo<std::net::SocketAddr>,
 ) -> impl IntoResponse {
-    let Some(virtual_root) = request_virtual_tree_root(&headers) else {
+    let is_localhost = is_direct_loopback(connect_info.0.ip(), &headers);
+    let Some(virtual_root) = request_virtual_tree_root(&headers, is_localhost) else {
         return not_found_response("Not found");
     };
 
@@ -1540,6 +1542,7 @@ async fn serve_cid_with_range(state: &AppState, request: CidRangeRequest<'_>) ->
             let mut builder = Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header(header::CONTENT_TYPE, content_type)
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
                 .header(header::CONTENT_LENGTH, content_length)
                 .header(header::CONTENT_RANGE, content_range)
                 .header(header::ACCEPT_RANGES, "bytes")
@@ -1557,6 +1560,7 @@ async fn serve_cid_with_range(state: &AppState, request: CidRangeRequest<'_>) ->
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CONTENT_LENGTH, total_size)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
@@ -1797,7 +1801,8 @@ pub async fn serve_content_or_blob(
     headers: axum::http::HeaderMap,
     connect_info: axum::extract::ConnectInfo<std::net::SocketAddr>,
 ) -> impl IntoResponse {
-    if let Some(virtual_root) = request_virtual_tree_root(&headers) {
+    let is_localhost = is_direct_loopback(connect_info.0.ip(), &headers);
+    if let Some(virtual_root) = request_virtual_tree_root(&headers, is_localhost) {
         return serve_virtual_tree_host_request(
             &state,
             &virtual_root,
@@ -1810,8 +1815,6 @@ pub async fn serve_content_or_blob(
         .await
         .into_response();
     }
-
-    let is_localhost = is_direct_loopback(connect_info.0.ip(), &headers);
     // Parse potential extension for blossom
     let (hash_part, ext) = if let Some(dot_pos) = id.rfind('.') {
         (&id[..dot_pos], Some(&id[dot_pos..]))
@@ -1915,7 +1918,15 @@ pub async fn upload_file(
     let store = &state.store;
     let mut temp_file_path: Option<std::path::PathBuf> = None;
     let mut file_name_final: Option<String> = None;
-    let temp_dir = tempfile::tempdir().unwrap();
+    let temp_dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            return Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(Body::from(format!("Failed to stage upload: {err}")))
+                .unwrap();
+        }
+    };
 
     while let Some(mut field) = multipart.next_field().await.unwrap_or(None) {
         let name = field.name().unwrap_or("").to_string();
@@ -1939,15 +1950,41 @@ pub async fn upload_file(
             let temp_file = temp_dir.path().join(&file_name);
 
             // Stream directly to disk instead of loading into memory
-            let mut file = tokio::fs::File::create(&temp_file).await.unwrap();
+            let mut file = match tokio::fs::File::create(&temp_file).await {
+                Ok(file) => file,
+                Err(err) => {
+                    return Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body(Body::from(format!("Failed to create temp upload: {err}")))
+                        .unwrap();
+                }
+            };
 
             while let Some(chunk) = field.next().await {
-                if let Ok(data) = chunk {
-                    file.write_all(&data).await.unwrap();
+                match chunk {
+                    Ok(data) => {
+                        if let Err(err) = file.write_all(&data).await {
+                            return Response::builder()
+                                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                .body(Body::from(format!("Failed to write upload: {err}")))
+                                .unwrap();
+                        }
+                    }
+                    Err(err) => {
+                        return Response::builder()
+                            .status(StatusCode::BAD_REQUEST)
+                            .body(Body::from(format!("Upload stream error: {err}")))
+                            .unwrap();
+                    }
                 }
             }
 
-            file.flush().await.unwrap();
+            if let Err(err) = file.flush().await {
+                return Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Body::from(format!("Failed to flush upload: {err}")))
+                    .unwrap();
+            }
             temp_file_path = Some(temp_file);
             file_name_final = Some(file_name);
             break;
@@ -1973,10 +2010,12 @@ pub async fn upload_file(
 
     let cid_result = if use_streaming {
         // Streaming upload with progress callbacks
-        let file = std::fs::File::open(&temp_file).unwrap();
-        store.upload_file_stream(file, file_name, |_intermediate_cid| {
-            // Could log progress here or publish to websocket
-        })
+        match std::fs::File::open(&temp_file) {
+            Ok(file) => store.upload_file_stream(file, file_name, |_intermediate_cid| {
+                // Could log progress here or publish to websocket
+            }),
+            Err(err) => Err(err.into()),
+        }
     } else {
         // Regular upload for small files
         store.upload_file(&temp_file)

@@ -120,6 +120,68 @@ const GET_HEDGE_INTERVAL_MS = 75;
 const READ_SCORE_TIE_DELTA = 0.12;
 const BLOB_BATCH_DOWNLOAD_MAGIC = new Uint8Array([72, 84, 66, 68, 86, 49, 0, 0]); // HTBDV1\0\0
 const BLOB_BATCH_DOWNLOAD_CONTENT_TYPE = 'application/vnd.hashtree.blob-batch.v1+octet-stream';
+const MAX_BLOSSOM_BLOB_BYTES = 64 * 1024 * 1024;
+const MAX_BLOSSOM_BATCH_BYTES = 128 * 1024 * 1024;
+const HASH_HEX_64_RE = /^[0-9a-f]{64}$/;
+
+function toValidatedHashHex(hash: Hash): string {
+  if (!(hash instanceof Uint8Array) || hash.length !== 32) {
+    throw new Error('Blossom hash must be 32 bytes');
+  }
+  const hashHex = toHex(hash).toLowerCase();
+  if (!HASH_HEX_64_RE.test(hashHex)) {
+    throw new Error('Invalid Blossom hash hex');
+  }
+  return hashHex;
+}
+
+async function readResponseBytesBounded(response: Response, maxBytes: number): Promise<Uint8Array> {
+  const headerLength = response.headers?.get?.('content-length');
+  if (headerLength !== null && headerLength !== undefined && headerLength !== '') {
+    const parsedLength = Number(headerLength);
+    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      await response.body?.cancel?.().catch(() => {});
+      throw new Error(`Blossom response exceeds maximum size of ${maxBytes} bytes`);
+    }
+  }
+
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`Blossom response exceeds maximum size of ${maxBytes} bytes`);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    if (chunks.length === 1) {
+      return chunks[0];
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return merged;
+  }
+
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (bytes.length > maxBytes) {
+    throw new Error(`Blossom response exceeds maximum size of ${maxBytes} bytes`);
+  }
+  return bytes;
+}
 
 /** Per-hash failure tracking */
 interface HashAttempts {
@@ -367,6 +429,7 @@ export class BlossomStore implements StoreWithMeta {
   ): Promise<Uint8Array | null> {
     const response = await fetch(`${server.url}/blob/batch`, {
       method: 'POST',
+      credentials: 'omit',
       headers: {
         'Accept': BLOB_BATCH_DOWNLOAD_CONTENT_TYPE,
         'Content-Type': 'application/json',
@@ -379,7 +442,7 @@ export class BlossomStore implements StoreWithMeta {
       throw new Error(`Blossom batch endpoint ${server.url} returned HTTP ${response.status}`);
     }
 
-    const bytes = new Uint8Array(await response.arrayBuffer());
+    const bytes = await readResponseBytesBounded(response, MAX_BLOSSOM_BATCH_BYTES);
     if (bytes.length < 12) {
       throw new Error(`Blossom batch endpoint ${server.url} returned a short response`);
     }
@@ -424,7 +487,7 @@ export class BlossomStore implements StoreWithMeta {
     signal: AbortSignal,
   ): Promise<Response> {
     const url = `${server.url}/${hashHex}.bin`;
-    const response = await fetch(url, { signal });
+    const response = await fetch(url, { signal, credentials: 'omit' });
     if (response.status !== 404) {
       return response;
     }
@@ -434,6 +497,7 @@ export class BlossomStore implements StoreWithMeta {
     return await fetch(url, {
       signal,
       cache: 'reload',
+      credentials: 'omit',
     });
   }
 
@@ -472,7 +536,7 @@ export class BlossomStore implements StoreWithMeta {
           const response = responseOrResult;
           const elapsedMs = Math.max(1, Date.now() - startedAt);
           if (response.ok) {
-            const data = new Uint8Array(await response.arrayBuffer());
+            const data = await readResponseBytesBounded(response, MAX_BLOSSOM_BLOB_BYTES);
             const computed = await sha256(data);
             if (toHex(computed) === hashHex) {
               this.log({ operation: 'get', server: server.url, hash: hashHex, success: true, bytes: data.length });
@@ -652,7 +716,7 @@ export class BlossomStore implements StoreWithMeta {
   }
 
   private async doPut(hash: Hash, data: Uint8Array, contentType?: string): Promise<boolean> {
-    const hashHex = toHex(hash);
+    const hashHex = toValidatedHashHex(hash);
 
     // Check if we've given up on this hash
     if (this.shouldGiveUpOnHash(hashHex)) {
@@ -688,30 +752,41 @@ export class BlossomStore implements StoreWithMeta {
       throw new Error('All write servers are in backoff');
     }
 
-    // For large blobs, check if they already exist on write servers before uploading
-    // Only check write servers - we want to ensure data is on servers we control
+    // For large blobs, check each write server individually so one server's
+    // HEAD 200 cannot cause uploads to other write servers to be skipped.
+    let targetWriteServers = writeServers;
+    let skippedCount = 0;
     if (!this.skipExistenceCheck && data.length >= EXISTENCE_CHECK_THRESHOLD) {
-      const existsOnWriteServer = await this.hasOnWriteServers(hash);
-      if (existsOnWriteServer) {
-        this.log({ operation: 'put', server: 'all', hash: hashHex, success: true, bytes: 0 });
-        // Notify progress callback that all servers skipped (already exists)
-        if (this.onUploadProgress) {
-          for (const server of writeServers) {
-            this.onUploadProgress(server.url, 'skipped');
-          }
+      const checks = await Promise.all(
+        writeServers.map(async (server) => ({
+          server,
+          exists: await this.hasOnServer(server, hashHex),
+        })),
+      );
+      targetWriteServers = [];
+      for (const { server, exists } of checks) {
+        if (exists) {
+          skippedCount += 1;
+          this.log({ operation: 'put', server: server.url, hash: hashHex, success: true, bytes: 0 });
+          this.onUploadProgress?.(server.url, 'skipped');
+        } else {
+          targetWriteServers.push(server);
         }
-        return false; // Already exists on write server, skip upload
+      }
+      if (targetWriteServers.length === 0) {
+        return false; // Already exists on all available write servers
       }
     }
 
     const authHeader = await this.createAuthHeader('upload', hash, contentType);
 
-    // Upload to all available write-enabled servers in parallel, succeed if any succeeds
+    // Upload to all remaining available write-enabled servers in parallel
     const results = await Promise.allSettled(
-      writeServers.map(async (server) => {
+      targetWriteServers.map(async (server) => {
         try {
           const response = await fetch(`${server.url}/upload`, {
             method: 'PUT',
+            credentials: 'omit',
             signal: AbortSignal.timeout(this.putTimeoutMs),
             headers: {
               'Authorization': authHeader,
@@ -770,9 +845,9 @@ export class BlossomStore implements StoreWithMeta {
       })
     );
 
-    // Check if any succeeded
+    // Check if any succeeded (or already existed on another write server)
     const successes = results.filter(r => r.status === 'fulfilled');
-    if (successes.length === 0) {
+    if (successes.length === 0 && skippedCount === 0) {
       // All failed - record hash failure and report first error
       this.recordHashFailure(hashHex);
       const firstError = results.find(r => r.status === 'rejected') as PromiseRejectedResult;
@@ -796,7 +871,7 @@ export class BlossomStore implements StoreWithMeta {
       return null;
     }
 
-    const hashHex = toHex(hash);
+    const hashHex = toValidatedHashHex(hash);
     const readServers = this.getReadServers().filter((server) => {
       if (!requested.has(server.url)) return false;
       if (this.isServerInBackoff(server.url)) return false;
@@ -849,7 +924,7 @@ export class BlossomStore implements StoreWithMeta {
   }
 
   async has(hash: Hash): Promise<boolean> {
-    const hashHex = toHex(hash);
+    const hashHex = toValidatedHashHex(hash);
 
     for (const server of this.servers) {
       // Skip write-only servers (read defaults to true if not specified)
@@ -861,68 +936,34 @@ export class BlossomStore implements StoreWithMeta {
         continue;
       }
 
-      try {
-        const response = await fetch(`${server.url}/${hashHex}.bin`, {
-          method: 'HEAD',
-          signal: AbortSignal.timeout(HEAD_TIMEOUT_MS),
-        });
-        if (response.ok) {
-          this.log({ operation: 'has', server: server.url, hash: hashHex, success: true });
-          this.recordSuccess(server.url);
-          return true;
-        }
-        // 404 is expected, not an error - don't backoff
-        // Other errors trigger backoff
-        if (response.status !== 404 && response.status >= 500) {
-          this.recordError(server.url);
-        }
-      } catch (e) {
-        this.log({ operation: 'has', server: server.url, hash: hashHex, success: false, error: e instanceof Error ? e.message : 'Network error' });
-        this.recordError(server.url);
-        continue;
+      if (await this.hasOnServer(server, hashHex)) {
+        return true;
       }
     }
 
     return false;
   }
 
-  /**
-   * Check if hash exists on write-enabled servers only
-   * Used before upload to avoid skipping uploads based on read-only server existence
-   */
-  private async hasOnWriteServers(hash: Hash): Promise<boolean> {
-    const hashHex = toHex(hash);
-
-    for (const server of this.servers) {
-      // Only check write-enabled servers
-      if (!server.write) {
-        continue;
+  private async hasOnServer(server: BlossomServer, hashHex: string): Promise<boolean> {
+    try {
+      const response = await fetch(`${server.url}/${hashHex}.bin`, {
+        method: 'HEAD',
+        credentials: 'omit',
+        signal: AbortSignal.timeout(HEAD_TIMEOUT_MS),
+      });
+      if (response.ok) {
+        this.log({ operation: 'has', server: server.url, hash: hashHex, success: true });
+        this.recordSuccess(server.url);
+        return true;
       }
-      // Skip servers in backoff
-      if (this.isServerInBackoff(server.url)) {
-        continue;
-      }
-
-      try {
-        const response = await fetch(`${server.url}/${hashHex}.bin`, {
-          method: 'HEAD',
-          signal: AbortSignal.timeout(HEAD_TIMEOUT_MS),
-        });
-        if (response.ok) {
-          this.log({ operation: 'has', server: server.url, hash: hashHex, success: true });
-          this.recordSuccess(server.url);
-          return true;
-        }
-        // 404 is expected, not an error - don't backoff
-        // Other errors trigger backoff
-        if (response.status !== 404 && response.status >= 500) {
-          this.recordError(server.url);
-        }
-      } catch (e) {
-        this.log({ operation: 'has', server: server.url, hash: hashHex, success: false, error: e instanceof Error ? e.message : 'Network error' });
+      // 404 is expected, not an error - don't backoff
+      // Other errors trigger backoff
+      if (response.status !== 404 && response.status >= 500) {
         this.recordError(server.url);
-        continue;
       }
+    } catch (e) {
+      this.log({ operation: 'has', server: server.url, hash: hashHex, success: false, error: e instanceof Error ? e.message : 'Network error' });
+      this.recordError(server.url);
     }
 
     return false;
@@ -934,11 +975,12 @@ export class BlossomStore implements StoreWithMeta {
       throw new Error('No write-enabled server configured');
     }
 
+    const hashHex = toValidatedHashHex(hash);
     const authHeader = await this.createAuthHeader('delete', hash);
-    const hashHex = toHex(hash);
 
     const response = await fetch(`${writeServer.url}/${hashHex}.bin`, {
       method: 'DELETE',
+      credentials: 'omit',
       headers: {
         'Authorization': authHeader,
       },

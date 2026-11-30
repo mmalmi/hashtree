@@ -481,7 +481,10 @@ impl<S: Store> HashTree<S> {
         // Check if it's a tree node
         if is_tree_node(&decrypted) {
             let node = decode_tree_node(&decrypted)?;
-            let declared_size: u64 = node.links.iter().map(|l| l.size).sum();
+            let declared_size: u64 = node
+                .links
+                .iter()
+                .fold(0u64, |acc, l| acc.saturating_add(l.size));
             Self::ensure_size_limit(max_size, declared_size)?;
 
             let mut bytes_read = 0u64;
@@ -911,7 +914,10 @@ impl<S: Store> HashTree<S> {
 
         // It's a tree - reassemble chunks
         let node = decode_tree_node(&data)?;
-        let declared_size: u64 = node.links.iter().map(|l| l.size).sum();
+        let declared_size: u64 = node
+            .links
+            .iter()
+            .fold(0u64, |acc, l| acc.saturating_add(l.size));
         Self::ensure_size_limit(max_size, declared_size)?;
 
         let mut bytes_read = 0u64;
@@ -1050,7 +1056,9 @@ impl<S: Store> HashTree<S> {
 
             let decrypted_child = self.read_link_bytes(link).await?;
             if let Some(child_node) = Self::decode_linked_file_node(link, &decrypted_child)? {
-                Box::pin(self.append_range(&child_node, start, end, child_start, result)).await?;
+                let child_limit = end.min(child_end);
+                Box::pin(self.append_range(&child_node, start, child_limit, child_start, result))
+                    .await?;
                 continue;
             }
 
@@ -1124,10 +1132,18 @@ impl<S: Store> HashTree<S> {
                 if out.is_empty() {
                     // First leaf: reuse its allocation and reserve the declared
                     // remainder, bounded so a bogus size cannot over-allocate.
-                    let declared: u64 = node.links.iter().map(|l| l.size).sum();
+                    let declared: u64 = node
+                        .links
+                        .iter()
+                        .fold(0u64, |acc, l| acc.saturating_add(l.size));
+                    let max_reserve = max_size.map_or(ASSEMBLE_MAX_RESERVE_BYTES, |limit| {
+                        limit
+                            .saturating_sub(*bytes_read)
+                            .min(ASSEMBLE_MAX_RESERVE_BYTES)
+                    });
                     let extra = declared
                         .saturating_sub(child_data.len() as u64)
-                        .min(ASSEMBLE_MAX_RESERVE_BYTES);
+                        .min(max_reserve);
                     *out = child_data;
                     out.reserve(extra as usize);
                 } else {

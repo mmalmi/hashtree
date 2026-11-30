@@ -73,8 +73,15 @@ formula_class_name() {
 
 escape_ruby_string() {
     local value="$1"
+    case "$value" in
+        *$'\n'*|*$'\r'*)
+            echo "Control characters are not allowed in Ruby formula strings" >&2
+            exit 1
+            ;;
+    esac
     value="${value//\\/\\\\}"
     value="${value//\"/\\\"}"
+    value="${value//#/\\#}"
     printf '%s' "$value"
 }
 
@@ -112,6 +119,14 @@ write_formula() {
     local output_file="$1"
     local class_name="$2"
     local formula_version="${VERSION#v}"
+    if [[ ! "$formula_version" =~ ^[0-9A-Za-z._+-]+$ ]]; then
+        echo "Invalid formula version: $VERSION" >&2
+        exit 1
+    fi
+    if [[ ! "$class_name" =~ ^[A-Z][0-9A-Za-z]*$ ]]; then
+        echo "Invalid Ruby formula class name: $class_name" >&2
+        exit 1
+    fi
     local homepage_escaped desc_escaped license_escaped
     local url_macos_arm url_macos_x86 url_linux_arm url_linux_x86
     local sha_macos_arm sha_macos_x86 sha_linux_arm sha_linux_x86

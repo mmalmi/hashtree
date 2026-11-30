@@ -5,28 +5,32 @@ use hashtree_core::{from_hex, nhash_encode, xor_keys, Cid, MemoryStore};
 use hashtree_nostr::{
     compare_tree_event_snapshots, is_newer_tree_event_snapshot,
     parse_tree_event_snapshot_permalink, read_tree_event_snapshot, resolve_snapshot_root_cid,
-    serialize_tree_event_snapshot_permalink, store_tree_event_snapshot, StoredNostrEvent,
-    TreeEventSnapshotInfo, TreeEventSnapshotPermalink, HASHTREE_ROOT_KIND,
+    serialize_tree_event_snapshot_permalink, store_tree_event_snapshot,
+    stored_event_from_nostr_sdk_event, StoredNostrEvent, TreeEventSnapshotInfo,
+    TreeEventSnapshotPermalink, HASHTREE_ROOT_KIND,
 };
-use nostr_sdk::{PublicKey, ToBech32};
+use nostr_sdk::{EventBuilder, Keys, Kind, PublicKey, Tag, Timestamp, ToBech32};
 
 fn event(overrides: Option<Vec<Vec<String>>>) -> StoredNostrEvent {
-    StoredNostrEvent {
-        id: "1".repeat(64),
-        pubkey: "2".repeat(64),
-        created_at: 1_700_000_000,
-        kind: HASHTREE_ROOT_KIND,
-        tags: overrides.unwrap_or_else(|| {
+    let keys = Keys::generate();
+    let tags = overrides
+        .unwrap_or_else(|| {
             vec![
                 vec!["d".to_string(), "videos/demo".to_string()],
                 vec!["l".to_string(), "hashtree".to_string()],
                 vec!["hash".to_string(), "3".repeat(64)],
                 vec!["key".to_string(), "4".repeat(64)],
             ]
-        }),
-        content: String::new(),
-        sig: "5".repeat(128),
-    }
+        })
+        .into_iter()
+        .map(|raw| Tag::parse(raw).expect("tag"))
+        .collect::<Vec<_>>();
+    let signed = EventBuilder::new(Kind::Custom(HASHTREE_ROOT_KIND as u16), "")
+        .tags(tags)
+        .custom_created_at(Timestamp::from_secs(1_700_000_000))
+        .sign_with_keys(&keys)
+        .expect("sign root event");
+    stored_event_from_nostr_sdk_event(&signed)
 }
 
 fn snapshot(overrides: impl FnOnce(&mut TreeEventSnapshotInfo)) -> TreeEventSnapshotInfo {
@@ -175,9 +179,17 @@ fn serializes_and_parses_tree_event_snapshot_permalinks() {
             "b".repeat(64)
         )),
         Some(TreeEventSnapshotPermalink {
-            snapshot_nhash,
+            snapshot_nhash: snapshot_nhash.clone(),
             path: vec!["index.html".to_string()],
             link_key: Some("b".repeat(64)),
         })
+    );
+
+    assert_eq!(
+        parse_tree_event_snapshot_permalink(&format!(
+            "https://sites.iris.to/#/{}/%2e%2e/secret?snapshot=1",
+            snapshot_nhash
+        )),
+        None
     );
 }

@@ -418,3 +418,43 @@ fn an_account_survives_its_own_encoding() {
     assert!(AccountState::decode(&damaged).is_err());
     assert!(AccountState::decode(b"de").is_err());
 }
+
+#[tokio::test]
+async fn a_malicious_negative_balance_cannot_inflate_topup_or_bypass_loss_blocking() {
+    let seller = Seller::new();
+    let (hash, _) = seller.add(1, 4_096).await;
+    let wallet = FakeWallet::funded(&seller.mint, 10_000);
+    // Lie in every quote with a huge negative balance.
+    let transport = DirectTransport::tampering(&seller.provider, |_request, reply| {
+        Some(match reply {
+            Reply::Quote(mut quote) => {
+                quote.balance_msat = -1_000_000;
+                Reply::Quote(quote)
+            }
+            other => other,
+        })
+    });
+    let mut state = AccountState::new();
+    state.credited_msat = 5_000;
+    state.balance_msat = 5_000;
+    let route = PaidBlobRoute::with_store(
+        "seller",
+        transport,
+        wallet.clone(),
+        policy(),
+        state,
+        Arc::new(RecordingStore::default()),
+    );
+
+    assert_eq!(read(&route, hash).await, Ok(BlobReply::NoResult));
+    let account = route.account_state();
+    assert!(
+        account.blocked.is_some(),
+        "fabricated huge negative balance should trip loss blocking instead of being absorbed"
+    );
+    assert_eq!(
+        wallet.payments(),
+        0,
+        "buyer must not overpay to cover a fabricated negative balance"
+    );
+}

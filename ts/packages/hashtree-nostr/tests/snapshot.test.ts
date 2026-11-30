@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { HashTree, MemoryStore, nhashEncode } from '@hashtree/core';
+import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure';
 import {
   decodeSignedNostrEventJson,
   encodeSignedNostrEventJson,
@@ -12,21 +13,28 @@ import {
 } from '../src/snapshot.js';
 import type { StoredNostrEvent } from '../src/events.js';
 
+const TEST_SECRET_KEY = generateSecretKey();
+
 function makeEvent(overrides: Partial<StoredNostrEvent> = {}): StoredNostrEvent {
+  const signed = finalizeEvent(
+    {
+      created_at: overrides.created_at ?? 1_700_000_000,
+      kind: overrides.kind ?? HASHTREE_ROOT_KIND,
+      tags: overrides.tags ?? [
+        ['d', 'videos/demo'],
+        ['l', 'hashtree'],
+        ['hash', '3'.repeat(64)],
+        ['key', '4'.repeat(64)],
+      ],
+      content: overrides.content ?? '',
+    },
+    TEST_SECRET_KEY,
+  );
   return {
-    id: '1'.repeat(64),
-    pubkey: '2'.repeat(64),
-    created_at: 1_700_000_000,
-    kind: HASHTREE_ROOT_KIND,
-    tags: [
-      ['d', 'videos/demo'],
-      ['l', 'hashtree'],
-      ['hash', '3'.repeat(64)],
-      ['key', '4'.repeat(64)],
-    ],
-    content: '',
-    sig: '5'.repeat(128),
-    ...overrides,
+    ...signed,
+    ...(overrides.id !== undefined ? { id: overrides.id } : {}),
+    ...(overrides.pubkey !== undefined ? { pubkey: overrides.pubkey } : {}),
+    ...(overrides.sig !== undefined ? { sig: overrides.sig } : {}),
   };
 }
 
@@ -103,5 +111,11 @@ describe('Nostr event snapshots', () => {
     expect(parsed.rootCid.key).toBeUndefined();
     expect(parsed.encryptedKey).toBe('6'.repeat(64));
     expect(parsed.keyId).toBe('7'.repeat(64));
+  });
+
+  it('rejects forged signatures in snapshots and root parsing', () => {
+    const forged = makeEvent({ sig: 'f'.repeat(128) });
+    expect(() => encodeSignedNostrEventJson(forged)).toThrow(/Invalid Nostr event id or signature/);
+    expect(parseHashtreeRootEvent(forged)).toBeNull();
   });
 });

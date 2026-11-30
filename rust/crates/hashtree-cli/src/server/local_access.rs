@@ -11,12 +11,41 @@ use axum::{
 use serde_json::json;
 use std::net::{IpAddr, SocketAddr};
 
-/// A peer is local only when it connects from loopback and the request carries
-/// no forwarding markers. A reverse proxy on the same host also connects from
-/// loopback, so markers can only remove access; their values never establish
-/// locality.
+fn host_header_is_loopback(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(axum::http::header::HOST) else {
+        return true;
+    };
+    let Ok(raw) = raw.to_str() else {
+        return false;
+    };
+    let host = raw.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    let hostname = if let Some(bracketed) = host.strip_prefix('[') {
+        let Some((addr, rest)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if !rest.is_empty() && !rest.starts_with(':') {
+            return false;
+        }
+        addr
+    } else {
+        host.split(':').next().unwrap_or("")
+    };
+    hostname == "localhost"
+        || hostname == "127.0.0.1"
+        || hostname == "::1"
+        || hostname.ends_with(".localhost")
+}
+
+/// A peer is local only when it connects from loopback, carries no forwarding
+/// markers, and targets a loopback Host header (preventing DNS rebinding).
+/// A reverse proxy on the same host also connects from loopback, so markers
+/// can only remove access; their values never establish locality.
 pub(super) fn is_direct_loopback(ip: IpAddr, headers: &HeaderMap) -> bool {
     ip.is_loopback()
+        && host_header_is_loopback(headers)
         && !headers.keys().any(|name| {
             let name = name.as_str();
             name.starts_with("x-forwarded-")

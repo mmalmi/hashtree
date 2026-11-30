@@ -371,7 +371,18 @@ fn basic_auth_authorized(headers: &HeaderMap, auth: &AuthCredentials) -> bool {
         return false;
     };
     let expected = format!("{}:{}", auth.username, auth.password);
-    decoded_str == expected
+    constant_time_eq(decoded_str.as_bytes(), expected.as_bytes())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn unauthorized_basic_response() -> Response<Body> {

@@ -1955,6 +1955,10 @@ impl StorageRouter {
                     match Self::run_s3_future_sync(async move { output.body.collect().await }) {
                         Ok(Ok(body)) => {
                             let data = body.into_bytes().to_vec();
+                            if hashtree_core::sha256(&data) != *hash {
+                                tracing::warn!("S3 content hash mismatch for {}", to_hex(hash));
+                                return Ok(None);
+                            }
                             // Cache locally for future reads
                             let _ = self.local.put_sync(*hash, &data);
                             return Ok(Some(data));
@@ -2552,7 +2556,13 @@ impl HashtreeStore {
         unsafe {
             env_options.flags(env_flags);
         }
-        let env = unsafe { ManagedEnv::open(&env_options, path)? };
+        let env = unsafe {
+            ManagedEnv::open_with_no_lock(
+                &env_options,
+                path,
+                env_flags.contains(EnvFlags::NO_LOCK),
+            )?
+        };
         let _ = env.clear_stale_readers();
         if env.info().map_size < metadata_map_size {
             unsafe { env.resize(metadata_map_size) }?;
@@ -3636,7 +3646,10 @@ impl HashtreeStore {
 
         for (i, chunk_hash) in metadata.chunk_hashes.iter().enumerate().skip(start_idx) {
             let chunk_size = metadata.chunk_sizes[i];
-            let chunk_end = current_offset + chunk_size - 1;
+            if chunk_size == 0 {
+                continue;
+            }
+            let chunk_end = current_offset.saturating_add(chunk_size).saturating_sub(1);
 
             // Check if this chunk overlaps with requested range
             if chunk_end >= start && current_offset <= end {
@@ -4032,9 +4045,14 @@ impl Iterator for FileRangeChunksOwned {
 
         let chunk_hash = &self.metadata.chunk_hashes[self.current_chunk_idx];
         let chunk_size = self.metadata.chunk_sizes[self.current_chunk_idx];
-        let chunk_end = self.current_offset + chunk_size - 1;
-
         self.current_chunk_idx += 1;
+        if chunk_size == 0 {
+            return self.next();
+        }
+        let chunk_end = self
+            .current_offset
+            .saturating_add(chunk_size)
+            .saturating_sub(1);
 
         if chunk_end < self.start || self.current_offset > self.end {
             self.current_offset += chunk_size;

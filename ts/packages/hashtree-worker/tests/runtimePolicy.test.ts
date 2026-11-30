@@ -132,4 +132,28 @@ describe('native htree runtime policy', () => {
     expect(shouldPreferSameOriginHtreeRoutes(windowLike)).toBe(true);
     expect(resolveRuntimeHtreeBaseUrl({ windowLike })).toBe('');
   });
+
+  it('rejects non-loopback and non-http htree_server query parameters', () => {
+    const remoteOnHttps = createWindowLike(
+      'https:',
+      'iris.example',
+      '?htree_server=https%3A%2F%2Fattacker.example',
+    );
+    expect(getInjectedHtreeServerUrl(remoteOnHttps)).toBeNull();
+    expect(canUseInjectedHtreeServerUrl(remoteOnHttps)).toBe(false);
+
+    const remoteOnLoopback = createWindowLike(
+      'http:',
+      'audio.htree.localhost',
+      '?htree_server=https%3A%2F%2Fattacker.example',
+    );
+    expect(getInjectedHtreeServerUrl(remoteOnLoopback)).toBeNull();
+
+    const jsScheme = createWindowLike(
+      'http:',
+      'audio.htree.localhost',
+      '?htree_server=javascript%3Aalert(1)',
+    );
+    expect(getInjectedHtreeServerUrl(jsScheme)).toBeNull();
+  });
 });

@@ -102,6 +102,15 @@ pub fn root_page() -> Html<&'static str> {
             }
         }
 
+        function escapeHtml(value) {
+            return String(value ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
         function getAuthHeaders() {
             if (AUTH_USER && AUTH_PASS) {
                 const credentials = btoa(`${AUTH_USER}:${AUTH_PASS}`);
@@ -117,15 +126,18 @@ pub fn root_page() -> Html<&'static str> {
             if (data.pins && data.pins.length > 0) {
                 pinList.innerHTML = data.pins.map(pin => {
                     const icon = pin.is_directory ? '📁' : '📄';
+                    const safeCid = escapeHtml(pin.cid);
+                    const safeName = escapeHtml(pin.name);
+                    const encodedCid = encodeURIComponent(pin.cid || '');
                     return `<div style="padding: 10px; margin: 5px 0; background: #0a0a0a; border-radius: 6px; display: flex; align-items: center; justify-content: space-between;">
                         <div style="flex: 1;">
                             <div style="margin-bottom: 5px;">
                                 <span style="font-size: 18px;">${icon}</span>
-                                <a href="/${pin.cid}" style="font-weight: 600; margin-left: 8px;">${pin.name}</a>
+                                <a href="/${encodedCid}" style="font-weight: 600; margin-left: 8px;">${safeName}</a>
                             </div>
-                            <div class="cid" style="font-size: 12px; opacity: 0.7; margin-left: 26px;">${pin.cid}</div>
+                            <div class="cid" style="font-size: 12px; opacity: 0.7; margin-left: 26px;">${safeCid}</div>
                         </div>
-                        <button onclick="unpinCID('${pin.cid}')" style="padding: 5px 15px; font-size: 12px;">Unpin</button>
+                        <button data-unpin-cid="${safeCid}" onclick="unpinCID(this.dataset.unpinCid)" style="padding: 5px 15px; font-size: 12px;">Unpin</button>
                     </div>`;
                 }).join('');
             } else {
@@ -186,17 +198,17 @@ pub fn root_page() -> Html<&'static str> {
                 }
                 const data = await response.json();
                 if (data.error) {
-                    gitRepos.innerHTML = `<p style="color: #666;">${data.error}</p>`;
+                    gitRepos.innerHTML = `<p style="color: #666;">${escapeHtml(data.error)}</p>`;
                     return;
                 }
                 if (!data.has_repo || data.branches.length === 0) {
-                    const cloneUrl = window.location.origin + data.clone_url;
+                    const cloneUrl = escapeHtml(window.location.origin + data.clone_url);
                     gitRepos.innerHTML = `<p style="color: #666;">No repositories yet</p>
                         <p style="font-size: 12px; color: #888; margin-top: 10px;">Push a repo:</p>
                         <code style="display: block; background: #0a0a0a; padding: 10px; border-radius: 4px; font-size: 12px; word-break: break-all;">git remote add hashtree ${cloneUrl}<br>git push hashtree main</code>`;
                     return;
                 }
-                const cloneUrl = window.location.origin + data.clone_url;
+                const cloneUrl = escapeHtml(window.location.origin + data.clone_url);
                 gitRepos.innerHTML = `
                     <div style="padding: 10px; margin: 5px 0; background: #0a0a0a; border-radius: 6px;">
                         <div style="margin-bottom: 10px;">
@@ -209,7 +221,7 @@ pub fn root_page() -> Html<&'static str> {
                         </div>
                         <div style="font-size: 12px;">
                             <span style="color: #888;">Branches:</span>
-                            ${data.branches.map(b => `<span style="background: #667eea33; padding: 2px 8px; border-radius: 4px; margin-left: 5px;">${b.name}</span>`).join('')}
+                            ${data.branches.map(b => `<span style="background: #667eea33; padding: 2px 8px; border-radius: 4px; margin-left: 5px;">${escapeHtml(b.name)}</span>`).join('')}
                         </div>
                     </div>`;
             } catch (e) {
@@ -258,7 +270,7 @@ pub fn root_page() -> Html<&'static str> {
 
                 if (data.success) {
                     status.className = 'status success';
-                    status.innerHTML = `Upload successful! CID: <a href="/${data.cid}" class="cid">${data.cid}</a>`;
+                    status.innerHTML = `Upload successful! CID: <a href="/${encodeURIComponent(data.cid || '')}" class="cid">${escapeHtml(data.cid)}</a>`;
                     loadPins();
                     loadStats();
                 } else {
@@ -297,7 +309,7 @@ pub fn root_page() -> Html<&'static str> {
                     status.textContent = `Error: ${data.error}`;
                 } else {
                     status.className = 'status success';
-                    status.innerHTML = `Resolved! Hash: <a href="/${data.hash}" class="cid">${data.hash}</a>`;
+                    status.innerHTML = `Resolved! Hash: <a href="/${encodeURIComponent(data.hash || '')}" class="cid">${escapeHtml(data.hash)}</a>`;
                     // Open in new tab
                     window.open(`/n/${encodeURIComponent(npub)}/${encodeURIComponent(tree)}`, '_blank');
                 }
@@ -339,9 +351,9 @@ pub fn root_page() -> Html<&'static str> {
                             <div style="padding: 10px; margin: 5px 0; background: #0a0a0a; border-radius: 6px;">
                                 <div style="margin-bottom: 5px;">
                                     <span style="font-size: 18px;">🌲</span>
-                                    <a href="/n/${encodeURIComponent(npub)}/${encodeURIComponent(t.name)}" style="font-weight: 600; margin-left: 8px;">${t.name}</a>
+                                    <a href="/n/${encodeURIComponent(npub)}/${encodeURIComponent(t.name)}" style="font-weight: 600; margin-left: 8px;">${escapeHtml(t.name)}</a>
                                 </div>
-                                <div class="cid" style="font-size: 12px; opacity: 0.7; margin-left: 26px;">${t.hash}</div>
+                                <div class="cid" style="font-size: 12px; opacity: 0.7; margin-left: 26px;">${escapeHtml(t.hash)}</div>
                             </div>
                         `).join('');
                     } else {
