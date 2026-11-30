@@ -202,25 +202,27 @@ impl RepairWitness {
         );
         // The protected repair executable is independent of the running catchup
         // executable. Hash it only when the bridge is actually needed.
+        // Debug ELF binaries with full DWARF symbols can exceed 256 MiB.
+        const MAX_REPAIR_EXECUTABLE_BYTES: u64 = 1024 * 1024 * 1024;
         let metadata = std::fs::symlink_metadata(&self.tool.binary_file)?;
         ensure!(
             metadata.is_file()
                 && !metadata.file_type().is_symlink()
-                && metadata.len() <= 256 * 1024 * 1024,
+                && metadata.len() <= MAX_REPAIR_EXECUTABLE_BYTES,
             "invalid protected repair executable"
         );
-        let mut file = File::open(&self.tool.binary_file)?.take(256 * 1024 * 1024 + 1);
+        let mut file = File::open(&self.tool.binary_file)?.take(MAX_REPAIR_EXECUTABLE_BYTES + 1);
         let mut hash = Sha256::new();
         let mut buffer = [0u8; 65536];
-        let mut size = 0usize;
+        let mut size = 0u64;
         loop {
             let read = file.read(&mut buffer)?;
             if read == 0 {
                 break;
             }
-            size += read;
+            size = size.saturating_add(read as u64);
             ensure!(
-                size <= 256 * 1024 * 1024,
+                size <= MAX_REPAIR_EXECUTABLE_BYTES,
                 "protected repair executable exceeds bound"
             );
             hash.update(&buffer[..read]);
