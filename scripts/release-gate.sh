@@ -132,7 +132,28 @@ run_pool_migration_systemd_gate() {
       -- --test-threads=1 || exit $?
     cargo test --locked -p hashtree-cli --bin htree \
       fd_census::tests -- --test-threads=1 || exit $?
-    cargo test --locked -p hashtree-cli --test pool_migration \
+    local controller_fixture_bin
+    controller_fixture_bin="$(
+      cargo test --locked -p hashtree-cli --bin htree --no-run --message-format=json \
+        | python3 -c '
+import json, sys
+for line in sys.stdin:
+    try:
+        artifact = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if (
+        artifact.get("reason") == "compiler-artifact"
+        and artifact.get("target", {}).get("name") == "htree"
+        and artifact.get("profile", {}).get("test") is True
+        and artifact.get("executable")
+    ):
+        print(artifact["executable"])
+        break
+'
+    )"
+    HTREE_POOL_CONTROLLER_FIXTURE_BIN="$controller_fixture_bin" \
+      cargo test --locked -p hashtree-cli --test pool_migration \
       -- --ignored --test-threads=1 || exit $?
   )
 }

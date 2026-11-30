@@ -983,6 +983,14 @@ fn controller_fixture_binary() -> &'static Path {
     static BINARY: OnceLock<PathBuf> = OnceLock::new();
     BINARY
         .get_or_init(|| {
+            if let Some(path) = std::env::var_os("HTREE_POOL_CONTROLLER_FIXTURE_BIN")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+            {
+                if path.is_file() {
+                    return path;
+                }
+            }
             // Cargo releases its build lock before running integration tests. Build
             // the unit-test harness once from the workspace root so it reuses the
             // exact workspace feature set already compiled by `release-gate.sh`;
@@ -1651,7 +1659,6 @@ UMask=0027\nStandardOutput=append:{}\nStandardError=append:{}\n",
     write_file(&local_fragment, template.as_bytes());
     sudo_success(&[
         "/usr/bin/install",
-        "-s",
         "-o",
         "root",
         "-g",
@@ -1664,7 +1671,6 @@ UMask=0027\nStandardOutput=append:{}\nStandardError=append:{}\n",
     if let Some(fixture_binary) = fixture_binary {
         sudo_success(&[
             "/usr/bin/install",
-            "-s",
             "-o",
             "root",
             "-g",
@@ -1793,7 +1799,6 @@ UMask=0027\nStandardOutput=append:{}\nStandardError=append:{}\n",
             path.to_str().expect("UTF-8 controller evidence"),
         ]);
     }
-    sudo_success(&["/usr/bin/systemctl", "--system", "daemon-reload"]);
 
     let target_data = scenario.pool_path.parent().expect("target data directory");
     let final_phase = state["phase"] != "online-bounded";
