@@ -244,7 +244,7 @@ class WindowsEnvironmentProfileTests(unittest.TestCase):
         manifest = Path(__file__).resolve().parents[1] / "release-inputs.json"
         sdk = json.loads(manifest.read_text())["native"]["x86_64-pc-windows-msvc"]["sdk"]
         profiles = sdk["profiles"]
-        for image in ("20261112.366.7", "20261116.370.1"):
+        for image in ("20261112.366.7", "20261116.370.1", "20261123.376.1"):
             self.assertIn({
                 "image_version": image,
                 "visual_studio_version": "17.14.37906.3",
