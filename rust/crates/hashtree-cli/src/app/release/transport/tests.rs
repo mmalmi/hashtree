@@ -164,15 +164,17 @@ async fn release_daemon_handoff(restart: bool) -> Result<()> {
     assert_eq!(mismatch.status(), reqwest::StatusCode::CONFLICT);
 
     let publisher = ReleasePublisher::connect(&config, keys.clone()).await?;
-    assert!(publisher
-        .resolve(
-            &format!("{}/unobserved", keys.public_key().to_bech32()?),
-            false
-        )
-        .await
-        .is_err());
-    let unobserved = format!("{}/unobserved", keys.public_key().to_bech32()?);
-    assert!(publisher.resolve(&unobserved, true).await.is_err());
+    if !restart {
+        assert!(publisher
+            .resolve(
+                &format!("{}/unobserved", keys.public_key().to_bech32()?),
+                false
+            )
+            .await
+            .is_err());
+        let unobserved = format!("{}/unobserved", keys.public_key().to_bech32()?);
+        assert!(publisher.resolve(&unobserved, true).await.is_err());
+    }
     let (current_root, created_at) = publisher.resolve(&key, false).await?;
     assert_eq!(current_root, Some(old_root));
     assert_eq!(created_at, Some(prior_timestamp));

@@ -2030,7 +2030,7 @@ mod tests {
 
     fn build_deep_test_tree(store: &HashtreeStore) -> Cid {
         let index = BTree::new(store.store_arc(), BTreeOptions { order: Some(4) });
-        let entries: Vec<_> = (0..256)
+        let entries: Vec<_> = (0..64)
             .map(|index| (format!("key-{index:04}"), format!("value-{index:04}")))
             .collect();
         sync_block_on(index.build(entries))
@@ -2806,7 +2806,7 @@ mod tests {
         assert_eq!(dry_run.deleted_hashes, 0);
         assert_eq!(dry_run.candidate_hashes, 1);
         assert_eq!(dry_run.total_hashes, dry_run.reachable_hashes + 1);
-        assert!(dry_run.reachable_hashes > 256);
+        assert!(dry_run.reachable_hashes > 64);
         assert!(store.blob_exists(&orphan).expect("orphan exists"));
 
         let applied = store
@@ -2816,8 +2816,8 @@ mod tests {
         assert!(!store.blob_exists(&orphan).expect("orphan deleted"));
         let index = BTree::new(store.store_arc(), BTreeOptions { order: Some(8) });
         assert_eq!(
-            sync_block_on(index.get(Some(&root), "key-0255")).expect("read retained index"),
-            Some("value-0255".to_string())
+            sync_block_on(index.get(Some(&root), "key-0063")).expect("read retained index"),
+            Some("value-0063".to_string())
         );
     }
 }

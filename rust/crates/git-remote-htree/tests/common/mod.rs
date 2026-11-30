@@ -881,6 +881,8 @@ social_graph_crawl_depth = 0
                 ),
             ),
             ("HTREE_VERBOSE".to_string(), "1".to_string()),
+            ("HTREE_ROOT_QUERY_WINDOW_MS".to_string(), "300".to_string()),
+            ("HTREE_RESOLVE_WINDOW_MS".to_string(), "300".to_string()),
         ]
     }
 

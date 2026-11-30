@@ -15,7 +15,13 @@ pub(crate) async fn target(
         return Ok(target);
     }
     eprintln!("Looking for matches in your social graph...");
-    let results = search(input, git, Duration::from_secs(5), Some(data_dir)).await?;
+    let window = std::env::var("HTREE_DISCOVERY_WINDOW_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_secs(5));
+    let results = search(input, git, window, Some(data_dir)).await?;
     choose(
         &results,
         if git { "git clone" } else { "htree get" },

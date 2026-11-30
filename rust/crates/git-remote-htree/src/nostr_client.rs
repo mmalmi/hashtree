@@ -104,6 +104,21 @@ const IRIS_GIT_WEB_BASE_URL: &str = "https://git.iris.to/#";
 const LOCAL_DAEMON_QUERY_TIMEOUT_SECS: u64 = 8;
 const REPO_PUBLISH_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn root_query_window(timeout_secs: u64) -> (Duration, Duration) {
+    if let Ok(raw) = std::env::var("HTREE_ROOT_QUERY_WINDOW_MS") {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            if ms > 0 {
+                let window = Duration::from_millis(ms);
+                return (window, window.min(Duration::from_millis(50)));
+            }
+        }
+    }
+    (
+        Duration::from_secs(timeout_secs.saturating_sub(2).max(3)),
+        Duration::from_millis(300),
+    )
+}
+
 fn local_daemon_query_timeout(request_timeout_secs: u64, local_daemon_only: bool) -> Duration {
     let timeout_secs = if local_daemon_only {
         request_timeout_secs.max(LOCAL_DAEMON_QUERY_TIMEOUT_SECS)
@@ -1133,7 +1148,7 @@ impl NostrClient {
         let filter = build_repo_event_filter(author, repo_name);
         // Preserve the caller's observation window past EOSE. The blob resolver's
         // shorter resolve_window is unrelated to how long signed roots may arrive.
-        let query_window = Duration::from_secs(timeout_secs.saturating_sub(2).max(3));
+        let (query_window, retry_delay) = root_query_window(timeout_secs);
         let mut root_data = None;
         let mut daemon_fallback = None;
         let mut query_error = None;
@@ -1172,7 +1187,7 @@ impl NostrClient {
                 }
             }
             if attempt == 0 && !self.relays.is_empty() {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                tokio::time::sleep(retry_delay).await;
             }
         }
         if root_data.is_none() {

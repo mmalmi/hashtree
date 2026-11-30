@@ -53,6 +53,7 @@ esac
 if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
   unset CARGO_TARGET_DIR
 fi
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 
 # The CLI test binary exercises hundreds of LMDB/server fixtures in one
 # process. Linux shells commonly default to 1,024 file descriptors, which can

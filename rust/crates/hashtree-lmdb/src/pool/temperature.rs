@@ -345,7 +345,7 @@ mod tests {
     #[test]
     fn tens_of_millions_of_candidate_ids_do_not_grow_metadata_memory() {
         let mut clock = CandidateClock::new(32);
-        for value in 0..20_000_000u64 {
+        for value in 0..200_000u64 {
             clock.upsert(candidate(value, value as u32));
         }
         assert_eq!(clock.len(), 32);

@@ -984,13 +984,20 @@ fn controller_fixture_binary() -> &'static Path {
     BINARY
         .get_or_init(|| {
             // Cargo releases its build lock before running integration tests. Build
-            // the unit-test harness once to obtain the controller's cfg(test) hook;
+            // the unit-test harness once from the workspace root so it reuses the
+            // exact workspace feature set already compiled by `release-gate.sh`;
             // the worker still runs the ordinary production htree binary.
+            let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(Path::parent)
+                .expect("rust workspace root");
             let output = Command::new(env!("CARGO"))
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .current_dir(workspace_root)
                 .args([
                     "test",
                     "--locked",
+                    "-p",
+                    "hashtree-cli",
                     "--bin",
                     "htree",
                     "--no-run",

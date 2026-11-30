@@ -3,7 +3,11 @@ use super::*;
 #[test]
 fn directory_upload_coalesces_tiny_writes_and_bounds_the_item_count() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let store = HashtreeStore::new_with_backend(temp.path(), StorageBackend::Fs, 0)?;
+    #[cfg(feature = "lmdb")]
+    let backend = StorageBackend::Lmdb;
+    #[cfg(not(feature = "lmdb"))]
+    let backend = StorageBackend::Fs;
+    let store = HashtreeStore::new_with_backend(temp.path(), backend, 0)?;
     let (batch, _tree) = store.buffered_upload_tree(&UploadOptions::public());
     let items: Vec<_> = (0u32..1024)
         .map(|i| {

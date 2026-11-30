@@ -95,7 +95,12 @@ pub(crate) async fn resolve_get_input(
     })
     .await
     .context("Failed to create nostr resolver")?;
-    let window = Duration::from_secs(10);
+    let window = std::env::var("HTREE_RESOLVE_WINDOW_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_secs(10));
     let resolved = match link_key {
         Some(link_key) => {
             resolver

@@ -132,12 +132,13 @@ fn run() -> Result<()> {
     // Name discovery never reads Git's protocol input or chooses a publisher
     // implicitly. The CLI clone command can prompt before Git creates origin.
     if url.starts_with("htree://") && discovery::is_name_query(url) {
-        let results = runtime::block_on_result(discovery::search(
-            url,
-            true,
-            std::time::Duration::from_secs(5),
-            None,
-        ))?;
+        let window = std::env::var("HTREE_DISCOVERY_WINDOW_MS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+            .map(std::time::Duration::from_millis)
+            .unwrap_or_else(|| std::time::Duration::from_secs(5));
+        let results = runtime::block_on_result(discovery::search(url, true, window, None))?;
         bail!(
             "{}For interactive selection, use htree clone <name>.",
             discovery::suggestions(&results, "git clone")

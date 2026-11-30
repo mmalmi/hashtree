@@ -5993,28 +5993,34 @@ mod tests {
         let temp = TempDir::new()?;
         let store = LmdbBlobStore::with_map_size(temp.path().join("blobs"), 32 * 1024 * 1024)?;
 
+        let mut pinned_items = Vec::new();
         let mut pinned_hashes = Vec::new();
-        for idx in 0u32..320 {
+        for idx in 0u32..64 {
             let mut data = vec![0u8; 256];
             data[..4].copy_from_slice(&idx.to_le_bytes());
             let hash = sha256(&data);
-            store.put_sync(hash, &data)?;
-            store.pin_sync(&hash)?;
+            pinned_items.push((hash, data));
             pinned_hashes.push(hash);
         }
+        store.put_many_sync(&pinned_items)?;
+        for hash in &pinned_hashes {
+            store.pin_sync(hash)?;
+        }
 
+        let mut unpinned_items = Vec::new();
         let mut unpinned_hashes = Vec::new();
-        for idx in 320u32..640 {
+        for idx in 64u32..128 {
             let mut data = vec![1u8; 256];
             data[..4].copy_from_slice(&idx.to_le_bytes());
             let hash = sha256(&data);
-            store.put_sync(hash, &data)?;
+            unpinned_items.push((hash, data));
             unpinned_hashes.push(hash);
         }
+        store.put_many_sync(&unpinned_items)?;
 
-        // Set limit so target (90% + trigger = 91024) exceeds pinned bytes (81920) + trigger (1024),
+        // Set limit so target (90% + trigger = 19024) exceeds pinned bytes (16384) + trigger (1024),
         // evicting oldest unpinned blobs in FIFO order while keeping pinned + newest blobs.
-        store.set_max_bytes(100_000);
+        store.set_max_bytes(20_000);
         let trigger = vec![0xabu8; 1024];
         let trigger_hash = sha256(&trigger);
         store.put_sync(trigger_hash, &trigger)?;

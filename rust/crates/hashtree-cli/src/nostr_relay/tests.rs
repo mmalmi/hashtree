@@ -742,7 +742,7 @@ async fn relay_caps_bluetooth_received_event_records_to_last_100() -> Result<()>
     let mut event_ids = Vec::new();
     for index in 0..(BLUETOOTH_EVENT_LOG_CAPACITY + 5) {
         let event = event_builder!(
-            Kind::TextNote,
+            Kind::Custom(20_001),
             format!("bluetooth receipt {index}"),
             [nostr::Tag::parse(vec!["cid".to_string(), format!("{index:064x}")]).unwrap()],
         )

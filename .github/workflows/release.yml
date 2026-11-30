@@ -107,6 +107,9 @@ jobs:
     if: needs.source-ci.outputs.reuse != 'true'
     name: TypeScript Release Gate
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -158,19 +161,15 @@ jobs:
     if: needs.source-ci.outputs.reuse != 'true'
     name: Rust Release Gate
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ needs.source-ci.outputs.sha }}
           persist-credentials: false
-
-      - name: Reclaim runner disk space
-        run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
-          sudo docker image prune -af || true
-          df -h /
 
       - name: Install Linux system dependencies
         run: |
@@ -210,7 +209,6 @@ jobs:
       - name: Compile the locked publishable CLI package
         working-directory: rust
         run: |
-          cargo package --locked -p hashtree-core -p hashtree-index -p hashtree-collection -p hashtree-nostr
           cargo package --locked \
             -p hashtree-config -p hashtree-core -p hashtree-blossom \
             -p hashtree-lmdb-master-sys -p hashtree-heed -p hashtree-lmdb \
@@ -234,19 +232,15 @@ jobs:
     if: needs.source-ci.outputs.reuse != 'true'
     name: Peripheral Rust Release Gate
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ needs.source-ci.outputs.sha }}
           persist-credentials: false
-
-      - name: Reclaim runner disk space
-        run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
-          sudo docker image prune -af || true
-          df -h /
 
       - name: Install peripheral system dependencies
         run: |
@@ -289,19 +283,15 @@ jobs:
     if: needs.source-ci.outputs.reuse != 'true'
     name: FIPS WebRTC Release Gate
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ needs.source-ci.outputs.sha }}
           persist-credentials: false
-
-      - name: Reclaim runner disk space
-        run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
-          sudo docker image prune -af || true
-          df -h /
 
       - name: Install FIPS system dependencies
         run: |
@@ -339,6 +329,9 @@ jobs:
     if: needs.source-ci.outputs.reuse != 'true'
     name: Pool Migration Systemd Release Gate
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262

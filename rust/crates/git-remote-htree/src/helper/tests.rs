@@ -1864,7 +1864,9 @@ fn test_command_parsing_with_spaces() {
 
 #[test]
 fn test_list_clears_remote_refs() {
-    let Some(mut helper) = create_test_helper() else {
+    let mut config = Config::default();
+    config.nostr.relays.clear();
+    let Some(mut helper) = create_test_helper_with_config(config) else {
         return;
     };
 

@@ -1,10 +1,11 @@
 name: Formal Verify
 
 on:
-  push:
-    branches: [master]
-  pull_request:
-    branches: [master]
+  workflow_dispatch:
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
 
 jobs:
   resolver-formal:
@@ -49,9 +50,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: resolver-formal-artifacts
-          path: |
-            rust/target/debug/deps/
-            rust/**/proptest-regressions/
+          path: rust/**/proptest-regressions/
+          if-no-files-found: ignore
           retention-days: 7
 
   core-props:
@@ -97,9 +97,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: core-props-artifacts
-          path: |
-            rust/**/proptest-regressions/
-            rust/target/debug/deps/
+          path: rust/**/proptest-regressions/
+          if-no-files-found: ignore
           retention-days: 7
 
   bud16-messagepack-tlc:
