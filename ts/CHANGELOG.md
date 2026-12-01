@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## TypeScript runtime 0.5.56 - 2026-12-02
+
+- Index 0.1.17 orders and routes B-tree keys in UTF-8 code-point order matching
+  Rust (including supplementary Unicode scalar values above `U+FFFF`), adds
+  zero-copy `findChild` and fast `escapeKey`/`unescapeKey`/`sortEntries` paths,
+  skips discarded oversized `putDirectory` writes on splits, eliminates
+  redundant reload reads and empty-node writes in `delete`, adds binary search
+  to range/prefix scans, replaces sequential `merge`/`mergeLinks` loops with
+  copy-on-write batch tree merges preserving unknown legacy counts, and adds
+  bounded `Promise.all` concurrency to `build`, `buildLinks`, and ranked top-k
+  block writes/root loads.
+
 ## TypeScript runtime 0.5.55 - 2026-12-01
 
 - Core 0.4.3 verifies SHA-256 digests and enforces a 128-level recursion cap in

@@ -29,7 +29,9 @@ impl<S: Store> BTree<S> {
             collect_leaf_links(&entries, keys, &mut found);
             return Ok(LookupStep::Found(found));
         }
-        Ok(LookupStep::Children(partition_lookup_children(&entries, keys)))
+        Ok(LookupStep::Children(partition_lookup_children(
+            &entries, keys,
+        )))
     }
 
     pub(super) fn get_links_recursive<'a>(
@@ -196,11 +198,7 @@ impl<S: Store> BTree<S> {
     }
 }
 
-fn collect_leaf_links(
-    entries: &[TreeEntry],
-    keys: &[String],
-    found: &mut BTreeMap<String, Cid>,
-) {
+fn collect_leaf_links(entries: &[TreeEntry], keys: &[String], found: &mut BTreeMap<String, Cid>) {
     if entries.is_empty() || keys.is_empty() {
         return;
     }
@@ -244,8 +242,9 @@ fn partition_lookup_children(entries: &[TreeEntry], keys: &[String]) -> Vec<(Cid
         // When only a few keys remain compared to remaining children, binary
         // search for the child covering `keys[start]` instead of scanning.
         if keys.len() - start < entries.len() - child_idx {
-            let next_rel = entries[child_idx + 1..]
-                .partition_point(|entry| unescape_key_cow(&entry.name).as_ref() <= keys[start].as_str());
+            let next_rel = entries[child_idx + 1..].partition_point(|entry| {
+                unescape_key_cow(&entry.name).as_ref() <= keys[start].as_str()
+            });
             child_idx += next_rel;
         }
         let end = entries

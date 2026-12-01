@@ -180,7 +180,9 @@ fn search_and_search_links_bound_prefix_reads_to_scan_limit() {
         let btree = BTree::new(Arc::clone(&store), BTreeOptions { order: Some(32) });
 
         let link_root = search
-            .build_links((0..2_000usize).map(|i| (format!("v:nostr:doc{i:04}"), cid_from_seed(i as u8))))
+            .build_links(
+                (0..2_000usize).map(|i| (format!("v:nostr:doc{i:04}"), cid_from_seed(i as u8))),
+            )
             .await
             .unwrap()
             .unwrap();

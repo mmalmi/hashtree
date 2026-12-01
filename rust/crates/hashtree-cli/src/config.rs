@@ -1513,7 +1513,10 @@ chunk_target_bytes = 65536
         expected.extend(default_write_servers());
         let expected = dedup_preserve_order(expected);
         assert_eq!(read, expected);
-        assert_eq!(read.first().map(String::as_str), Some("https://cdn.iris.to"));
+        assert_eq!(
+            read.first().map(String::as_str),
+            Some("https://cdn.iris.to")
+        );
 
         let write = config.all_write_servers();
         assert_eq!(write, default_write_servers());

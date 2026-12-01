@@ -31,7 +31,15 @@ impl<S: Store> BTree<S> {
             let cid = entry_cid(&entry);
             let count = stored_link_subtree_count(&entry);
             let first_key = unescape_key_owned(entry.name);
-            work.push((BuiltNode { first_key, cid, count }, start, end));
+            work.push((
+                BuiltNode {
+                    first_key,
+                    cid,
+                    count,
+                },
+                start,
+                end,
+            ));
             start = end;
         }
         work

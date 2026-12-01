@@ -1317,7 +1317,8 @@ impl BlossomClient {
         server: &str,
         hashes: &[String],
     ) -> Result<Option<Vec<([u8; 32], Vec<u8>)>>, BlossomError> {
-        let mut lease = HedgeStreamingLease::new(Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
+        let mut lease =
+            HedgeStreamingLease::new(Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
         self.download_batch_from_server_with_lease(server, hashes, &mut lease)
             .await
     }
@@ -1466,13 +1467,14 @@ impl BlossomClient {
             .map(|len| Vec::with_capacity(len.min(16 * 1024 * 1024)))
             .unwrap_or_default();
         loop {
-            let next_chunk = match tokio::time::timeout(DOWNLOAD_BODY_STALL_HEDGE_DELAY, resp.chunk()).await {
-                Ok(chunk) => chunk?,
-                Err(_) => {
-                    lease.release();
-                    resp.chunk().await?
-                }
-            };
+            let next_chunk =
+                match tokio::time::timeout(DOWNLOAD_BODY_STALL_HEDGE_DELAY, resp.chunk()).await {
+                    Ok(chunk) => chunk?,
+                    Err(_) => {
+                        lease.release();
+                        resp.chunk().await?
+                    }
+                };
             let Some(chunk) = next_chunk else {
                 break;
             };

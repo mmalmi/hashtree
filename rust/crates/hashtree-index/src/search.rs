@@ -113,12 +113,9 @@ impl<S: hashtree_core::Store> SearchIndex<S> {
         let changes = terms
             .iter()
             .map(|term| (format!("{prefix}{term}:{id}"), Some(value.to_string())));
-        self.btree
-            .update(root, changes)
-            .await?
-            .ok_or_else(|| {
-                SearchError::Validation("search index requires at least one term".to_string())
-            })
+        self.btree.update(root, changes).await?.ok_or_else(|| {
+            SearchError::Validation("search index requires at least one term".to_string())
+        })
     }
 
     pub async fn remove(
@@ -398,7 +395,10 @@ impl<S: hashtree_core::Store> SearchIndex<S> {
 fn decode_search_key<'a>(prefix: &str, key: &'a str) -> Option<(&'a str, &'a str)> {
     let after_prefix = key.strip_prefix(prefix)?;
     let colon_index = after_prefix.find(':')?;
-    Some((&after_prefix[..colon_index], &after_prefix[colon_index + 1..]))
+    Some((
+        &after_prefix[..colon_index],
+        &after_prefix[colon_index + 1..],
+    ))
 }
 
 fn expand_keyword_variants(raw_word: &str) -> Vec<String> {

@@ -161,12 +161,7 @@ impl<S: Store> BTree<S> {
     ) -> Result<Cid, BTreeError> {
         if let Some(root) = root {
             let result = self
-                .insert_recursive(
-                    root.clone(),
-                    key,
-                    InsertValue::String(value),
-                    true,
-                )
+                .insert_recursive(root.clone(), key, InsertValue::String(value), true)
                 .await?;
             return self.finish_insert(root, result).await;
         }
@@ -212,12 +207,7 @@ impl<S: Store> BTree<S> {
     ) -> Result<Cid, BTreeError> {
         if let Some(root) = root {
             let result = self
-                .insert_recursive(
-                    root.clone(),
-                    key,
-                    InsertValue::Link(target_cid),
-                    true,
-                )
+                .insert_recursive(root.clone(), key, InsertValue::Link(target_cid), true)
                 .await?;
             return self.finish_insert(root, result).await;
         }
@@ -234,12 +224,7 @@ impl<S: Store> BTree<S> {
     ) -> Result<Cid, BTreeError> {
         if let Some(root) = root {
             let result = self
-                .insert_recursive(
-                    root.clone(),
-                    key,
-                    InsertValue::Link(target_cid),
-                    false,
-                )
+                .insert_recursive(root.clone(), key, InsertValue::Link(target_cid), false)
                 .await?;
             return self.finish_insert(root, result).await;
         }
@@ -455,8 +440,14 @@ impl<S: Store> BTree<S> {
         }
         let end = increment_prefix(prefix);
         let mut out = Vec::with_capacity(limit.min(1024));
-        self.range_traverse(root.clone(), Some(prefix), end.as_deref(), Some(limit), &mut out)
-            .await?;
+        self.range_traverse(
+            root.clone(),
+            Some(prefix),
+            end.as_deref(),
+            Some(limit),
+            &mut out,
+        )
+        .await?;
         Ok(out)
     }
 
@@ -653,18 +644,13 @@ impl<S: Store> BTree<S> {
             return self
                 .update_links(
                     Some(base),
-                    other_entries
-                        .into_iter()
-                        .map(|(key, cid)| (key, Some(cid))),
+                    other_entries.into_iter().map(|(key, cid)| (key, Some(cid))),
                 )
                 .await;
         }
 
         let existing = self
-            .get_links(
-                Some(base),
-                other_entries.iter().map(|(key, _)| key.clone()),
-            )
+            .get_links(Some(base), other_entries.iter().map(|(key, _)| key.clone()))
             .await?;
         let changes: Vec<(String, Option<Cid>)> = other_entries
             .into_iter()
@@ -1730,7 +1716,8 @@ impl<S: Store> BTree<S> {
                 let left_name = escape_key(&split.left_first_key);
                 let right_name = escape_key(&split.right_first_key);
                 entries.swap_remove(child_idx);
-                entries.retain(|existing| existing.name != left_name && existing.name != right_name);
+                entries
+                    .retain(|existing| existing.name != left_name && existing.name != right_name);
                 entries.push(TreeEntry {
                     name: left_name,
                     hash: split.left.hash,
@@ -2190,8 +2177,15 @@ impl<S: Store> BTree<S> {
                     return Ok(());
                 }
 
-                self.range_link_traverse_limited(entry_cid(child), start, end, limit, required, out)
-                    .await?;
+                self.range_link_traverse_limited(
+                    entry_cid(child),
+                    start,
+                    end,
+                    limit,
+                    required,
+                    out,
+                )
+                .await?;
                 if out.len() >= limit {
                     return Ok(());
                 }
@@ -2545,7 +2539,9 @@ fn cid_equals(left: &Cid, right: &Cid) -> bool {
 }
 
 fn validate_required_link_node(entries: &[TreeEntry]) -> Result<(), BTreeError> {
-    let all_files = entries.iter().all(|entry| entry.link_type == LinkType::File);
+    let all_files = entries
+        .iter()
+        .all(|entry| entry.link_type == LinkType::File);
     let all_dirs = !all_files && entries.iter().all(|entry| entry.link_type == LinkType::Dir);
     if !all_files && !all_dirs {
         return Err(BTreeError::InvalidLinkTree(
