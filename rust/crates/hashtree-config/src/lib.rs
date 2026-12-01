@@ -283,10 +283,19 @@ impl Default for BlossomConfig {
     }
 }
 
+fn dedup_preserve_order(servers: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::with_capacity(servers.len());
+    let mut out = Vec::with_capacity(servers.len());
+    for server in servers {
+        if seen.insert(server.clone()) {
+            out.push(server);
+        }
+    }
+    out
+}
+
 fn default_read_servers() -> Vec<String> {
-    let mut servers: Vec<String> = DEFAULT_READ_SERVERS.iter().map(|s| s.to_string()).collect();
-    servers.sort();
-    servers
+    DEFAULT_READ_SERVERS.iter().map(|s| s.to_string()).collect()
 }
 
 fn default_write_servers() -> Vec<String> {
@@ -309,32 +318,29 @@ fn default_upload_concurrency() -> usize {
 }
 
 impl BlossomConfig {
-    /// Get all readable servers (legacy + read_servers + write_servers).
-    /// Write servers are included because freshly published immutable content
-    /// may be available there before it has replicated to dedicated read tiers.
+    /// Get all readable servers (read_servers + legacy servers + write_servers),
+    /// preserving configured priority order while deduplicating.
+    /// Dedicated read tiers come before write servers so CDN caches are tried
+    /// before direct origin fallbacks.
     pub fn all_read_servers(&self) -> Vec<String> {
-        let mut servers = self.servers.clone();
-        servers.extend(self.read_servers.clone());
+        let mut servers = self.read_servers.clone();
+        servers.extend(self.servers.clone());
         servers.extend(self.write_servers.clone());
         if servers.is_empty() {
             servers = default_read_servers();
             servers.extend(default_write_servers());
         }
-        servers.sort();
-        servers.dedup();
-        servers
+        dedup_preserve_order(servers)
     }
 
-    /// Get all write servers (legacy + write_servers)
+    /// Get all write servers (legacy + write_servers), preserving priority order.
     pub fn all_write_servers(&self) -> Vec<String> {
         let mut servers = self.servers.clone();
         servers.extend(self.write_servers.clone());
         if servers.is_empty() {
             servers = default_write_servers();
         }
-        servers.sort();
-        servers.dedup();
-        servers
+        dedup_preserve_order(servers)
     }
 }
 
@@ -810,9 +816,12 @@ upload_concurrency = 24
 
         let mut expected_read = default_read_servers();
         expected_read.extend(default_write_servers());
-        expected_read.sort();
-        expected_read.dedup();
+        let expected_read = dedup_preserve_order(expected_read);
         assert_eq!(config.all_read_servers(), expected_read);
+        assert_eq!(
+            config.all_read_servers().first().map(String::as_str),
+            Some("https://cdn.iris.to")
+        );
         assert_eq!(config.all_write_servers(), default_write_servers());
     }
 

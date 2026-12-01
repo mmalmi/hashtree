@@ -24,8 +24,8 @@ write_servers = ["https://origin.example"]
         actual.read_servers,
         [
             "https://cdn.example",
+            "https://origin.example",
             "https://legacy.example",
-            "https://origin.example"
         ]
     );
     assert!(actual.local_only);

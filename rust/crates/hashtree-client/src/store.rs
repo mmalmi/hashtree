@@ -5,9 +5,59 @@ use futures::{stream::FuturesUnordered, StreamExt};
 use hashtree_core::{Hash, Store, StoreError};
 use hashtree_fs::FsBlobStore;
 use sha2::{Digest, Sha256};
-use std::{error::Error, io::ErrorKind, path::Path, time::Duration};
+use std::{
+    error::Error,
+    io::ErrorKind,
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::sync::Notify;
 
 const MAX_BLOCK: usize = 4 * 1024 * 1024;
+const HEDGE_HEADER_DELAY: Duration = Duration::from_millis(150);
+const HEDGE_BODY_STALL_DELAY: Duration = Duration::from_secs(3);
+
+struct StreamingLease {
+    active: Arc<AtomicUsize>,
+    changed: Arc<Notify>,
+    held: bool,
+}
+
+impl StreamingLease {
+    fn new(active: Arc<AtomicUsize>, changed: Arc<Notify>) -> Self {
+        Self {
+            active,
+            changed,
+            held: false,
+        }
+    }
+
+    fn acquire(&mut self) {
+        if !self.held {
+            self.held = true;
+            self.active.fetch_add(1, Ordering::AcqRel);
+            self.changed.notify_one();
+        }
+    }
+
+    fn release(&mut self) {
+        if self.held {
+            self.held = false;
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            self.changed.notify_one();
+        }
+    }
+}
+
+impl Drop for StreamingLease {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
 
 pub struct BlobStore {
     cache: FsBlobStore,
@@ -64,28 +114,43 @@ impl BlobStore {
         })
     }
 
-    async fn fetch(&self, server: &str, hash: &Hash) -> Result<Option<Vec<u8>>> {
+    async fn fetch(
+        &self,
+        server: &str,
+        hash: &Hash,
+        mut lease: StreamingLease,
+    ) -> Result<Option<Vec<u8>>> {
         // Keep credentials, query strings and private URL paths out of diagnostics.
         let origin = reqwest::Url::parse(server)
             .map(|url| url.origin().ascii_serialization())
             .unwrap_or_else(|_| "invalid source URL".into());
         let context = || format!("Hashtree block {} from {origin}", hex::encode(hash));
-        match self.fetch_once(server, hash).await {
+        match self.fetch_once(server, hash, &mut lease).await {
             Err(error)
                 if error
                     .downcast_ref::<reqwest::Error>()
                     .is_some_and(transient_http_error) =>
             {
+                // Release any active streaming lease before backoff so a healthy
+                // fallback source can start immediately while this source waits.
+                lease.release();
                 // A partial response is never cached. Retry just this source once;
                 // the other hedged sources remain free to finish first.
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                self.fetch_once(server, hash).await.with_context(context)
+                self.fetch_once(server, hash, &mut lease)
+                    .await
+                    .with_context(context)
             }
             result => result.with_context(context),
         }
     }
 
-    async fn fetch_once(&self, server: &str, hash: &Hash) -> Result<Option<Vec<u8>>> {
+    async fn fetch_once(
+        &self,
+        server: &str,
+        hash: &Hash,
+        lease: &mut StreamingLease,
+    ) -> Result<Option<Vec<u8>>> {
         let response = self
             .http
             .get(format!(
@@ -113,9 +178,25 @@ impl BlobStore {
                 .is_none_or(|n| n <= MAX_BLOCK as u64),
             "oversized Hashtree block"
         );
+        // Response headers confirmed this source has the block; suppress blind
+        // hedging onto duplicate origins while body chunks keep arriving.
+        lease.acquire();
         let mut body = response.bytes_stream();
         let mut bytes = Vec::new();
-        while let Some(part) = body.next().await {
+        loop {
+            let next_part = match tokio::time::timeout(HEDGE_BODY_STALL_DELAY, body.next()).await {
+                Ok(part) => part,
+                Err(_) => {
+                    // No body bytes arrived within the stall window; allow hedging
+                    // to the next source while still letting this stream finish if it recovers.
+                    lease.release();
+                    body.next().await
+                }
+            };
+            let Some(part) = next_part else {
+                break;
+            };
+            lease.acquire();
             let part = part.map_err(reqwest::Error::without_url)?;
             ensure!(
                 bytes.len().saturating_add(part.len()) <= MAX_BLOCK,
@@ -140,24 +221,78 @@ impl BlobStore {
             !servers.is_empty(),
             "no Hashtree content sources configured"
         );
+        let active_streams = Arc::new(AtomicUsize::new(0));
+        let stream_changed = Arc::new(Notify::new());
         let mut pending = FuturesUnordered::new();
-        for (i, server) in servers.into_iter().enumerate() {
-            pending.push(async move {
-                // Give the existing daemon first chance; slow peers do not block
-                // other sources or get misreported as a definitive absence.
-                tokio::time::sleep(Duration::from_millis((i as u64).min(8) * 150)).await;
-                self.fetch(server, hash).await
-            });
-        }
+        let mut next = 0usize;
         let mut errors = Vec::new();
-        while let Some(result) = pending.next().await {
-            match result {
-                Ok(Some(bytes)) => {
+        let mut hedge_deadline: Option<tokio::time::Instant> = None;
+
+        macro_rules! launch_next {
+            () => {{
+                let server = servers[next];
+                next += 1;
+                pending.push(self.fetch(
+                    server,
+                    hash,
+                    StreamingLease::new(active_streams.clone(), stream_changed.clone()),
+                ));
+                hedge_deadline = (next < servers.len())
+                    .then(|| tokio::time::Instant::now() + HEDGE_HEADER_DELAY);
+            }};
+        }
+
+        while !pending.is_empty() || next < servers.len() {
+            if pending.is_empty() {
+                launch_next!();
+                continue;
+            }
+
+            let notified = stream_changed.notified();
+            tokio::pin!(notified);
+            let outcome = if next < servers.len() && active_streams.load(Ordering::Acquire) == 0 {
+                let deadline = *hedge_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + HEDGE_HEADER_DELAY);
+                tokio::select! {
+                    outcome = pending.next() => outcome,
+                    _ = tokio::time::sleep_until(deadline) => {
+                        if active_streams.load(Ordering::Acquire) == 0 {
+                            launch_next!();
+                        }
+                        continue;
+                    }
+                    _ = &mut notified => {
+                        if active_streams.load(Ordering::Acquire) > 0 {
+                            hedge_deadline = None;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                hedge_deadline = None;
+                tokio::select! {
+                    outcome = pending.next() => outcome,
+                    _ = &mut notified, if next < servers.len() => continue,
+                }
+            };
+
+            match outcome {
+                Some(Ok(Some(bytes))) => {
                     self.cache.put(*hash, bytes.clone()).await?;
                     return Ok(Some(bytes));
                 }
-                Ok(None) => {}
-                Err(error) => errors.push(format!("{error:#}")),
+                Some(Ok(None)) => {
+                    if active_streams.load(Ordering::Acquire) == 0 && next < servers.len() {
+                        launch_next!();
+                    }
+                }
+                Some(Err(error)) => {
+                    errors.push(format!("{error:#}"));
+                    if active_streams.load(Ordering::Acquire) == 0 && next < servers.len() {
+                        launch_next!();
+                    }
+                }
+                None => break,
             }
         }
         if !errors.is_empty() {

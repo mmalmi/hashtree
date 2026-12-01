@@ -10,8 +10,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::Notify;
 use tracing::{debug, warn};
 
 const UPLOAD_CHECK_BATCH_SIZE: usize = 10_000;
@@ -28,7 +33,46 @@ pub const BLOB_BATCH_DOWNLOAD_CONTENT_TYPE: &str =
 const BINARY_BATCH_UPLOAD_MAGIC: &[u8; 8] = b"HTBBV1\0\0";
 const BINARY_BATCH_UPLOAD_MAX_CONTENT_TYPE_BYTES: usize = 1024;
 const DOWNLOAD_HEDGE_DELAY: Duration = Duration::from_millis(150);
+const DOWNLOAD_BODY_STALL_HEDGE_DELAY: Duration = Duration::from_secs(3);
 const DOWNLOAD_MAX_ATTEMPTS: usize = 3;
+
+struct HedgeStreamingLease {
+    active: Arc<AtomicUsize>,
+    changed: Arc<Notify>,
+    held: bool,
+}
+
+impl HedgeStreamingLease {
+    fn new(active: Arc<AtomicUsize>, changed: Arc<Notify>) -> Self {
+        Self {
+            active,
+            changed,
+            held: false,
+        }
+    }
+
+    fn acquire(&mut self) {
+        if !self.held {
+            self.held = true;
+            self.active.fetch_add(1, Ordering::AcqRel);
+            self.changed.notify_one();
+        }
+    }
+
+    fn release(&mut self) {
+        if self.held {
+            self.held = false;
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            self.changed.notify_one();
+        }
+    }
+}
+
+impl Drop for HedgeStreamingLease {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
 
 #[derive(Error, Debug)]
 pub enum BlossomError {
@@ -1127,8 +1171,9 @@ impl BlossomClient {
         }
 
         match self
-            .hedge_read_servers(|server| async move {
-                self.download_from_server_with_retry(&server, hash).await
+            .hedge_read_servers(|server, lease| async move {
+                self.download_from_server_with_retry(&server, hash, lease)
+                    .await
             })
             .await
         {
@@ -1152,6 +1197,17 @@ impl BlossomClient {
         server: &str,
         hashes: &[String],
     ) -> Result<Option<Vec<([u8; 32], Vec<u8>)>>, BlossomError> {
+        let mut lease = HedgeStreamingLease::new(Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
+        self.download_batch_from_server_with_lease(server, hashes, &mut lease)
+            .await
+    }
+
+    async fn download_batch_from_server_with_lease(
+        &self,
+        server: &str,
+        hashes: &[String],
+        lease: &mut HedgeStreamingLease,
+    ) -> Result<Option<Vec<([u8; 32], Vec<u8>)>>, BlossomError> {
         if hashes.is_empty() {
             return Ok(Some(Vec::new()));
         }
@@ -1173,10 +1229,11 @@ impl BlossomClient {
 
         let mut last_error = String::new();
         for attempt in 0..2 {
+            lease.release();
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
-            let resp = match self
+            let mut resp = match self
                 .http
                 .post(&url)
                 .header(CONTENT_TYPE, "application/json")
@@ -1210,9 +1267,11 @@ impl BlossomClient {
                 return Err(BlossomError::DownloadFailed(last_error));
             }
 
-            let raw = match resp.bytes().await {
+            lease.acquire();
+            let raw = match Self::read_response_bytes_with_lease(&mut resp, lease).await {
                 Ok(raw) => raw,
                 Err(err) => {
+                    lease.release();
                     last_error = format!("{server}: {err}");
                     continue;
                 }
@@ -1254,8 +1313,11 @@ impl BlossomClient {
         }
 
         match self
-            .hedge_read_servers(|server| async move {
-                match self.download_batch_from_server(&server, hashes).await {
+            .hedge_read_servers(|server, mut lease| async move {
+                match self
+                    .download_batch_from_server_with_lease(&server, hashes, &mut lease)
+                    .await
+                {
                     Ok(Some(items)) if !items.is_empty() => HedgeOutcome::Win(items),
                     Ok(Some(_)) => HedgeOutcome::Continue(Ok(true)),
                     Ok(None) => HedgeOutcome::Continue(Ok(false)),
@@ -1286,38 +1348,101 @@ impl BlossomClient {
         }
     }
 
+    async fn read_response_bytes_with_lease(
+        resp: &mut reqwest::Response,
+        lease: &mut HedgeStreamingLease,
+    ) -> Result<Vec<u8>, reqwest::Error> {
+        let mut bytes = resp
+            .content_length()
+            .and_then(|len| usize::try_from(len).ok())
+            .map(|len| Vec::with_capacity(len.min(16 * 1024 * 1024)))
+            .unwrap_or_default();
+        loop {
+            let next_chunk = match tokio::time::timeout(DOWNLOAD_BODY_STALL_HEDGE_DELAY, resp.chunk()).await {
+                Ok(chunk) => chunk?,
+                Err(_) => {
+                    lease.release();
+                    resp.chunk().await?
+                }
+            };
+            let Some(chunk) = next_chunk else {
+                break;
+            };
+            lease.acquire();
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
     async fn hedge_read_servers<T, M, F, Fut>(&self, probe: F) -> Result<T, Vec<M>>
     where
-        F: Fn(String) -> Fut,
+        F: Fn(String, HedgeStreamingLease) -> Fut,
         Fut: std::future::Future<Output = HedgeOutcome<T, M>>,
     {
         use futures::stream::{FuturesUnordered, StreamExt};
 
+        let active_streams = Arc::new(AtomicUsize::new(0));
+        let stream_changed = Arc::new(Notify::new());
         let mut in_flight = FuturesUnordered::new();
         let mut next = 0usize;
         let mut misses = Vec::new();
+        let mut hedge_deadline: Option<tokio::time::Instant> = None;
+
+        macro_rules! launch_next {
+            () => {{
+                in_flight.push(probe(
+                    self.read_servers[next].clone(),
+                    HedgeStreamingLease::new(active_streams.clone(), stream_changed.clone()),
+                ));
+                next += 1;
+                hedge_deadline = (next < self.read_servers.len())
+                    .then(|| tokio::time::Instant::now() + DOWNLOAD_HEDGE_DELAY);
+            }};
+        }
 
         while !in_flight.is_empty() || next < self.read_servers.len() {
             if in_flight.is_empty() {
-                in_flight.push(probe(self.read_servers[next].clone()));
-                next += 1;
+                launch_next!();
                 continue;
             }
-            let outcome = if next < self.read_servers.len() {
-                tokio::select! {
-                    outcome = in_flight.next() => outcome,
-                    _ = tokio::time::sleep(DOWNLOAD_HEDGE_DELAY) => {
-                        in_flight.push(probe(self.read_servers[next].clone()));
-                        next += 1;
-                        continue;
+
+            let notified = stream_changed.notified();
+            tokio::pin!(notified);
+            let outcome =
+                if next < self.read_servers.len() && active_streams.load(Ordering::Acquire) == 0 {
+                    let deadline = *hedge_deadline
+                        .get_or_insert_with(|| tokio::time::Instant::now() + DOWNLOAD_HEDGE_DELAY);
+                    tokio::select! {
+                        outcome = in_flight.next() => outcome,
+                        _ = tokio::time::sleep_until(deadline) => {
+                            if active_streams.load(Ordering::Acquire) == 0 {
+                                launch_next!();
+                            }
+                            continue;
+                        }
+                        _ = &mut notified => {
+                            if active_streams.load(Ordering::Acquire) > 0 {
+                                hedge_deadline = None;
+                            }
+                            continue;
+                        }
                     }
-                }
-            } else {
-                in_flight.next().await
-            };
+                } else {
+                    hedge_deadline = None;
+                    tokio::select! {
+                        outcome = in_flight.next() => outcome,
+                        _ = &mut notified, if next < self.read_servers.len() => continue,
+                    }
+                };
             match outcome {
                 Some(HedgeOutcome::Win(value)) => return Ok(value),
-                Some(HedgeOutcome::Continue(miss)) => misses.push(miss),
+                Some(HedgeOutcome::Continue(miss)) => {
+                    misses.push(miss);
+                    if active_streams.load(Ordering::Acquire) == 0 && next < self.read_servers.len()
+                    {
+                        launch_next!();
+                    }
+                }
                 None => break,
             }
         }
@@ -1333,25 +1458,28 @@ impl BlossomClient {
         &self,
         server: &str,
         hash: &str,
+        mut lease: HedgeStreamingLease,
     ) -> HedgeOutcome<Vec<u8>, Option<String>> {
         let url = format!("{}/{}.bin", server.trim_end_matches('/'), hash);
         let mut last_error = String::new();
 
         for attempt in 0..DOWNLOAD_MAX_ATTEMPTS {
+            lease.release();
             if attempt > 0 {
                 let delay_ms = if attempt == 1 { 150 } else { 400 };
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
 
             match self.http.get(&url).send().await {
-                Ok(resp) if resp.status().is_success() => {
+                Ok(mut resp) if resp.status().is_success() => {
                     let x_source = resp
                         .headers()
                         .get("x-source")
                         .and_then(|v| v.to_str().ok())
                         .map(|s| s.to_string());
 
-                    match resp.bytes().await {
+                    lease.acquire();
+                    match Self::read_response_bytes_with_lease(&mut resp, &mut lease).await {
                         Ok(bytes) => {
                             let computed = compute_sha256(&bytes);
                             if computed == hash {
@@ -1371,7 +1499,7 @@ impl BlossomClient {
                                         server
                                     );
                                 }
-                                return HedgeOutcome::Win(bytes.to_vec());
+                                return HedgeOutcome::Win(bytes);
                             }
                             last_error = format!(
                                 "hash mismatch from {}: expected {}, got {} ({} bytes received)",
@@ -1390,6 +1518,7 @@ impl BlossomClient {
                             return HedgeOutcome::Continue(Some(last_error));
                         }
                         Err(e) => {
+                            lease.release();
                             last_error = format!("{server}: {e}");
                         }
                     }
@@ -2777,6 +2906,55 @@ mod tests {
         );
         let _ = fast_done.await;
         assert_eq!(fast_reqs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_download_does_not_hedge_while_primary_is_streaming_200_body() {
+        let payload = b"actively streaming blossom payload".to_vec();
+        let hash = compute_sha256(&payload);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind streaming server");
+        let addr = listener.local_addr().expect("addr");
+        let primary_reqs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let primary_reqs_thread = primary_reqs.clone();
+        let body = payload.clone();
+        let (primary_done_tx, primary_done_rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                primary_reqs_thread.fetch_add(1, Ordering::SeqCst);
+                let mut buffer = [0u8; 8192];
+                drain_http_request(&mut stream, &mut buffer);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.flush();
+                for chunk in body.chunks(6) {
+                    let _ = stream.write_all(chunk);
+                    let _ = stream.flush();
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+            }
+            let _ = primary_done_tx.send(());
+        });
+
+        let (secondary_url, secondary_reqs, _secondary_done) =
+            spawn_download_server(vec![(200, Duration::ZERO, payload.clone())]);
+
+        let client = BlossomClient::new_empty(Keys::generate())
+            .with_read_servers(vec![format!("http://{addr}"), secondary_url])
+            .with_timeout(Duration::from_secs(5));
+
+        let got = client.download(&hash).await.expect("primary hit");
+        let _ = primary_done_rx.await;
+        assert_eq!(got, payload);
+        assert_eq!(primary_reqs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            secondary_reqs.load(Ordering::SeqCst),
+            0,
+            "actively streaming 200 OK primary must not trigger redundant secondary request"
+        );
     }
 
     #[tokio::test]

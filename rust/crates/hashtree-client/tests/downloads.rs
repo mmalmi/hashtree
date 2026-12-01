@@ -337,3 +337,88 @@ async fn total_request_deadline_expires_despite_body_progress() {
         "body must have made progress"
     );
 }
+
+#[tokio::test]
+async fn streaming_primary_does_not_trigger_duplicate_hedge_request() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_url = format!("http://{}", listener.local_addr().unwrap());
+    let primary_reads = Arc::new(AtomicUsize::new(0));
+    let count = primary_reads.clone();
+    let primary = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            socket.read_exact(&mut byte).await.unwrap();
+            request.push(byte[0]);
+        }
+        count.fetch_add(1, Ordering::SeqCst);
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            PAYLOAD.len()
+        );
+        socket.write_all(header.as_bytes()).await.unwrap();
+        // Stream across >350ms (well past the 150ms header hedge delay) in steady chunks.
+        for chunk in PAYLOAD.chunks(4) {
+            socket.write_all(chunk).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        let _ = socket.shutdown().await;
+    });
+
+    let secondary = TestServer::start(Behavior::StatusAlways(200)).await;
+    let temp = tempfile::tempdir().unwrap();
+    let store = BlobStore::new(
+        temp.path(),
+        config(vec![primary_url, secondary.url.clone()]),
+    )
+    .unwrap();
+
+    let got = store.get(&sha256(PAYLOAD)).await.unwrap().unwrap();
+    let secondary_hits = secondary.reads.load(Ordering::SeqCst);
+    primary.abort();
+    secondary.stop().await;
+
+    assert_eq!(got, PAYLOAD);
+    assert_eq!(primary_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        secondary_hits, 0,
+        "actively streaming 200 OK primary must not trigger a redundant duplicate hedge"
+    );
+}
+
+#[tokio::test]
+async fn stalled_primary_before_headers_still_hedges_to_secondary() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_url = format!("http://{}", listener.local_addr().unwrap());
+    let slow = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            if socket.read(&mut byte).await.unwrap() == 0 {
+                break;
+            }
+            request.push(byte[0]);
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let secondary = TestServer::start(Behavior::StatusAlways(200)).await;
+    let temp = tempfile::tempdir().unwrap();
+    let store = BlobStore::new(temp.path(), config(vec![slow_url, secondary.url.clone()])).unwrap();
+
+    let started = std::time::Instant::now();
+    let got = store.get(&sha256(PAYLOAD)).await.unwrap().unwrap();
+    let elapsed = started.elapsed();
+    let secondary_hits = secondary.reads.load(Ordering::SeqCst);
+    slow.abort();
+    secondary.stop().await;
+
+    assert_eq!(got, PAYLOAD);
+    assert_eq!(secondary_hits, 1);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "expected header-stall hedge well under 1s, took {elapsed:?}"
+    );
+}

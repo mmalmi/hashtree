@@ -70,11 +70,28 @@ const POOL_AUDIT_READ_ONLY_REASON_HEADER: &str = "x-hashtree-maintenance-reason"
 const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_millis(200);
+// Loopback reverse proxies (e.g. cloudflared/caddy) keep idle HTTP/1.1 sockets
+// pooled for ~90s and may drain large responses over congested WAN links for
+// >30s after hyper finishes writing into the loopback send buffer. Keep the
+// loopback keep-alive/header timeout well above proxy idle and edge timeouts
+// so the proxy closes idle connections first instead of racing into TCP RST.
+#[cfg(not(test))]
+const HTTP1_LOOPBACK_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(300);
+#[cfg(test)]
+const HTTP1_LOOPBACK_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_LISTEN_BACKLOG: i32 = 1_024;
 const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(60);
 const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+fn http1_header_read_timeout(remote_addr: SocketAddr) -> Duration {
+    if remote_addr.ip().is_loopback() {
+        HTTP1_LOOPBACK_HEADER_READ_TIMEOUT
+    } else {
+        HTTP1_HEADER_READ_TIMEOUT
+    }
+}
 
 pub fn bounded_upload_queue_bytes(bytes: u64) -> usize {
     usize::try_from(bytes)
@@ -731,7 +748,7 @@ where
             builder
                 .http1()
                 .timer(TokioTimer::new())
-                .header_read_timeout(HTTP1_HEADER_READ_TIMEOUT);
+                .header_read_timeout(http1_header_read_timeout(remote_addr));
             builder
                 .http2()
                 .timer(TokioTimer::new())
@@ -1140,6 +1157,65 @@ mod tests {
         fn mode(&self) -> PubsubProviderMode {
             self.mode
         }
+    }
+
+    #[test]
+    fn http1_header_read_timeout_uses_longer_budget_for_loopback_proxies() {
+        assert_eq!(
+            http1_header_read_timeout(SocketAddr::from(([127, 0, 0, 1], 45_000))),
+            HTTP1_LOOPBACK_HEADER_READ_TIMEOUT
+        );
+        assert_eq!(
+            http1_header_read_timeout(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 45_000))),
+            HTTP1_LOOPBACK_HEADER_READ_TIMEOUT
+        );
+        assert_eq!(
+            http1_header_read_timeout(SocketAddr::from(([203, 0, 113, 1], 45_000))),
+            HTTP1_HEADER_READ_TIMEOUT
+        );
+        assert!(HTTP1_LOOPBACK_HEADER_READ_TIMEOUT > HTTP1_HEADER_READ_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn loopback_http1_keep_alive_survives_past_external_header_timeout() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let store = Arc::new(HashtreeStore::new(temp_dir.path().join("db"))?);
+        let (port, handle) = spawn_test_server(store).await?;
+
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        let (reader, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(reader);
+
+        let request = format!(
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        for _ in 0..2 {
+            writer.write_all(request.as_bytes()).await?;
+            let mut status_line = String::new();
+            reader.read_line(&mut status_line).await?;
+            assert_eq!(status_line.trim_end(), "HTTP/1.1 200 OK");
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await?;
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse()?;
+                    }
+                }
+            }
+            if content_length > 0 {
+                let mut body = vec![0u8; content_length];
+                tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body).await?;
+            }
+            tokio::time::sleep(HTTP1_HEADER_READ_TIMEOUT + Duration::from_millis(100)).await;
+        }
+
+        handle.abort();
+        Ok(())
     }
 
     #[test]

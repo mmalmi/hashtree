@@ -435,21 +435,30 @@ pub struct BlossomConfig {
     pub replicate_queue_mb: u64,
 }
 
+fn dedup_preserve_order(servers: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::with_capacity(servers.len());
+    let mut out = Vec::with_capacity(servers.len());
+    for server in servers {
+        if seen.insert(server.clone()) {
+            out.push(server);
+        }
+    }
+    out
+}
+
 impl BlossomConfig {
     pub fn all_read_servers(&self) -> Vec<String> {
         if !self.enabled {
             return Vec::new();
         }
-        let mut servers = self.servers.clone();
-        servers.extend(self.read_servers.clone());
+        let mut servers = self.read_servers.clone();
+        servers.extend(self.servers.clone());
         servers.extend(self.write_servers.clone());
         if servers.is_empty() {
             servers = default_read_servers();
             servers.extend(default_write_servers());
         }
-        servers.sort();
-        servers.dedup();
-        servers
+        dedup_preserve_order(servers)
     }
 
     /// Read alternatives for the daemon's HTTP server, excluding the server
@@ -476,9 +485,7 @@ impl BlossomConfig {
         if servers.is_empty() {
             servers = default_write_servers();
         }
-        servers.sort();
-        servers.dedup();
-        servers
+        dedup_preserve_order(servers)
     }
 }
 
@@ -547,12 +554,10 @@ fn default_nostr_decentralized_pubsub_max_event_bytes() -> usize {
 
 // Keep in sync with hashtree-config/src/lib.rs
 fn default_read_servers() -> Vec<String> {
-    let mut servers = vec![
-        "https://blossom.primal.net".to_string(),
+    vec![
         "https://cdn.iris.to".to_string(),
-    ];
-    servers.sort();
-    servers
+        "https://blossom.primal.net".to_string(),
+    ]
 }
 
 fn default_write_servers() -> Vec<String> {
@@ -1484,9 +1489,9 @@ chunk_target_bytes = 65536
         let read = config.all_read_servers();
         let mut expected = default_read_servers();
         expected.extend(default_write_servers());
-        expected.sort();
-        expected.dedup();
+        let expected = dedup_preserve_order(expected);
         assert_eq!(read, expected);
+        assert_eq!(read.first().map(String::as_str), Some("https://cdn.iris.to"));
 
         let write = config.all_write_servers();
         assert_eq!(write, default_write_servers());
