@@ -993,6 +993,102 @@ describe('BTree', () => {
       }
       expect(fipsPrefix).toEqual(['tag:fips:01', 'tag:fips:02']);
     });
+
+    it('should split without writing an orphaned unsplit node', async () => {
+      const cids = await Promise.all(
+        ['a', 'b', 'c', 'd'].map(async (k) => (await tree.putFile(new TextEncoder().encode(k))).cid),
+      );
+      let root = await btree.buildLinks([
+        ['a', cids[0]],
+        ['b', cids[1]],
+        ['c', cids[2]],
+      ]);
+      const get = vi.spyOn(store, 'get');
+      const put = vi.spyOn(store, 'put');
+
+      root = await btree.insertLink(root, 'd', cids[3]);
+      expect(get).toHaveBeenCalledTimes(1);
+      // Left leaf + right leaf + new root = 3 puts (no orphaned 4-entry leaf)
+      expect(put).toHaveBeenCalledTimes(3);
+      expect(await btree.countStoredLinks(root)).toBe(4);
+    });
+
+    it('should delete from a multi-level tree with one read per level and no empty-node writes', async () => {
+      const entries: Array<[string, CID]> = [];
+      for (let i = 0; i < 20; i += 1) {
+        const key = `k:${String(i).padStart(3, '0')}`;
+        const { cid } = await tree.putFile(new TextEncoder().encode(key));
+        entries.push([key, cid]);
+      }
+      const root = (await btree.buildLinks(entries))!;
+      const get = vi.spyOn(store, 'get');
+      const put = vi.spyOn(store, 'put');
+
+      const afterDelete = await btree.delete(root, 'k:010');
+      expect(get.mock.calls.length).toBeLessThanOrEqual(3);
+      expect(put.mock.calls.length).toBeLessThanOrEqual(3);
+      expect(await btree.getLink(afterDelete, 'k:010')).toBeNull();
+      expect(await btree.getLink(afterDelete, 'k:011')).toEqual(entries[11][1]);
+
+      get.mockClear();
+      put.mockClear();
+      const unchanged = await btree.delete(root, 'missing-key');
+      expect(unchanged).toBe(root);
+      expect(get.mock.calls.length).toBeLessThanOrEqual(3);
+      expect(put).not.toHaveBeenCalled();
+    });
+
+    it('should batch-merge multi-level trees and preserve unknown legacy counts', async () => {
+      const baseEntries: Array<[string, CID]> = [];
+      const otherEntries: Array<[string, CID]> = [];
+      for (let i = 0; i < 40; i += 1) {
+        const { cid } = await tree.putFile(new TextEncoder().encode(`base:${i}`));
+        baseEntries.push([`k:${String(i).padStart(3, '0')}`, cid]);
+      }
+      for (let i = 20; i < 60; i += 1) {
+        const { cid } = await tree.putFile(new TextEncoder().encode(`other:${i}`));
+        otherEntries.push([`k:${String(i).padStart(3, '0')}`, cid]);
+      }
+      const baseRoot = (await btree.buildLinks(baseEntries))!;
+      const otherRoot = (await btree.buildLinks(otherEntries))!;
+
+      // Equal root short-circuits with zero reads/writes
+      const get = vi.spyOn(store, 'get');
+      const put = vi.spyOn(store, 'put');
+      expect(await btree.mergeLinks(baseRoot, baseRoot, true)).toBe(baseRoot);
+      expect(get).not.toHaveBeenCalled();
+      expect(put).not.toHaveBeenCalled();
+
+      const mergedKeepBase = (await btree.mergeLinks(baseRoot, otherRoot, false))!;
+      const mergedPreferOther = (await btree.mergeLinks(baseRoot, otherRoot, true))!;
+      expect(await btree.countStoredLinks(mergedKeepBase)).toBe(60);
+      expect(await btree.countStoredLinks(mergedPreferOther)).toBe(60);
+      expect(await btree.getLink(mergedKeepBase, 'k:025')).toEqual(baseEntries[25][1]);
+      expect(await btree.getLink(mergedPreferOther, 'k:025')).toEqual(otherEntries[5][1]);
+      expect(await btree.getLink(mergedKeepBase, 'k:055')).toEqual(otherEntries[35][1]);
+
+      // Legacy root with zero internal counts must keep countStoredLinks() === null after merge
+      const leafA = (await tree.putDirectory(baseEntries.slice(0, 3).map(([name, cid]) => ({
+        name,
+        cid,
+        size: 0,
+        type: LinkType.File,
+      })))).cid;
+      const leafB = (await tree.putDirectory(baseEntries.slice(3, 6).map(([name, cid]) => ({
+        name,
+        cid,
+        size: 0,
+        type: LinkType.File,
+      })))).cid;
+      const legacyRoot = (await tree.putDirectory([
+        { name: baseEntries[0][0], cid: leafA, size: 0, type: LinkType.Dir },
+        { name: baseEntries[3][0], cid: leafB, size: 0, type: LinkType.Dir },
+      ])).cid;
+      const smallOther = (await btree.buildLinks([['k:001', otherEntries[0][1]]]))!;
+      const mergedLegacy = (await btree.mergeLinks(legacyRoot, smallOther, true))!;
+      expect(await btree.countStoredLinks(mergedLegacy)).toBeNull();
+      expect(await btree.scanLinks(mergedLegacy)).toBe(6);
+    });
   });
 });
 

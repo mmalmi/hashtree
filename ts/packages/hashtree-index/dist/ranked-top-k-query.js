@@ -7,10 +7,12 @@ export async function queryRankedTopK(options) {
     validateTopKManifest(options.topKManifest, options.manifest);
     const frontier = [];
     const unacceleratedTerms = [];
-    for (const term of options.parsed.terms) {
-        if (!options.localFrequencies.has(term))
-            continue;
-        const cid = await options.btree.getLink(options.topKRoots, term);
+    const activeTerms = options.parsed.terms.filter((term) => options.localFrequencies.has(term));
+    const termRoots = await Promise.all(activeTerms.map((term) => options.btree.getLink(options.topKRoots, term)));
+    const nodesToLoad = [];
+    for (let index = 0; index < activeTerms.length; index += 1) {
+        const term = activeTerms[index];
+        const cid = termRoots[index];
         const expectedCount = options.localDocumentFrequencies.get(term);
         if (expectedCount === undefined) {
             throw new Error(`Inconsistent ranked top-k term coverage: ${term}`);
@@ -25,7 +27,12 @@ export async function queryRankedTopK(options) {
         if (expectedCount < options.topKManifest.minimumDocumentFrequency) {
             throw new Error(`Unexpected ranked top-k term root: ${term}`);
         }
-        const loaded = await readRankedTopKNode(options.tree, cid);
+        nodesToLoad.push({ term, cid, expectedCount });
+    }
+    const loadedNodes = await Promise.all(nodesToLoad.map(({ cid }) => readRankedTopKNode(options.tree, cid)));
+    for (let index = 0; index < nodesToLoad.length; index += 1) {
+        const { term, cid, expectedCount } = nodesToLoad[index];
+        const loaded = loadedNodes[index];
         if (loaded.summary.count !== expectedCount) {
             throw new Error(`Inconsistent ranked top-k term coverage: ${term}`);
         }

@@ -95,7 +95,7 @@ export declare class BTree {
     private insertLinkRecursive;
     private insertLinkIntoLeaf;
     private insertIntoInternal;
-    private splitLeafWithLinks;
+    private splitLeafWithLinksSorted;
     private traverseLinksInOrder;
     private traverseLinksInOrderVerified;
     private rangeLinkTraverse;
@@ -107,8 +107,8 @@ export declare class BTree {
     private listCachedEntries;
     private insertRecursive;
     private insertIntoLeaf;
-    private splitLeaf;
-    private splitInternal;
+    private splitLeafSorted;
+    private splitInternalSorted;
     private findChild;
     private sortEntries;
     private isLeafNode;
@@ -121,6 +121,12 @@ export declare class BTree {
     private rangeTraverse;
     prefix(root: CID, prefix: string): AsyncGenerator<[string, string]>;
     merge(base: CID | null, other: CID | null, preferOther?: boolean): Promise<CID | null>;
+    private mergeLinkNode;
+    private mergeLinkLeaf;
+    private mergeStringNode;
+    private mergeStringLeaf;
+    private buildBalancedInternalLevel;
+    private finishBuiltNodes;
 }
 export declare function escapeKey(key: string): string;
 export declare function unescapeKey(name: string): string;

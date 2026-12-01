@@ -5,41 +5,45 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 enum UpdatePlan {
     Ready(LinkNodeUpdate),
     Task(BuiltNode, usize, usize),
-    Branch(Cid, Vec<usize>),
+    Branch(Cid, Vec<BuiltNode>, Vec<usize>),
 }
 
 impl<S: Store> BTree<S> {
     pub(super) fn link_child_work(
-        entries: &[TreeEntry],
+        entries: Vec<TreeEntry>,
         changes: &[(String, Option<Cid>)],
     ) -> Vec<(BuiltNode, usize, usize)> {
-        let mut start = 0;
-        entries
-            .iter()
-            .enumerate()
-            .map(|(index, entry)| {
-                let end = entries
-                    .get(index + 1)
-                    .map(|next| {
-                        let key = unescape_key_cow(&next.name);
-                        start
-                            + changes[start..]
-                                .partition_point(|(candidate, _)| candidate.as_str() < key.as_ref())
-                    })
-                    .unwrap_or(changes.len());
-                let row = (
-                    BuiltNode {
-                        first_key: unescape_key(&entry.name),
-                        cid: entry_cid(entry),
-                        count: stored_link_subtree_count(entry),
-                    },
-                    start,
-                    end,
-                );
-                start = end;
-                row
+        let len = entries.len();
+        let mut work = Vec::with_capacity(len);
+        let mut start = 0usize;
+        let mut iter = entries.into_iter().peekable();
+        while let Some(entry) = iter.next() {
+            let end = if start == changes.len() {
+                start
+            } else if let Some(next) = iter.peek() {
+                let key = unescape_key_cow(&next.name);
+                start
+                    + changes[start..]
+                        .partition_point(|(candidate, _)| candidate.as_str() < key.as_ref())
+            } else {
+                changes.len()
+            };
+            let cid = entry_cid(&entry);
+            let count = stored_link_subtree_count(&entry);
+            let first_key = unescape_key_owned(entry.name);
+            work.push((BuiltNode { first_key, cid, count }, start, end));
+            start = end;
+        }
+        work
+    }
+
+    pub(super) fn children_unchanged(original: &[BuiltNode], updated: &[BuiltNode]) -> bool {
+        original.len() == updated.len()
+            && original.iter().zip(updated).all(|(old, new)| {
+                cid_equals(&old.cid, &new.cid)
+                    && old.count == new.count
+                    && old.first_key == new.first_key
             })
-            .collect()
     }
 
     pub(super) fn record_replaced_link_node(node: Cid, update: &mut LinkNodeUpdate) {
@@ -95,19 +99,23 @@ impl<S: Store> BTree<S> {
             let entries = sort_entries(self.tree.list_directory_required(&node.cid).await?);
             if is_leaf_node(&entries) {
                 let mut result = LinkNodeUpdate {
-                    nodes: self.update_link_leaf(entries, &changes[start..end]).await?,
+                    nodes: self
+                        .update_link_leaf(&node.cid, entries, &changes[start..end])
+                        .await?,
                     superseded_nodes: Vec::new(),
                 };
                 Self::record_replaced_link_node(node.cid, &mut result);
                 plans[index] = Some(UpdatePlan::Ready(result));
             } else {
-                let mut children = Vec::new();
-                for (child, begin, finish) in Self::link_child_work(&entries, &changes[start..end])
-                {
+                let child_work = Self::link_child_work(entries, &changes[start..end]);
+                let mut original = Vec::with_capacity(child_work.len());
+                let mut children = Vec::with_capacity(child_work.len());
+                for (child, begin, finish) in child_work {
+                    original.push(child.clone());
                     children.push(plans.len());
                     plans.push(Some(plan(child, start + begin, start + finish)));
                 }
-                plans[index] = Some(UpdatePlan::Branch(node.cid, children));
+                plans[index] = Some(UpdatePlan::Branch(node.cid, original, children));
             }
         }
         let jobs = plans
@@ -166,8 +174,8 @@ impl<S: Store> BTree<S> {
         // Descendants are appended after parents. Rebuild bottom-up, but merge
         // each parent's children in their original order, exactly as serial.
         for index in (0..plans.len()).rev() {
-            if matches!(plans[index], Some(UpdatePlan::Branch(_, _))) {
-                let Some(UpdatePlan::Branch(node, children)) = plans[index].take() else {
+            if matches!(plans[index], Some(UpdatePlan::Branch(_, _, _))) {
+                let Some(UpdatePlan::Branch(node, original, children)) = plans[index].take() else {
                     unreachable!()
                 };
                 let mut update = LinkNodeUpdate::default();
@@ -176,7 +184,19 @@ impl<S: Store> BTree<S> {
                     update.nodes.extend(result.nodes);
                     update.superseded_nodes.extend(result.superseded_nodes);
                 }
-                update.nodes = self.create_link_node_level(update.nodes).await?;
+                update.nodes = if !original.is_empty()
+                    && original.len() <= self.max_keys
+                    && Self::children_unchanged(&original, &update.nodes)
+                {
+                    let count = original.iter().map(|child| child.count).sum();
+                    vec![BuiltNode {
+                        first_key: original.into_iter().next().unwrap().first_key,
+                        cid: node.clone(),
+                        count,
+                    }]
+                } else {
+                    self.create_link_node_level(update.nodes).await?
+                };
                 Self::record_replaced_link_node(node, &mut update);
                 plans[index] = Some(UpdatePlan::Ready(update));
             }

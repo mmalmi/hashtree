@@ -3,7 +3,7 @@
 //! An unchanged, identically routed subtree with an unchanged positive count
 //! is a Merkle witness from the accepted baseline. All rewritten paths are
 //! decoded strictly. Unknown (zero) counts are expanded, never guessed.
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use hashtree_core::{
@@ -11,7 +11,7 @@ use hashtree_core::{
     LinkType, ObjectKey, Store,
 };
 
-use crate::{escape_key, unescape_key, BTreeError};
+use crate::{escape_key_cow, unescape_key, BTreeError};
 
 #[derive(Debug, Clone, Copy)]
 pub struct LinkComparisonLimits {
@@ -83,7 +83,7 @@ impl Cursor {
             consumed: 0,
         }
     }
-    fn peek(&mut self) -> Result<Option<Item>, BTreeError> {
+    fn peek(&mut self) -> Result<Option<&Item>, BTreeError> {
         while let Some(Item::End { start, declared }) = self.stack.last() {
             let actual = self.consumed - start;
             if *declared != 0 && actual != *declared {
@@ -91,7 +91,13 @@ impl Cursor {
             }
             self.stack.pop();
         }
-        Ok(self.stack.last().cloned())
+        Ok(self.stack.last())
+    }
+    fn pop_node(&mut self) -> Span {
+        match self.stack.pop() {
+            Some(Item::Node(span)) => span,
+            _ => unreachable!(),
+        }
     }
     fn consume(&mut self, count: u64) -> Result<(), BTreeError> {
         self.stack.pop();
@@ -111,7 +117,7 @@ fn invalid(message: &str) -> BTreeError {
 pub struct LinkTreeVerifier<S: Store> {
     store: Arc<S>,
     limits: LinkComparisonLimits,
-    cache: BTreeMap<(Hash, Option<ObjectKey>), Arc<Node>>,
+    cache: HashMap<(Hash, Option<ObjectKey>), Arc<Node>>,
     bytes: usize,
     expanded_links: usize,
 }
@@ -120,7 +126,7 @@ impl<S: Store> LinkTreeVerifier<S> {
         Self {
             store,
             limits,
-            cache: BTreeMap::new(),
+            cache: HashMap::new(),
             bytes: 0,
             expanded_links: 0,
         }
@@ -193,7 +199,7 @@ impl<S: Store> LinkTreeVerifier<S> {
                 .ok_or_else(|| invalid("comparison link is unnamed"))?;
             let key = unescape_key(name);
             if name.is_empty()
-                || escape_key(&key) != *name
+                || escape_key_cow(&key).as_ref() != name
                 || link.meta.is_some()
                 || (leaf && link.size != 0)
             {
@@ -209,7 +215,9 @@ impl<S: Store> LinkTreeVerifier<S> {
         }
         // Directory encoders order escaped names; B-tree routing orders decoded
         // keys. Rust string order is UTF-8 byte order, including non-ASCII tags.
-        entries.sort_by(|a, b| a.key.cmp(&b.key));
+        if entries.windows(2).any(|pair| pair[0].key > pair[1].key) {
+            entries.sort_by(|a, b| a.key.cmp(&b.key));
+        }
         if entries.windows(2).any(|pair| pair[0].key >= pair[1].key) {
             return Err(invalid("comparison node repeats a decoded key"));
         }
@@ -218,7 +226,8 @@ impl<S: Store> LinkTreeVerifier<S> {
         Ok(node)
     }
 
-    async fn expand(&mut self, cursor: &mut Cursor, span: Span) -> Result<(), BTreeError> {
+    async fn expand(&mut self, cursor: &mut Cursor) -> Result<(), BTreeError> {
+        let span = cursor.pop_node();
         if span.depth > self.limits.depth {
             return Err(invalid("comparison depth budget exceeded"));
         }
@@ -240,14 +249,11 @@ impl<S: Store> LinkTreeVerifier<S> {
         if node.entries.is_empty() && span.depth != 0 {
             return Err(invalid("comparison child is empty"));
         }
-        if node
-            .entries
-            .iter()
-            .any(|entry| span.upper.as_ref().is_some_and(|upper| &entry.key >= upper))
-        {
-            return Err(invalid("comparison child exceeds routing range"));
+        if let (Some(last), Some(upper)) = (node.entries.last(), span.upper.as_ref()) {
+            if &last.key >= upper {
+                return Err(invalid("comparison child exceeds routing range"));
+            }
         }
-        cursor.stack.pop();
         cursor.stack.push(Item::End {
             start: cursor.consumed,
             declared: span.count,
@@ -284,11 +290,20 @@ impl<S: Store> LinkTreeVerifier<S> {
         let mut new = Cursor::new(after);
         let mut inserted = false;
         let mut opaque_subtrees = 0;
+        enum Action {
+            Break,
+            ConsumeOpaque(u64, u64),
+            ExpandOld,
+            ExpandNew,
+            ExpandBoth,
+            ConsumeBothValues,
+            ConsumeInserted,
+            UnexpectedChange,
+            Deleted,
+        }
         loop {
-            let left = old.peek()?;
-            let right = new.peek()?;
-            match (left, right) {
-                (None, None) => break,
+            let action = match (old.peek()?, new.peek()?) {
+                (None, None) => Action::Break,
                 (Some(Item::Node(a)), Some(Item::Node(b))) => {
                     // A shared node is still part of both new routing paths;
                     // pruning must not bypass their structural depth bound.
@@ -301,53 +316,69 @@ impl<S: Store> LinkTreeVerifier<S> {
                         && a.count != 0
                         && a.count == b.count
                     {
-                        old.consume(a.count)?;
-                        new.consume(b.count)?;
-                        opaque_subtrees += 1;
+                        Action::ConsumeOpaque(a.count, b.count)
                     } else {
                         // Expand the wider next interval first so a split or
                         // merged level can still align identical descendants.
                         match (&a.upper, &b.upper) {
-                            _ if a.lower != b.lower => {
-                                self.expand(&mut old, a).await?;
-                                self.expand(&mut new, b).await?;
-                            }
-                            (None, Some(_)) => self.expand(&mut old, a).await?,
-                            (Some(_), None) => self.expand(&mut new, b).await?,
-                            (Some(x), Some(y)) if x > y => self.expand(&mut old, a).await?,
-                            (Some(x), Some(y)) if y > x => self.expand(&mut new, b).await?,
-                            _ => {
-                                self.expand(&mut old, a).await?;
-                                self.expand(&mut new, b).await?;
-                            }
+                            _ if a.lower != b.lower => Action::ExpandBoth,
+                            (None, Some(_)) => Action::ExpandOld,
+                            (Some(_), None) => Action::ExpandNew,
+                            (Some(x), Some(y)) if x > y => Action::ExpandOld,
+                            (Some(x), Some(y)) if y > x => Action::ExpandNew,
+                            _ => Action::ExpandBoth,
                         }
                     }
                 }
-                (Some(Item::Node(a)), _) => self.expand(&mut old, a).await?,
-                (_, Some(Item::Node(b))) => self.expand(&mut new, b).await?,
+                (Some(Item::Node(_)), _) => Action::ExpandOld,
+                (_, Some(Item::Node(_))) => Action::ExpandNew,
                 (Some(Item::Value(a)), Some(Item::Value(b)))
                     if a.key == b.key && a.cid == b.cid =>
                 {
-                    old.consume(1)?;
-                    new.consume(1)?;
+                    Action::ConsumeBothValues
                 }
                 (left, Some(Item::Value(value))) => {
                     let comes_first = match left {
                         None => true,
-                        Some(Item::Value(ref old)) => value.key < old.key,
+                        Some(Item::Value(old_val)) => value.key < old_val.key,
                         _ => unreachable!(),
                     };
                     if !inserted
                         && comes_first
                         && insertion.is_some_and(|(key, cid)| value.key == key && &value.cid == cid)
                     {
-                        new.consume(1)?;
-                        inserted = true;
+                        Action::ConsumeInserted
                     } else {
-                        return Err(invalid("comparison changed an unexpected mapping"));
+                        Action::UnexpectedChange
                     }
                 }
-                _ => return Err(invalid("comparison deleted a mapping")),
+                _ => Action::Deleted,
+            };
+            match action {
+                Action::Break => break,
+                Action::ConsumeOpaque(a_count, b_count) => {
+                    old.consume(a_count)?;
+                    new.consume(b_count)?;
+                    opaque_subtrees += 1;
+                }
+                Action::ExpandOld => self.expand(&mut old).await?,
+                Action::ExpandNew => self.expand(&mut new).await?,
+                Action::ExpandBoth => {
+                    self.expand(&mut old).await?;
+                    self.expand(&mut new).await?;
+                }
+                Action::ConsumeBothValues => {
+                    old.consume(1)?;
+                    new.consume(1)?;
+                }
+                Action::ConsumeInserted => {
+                    new.consume(1)?;
+                    inserted = true;
+                }
+                Action::UnexpectedChange => {
+                    return Err(invalid("comparison changed an unexpected mapping"));
+                }
+                Action::Deleted => return Err(invalid("comparison deleted a mapping")),
             }
         }
         let expected_delta = u64::from(insertion.is_some());

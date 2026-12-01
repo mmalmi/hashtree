@@ -64,23 +64,23 @@ export class BTree {
   }
 
   async get(root: CID | null, key: string): Promise<string | null> {
-    if (!root) return null;
+    let current = root;
+    while (current) {
+      const entries = await this.tree.listDirectory(current);
+      if (this.isLeafNode(entries)) {
+        const escapedKey = escapeKey(key);
+        const entry = entries.find(e => e.name === escapedKey);
+        if (!entry || entry.type !== LinkType.Blob) return null;
 
-    const entries = await this.tree.listDirectory(root);
-    const isLeaf = this.isLeafNode(entries);
+        const data = await this.tree.readFile(entry.cid);
+        if (!data) return null;
+        return textDecoder.decode(data);
+      }
 
-    if (isLeaf) {
-      const escapedKey = escapeKey(key);
-      const entry = entries.find(e => e.name === escapedKey);
-      if (!entry || entry.type !== LinkType.Blob) return null;
-
-      const data = await this.tree.readFile(entry.cid);
-      if (!data) return null;
-      return textDecoder.decode(data);
+      const { child } = this.findChild(entries, key);
+      current = child.cid;
     }
-
-    const { child } = this.findChild(entries, key);
-    return this.get(child.cid, key);
+    return null;
   }
 
   // ============ CID Link Methods (new) ============
@@ -133,20 +133,20 @@ export class BTree {
     key: string,
     options: BTreeOperationOptions = {},
   ): Promise<CID | null> {
-    if (!root) return null;
+    let current = root;
+    while (current) {
+      const entries = await this.tree.listDirectory(current, options.signal);
+      if (this.isLeafNode(entries)) {
+        const escapedKey = escapeKey(key);
+        const entry = entries.find(e => e.name === escapedKey);
+        if (!entry || entry.type !== LinkType.File) return null;
+        return entry.cid;
+      }
 
-    const entries = await this.tree.listDirectory(root, options.signal);
-    const isLeaf = this.isLeafNode(entries);
-
-    if (isLeaf) {
-      const escapedKey = escapeKey(key);
-      const entry = entries.find(e => e.name === escapedKey);
-      if (!entry || entry.type !== LinkType.File) return null;
-      return entry.cid;
+      const { child } = this.findChild(entries, key);
+      current = child.cid;
     }
-
-    const { child } = this.findChild(entries, key);
-    return this.getLink(child.cid, key, options);
+    return null;
   }
 
   /**
@@ -307,18 +307,16 @@ export class BTree {
   ): Promise<CID | null> {
     if (!other) return base;
     if (!base) return other;
+    if (this.cidEquals(base, other)) return base;
 
-    let result = base;
-
-    for await (const [key, cid] of this.linksEntries(other)) {
-      const existingCid = await this.getLink(result, key);
-
-      if (existingCid === null || preferOther) {
-        result = await this.insertLink(result, key, cid);
-      }
+    const changes: Array<[string, CID]> = [];
+    for await (const entry of this.linksEntries(other)) {
+      changes.push(entry);
     }
+    if (changes.length === 0) return base;
 
-    return result;
+    const nodes = await this.mergeLinkNode(base, changes, preferOther);
+    return this.finishBuiltNodes(nodes);
   }
 
   async build(items: Iterable<[string, string]>): Promise<CID | null> {
@@ -349,7 +347,7 @@ export class BTree {
       await appendNode(level + 1, {
         firstKey: children[0].firstKey,
         cid: await this.createInternalNode(children),
-        count: children.reduce((sum, child) => sum + child.count, 0),
+        count: sumBuiltCounts(children),
       });
     };
 
@@ -390,7 +388,7 @@ export class BTree {
       await appendNode(level + 1, {
         firstKey: children[0].firstKey,
         cid: await this.createInternalNode(children),
-        count: children.reduce((sum, child) => sum + child.count, 0),
+        count: sumBuiltCounts(children),
       });
     }
 
@@ -419,25 +417,37 @@ export class BTree {
       deduped.push([key, value]);
     }
 
-    let level: BuiltNode[] = [];
+    const BUILD_CONCURRENCY = 16;
+    const leafChunks: Array<Array<[string, T]>> = [];
     for (let index = 0; index < deduped.length; index += this.maxKeys) {
-      const chunk = deduped.slice(index, index + this.maxKeys);
-      level.push({
+      leafChunks.push(deduped.slice(index, index + this.maxKeys));
+    }
+
+    let level: BuiltNode[] = [];
+    for (let offset = 0; offset < leafChunks.length; offset += BUILD_CONCURRENCY) {
+      const batch = leafChunks.slice(offset, offset + BUILD_CONCURRENCY);
+      const built = await Promise.all(batch.map(async (chunk): Promise<BuiltNode> => ({
         firstKey: chunk[0][0],
         cid: await createLeaf(chunk),
         count: preserveCounts ? chunk.length : 0,
-      });
+      })));
+      level.push(...built);
     }
 
     while (level.length > 1) {
-      const nextLevel: BuiltNode[] = [];
+      const internalChunks: BuiltNode[][] = [];
       for (let index = 0; index < level.length; index += this.maxKeys) {
-        const chunk = level.slice(index, index + this.maxKeys);
-        nextLevel.push({
+        internalChunks.push(level.slice(index, index + this.maxKeys));
+      }
+      const nextLevel: BuiltNode[] = [];
+      for (let offset = 0; offset < internalChunks.length; offset += BUILD_CONCURRENCY) {
+        const batch = internalChunks.slice(offset, offset + BUILD_CONCURRENCY);
+        const built = await Promise.all(batch.map(async (chunk): Promise<BuiltNode> => ({
           firstKey: chunk[0].firstKey,
           cid: await this.createInternalNode(chunk),
-          count: chunk.reduce((sum, child) => sum + child.count, 0),
-        });
+          count: sumBuiltCounts(chunk),
+        })));
+        nextLevel.push(...built);
       }
       level = nextLevel;
     }
@@ -487,7 +497,7 @@ export class BTree {
     node: CID,
     entries: TreeEntry[],
     key: string,
-    targetCid: CID
+    targetCid: CID,
   ): Promise<BTreeMutationResult> {
     const escapedKey = escapeKey(key);
     const existing = entries.find((entry) => entry.name === escapedKey);
@@ -499,17 +509,17 @@ export class BTree {
       ...entries.filter((entry) => entry.name !== escapedKey),
       treeEntry(escapedKey, targetCid, 0, LinkType.File),
     ]);
-    const newNode = (await this.tree.putDirectory(newEntries)).cid;
 
     if (newEntries.length > this.maxKeys) {
-      const split = await this.splitLeafWithLinks(newEntries);
+      const split = await this.splitLeafWithLinksSorted(newEntries);
       return {
-        cid: newNode,
+        cid: node,
         count: split.leftCount + split.rightCount,
         split,
       };
     }
 
+    const newNode = (await this.tree.putDirectory(newEntries)).cid;
     return {
       cid: newNode,
       count: this.countLinkEntries(newEntries),
@@ -555,34 +565,35 @@ export class BTree {
     }
 
     const sortedEntries = this.sortEntries(newEntries);
-    const newNode = (await this.tree.putDirectory(sortedEntries)).cid;
     if (sortedEntries.length > this.maxKeys) {
-      const split = await this.splitInternal(sortedEntries, preserveCounts);
+      const split = await this.splitInternalSorted(sortedEntries, preserveCounts);
       return {
-        cid: newNode,
+        cid: node,
         count: split.leftCount + split.rightCount,
         split,
       };
     }
 
+    const newNode = (await this.tree.putDirectory(sortedEntries)).cid;
     return {
       cid: newNode,
       count: preserveCounts ? await this.countLinkEntriesOrSubtrees(sortedEntries) : 0,
     };
   }
 
-  private async splitLeafWithLinks(entries: TreeEntry[]): Promise<SplitResult> {
-    const sorted = this.sortEntries(entries);
+  private async splitLeafWithLinksSorted(sorted: TreeEntry[]): Promise<SplitResult> {
     const mid = Math.floor(sorted.length / 2);
     const leftEntries = sorted.slice(0, mid);
     const rightEntries = sorted.slice(mid);
 
-    const left = (await this.tree.putDirectory(leftEntries)).cid;
-    const right = (await this.tree.putDirectory(rightEntries)).cid;
+    const [left, right] = await Promise.all([
+      this.tree.putDirectory(leftEntries),
+      this.tree.putDirectory(rightEntries),
+    ]);
 
     return {
-      left,
-      right,
+      left: left.cid,
+      right: right.cid,
       leftFirstKey: unescapeKey(leftEntries[0].name),
       rightFirstKey: unescapeKey(rightEntries[0].name),
       leftCount: this.countLinkEntries(leftEntries),
@@ -661,20 +672,19 @@ export class BTree {
     const sorted = this.sortEntries(entries);
 
     if (isLeaf) {
-      for (const entry of sorted) {
+      const startIndex = start !== undefined ? rangeFirstEntryIndex(sorted, start) : 0;
+      for (let i = startIndex; i < sorted.length; i++) {
+        const entry = sorted[i];
         if (entry.type !== LinkType.File) continue;
         const key = unescapeKey(entry.name);
-        if (start !== undefined && compareKeys(key, start) < 0) continue;
         if (end !== undefined && compareKeys(key, end) >= 0) return;
         yield [key, entry.cid];
       }
     } else {
-      for (let i = 0; i < sorted.length; i++) {
+      const startIndex = start !== undefined ? rangeFirstChildIndex(sorted, start) : 0;
+      for (let i = startIndex; i < sorted.length; i++) {
         const child = sorted[i];
         const childMinKey = unescapeKey(child.name);
-        const childMaxKey = i < sorted.length - 1 ? unescapeKey(sorted[i + 1].name) : undefined;
-
-        if (start !== undefined && childMaxKey !== undefined && compareKeys(childMaxKey, start) <= 0) continue;
         if (end !== undefined && compareKeys(childMinKey, end) >= 0) return;
 
         yield* this.rangeLinkTraverse(child.cid, start, end);
@@ -766,7 +776,7 @@ export class BTree {
   private async insertRecursive(
     node: CID,
     key: string,
-    value: string
+    value: string,
   ): Promise<BTreeMutationResult> {
     const entries = await this.tree.listDirectory(node);
     const isLeaf = this.isLeafNode(entries);
@@ -787,7 +797,7 @@ export class BTree {
     node: CID,
     entries: TreeEntry[],
     key: string,
-    value: string
+    value: string,
   ): Promise<BTreeMutationResult> {
     const escapedKey = escapeKey(key);
     const existing = entries.find((entry) => entry.name === escapedKey);
@@ -803,32 +813,33 @@ export class BTree {
       ...entries.filter((entry) => entry.name !== escapedKey),
       treeEntry(escapedKey, cid, size, LinkType.Blob),
     ]);
-    const newNode = (await this.tree.putDirectory(newEntries)).cid;
     if (newEntries.length > this.maxKeys) {
-      return { cid: newNode, count: 0, split: await this.splitLeaf(newEntries) };
+      return { cid: node, count: 0, split: await this.splitLeafSorted(newEntries) };
     }
 
+    const newNode = (await this.tree.putDirectory(newEntries)).cid;
     return { cid: newNode, count: 0 };
   }
 
-  private async splitLeaf(entries: TreeEntry[]): Promise<SplitResult> {
-    const sorted = this.sortEntries(entries);
+  private async splitLeafSorted(sorted: TreeEntry[]): Promise<SplitResult> {
     const mid = Math.floor(sorted.length / 2);
     const leftEntries = sorted.slice(0, mid);
     const rightEntries = sorted.slice(mid);
 
-    const left = (await this.tree.putDirectory(leftEntries.map((entry) => ({
-      ...entry,
-      type: LinkType.Blob,
-    })))).cid;
-    const right = (await this.tree.putDirectory(rightEntries.map((entry) => ({
-      ...entry,
-      type: LinkType.Blob,
-    })))).cid;
+    const [left, right] = await Promise.all([
+      this.tree.putDirectory(leftEntries.map((entry) => ({
+        ...entry,
+        type: LinkType.Blob,
+      }))),
+      this.tree.putDirectory(rightEntries.map((entry) => ({
+        ...entry,
+        type: LinkType.Blob,
+      }))),
+    ]);
 
     return {
-      left,
-      right,
+      left: left.cid,
+      right: right.cid,
       leftFirstKey: unescapeKey(leftEntries[0].name),
       rightFirstKey: unescapeKey(rightEntries[0].name),
       leftCount: 0,
@@ -836,28 +847,28 @@ export class BTree {
     };
   }
 
-  private async splitInternal(entries: TreeEntry[], preserveCounts = false): Promise<SplitResult> {
-    const sorted = this.sortEntries(entries);
+  private async splitInternalSorted(sorted: TreeEntry[], preserveCounts = false): Promise<SplitResult> {
     const mid = Math.floor(sorted.length / 2);
     const leftEntries = sorted.slice(0, mid);
     const rightEntries = sorted.slice(mid);
-    const leftCount = preserveCounts ? await this.countLinkEntriesOrSubtrees(leftEntries) : 0;
-    const rightCount = preserveCounts ? await this.countLinkEntriesOrSubtrees(rightEntries) : 0;
-
-    const left = (await this.tree.putDirectory(leftEntries.map((entry) => ({
-      ...entry,
-      size: preserveCounts ? entry.size : 0,
-      type: LinkType.Dir,
-    })))).cid;
-    const right = (await this.tree.putDirectory(rightEntries.map((entry) => ({
-      ...entry,
-      size: preserveCounts ? entry.size : 0,
-      type: LinkType.Dir,
-    })))).cid;
+    const [leftCount, rightCount, left, right] = await Promise.all([
+      preserveCounts ? this.countLinkEntriesOrSubtrees(leftEntries) : Promise.resolve(0),
+      preserveCounts ? this.countLinkEntriesOrSubtrees(rightEntries) : Promise.resolve(0),
+      this.tree.putDirectory(leftEntries.map((entry) => ({
+        ...entry,
+        size: preserveCounts ? entry.size : 0,
+        type: LinkType.Dir,
+      }))),
+      this.tree.putDirectory(rightEntries.map((entry) => ({
+        ...entry,
+        size: preserveCounts ? entry.size : 0,
+        type: LinkType.Dir,
+      }))),
+    ]);
 
     return {
-      left,
-      right,
+      left: left.cid,
+      right: right.cid,
       leftFirstKey: unescapeKey(leftEntries[0].name),
       rightFirstKey: unescapeKey(rightEntries[0].name),
       leftCount,
@@ -866,22 +877,67 @@ export class BTree {
   }
 
   private findChild(entries: TreeEntry[], key: string): { child: TreeEntry; childIndex: number } {
-    const sorted = this.sortEntries(entries);
+    let minIndex = 0;
+    let minKey = unescapeKey(entries[0].name);
+    let bestLeIndex = compareKeys(minKey, key) <= 0 ? 0 : -1;
+    let bestLeKey = bestLeIndex === 0 ? minKey : '';
 
-    for (let i = 0; i < sorted.length - 1; i++) {
-      const nextName = unescapeKey(sorted[i + 1].name);
-      if (compareKeys(key, nextName) < 0) {
-        return { child: sorted[i], childIndex: i };
+    for (let i = 1; i < entries.length; i += 1) {
+      const entryKey = unescapeKey(entries[i].name);
+      if (compareKeys(entryKey, key) <= 0) {
+        if (bestLeIndex === -1 || compareKeys(entryKey, bestLeKey) >= 0) {
+          bestLeIndex = i;
+          bestLeKey = entryKey;
+          continue;
+        }
+      }
+      if (bestLeIndex === -1 && compareKeys(entryKey, minKey) < 0) {
+        minIndex = i;
+        minKey = entryKey;
       }
     }
 
-    return { child: sorted[sorted.length - 1], childIndex: sorted.length - 1 };
+    const index = bestLeIndex !== -1 ? bestLeIndex : minIndex;
+    return { child: entries[index], childIndex: index };
   }
 
   private sortEntries(entries: TreeEntry[]): TreeEntry[] {
-    return [...entries].sort((a, b) =>
-      compareKeys(unescapeKey(a.name), unescapeKey(b.name))
-    );
+    const len = entries.length;
+    if (len <= 1) return entries;
+
+    let hasPercent = false;
+    for (let i = 0; i < len; i += 1) {
+      if (entries[i].name.includes('%')) {
+        hasPercent = true;
+        break;
+      }
+    }
+
+    if (!hasPercent) {
+      let sorted = true;
+      for (let i = 1; i < len; i += 1) {
+        if (compareKeys(entries[i - 1].name, entries[i].name) > 0) {
+          sorted = false;
+          break;
+        }
+      }
+      if (sorted) return entries;
+      return [...entries].sort((a, b) => compareKeys(a.name, b.name));
+    }
+
+    const unescaped = entries.map((entry) => unescapeKey(entry.name));
+    let sorted = true;
+    for (let i = 1; i < len; i += 1) {
+      if (compareKeys(unescaped[i - 1], unescaped[i]) > 0) {
+        sorted = false;
+        break;
+      }
+    }
+    if (sorted) return entries;
+
+    const indices = Array.from({ length: len }, (_, i) => i);
+    indices.sort((a, b) => compareKeys(unescaped[a], unescaped[b]));
+    return indices.map((i) => entries[i]);
   }
 
   private isLeafNode(entries: TreeEntry[]): boolean {
@@ -890,17 +946,16 @@ export class BTree {
   }
 
   private async createLeaf(items: Array<[string, string]>): Promise<CID> {
-    const entries: TreeEntry[] = [];
-    for (const [key, value] of items) {
+    const entries = await Promise.all(items.map(async ([key, value]) => {
       const { cid, size } = await this.tree.putFile(textEncoder.encode(value));
-      entries.push(treeEntry(escapeKey(key), cid, size, LinkType.Blob));
-    }
+      return treeEntry(escapeKey(key), cid, size, LinkType.Blob);
+    }));
     return (await this.tree.putDirectory(entries)).cid;
   }
 
   private async createInternalNode(children: BuiltNode[]): Promise<CID> {
     const entries = children.map((child) =>
-      treeEntry(escapeKey(child.firstKey), child.cid, child.count, LinkType.Dir)
+      treeEntry(escapeKey(child.firstKey), child.cid, child.count ?? 0, LinkType.Dir)
     );
     return (await this.tree.putDirectory(entries)).cid;
   }
@@ -911,33 +966,32 @@ export class BTree {
 
     if (isLeaf) {
       const escapedKey = escapeKey(key);
-      const entry = entries.find(e => e.name === escapedKey);
-      if (!entry) return root;
+      const entryIndex = entries.findIndex(e => e.name === escapedKey);
+      if (entryIndex === -1) return root;
 
-      const newRoot = await this.tree.removeEntry(root, [], escapedKey);
-      const newEntries = await this.tree.listDirectory(newRoot);
-      if (newEntries.length === 0) return null;
-
-      return newRoot;
+      if (entries.length === 1) return null;
+      const remaining = entries.filter((_, i) => i !== entryIndex);
+      return (await this.tree.putDirectory(remaining)).cid;
     }
 
-    const { child } = this.findChild(entries, key);
+    const { child, childIndex } = this.findChild(entries, key);
     const newChild = await this.delete(child.cid, key);
 
     if (!newChild) {
-      const newRoot = await this.tree.removeEntry(root, [], child.name);
-      const newEntries = await this.tree.listDirectory(newRoot);
-
-      if (newEntries.length === 0) return null;
-      if (newEntries.length === 1 && newEntries[0].type === LinkType.Dir) {
-        return newEntries[0].cid;
+      const remaining = entries.filter((_, i) => i !== childIndex);
+      if (remaining.length === 0) return null;
+      if (remaining.length === 1 && remaining[0].type === LinkType.Dir) {
+        return remaining[0].cid;
       }
-      return newRoot;
+      return (await this.tree.putDirectory(remaining)).cid;
     }
 
-    if (newChild === child.cid) return root;
+    if (newChild === child.cid || this.cidEquals(newChild, child.cid)) return root;
 
-    return this.tree.setEntry(root, [], child.name, newChild, 0, LinkType.Dir);
+    const updated = entries.map((entry, i) =>
+      i === childIndex ? treeEntry(child.name, newChild, 0, LinkType.Dir) : entry
+    );
+    return (await this.tree.putDirectory(updated)).cid;
   }
 
   async *entries(root: CID | null): AsyncGenerator<[string, string]> {
@@ -979,10 +1033,11 @@ export class BTree {
     const sorted = this.sortEntries(entries);
 
     if (isLeaf) {
-      for (const entry of sorted) {
+      const startIndex = start !== undefined ? rangeFirstEntryIndex(sorted, start) : 0;
+      for (let i = startIndex; i < sorted.length; i++) {
+        const entry = sorted[i];
         if (entry.type !== LinkType.Blob) continue;
         const key = unescapeKey(entry.name);
-        if (start !== undefined && compareKeys(key, start) < 0) continue;
         if (end !== undefined && compareKeys(key, end) >= 0) return;
 
         const data = await this.tree.readFile(entry.cid);
@@ -991,12 +1046,10 @@ export class BTree {
         }
       }
     } else {
-      for (let i = 0; i < sorted.length; i++) {
+      const startIndex = start !== undefined ? rangeFirstChildIndex(sorted, start) : 0;
+      for (let i = startIndex; i < sorted.length; i++) {
         const child = sorted[i];
         const childMinKey = unescapeKey(child.name);
-        const childMaxKey = i < sorted.length - 1 ? unescapeKey(sorted[i + 1].name) : undefined;
-
-        if (start !== undefined && childMaxKey !== undefined && compareKeys(childMaxKey, start) <= 0) continue;
         if (end !== undefined && compareKeys(childMinKey, end) >= 0) return;
 
         yield* this.rangeTraverse(child.cid, start, end);
@@ -1016,18 +1069,240 @@ export class BTree {
   ): Promise<CID | null> {
     if (!other) return base;
     if (!base) return other;
+    if (this.cidEquals(base, other)) return base;
 
-    let result = base;
+    const changes: Array<[string, string]> = [];
+    for await (const entry of this.entries(other)) {
+      changes.push(entry);
+    }
+    if (changes.length === 0) return base;
 
-    for await (const [key, value] of this.entries(other)) {
-      const existingValue = await this.get(result, key);
+    const nodes = await this.mergeStringNode(base, changes, preferOther);
+    return this.finishBuiltNodes(nodes);
+  }
 
-      if (existingValue === null || preferOther) {
-        result = await this.insert(result, key, value);
+  private async mergeLinkNode(
+    node: CID,
+    changes: ReadonlyArray<[string, CID]>,
+    preferOther: boolean,
+  ): Promise<BuiltNode[]> {
+    const entries = this.sortEntries(await this.tree.listDirectory(node));
+    if (this.isLeafNode(entries)) {
+      return this.mergeLinkLeaf(node, entries, changes, preferOther);
+    }
+
+    const work = partitionSortedChanges(entries, changes, true);
+    const original = work.map(([child]) => child);
+    const results = await Promise.all(work.map(([child, start, end]) =>
+      start === end
+        ? Promise.resolve([child])
+        : this.mergeLinkNode(child.cid, changes.slice(start, end), preferOther),
+    ));
+    const children = results.flat();
+    if (
+      original.length > 0 &&
+      original.length <= this.maxKeys &&
+      builtNodesEqual(original, children, this.cidEquals.bind(this))
+    ) {
+      return [{
+        firstKey: original[0].firstKey,
+        cid: node,
+        count: sumBuiltCounts(original),
+      }];
+    }
+    return this.buildBalancedInternalLevel(children);
+  }
+
+  private async mergeLinkLeaf(
+    node: CID,
+    entries: TreeEntry[],
+    changes: ReadonlyArray<[string, CID]>,
+    preferOther: boolean,
+  ): Promise<BuiltNode[]> {
+    const merged: Array<[string, CID]> = [];
+    let entryIdx = 0;
+    let changeIdx = 0;
+    let changed = false;
+
+    while (entryIdx < entries.length || changeIdx < changes.length) {
+      if (entryIdx < entries.length && changeIdx < changes.length) {
+        const entry = entries[entryIdx];
+        const entryKey = unescapeKey(entry.name);
+        const [changeKey, changeCid] = changes[changeIdx];
+        const cmp = compareKeys(entryKey, changeKey);
+        if (cmp < 0) {
+          if (entry.type !== LinkType.File) changed = true;
+          merged.push([entryKey, entry.cid]);
+          entryIdx += 1;
+        } else if (cmp === 0) {
+          if (entry.type !== LinkType.File) changed = true;
+          if (preferOther && !this.cidEquals(entry.cid, changeCid)) {
+            changed = true;
+            merged.push([changeKey, changeCid]);
+          } else {
+            merged.push([entryKey, entry.cid]);
+          }
+          entryIdx += 1;
+          changeIdx += 1;
+        } else {
+          changed = true;
+          merged.push([changeKey, changeCid]);
+          changeIdx += 1;
+        }
+      } else if (entryIdx < entries.length) {
+        const entry = entries[entryIdx];
+        if (entry.type !== LinkType.File) changed = true;
+        merged.push([unescapeKey(entry.name), entry.cid]);
+        entryIdx += 1;
+      } else {
+        changed = true;
+        merged.push(changes[changeIdx]);
+        changeIdx += 1;
       }
     }
 
-    return result;
+    if (merged.length === 0) return [];
+    if (!changed && merged.length <= this.maxKeys) {
+      return [{ firstKey: merged[0][0], cid: node, count: merged.length }];
+    }
+
+    const ranges = balancedChunkRanges(merged.length, this.maxKeys);
+    return Promise.all(ranges.map(async ([start, end]): Promise<BuiltNode> => {
+      const chunk = merged.slice(start, end);
+      return {
+        firstKey: chunk[0][0],
+        cid: await this.createLeafWithLink(chunk),
+        count: chunk.length,
+      };
+    }));
+  }
+
+  private async mergeStringNode(
+    node: CID,
+    changes: ReadonlyArray<[string, string]>,
+    preferOther: boolean,
+  ): Promise<BuiltNode[]> {
+    const entries = this.sortEntries(await this.tree.listDirectory(node));
+    if (this.isLeafNode(entries)) {
+      return this.mergeStringLeaf(node, entries, changes, preferOther);
+    }
+
+    const work = partitionSortedChanges(entries, changes, false);
+    const original = work.map(([child]) => child);
+    const results = await Promise.all(work.map(([child, start, end]) =>
+      start === end
+        ? Promise.resolve([child])
+        : this.mergeStringNode(child.cid, changes.slice(start, end), preferOther),
+    ));
+    const children = results.flat();
+    if (
+      original.length > 0 &&
+      original.length <= this.maxKeys &&
+      builtNodesEqual(original, children, this.cidEquals.bind(this))
+    ) {
+      return [{
+        firstKey: original[0].firstKey,
+        cid: node,
+        count: 0,
+      }];
+    }
+    return this.buildBalancedInternalLevel(children);
+  }
+
+  private async mergeStringLeaf(
+    node: CID,
+    entries: TreeEntry[],
+    changes: ReadonlyArray<[string, string]>,
+    preferOther: boolean,
+  ): Promise<BuiltNode[]> {
+    const merged: Array<[string, TreeEntry]> = [];
+    let entryIdx = 0;
+    let changeIdx = 0;
+    let changed = false;
+
+    while (entryIdx < entries.length || changeIdx < changes.length) {
+      if (entryIdx < entries.length && changeIdx < changes.length) {
+        const entry = entries[entryIdx];
+        if (entry.type !== LinkType.Blob) {
+          entryIdx += 1;
+          changed = true;
+          continue;
+        }
+        const entryKey = unescapeKey(entry.name);
+        const [changeKey, changeValue] = changes[changeIdx];
+        const cmp = compareKeys(entryKey, changeKey);
+        if (cmp < 0) {
+          merged.push([entryKey, entry]);
+          entryIdx += 1;
+        } else if (cmp === 0) {
+          if (preferOther) {
+            const { cid, size } = await this.tree.putFile(textEncoder.encode(changeValue));
+            if (!this.cidEquals(entry.cid, cid) || entry.size !== size) {
+              changed = true;
+            }
+            merged.push([changeKey, treeEntry(escapeKey(changeKey), cid, size, LinkType.Blob)]);
+          } else {
+            merged.push([entryKey, entry]);
+          }
+          entryIdx += 1;
+          changeIdx += 1;
+        } else {
+          changed = true;
+          const { cid, size } = await this.tree.putFile(textEncoder.encode(changeValue));
+          merged.push([changeKey, treeEntry(escapeKey(changeKey), cid, size, LinkType.Blob)]);
+          changeIdx += 1;
+        }
+      } else if (entryIdx < entries.length) {
+        const entry = entries[entryIdx];
+        entryIdx += 1;
+        if (entry.type !== LinkType.Blob) {
+          changed = true;
+          continue;
+        }
+        merged.push([unescapeKey(entry.name), entry]);
+      } else {
+        const [changeKey, changeValue] = changes[changeIdx];
+        changeIdx += 1;
+        changed = true;
+        const { cid, size } = await this.tree.putFile(textEncoder.encode(changeValue));
+        merged.push([changeKey, treeEntry(escapeKey(changeKey), cid, size, LinkType.Blob)]);
+      }
+    }
+
+    if (merged.length === 0) return [];
+    if (!changed && merged.length <= this.maxKeys) {
+      return [{ firstKey: merged[0][0], cid: node, count: 0 }];
+    }
+
+    const ranges = balancedChunkRanges(merged.length, this.maxKeys);
+    return Promise.all(ranges.map(async ([start, end]): Promise<BuiltNode> => {
+      const chunk = merged.slice(start, end);
+      return {
+        firstKey: chunk[0][0],
+        cid: (await this.tree.putDirectory(chunk.map(([, entry]) => entry))).cid,
+        count: 0,
+      };
+    }));
+  }
+
+  private async buildBalancedInternalLevel(children: BuiltNode[]): Promise<BuiltNode[]> {
+    const ranges = balancedChunkRanges(children.length, this.maxKeys);
+    return Promise.all(ranges.map(async ([start, end]): Promise<BuiltNode> => {
+      const chunk = children.slice(start, end);
+      return {
+        firstKey: chunk[0].firstKey,
+        cid: await this.createInternalNode(chunk),
+        count: sumBuiltCounts(chunk),
+      };
+    }));
+  }
+
+  private async finishBuiltNodes(nodes: BuiltNode[]): Promise<CID | null> {
+    let level = nodes;
+    while (level.length > 1) {
+      level = await this.buildBalancedInternalLevel(level);
+    }
+    return level[0]?.cid ?? null;
   }
 }
 
@@ -1043,7 +1318,7 @@ interface SplitResult {
 interface BuiltNode {
   firstKey: string;
   cid: CID;
-  count: number;
+  count: number | null;
 }
 
 function treeEntry(name: string, cid: CID, size: number, type: LinkType): TreeEntry {
@@ -1051,6 +1326,9 @@ function treeEntry(name: string, cid: CID, size: number, type: LinkType): TreeEn
 }
 
 export function escapeKey(key: string): string {
+  if (!key.includes('%') && !key.includes('/') && !key.includes('\0')) {
+    return key;
+  }
   return key
     .replace(/%/g, '%25')
     .replace(/\//g, '%2F')
@@ -1122,10 +1400,130 @@ function shuffleItems<T>(items: T[], random: () => number): T[] {
 }
 
 export function unescapeKey(name: string): string {
+  if (!name.includes('%')) {
+    return name;
+  }
   return name
     .replace(/%2F/gi, '/')
     .replace(/%00/gi, '\0')
     .replace(/%25/g, '%');
+}
+
+function rangeFirstEntryIndex(sorted: TreeEntry[], start: string): number {
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (compareKeys(unescapeKey(sorted[mid].name), start) < 0) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return low;
+}
+
+function rangeFirstChildIndex(sorted: TreeEntry[], start: string): number {
+  if (sorted.length <= 1) return 0;
+  let low = 0;
+  let high = sorted.length - 1;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (compareKeys(unescapeKey(sorted[mid + 1].name), start) <= 0) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return low;
+}
+
+function partitionSortedChanges<T>(
+  entries: TreeEntry[],
+  changes: ReadonlyArray<[string, T]>,
+  preserveCounts: boolean,
+): Array<[BuiltNode, number, number]> {
+  const work: Array<[BuiltNode, number, number]> = [];
+  let start = 0;
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    let end: number;
+    if (start === changes.length) {
+      end = start;
+    } else if (i + 1 < entries.length) {
+      const nextKey = unescapeKey(entries[i + 1].name);
+      let low = start;
+      let high = changes.length;
+      while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (compareKeys(changes[mid][0], nextKey) < 0) {
+          low = mid + 1;
+        } else {
+          high = mid;
+        }
+      }
+      end = low;
+    } else {
+      end = changes.length;
+    }
+    work.push([
+      {
+        firstKey: unescapeKey(entry.name),
+        cid: entry.cid,
+        count: !preserveCounts
+          ? 0
+          : entry.type === LinkType.Dir && Number.isFinite(entry.size) && entry.size > 0
+            ? Math.floor(entry.size)
+            : null,
+      },
+      start,
+      end,
+    ]);
+    start = end;
+  }
+  return work;
+}
+
+function sumBuiltCounts(children: readonly BuiltNode[]): number | null {
+  let sum = 0;
+  for (const child of children) {
+    if (child.count === null) return null;
+    sum += child.count;
+  }
+  return sum;
+}
+
+function builtNodesEqual(
+  original: readonly BuiltNode[],
+  updated: readonly BuiltNode[],
+  cidEquals: (a: CID, b: CID) => boolean,
+): boolean {
+  if (original.length !== updated.length) return false;
+  for (let i = 0; i < original.length; i += 1) {
+    if (
+      original[i].count !== updated[i].count ||
+      original[i].firstKey !== updated[i].firstKey ||
+      !cidEquals(original[i].cid, updated[i].cid)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function balancedChunkRanges(len: number, maxChunk: number): Array<[number, number]> {
+  if (len === 0) return [];
+  const chunkCount = Math.ceil(len / maxChunk);
+  const base = Math.floor(len / chunkCount);
+  const extra = len % chunkCount;
+  const ranges: Array<[number, number]> = [];
+  let start = 0;
+  for (let i = 0; i < chunkCount; i += 1) {
+    const size = base + (i < extra ? 1 : 0);
+    ranges.push([start, start + size]);
+    start += size;
+  }
+  return ranges;
 }
 
 function compareKeys(left: string, right: string): number {

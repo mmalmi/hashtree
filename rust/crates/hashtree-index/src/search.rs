@@ -99,18 +99,26 @@ impl<S: hashtree_core::Store> SearchIndex<S> {
         id: &str,
         value: &str,
     ) -> Result<Cid, SearchError> {
-        let mut new_root = root.cloned();
-        for term in terms {
-            new_root = Some(
-                self.btree
-                    .insert(new_root.as_ref(), &format!("{prefix}{term}:{id}"), value)
-                    .await?,
-            );
+        if terms.is_empty() {
+            return root.cloned().ok_or_else(|| {
+                SearchError::Validation("search index requires at least one term".to_string())
+            });
         }
-
-        new_root.ok_or_else(|| {
-            SearchError::Validation("search index requires at least one term".to_string())
-        })
+        if terms.len() == 1 {
+            return Ok(self
+                .btree
+                .insert(root, &format!("{prefix}{}:{id}", terms[0]), value)
+                .await?);
+        }
+        let changes = terms
+            .iter()
+            .map(|term| (format!("{prefix}{term}:{id}"), Some(value.to_string())));
+        self.btree
+            .update(root, changes)
+            .await?
+            .ok_or_else(|| {
+                SearchError::Validation("search index requires at least one term".to_string())
+            })
     }
 
     pub async fn remove(
@@ -120,17 +128,19 @@ impl<S: hashtree_core::Store> SearchIndex<S> {
         terms: &[String],
         id: &str,
     ) -> Result<Option<Cid>, SearchError> {
-        let mut new_root = Some(root.clone());
-        for term in terms {
-            let Some(active_root) = new_root.as_ref() else {
-                break;
-            };
-            new_root = self
-                .btree
-                .delete(active_root, &format!("{prefix}{term}:{id}"))
-                .await?;
+        if terms.is_empty() {
+            return Ok(Some(root.clone()));
         }
-        Ok(new_root)
+        if terms.len() == 1 {
+            return Ok(self
+                .btree
+                .delete(root, &format!("{prefix}{}:{id}", terms[0]))
+                .await?);
+        }
+        let changes = terms
+            .iter()
+            .map(|term| (format!("{prefix}{term}:{id}"), None));
+        Ok(self.btree.update(Some(root), changes).await?)
     }
 
     pub async fn search(
@@ -162,6 +172,7 @@ impl<S: hashtree_core::Store> SearchIndex<S> {
             prefix_distance: usize,
         }
 
+        let scan_limit = limit.saturating_mul(2);
         let mut results = HashMap::<String, Aggregate>::new();
         for keyword in keywords {
             let search_prefix = if options.full_match {
@@ -169,31 +180,31 @@ impl<S: hashtree_core::Store> SearchIndex<S> {
             } else {
                 format!("{prefix}{keyword}")
             };
-            for (count, (key, value)) in self
+            for (key, value) in self
                 .btree
-                .prefix(root, &search_prefix)
+                .prefix_limited(root, &search_prefix, scan_limit)
                 .await?
-                .into_iter()
-                .enumerate()
             {
-                if count >= limit.saturating_mul(2) {
-                    break;
-                }
-
                 let Some((term, id)) = decode_search_key(prefix, &key) else {
                     continue;
                 };
-                let aggregate = results.entry(id).or_insert_with(|| Aggregate {
-                    value,
-                    score: 0,
-                    exact_matches: 0,
-                    prefix_distance: 0,
-                });
-                aggregate.score += 1;
-                if term == keyword {
-                    aggregate.exact_matches += 1;
+                let is_exact = usize::from(term == keyword);
+                let dist = term.len().saturating_sub(keyword.len());
+                if let Some(aggregate) = results.get_mut(id) {
+                    aggregate.score += 1;
+                    aggregate.exact_matches += is_exact;
+                    aggregate.prefix_distance += dist;
+                } else {
+                    results.insert(
+                        id.to_owned(),
+                        Aggregate {
+                            value,
+                            score: 1,
+                            exact_matches: is_exact,
+                            prefix_distance: dist,
+                        },
+                    );
                 }
-                aggregate.prefix_distance += term.len().saturating_sub(keyword.len());
             }
         }
 
@@ -243,22 +254,26 @@ impl<S: hashtree_core::Store> SearchIndex<S> {
         id: &str,
         target_cid: &Cid,
     ) -> Result<Cid, SearchError> {
-        let mut new_root = root.cloned();
-        for term in terms {
-            new_root = Some(
-                self.btree
-                    .insert_link(
-                        new_root.as_ref(),
-                        &format!("{prefix}{term}:{id}"),
-                        target_cid,
-                    )
-                    .await?,
-            );
+        if terms.is_empty() {
+            return root.cloned().ok_or_else(|| {
+                SearchError::Validation("search index requires at least one term".to_string())
+            });
         }
-
-        new_root.ok_or_else(|| {
-            SearchError::Validation("search index requires at least one term".to_string())
-        })
+        if terms.len() == 1 {
+            return Ok(self
+                .btree
+                .insert_link(root, &format!("{prefix}{}:{id}", terms[0]), target_cid)
+                .await?);
+        }
+        let changes = terms
+            .iter()
+            .map(|term| (format!("{prefix}{term}:{id}"), Some(target_cid.clone())));
+        self.btree
+            .update_links(root, changes)
+            .await?
+            .ok_or_else(|| {
+                SearchError::Validation("search index requires at least one term".to_string())
+            })
     }
 
     pub async fn remove_link(
@@ -268,17 +283,19 @@ impl<S: hashtree_core::Store> SearchIndex<S> {
         terms: &[String],
         id: &str,
     ) -> Result<Option<Cid>, SearchError> {
-        let mut new_root = Some(root.clone());
-        for term in terms {
-            let Some(active_root) = new_root.as_ref() else {
-                break;
-            };
-            new_root = self
-                .btree
-                .delete(active_root, &format!("{prefix}{term}:{id}"))
-                .await?;
+        if terms.is_empty() {
+            return Ok(Some(root.clone()));
         }
-        Ok(new_root)
+        if terms.len() == 1 {
+            return Ok(self
+                .btree
+                .delete(root, &format!("{prefix}{}:{id}", terms[0]))
+                .await?);
+        }
+        let changes = terms
+            .iter()
+            .map(|term| (format!("{prefix}{term}:{id}"), None));
+        Ok(self.btree.update_links(Some(root), changes).await?)
     }
 
     pub async fn search_links(
@@ -310,6 +327,7 @@ impl<S: hashtree_core::Store> SearchIndex<S> {
             prefix_distance: usize,
         }
 
+        let scan_limit = limit.saturating_mul(2);
         let mut results = HashMap::<String, Aggregate>::new();
         for keyword in keywords {
             let search_prefix = if options.full_match {
@@ -317,31 +335,31 @@ impl<S: hashtree_core::Store> SearchIndex<S> {
             } else {
                 format!("{prefix}{keyword}")
             };
-            for (count, (key, cid)) in self
+            for (key, cid) in self
                 .btree
-                .prefix_links(root, &search_prefix)
+                .prefix_links_limited(root, &search_prefix, scan_limit)
                 .await?
-                .into_iter()
-                .enumerate()
             {
-                if count >= limit.saturating_mul(2) {
-                    break;
-                }
-
                 let Some((term, id)) = decode_search_key(prefix, &key) else {
                     continue;
                 };
-                let aggregate = results.entry(id).or_insert_with(|| Aggregate {
-                    cid,
-                    score: 0,
-                    exact_matches: 0,
-                    prefix_distance: 0,
-                });
-                aggregate.score += 1;
-                if term == keyword {
-                    aggregate.exact_matches += 1;
+                let is_exact = usize::from(term == keyword);
+                let dist = term.len().saturating_sub(keyword.len());
+                if let Some(aggregate) = results.get_mut(id) {
+                    aggregate.score += 1;
+                    aggregate.exact_matches += is_exact;
+                    aggregate.prefix_distance += dist;
+                } else {
+                    results.insert(
+                        id.to_owned(),
+                        Aggregate {
+                            cid,
+                            score: 1,
+                            exact_matches: is_exact,
+                            prefix_distance: dist,
+                        },
+                    );
                 }
-                aggregate.prefix_distance += term.len().saturating_sub(keyword.len());
             }
         }
 
@@ -377,19 +395,16 @@ impl<S: hashtree_core::Store> SearchIndex<S> {
     }
 }
 
-fn decode_search_key(prefix: &str, key: &str) -> Option<(String, String)> {
-    if !key.starts_with(prefix) {
-        return None;
-    }
-    let after_prefix = &key[prefix.len()..];
+fn decode_search_key<'a>(prefix: &str, key: &'a str) -> Option<(&'a str, &'a str)> {
+    let after_prefix = key.strip_prefix(prefix)?;
     let colon_index = after_prefix.find(':')?;
-    Some((
-        after_prefix[..colon_index].to_string(),
-        after_prefix[colon_index + 1..].to_string(),
-    ))
+    Some((&after_prefix[..colon_index], &after_prefix[colon_index + 1..]))
 }
 
 fn expand_keyword_variants(raw_word: &str) -> Vec<String> {
+    if raw_word.bytes().all(|b| b.is_ascii_lowercase()) {
+        return vec![raw_word.to_owned()];
+    }
     let mut variants = Vec::new();
     let normalized = raw_word.to_lowercase();
     if !normalized.is_empty() {

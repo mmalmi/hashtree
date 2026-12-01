@@ -26,39 +26,10 @@ impl<S: Store> BTree<S> {
         }
         if is_leaf_node(&entries) {
             let mut found = BTreeMap::new();
-            let mut entry_idx = 0usize;
-            for key in keys {
-                while entry_idx < entries.len() {
-                    let entry_key = unescape_key_cow(&entries[entry_idx].name);
-                    match entry_key.as_ref().cmp(key.as_str()) {
-                        std::cmp::Ordering::Less => entry_idx += 1,
-                        std::cmp::Ordering::Equal => {
-                            found.insert(key.clone(), entry_cid(&entries[entry_idx]));
-                            entry_idx += 1;
-                            break;
-                        }
-                        std::cmp::Ordering::Greater => break,
-                    }
-                }
-            }
+            collect_leaf_links(&entries, keys, &mut found);
             return Ok(LookupStep::Found(found));
         }
-        let mut work = Vec::new();
-        let mut start = 0;
-        for (index, entry) in entries.iter().enumerate() {
-            let end = entries
-                .get(index + 1)
-                .map(|next| {
-                    let next_key = unescape_key_cow(&next.name);
-                    start + keys[start..].partition_point(|key| key.as_str() < next_key.as_ref())
-                })
-                .unwrap_or(keys.len());
-            if start < end {
-                work.push((entry_cid(entry), start, end));
-            }
-            start = end;
-        }
-        Ok(LookupStep::Children(work))
+        Ok(LookupStep::Children(partition_lookup_children(&entries, keys)))
     }
 
     pub(super) fn get_links_recursive<'a>(
@@ -69,25 +40,49 @@ impl<S: Store> BTree<S> {
         parallel: bool,
     ) -> BTreeFuture<'a, BTreeMap<String, Cid>> {
         Box::pin(async move {
-            let work = match self.lookup_step(&root, keys, required).await? {
-                LookupStep::Found(found) => return Ok(found),
-                LookupStep::Children(work) => work,
-            };
+            let mut found = BTreeMap::new();
+            self.get_links_into(root, keys, required, parallel, &mut found)
+                .await?;
+            Ok(found)
+        })
+    }
+
+    fn get_links_into<'a>(
+        &'a self,
+        root: Cid,
+        keys: &'a [String],
+        required: bool,
+        parallel: bool,
+        found: &'a mut BTreeMap<String, Cid>,
+    ) -> BTreeFuture<'a, ()> {
+        Box::pin(async move {
+            let entries = sort_entries(if required {
+                self.tree.list_directory_required(&root).await?
+            } else {
+                self.tree.list_directory(&root).await?
+            });
+            if required {
+                validate_required_link_node(&entries)?;
+            }
+            if is_leaf_node(&entries) {
+                collect_leaf_links(&entries, keys, found);
+                return Ok(());
+            }
+            let work = partition_lookup_children(&entries, keys);
             if parallel
                 && self.read_child_concurrency > 1
                 && keys.len() >= PARALLEL_READ_MIN_KEYS
                 && work.len() > 1
             {
-                return self.lookup_children_parallel(work, keys, required).await;
+                let parallel_found = self.lookup_children_parallel(work, keys, required).await?;
+                found.extend(parallel_found);
+                return Ok(());
             }
-            let mut found = BTreeMap::new();
             for (cid, start, end) in work {
-                found.extend(
-                    self.get_links_recursive(cid, &keys[start..end], required, parallel)
-                        .await?,
-                );
+                self.get_links_into(cid, &keys[start..end], required, parallel, found)
+                    .await?;
             }
-            Ok(found)
+            Ok(())
         })
     }
 
@@ -133,12 +128,13 @@ impl<S: Store> BTree<S> {
                         while let Some((cid, start, end)) =
                             work.get(next.fetch_add(1, Ordering::Relaxed))
                         {
-                            found.extend(futures::executor::block_on(self.get_links_recursive(
+                            futures::executor::block_on(self.get_links_into(
                                 cid.clone(),
                                 &keys[*start..*end],
                                 required,
                                 false,
-                            ))?);
+                                &mut found,
+                            ))?;
                         }
                         Ok::<_, BTreeError>(found)
                     })
@@ -160,4 +156,110 @@ impl<S: Store> BTree<S> {
             Ok(found)
         })
     }
+
+    /// Collect which sorted keys exist in a string-value tree without reading
+    /// any value blobs.
+    pub(super) fn existing_blob_keys_into<'a>(
+        &'a self,
+        root: Cid,
+        keys: &'a [String],
+        found: &'a mut BTreeSet<String>,
+    ) -> BTreeFuture<'a, ()> {
+        Box::pin(async move {
+            let entries = sort_entries(self.tree.list_directory(&root).await?);
+            if is_leaf_node(&entries) {
+                let mut entry_idx = 0usize;
+                for key in keys {
+                    while entry_idx < entries.len() {
+                        let entry_key = unescape_key_cow(&entries[entry_idx].name);
+                        match entry_key.as_ref().cmp(key.as_str()) {
+                            std::cmp::Ordering::Less => entry_idx += 1,
+                            std::cmp::Ordering::Equal => {
+                                if entries[entry_idx].link_type == LinkType::Blob {
+                                    found.insert(key.clone());
+                                }
+                                entry_idx += 1;
+                                break;
+                            }
+                            std::cmp::Ordering::Greater => break,
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            for (cid, start, end) in partition_lookup_children(&entries, keys) {
+                self.existing_blob_keys_into(cid, &keys[start..end], found)
+                    .await?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn collect_leaf_links(
+    entries: &[TreeEntry],
+    keys: &[String],
+    found: &mut BTreeMap<String, Cid>,
+) {
+    if entries.is_empty() || keys.is_empty() {
+        return;
+    }
+    if keys.len() * 4 < entries.len() {
+        for key in keys {
+            let idx = entries
+                .partition_point(|entry| unescape_key_cow(&entry.name).as_ref() < key.as_str());
+            if let Some(entry) = entries.get(idx) {
+                if unescape_key_cow(&entry.name).as_ref() == key.as_str() {
+                    found.insert(key.clone(), entry_cid(entry));
+                }
+            }
+        }
+        return;
+    }
+    let mut entry_idx = 0usize;
+    for key in keys {
+        while entry_idx < entries.len() {
+            let entry_key = unescape_key_cow(&entries[entry_idx].name);
+            match entry_key.as_ref().cmp(key.as_str()) {
+                std::cmp::Ordering::Less => entry_idx += 1,
+                std::cmp::Ordering::Equal => {
+                    found.insert(key.clone(), entry_cid(&entries[entry_idx]));
+                    entry_idx += 1;
+                    break;
+                }
+                std::cmp::Ordering::Greater => break,
+            }
+        }
+    }
+}
+
+fn partition_lookup_children(entries: &[TreeEntry], keys: &[String]) -> Vec<(Cid, usize, usize)> {
+    if entries.is_empty() || keys.is_empty() {
+        return Vec::new();
+    }
+    let mut work = Vec::with_capacity(entries.len().min(keys.len()));
+    let mut start = 0usize;
+    let mut child_idx = 0usize;
+    while start < keys.len() && child_idx < entries.len() {
+        // When only a few keys remain compared to remaining children, binary
+        // search for the child covering `keys[start]` instead of scanning.
+        if keys.len() - start < entries.len() - child_idx {
+            let next_rel = entries[child_idx + 1..]
+                .partition_point(|entry| unescape_key_cow(&entry.name).as_ref() <= keys[start].as_str());
+            child_idx += next_rel;
+        }
+        let end = entries
+            .get(child_idx + 1)
+            .map(|next| {
+                let next_key = unescape_key_cow(&next.name);
+                start + keys[start..].partition_point(|key| key.as_str() < next_key.as_ref())
+            })
+            .unwrap_or(keys.len());
+        if start < end {
+            work.push((entry_cid(&entries[child_idx]), start, end));
+        }
+        start = end;
+        child_idx += 1;
+    }
+    work
 }

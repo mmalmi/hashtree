@@ -111,19 +111,26 @@ export async function buildRankedTopK(
       right.score - left.score || compareStrings(left.entry.id, right.entry.id))
       .map(({ entry }) => entry);
 
-    let level: BuiltNode[] = [];
+    const TOP_K_WRITE_CONCURRENCY = 16;
+    const blocks: RankedTopKBuildEntry[][] = [];
     for (let offset = 0; offset < entries.length; offset += RANKED_TOP_K_BLOCK_SIZE) {
-      const block = entries.slice(offset, offset + RANKED_TOP_K_BLOCK_SIZE);
-      level.push(await writeLeaf(tree, block));
-      blockCount += 1;
+      blocks.push(entries.slice(offset, offset + RANKED_TOP_K_BLOCK_SIZE));
     }
+    let level: BuiltNode[] = [];
+    for (let offset = 0; offset < blocks.length; offset += TOP_K_WRITE_CONCURRENCY) {
+      const batch = blocks.slice(offset, offset + TOP_K_WRITE_CONCURRENCY);
+      level.push(...await Promise.all(batch.map((block) => writeLeaf(tree, block))));
+    }
+    blockCount += blocks.length;
     while (level.length > 1) {
-      const parents: BuiltNode[] = [];
+      const parentChunks: BuiltNode[][] = [];
       for (let offset = 0; offset < level.length; offset += RANKED_TOP_K_FANOUT) {
-        parents.push(await writeInternal(
-          tree,
-          level.slice(offset, offset + RANKED_TOP_K_FANOUT),
-        ));
+        parentChunks.push(level.slice(offset, offset + RANKED_TOP_K_FANOUT));
+      }
+      const parents: BuiltNode[] = [];
+      for (let offset = 0; offset < parentChunks.length; offset += TOP_K_WRITE_CONCURRENCY) {
+        const batch = parentChunks.slice(offset, offset + TOP_K_WRITE_CONCURRENCY);
+        parents.push(...await Promise.all(batch.map((chunk) => writeInternal(tree, chunk))));
       }
       level = parents;
     }

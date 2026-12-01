@@ -43,7 +43,9 @@ export async function buildRankedSegment(btree, tree, documents, options) {
         term,
         {
             documentFrequency: stats.documentFrequency,
-            fieldSets: [...stats.fieldSets.values()].sort((left, right) => compareStrings(JSON.stringify(left.fields), JSON.stringify(right.fields))),
+            fieldSets: [...stats.fieldSets.entries()]
+                .sort(([leftKey], [rightKey]) => compareStrings(leftKey, rightKey))
+                .map(([, fieldSet]) => fieldSet),
         },
     ]));
     const termStats = [...decodedTermStats].map(([term, stats]) => [

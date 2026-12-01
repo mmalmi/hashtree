@@ -2,6 +2,44 @@
 
 This file records performance and behavior experiments without identifying data. Do not store pubkeys, secrets, IP addresses, private hostnames, exact private repo names, or raw content hashes here unless explicitly requested.
 
+## 2026-12-01 - `hashtree-index` Rust and TypeScript B-tree, search, and diff hot-path optimization
+
+We audited and benchmarked both `rust/crates/hashtree-index` and `ts/packages/hashtree-index` on macOS ARM64 (`MemoryStore` with counting wrappers verifying exact store read/write counts and bit-for-bit identical output roots across matching workloads).
+
+Changes evaluated:
+- **Rust `BTree` single-entry mutations (`insert`, `insert_link`, `insert_link_unchecked`, `delete`)**: eliminated the pre-mutation `get`/`get_link` tree walk and per-level reload reads (`set_node_entry`/`remove_node_entry` + post-write `list_directory_required`), mutating in-memory entries directly, skipping discarded oversized node writes on splits, returning `unchanged` short-circuits, and propagating child counts up `delete_recursive` without reloading modified children.
+- **Rust `BTree` lookup, traversal, and range scans (`get`, `get_link`, `get_links*`, `range*`, `prefix*`, `entries`, `links_entries`)**: replaced recursive boxed futures with iterative loops in `get`/`get_link`; replaced `find_child`'s full `Vec<TreeEntry>` clone + sort with a single allocation-free pass (`find_child_index`); added O(N) already-sorted fast paths in `sort_entries` and `validate_required_link_node` when no `%` escaping is present; replaced `BTreeSet` -> `Vec` sorting with `Vec::sort_unstable` + `dedup` and added binary-search child skipping in `partition_lookup_children` and range traversals; accumulated directly into `&mut Vec` / `&mut BTreeMap` using `unescape_key_cow` / `unescape_key_owned` and `escape_key_cow` / `escape_key_owned`.
+- **Rust `BTree` bulk updates, builds, and merges (`update`, `update_links*`, `build*`, `merge`, `merge_links`)**: replaced `BTreeMap` staging with in-place `sort_and_dedup_last_wins`; skipped `put_directory` on unchanged leaves and unchanged internal nodes in both serial and parallel `update_links*` / `update` paths (zero writes on no-ops while preserving exact roots and `superseded_nodes`); rewrote `update_string_leaf` as a linear merge that checks retained single-chunk blobs with `Store::has` instead of reading, decrypting, and re-putting every unchanged blob; added `self.update_child_concurrency`-bounded parallel chunk encoding for large `build` / `build_links` and fixed `update_string_children_parallel` to honor `update_child_concurrency`; preserved `Vec` capacity in `BTreeLinkBulkBuilder`; replaced one-by-one `merge`/`merge_links` loops with equal-root short-circuits plus batched `update`/`update_links` (and blob-free key existence checks for `merge(..., false)`).
+- **Rust `SearchIndex` & `LinkTreeVerifier`**: switched `search_links` to `prefix_links_limited` and `search` to a new `prefix_limited` (bounding reads to `limit * 2` instead of scanning every match); batched multi-term `index`/`remove`/`index_link`/`remove_link` updates; avoided per-hit key string allocations and added an ASCII lowercase fast path in keyword expansion; in `LinkTreeVerifier`, switched the node cache to `HashMap`, eliminated per-step `Item` cloning in `Cursor::peek`, used `escape_key_cow`, skipped redundant sorts, and checked only `entries.last()` against the upper routing bound.
+- **TypeScript `BTree` & `RankedSearchIndex`**: added fast no-special-char paths to `escapeKey`/`unescapeKey`, already-sorted fast path to `sortEntries`, and zero-copy/zero-sort `findChild`; made `get`/`getLink` iterative; skipped discarded oversized `putDirectory` writes on splits (and avoided re-sorting already-sorted entries); eliminated redundant reload reads and empty-node writes in `delete`; added binary search to range/prefix traversals; added bounded `Promise.all` concurrency to `createLeaf`, `buildTree`, top-K block writes, and initial top-K root loads; replaced sequential `merge`/`mergeLinks` loops with equal-root short-circuits and copy-on-write batch tree merges that preserve unknown legacy counts.
+
+Rust release microbenchmarks (macOS ARM64, 5-run medians on 20k-entry link tree / 5k-entry string & search trees, identical output roots verified):
+
+| Rust benchmark | Baseline | Optimized | Speedup | Store ops, before → after |
+| --- | ---: | ---: | ---: | --- |
+| `insert_link` (500 inserts into 20k tree) | 82.57 ms | 23.28 ms | 3.55x | gets 8,552 → 1,748 (-79.6%), puts 4,351 → 2,270 (-47.8%) |
+| `delete` (500 deletes from 20k tree) | 48.20 ms | 23.16 ms | 2.08x | gets 4,500 → 1,500 (-66.7%), puts 1,500 → 1,500 |
+| `update_links` no-op (2,000 unchanged keys) | 11.19 ms | 6.18 ms | 1.81x | gets 668 → 668, puts 668 → 0 (-100%) |
+| `update` string tree (200 changes in 5k tree) | 12.15 ms | 4.06 ms | 2.99x | gets 5,159 → 168 (-96.7%), puts 5,159 → 368 (-92.9%) |
+| `merge_links` (500 into 20k, `prefer_other=true`) | 84.19 ms | 3.72 ms | 22.6x | gets 9,304 → 480 (-94.8%), puts 3,026 → 728 (-75.9%) |
+| `merge_links` (500 into 20k, `prefer_other=false`) | 52.25 ms | 5.77 ms | 9.06x | gets 5,840 → 746 (-87.2%), puts 2,160 → 533 (-75.3%) |
+| `search_links` (5k matching docs, `limit=10`) | 1.42 ms | 0.02 ms | ~71x | gets 169 → 3 (-98.2%) |
+| `get_link` (2,000 point lookups) | 56.70 ms | 50.24 ms | 1.13x | gets 6,000 → 6,000 |
+| `link_diff_compare` (100x single-insert verify) | 7.45 ms | 6.73 ms | 1.11x | cache + zero-clone cursor |
+
+TypeScript microbenchmarks (Node.js on macOS ARM64, 5-run medians on 5k-entry link tree):
+
+| TypeScript benchmark | Baseline | Optimized | Speedup | Store ops, before → after |
+| --- | ---: | ---: | ---: | --- |
+| `buildLinks` (5,000 entries) | 18.55 ms | 13.32 ms | 1.39x | bounded `Promise.all` chunks |
+| `getLink` (1,000 point lookups) | 167.28 ms | 149.37 ms | 1.12x | gets 3,000 → 3,000 |
+| `insertLink` (300 inserts with splits) | 143.43 ms | 121.91 ms | 1.18x | gets 900 → 900, puts 1,196 → 1,048 (-12.4%) |
+| `delete` (300 deletes) | 174.77 ms | 121.37 ms | 1.44x | gets 2,100 → 900 (-57.1%), puts 900 → 900 |
+| `prefixLinks` (200 scans) | 38.27 ms | 34.41 ms | 1.11x | fast unescape + binary search |
+| `mergeLinks` (200 into 5k, `preferOther=true`) | 132.03 ms | 20.57 ms | 6.42x | gets 1,208 → 137 (-88.7%), puts 864 → 257 (-70.3%) |
+
+Verification: `hashtree-index` (64 Rust tests including new read/write-count and bounded-search regression tests), `hashtree-collection` (14 Rust tests), `hashtree-nostr` (60 unit, `event_store`, and `author_id_reconcile` tests), `@hashtree/index` (83 TS tests including new split/delete/merge regression tests), and `@hashtree/collection` (22 TS tests including Rust interop) all passed.
+
 ## 2026-12-01 - Blossom cold-read stall investigation, loopback HTTP/1.1 keep-alive timeout, and client hedging
 
 We investigated a live cold-read collapse (~0.8-1.6 KiB/s and 30 s client timeouts on 2 MiB blobs) on a public Blossom origin served through a loopback reverse tunnel over an asymmetric ~30 Mbps uplink. Local loopback origin throughput was unaffected (~790 MB/s warm 2 MiB; ~160 MB/s across 8 concurrent cold 2 MiB reads), isolating four interacting bottlenecks:

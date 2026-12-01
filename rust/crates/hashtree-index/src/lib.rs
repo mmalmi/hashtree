@@ -88,10 +88,10 @@ struct SplitResult {
     right_count: u64,
 }
 
-#[derive(Debug, Clone)]
-enum InsertValue {
-    String(String),
-    Link(Cid),
+#[derive(Debug, Clone, Copy)]
+enum InsertValue<'a> {
+    String(&'a str),
+    Link(&'a Cid),
 }
 
 type BTreeFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, BTreeError>> + 'a>>;
@@ -160,18 +160,15 @@ impl<S: Store> BTree<S> {
         value: &str,
     ) -> Result<Cid, BTreeError> {
         if let Some(root) = root {
-            if self.get(Some(root), key).await?.as_deref() == Some(value) {
-                return Ok(root.clone());
-            }
-
             let result = self
                 .insert_recursive(
                     root.clone(),
-                    key.to_string(),
-                    InsertValue::String(value.to_string()),
+                    key,
+                    InsertValue::String(value),
+                    true,
                 )
                 .await?;
-            return self.finish_insert(result).await;
+            return self.finish_insert(root, result).await;
         }
 
         self.create_leaf(&[(key.to_string(), value.to_string())])
@@ -182,7 +179,29 @@ impl<S: Store> BTree<S> {
         let Some(root) = root else {
             return Ok(None);
         };
-        self.get_recursive(root.clone(), key.to_string()).await
+        let mut current = root.clone();
+        loop {
+            let entries = self.tree.list_directory(&current).await?;
+            if is_leaf_node(&entries) {
+                let escaped = escape_key_cow(key);
+                let Some(entry) = entries.iter().find(|entry| entry.name == escaped.as_ref())
+                else {
+                    return Ok(None);
+                };
+                if entry.link_type != LinkType::Blob {
+                    return Ok(None);
+                }
+
+                let cid = entry_cid(entry);
+                let Some(data) = self.tree.get(&cid, None).await? else {
+                    return Ok(None);
+                };
+                return Ok(Some(String::from_utf8(data)?));
+            }
+
+            let child_idx = find_child_index(&entries, key);
+            current = entry_cid(&entries[child_idx]);
+        }
     }
 
     pub async fn insert_link(
@@ -192,22 +211,15 @@ impl<S: Store> BTree<S> {
         target_cid: &Cid,
     ) -> Result<Cid, BTreeError> {
         if let Some(root) = root {
-            if self
-                .get_link(Some(root), key)
-                .await?
-                .is_some_and(|existing| cid_equals(&existing, target_cid))
-            {
-                return Ok(root.clone());
-            }
-
             let result = self
                 .insert_recursive(
                     root.clone(),
-                    key.to_string(),
-                    InsertValue::Link(target_cid.clone()),
+                    key,
+                    InsertValue::Link(target_cid),
+                    true,
                 )
                 .await?;
-            return self.finish_insert(result).await;
+            return self.finish_insert(root, result).await;
         }
 
         self.create_leaf_with_links(&[(key.to_string(), target_cid.clone())])
@@ -224,11 +236,12 @@ impl<S: Store> BTree<S> {
             let result = self
                 .insert_recursive(
                     root.clone(),
-                    key.to_string(),
-                    InsertValue::Link(target_cid.clone()),
+                    key,
+                    InsertValue::Link(target_cid),
+                    false,
                 )
                 .await?;
-            return self.finish_insert(result).await;
+            return self.finish_insert(root, result).await;
         }
 
         self.create_leaf_with_links(&[(key.to_string(), target_cid.clone())])
@@ -239,7 +252,24 @@ impl<S: Store> BTree<S> {
         let Some(root) = root else {
             return Ok(None);
         };
-        self.get_link_recursive(root.clone(), key.to_string()).await
+        let mut current = root.clone();
+        loop {
+            let entries = self.tree.list_directory(&current).await?;
+            if is_leaf_node(&entries) {
+                let escaped = escape_key_cow(key);
+                let Some(entry) = entries.iter().find(|entry| entry.name == escaped.as_ref())
+                else {
+                    return Ok(None);
+                };
+                if entry.link_type != LinkType::File {
+                    return Ok(None);
+                }
+                return Ok(Some(entry_cid(entry)));
+            }
+
+            let child_idx = find_child_index(&entries, key);
+            current = entry_cid(&entries[child_idx]);
+        }
     }
 
     /// Resolve many link keys in one tree walk, skipping subtrees that cannot
@@ -252,20 +282,17 @@ impl<S: Store> BTree<S> {
     where
         I: IntoIterator<Item = String>,
     {
-        let keys = keys.into_iter().collect::<BTreeSet<_>>();
         let Some(root) = root else {
             return Ok(BTreeMap::new());
         };
+        let mut keys = keys.into_iter().collect::<Vec<_>>();
         if keys.is_empty() {
             return Ok(BTreeMap::new());
         }
-        self.get_links_recursive(
-            root.clone(),
-            &keys.into_iter().collect::<Vec<_>>(),
-            false,
-            true,
-        )
-        .await
+        keys.sort_unstable();
+        keys.dedup();
+        self.get_links_recursive(root.clone(), &keys, false, true)
+            .await
     }
 
     /// Resolve link keys without interpreting unavailable existing nodes as misses.
@@ -277,24 +304,23 @@ impl<S: Store> BTree<S> {
     where
         I: IntoIterator<Item = String>,
     {
-        let keys = keys.into_iter().collect::<BTreeSet<_>>();
+        let mut keys = keys.into_iter().collect::<Vec<_>>();
         if keys.is_empty() {
             return Ok(BTreeMap::new());
         }
-        self.get_links_recursive(
-            root.clone(),
-            &keys.into_iter().collect::<Vec<_>>(),
-            true,
-            true,
-        )
-        .await
+        keys.sort_unstable();
+        keys.dedup();
+        self.get_links_recursive(root.clone(), &keys, true, true)
+            .await
     }
 
     pub async fn entries(&self, root: Option<&Cid>) -> Result<Vec<(String, String)>, BTreeError> {
         let Some(root) = root else {
             return Ok(Vec::new());
         };
-        self.traverse_in_order(root.clone()).await
+        let mut out = Vec::new();
+        self.traverse_in_order(root.clone(), &mut out).await?;
+        Ok(out)
     }
 
     pub async fn links_entries(
@@ -304,7 +330,9 @@ impl<S: Store> BTree<S> {
         let Some(root) = root else {
             return Ok(Vec::new());
         };
-        self.traverse_links_in_order(root.clone()).await
+        let mut out = Vec::new();
+        self.traverse_links_in_order(root.clone(), &mut out).await?;
+        Ok(out)
     }
 
     pub async fn links_entries_limited(
@@ -318,8 +346,10 @@ impl<S: Store> BTree<S> {
         let Some(root) = root else {
             return Ok(Vec::new());
         };
-        self.range_link_traverse_limited(root.clone(), None, None, limit, false)
-            .await
+        let mut out = Vec::with_capacity(limit.min(1024));
+        self.range_link_traverse_limited(root.clone(), None, None, limit, false, &mut out)
+            .await?;
+        Ok(out)
     }
 
     /// Count CID links by walking the tree.
@@ -399,12 +429,10 @@ impl<S: Store> BTree<S> {
         start: Option<&str>,
         end: Option<&str>,
     ) -> Result<Vec<(String, String)>, BTreeError> {
-        self.range_traverse(
-            root.clone(),
-            start.map(ToOwned::to_owned),
-            end.map(ToOwned::to_owned),
-        )
-        .await
+        let mut out = Vec::new();
+        self.range_traverse(root.clone(), start, end, None, &mut out)
+            .await?;
+        Ok(out)
     }
 
     pub async fn prefix(
@@ -416,14 +444,32 @@ impl<S: Store> BTree<S> {
         self.range(root, Some(prefix), end.as_deref()).await
     }
 
+    pub async fn prefix_limited(
+        &self,
+        root: &Cid,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>, BTreeError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let end = increment_prefix(prefix);
+        let mut out = Vec::with_capacity(limit.min(1024));
+        self.range_traverse(root.clone(), Some(prefix), end.as_deref(), Some(limit), &mut out)
+            .await?;
+        Ok(out)
+    }
+
     pub async fn prefix_links(
         &self,
         root: &Cid,
         prefix: &str,
     ) -> Result<Vec<(String, Cid)>, BTreeError> {
         let end = increment_prefix(prefix);
-        self.range_link_traverse(root.clone(), Some(prefix.to_string()), end)
-            .await
+        let mut out = Vec::new();
+        self.range_link_traverse(root.clone(), Some(prefix), end.as_deref(), &mut out)
+            .await?;
+        Ok(out)
     }
 
     pub async fn prefix_links_limited(
@@ -436,8 +482,17 @@ impl<S: Store> BTree<S> {
             return Ok(Vec::new());
         }
         let end = increment_prefix(prefix);
-        self.range_link_traverse_limited(root.clone(), Some(prefix.to_string()), end, limit, false)
-            .await
+        let mut out = Vec::with_capacity(limit.min(1024));
+        self.range_link_traverse_limited(
+            root.clone(),
+            Some(prefix),
+            end.as_deref(),
+            limit,
+            false,
+            &mut out,
+        )
+        .await?;
+        Ok(out)
     }
 
     /// Read a bounded page of CID-link entries in key order.
@@ -455,14 +510,10 @@ impl<S: Store> BTree<S> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        self.range_link_traverse_limited(
-            root.clone(),
-            start.map(ToOwned::to_owned),
-            end.map(ToOwned::to_owned),
-            limit,
-            false,
-        )
-        .await
+        let mut out = Vec::with_capacity(limit.min(1024));
+        self.range_link_traverse_limited(root.clone(), start, end, limit, false, &mut out)
+            .await?;
+        Ok(out)
     }
 
     /// Read a bounded page strictly after `after`, with an exclusive `end`.
@@ -479,21 +530,17 @@ impl<S: Store> BTree<S> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let fetch_limit = limit.checked_add(1).unwrap_or(usize::MAX);
-        let page = self
-            .range_link_traverse_limited(
-                root.clone(),
-                after.map(ToOwned::to_owned),
-                end.map(ToOwned::to_owned),
-                fetch_limit,
-                false,
-            )
+        let fetch_limit = limit.saturating_add(1);
+        let mut page = Vec::with_capacity(fetch_limit.min(1024));
+        self.range_link_traverse_limited(root.clone(), after, end, fetch_limit, false, &mut page)
             .await?;
-        Ok(page
-            .into_iter()
-            .filter(|(key, _)| after.is_none_or(|after| key.as_str() > after))
-            .take(limit)
-            .collect())
+        if let Some(after) = after {
+            if page.first().is_some_and(|(key, _)| key.as_str() <= after) {
+                page.retain(|(key, _)| key.as_str() > after);
+            }
+        }
+        page.truncate(limit);
+        Ok(page)
     }
 
     /// Read a bounded link page while requiring every visited node to exist.
@@ -509,24 +556,26 @@ impl<S: Store> BTree<S> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let page = self
-            .range_link_traverse_limited(
-                root.clone(),
-                Some(start.to_owned()),
-                Some(end.to_owned()),
-                limit.saturating_add(usize::from(after)),
-                true,
-            )
-            .await?;
-        Ok(page
-            .into_iter()
-            .filter(|(key, _)| !after || key.as_str() > start)
-            .take(limit)
-            .collect())
+        let fetch_limit = limit.saturating_add(usize::from(after));
+        let mut page = Vec::with_capacity(fetch_limit.min(1024));
+        self.range_link_traverse_limited(
+            root.clone(),
+            Some(start),
+            Some(end),
+            fetch_limit,
+            true,
+            &mut page,
+        )
+        .await?;
+        if after && page.first().is_some_and(|(key, _)| key.as_str() <= start) {
+            page.retain(|(key, _)| key.as_str() > start);
+        }
+        page.truncate(limit);
+        Ok(page)
     }
 
     pub async fn delete(&self, root: &Cid, key: &str) -> Result<Option<Cid>, BTreeError> {
-        self.delete_recursive(root.clone(), key.to_string()).await
+        Ok(self.delete_recursive(root.clone(), key).await?.cid)
     }
 
     pub async fn merge(
@@ -538,21 +587,45 @@ impl<S: Store> BTree<S> {
         let Some(other) = other else {
             return Ok(base.cloned());
         };
-        let Some(mut result) = base.cloned().or_else(|| Some(other.clone())) else {
-            return Ok(None);
+        let Some(base) = base else {
+            return Ok(Some(other.clone()));
         };
-        if base.is_none() {
-            return Ok(Some(result));
+        if cid_equals(base, other) {
+            return Ok(Some(base.clone()));
         }
 
-        for (key, value) in self.entries(Some(other)).await? {
-            let existing = self.get(Some(&result), &key).await?;
-            if existing.is_none() || prefer_other {
-                result = self.insert(Some(&result), &key, &value).await?;
-            }
+        let other_entries = self.entries(Some(other)).await?;
+        if other_entries.is_empty() {
+            return Ok(Some(base.clone()));
         }
 
-        Ok(Some(result))
+        if prefer_other {
+            return self
+                .update(
+                    Some(base),
+                    other_entries
+                        .into_iter()
+                        .map(|(key, value)| (key, Some(value))),
+                )
+                .await;
+        }
+
+        let keys = other_entries
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        let mut existing = BTreeSet::new();
+        self.existing_blob_keys_into(base.clone(), &keys, &mut existing)
+            .await?;
+        let changes: Vec<(String, Option<String>)> = other_entries
+            .into_iter()
+            .filter(|(key, _)| !existing.contains(key))
+            .map(|(key, value)| (key, Some(value)))
+            .collect();
+        if changes.is_empty() {
+            return Ok(Some(base.clone()));
+        }
+        self.update(Some(base), changes).await
     }
 
     pub async fn merge_links(
@@ -564,47 +637,109 @@ impl<S: Store> BTree<S> {
         let Some(other) = other else {
             return Ok(base.cloned());
         };
-        let Some(mut result) = base.cloned().or_else(|| Some(other.clone())) else {
-            return Ok(None);
+        let Some(base) = base else {
+            return Ok(Some(other.clone()));
         };
-        if base.is_none() {
-            return Ok(Some(result));
+        if cid_equals(base, other) {
+            return Ok(Some(base.clone()));
         }
 
-        for (key, value) in self.links_entries(Some(other)).await? {
-            let existing = self.get_link(Some(&result), &key).await?;
-            if existing.is_none() || prefer_other {
-                result = self.insert_link(Some(&result), &key, &value).await?;
-            }
+        let other_entries = self.links_entries(Some(other)).await?;
+        if other_entries.is_empty() {
+            return Ok(Some(base.clone()));
         }
 
-        Ok(Some(result))
+        if prefer_other {
+            return self
+                .update_links(
+                    Some(base),
+                    other_entries
+                        .into_iter()
+                        .map(|(key, cid)| (key, Some(cid))),
+                )
+                .await;
+        }
+
+        let existing = self
+            .get_links(
+                Some(base),
+                other_entries.iter().map(|(key, _)| key.clone()),
+            )
+            .await?;
+        let changes: Vec<(String, Option<Cid>)> = other_entries
+            .into_iter()
+            .filter(|(key, _)| !existing.contains_key(key))
+            .map(|(key, cid)| (key, Some(cid)))
+            .collect();
+        if changes.is_empty() {
+            return Ok(Some(base.clone()));
+        }
+        self.update_links(Some(base), changes).await
     }
 
     pub async fn build<I>(&self, items: I) -> Result<Option<Cid>, BTreeError>
     where
         I: IntoIterator<Item = (String, String)>,
     {
-        let mut sorted: Vec<(String, String)> = items.into_iter().collect();
+        let sorted = sort_and_dedup_last_wins(items);
         if sorted.is_empty() {
             return Ok(None);
         }
 
-        sorted.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut level = self.build_string_leaves(&sorted).await?;
+        drop(sorted);
 
-        let mut deduped = Vec::with_capacity(sorted.len());
-        for (key, value) in sorted {
-            if let Some((last_key, last_value)) = deduped.last_mut() {
-                if *last_key == key {
-                    *last_value = value;
-                    continue;
-                }
-            }
-            deduped.push((key, value));
+        while level.len() > 1 {
+            level = self.build_internal_level(&level).await?;
         }
 
-        let mut level = Vec::with_capacity(deduped.len().div_ceil(self.max_keys));
-        for chunk in deduped.chunks(self.max_keys) {
+        Ok(level.pop().map(|node| node.cid))
+    }
+
+    async fn build_string_leaves(
+        &self,
+        sorted: &[(String, String)],
+    ) -> Result<Vec<BuiltNode>, BTreeError> {
+        let chunk_count = sorted.len().div_ceil(self.max_keys);
+        if self.update_child_concurrency > 1 && chunk_count >= 64 {
+            let worker_count = self.update_child_concurrency.min(chunk_count);
+            let chunks_per_worker = chunk_count.div_ceil(worker_count);
+            let items_per_worker = chunks_per_worker * self.max_keys;
+            return std::thread::scope(|scope| {
+                let handles = sorted
+                    .chunks(items_per_worker)
+                    .map(|slice| {
+                        scope.spawn(move || {
+                            futures::executor::block_on(async {
+                                let mut built =
+                                    Vec::with_capacity(slice.len().div_ceil(self.max_keys));
+                                for chunk in slice.chunks(self.max_keys) {
+                                    let cid = self.create_leaf(chunk).await?;
+                                    built.push(BuiltNode {
+                                        first_key: chunk[0].0.clone(),
+                                        cid,
+                                        count: Some(chunk.len() as u64),
+                                    });
+                                }
+                                Ok::<_, BTreeError>(built)
+                            })
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let mut level = Vec::with_capacity(chunk_count);
+                for handle in handles {
+                    level.extend(
+                        handle
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
+                    );
+                }
+                Ok(level)
+            });
+        }
+
+        let mut level = Vec::with_capacity(chunk_count);
+        for chunk in sorted.chunks(self.max_keys) {
             let cid = self.create_leaf(chunk).await?;
             level.push(BuiltNode {
                 first_key: chunk[0].0.clone(),
@@ -612,21 +747,61 @@ impl<S: Store> BTree<S> {
                 count: Some(chunk.len() as u64),
             });
         }
+        Ok(level)
+    }
 
-        while level.len() > 1 {
-            let mut next_level = Vec::with_capacity(level.len().div_ceil(self.max_keys));
-            for chunk in level.chunks(self.max_keys) {
-                let cid = self.create_internal_node(chunk).await?;
-                next_level.push(BuiltNode {
-                    first_key: chunk[0].first_key.clone(),
-                    cid,
-                    count: chunk.iter().map(|child| child.count).sum(),
-                });
-            }
-            level = next_level;
+    async fn build_internal_level(
+        &self,
+        level: &[BuiltNode],
+    ) -> Result<Vec<BuiltNode>, BTreeError> {
+        let chunk_count = level.len().div_ceil(self.max_keys);
+        if self.update_child_concurrency > 1 && chunk_count >= 64 {
+            let worker_count = self.update_child_concurrency.min(chunk_count);
+            let chunks_per_worker = chunk_count.div_ceil(worker_count);
+            let items_per_worker = chunks_per_worker * self.max_keys;
+            return std::thread::scope(|scope| {
+                let handles = level
+                    .chunks(items_per_worker)
+                    .map(|slice| {
+                        scope.spawn(move || {
+                            futures::executor::block_on(async {
+                                let mut built =
+                                    Vec::with_capacity(slice.len().div_ceil(self.max_keys));
+                                for chunk in slice.chunks(self.max_keys) {
+                                    let cid = self.create_internal_node(chunk).await?;
+                                    built.push(BuiltNode {
+                                        first_key: chunk[0].first_key.clone(),
+                                        cid,
+                                        count: chunk.iter().map(|child| child.count).sum(),
+                                    });
+                                }
+                                Ok::<_, BTreeError>(built)
+                            })
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let mut next_level = Vec::with_capacity(chunk_count);
+                for handle in handles {
+                    next_level.extend(
+                        handle
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
+                    );
+                }
+                Ok(next_level)
+            });
         }
 
-        Ok(level.pop().map(|node| node.cid))
+        let mut next_level = Vec::with_capacity(chunk_count);
+        for chunk in level.chunks(self.max_keys) {
+            let cid = self.create_internal_node(chunk).await?;
+            next_level.push(BuiltNode {
+                first_key: chunk[0].first_key.clone(),
+                cid,
+                count: chunk.iter().map(|child| child.count).sum(),
+            });
+        }
+        Ok(next_level)
     }
 
     /// Apply a sorted batch of string insertions and deletions, reusing
@@ -636,12 +811,11 @@ impl<S: Store> BTree<S> {
     where
         I: IntoIterator<Item = (String, Option<String>)>,
     {
-        let changes = changes.into_iter().collect::<BTreeMap<_, _>>();
+        let changes = sort_and_dedup_last_wins(changes);
         if changes.is_empty() {
             return Ok(root.cloned());
         }
 
-        let changes = changes.into_iter().collect::<Vec<_>>();
         let Some(root) = root else {
             return self
                 .build(
@@ -667,29 +841,33 @@ impl<S: Store> BTree<S> {
         Box::pin(async move {
             let entries = sort_entries(self.tree.list_directory_required(&node).await?);
             if is_leaf_node(&entries) {
-                return self.update_string_leaf(entries, changes).await;
+                return self.update_string_leaf(&node, entries, changes).await;
             }
 
             let mut work = Vec::with_capacity(entries.len());
-            let mut change_start = 0;
-            for (child_index, entry) in entries.iter().enumerate() {
-                let change_end = entries
-                    .get(child_index + 1)
-                    .map(|next| {
-                        let next_key = unescape_key(&next.name);
-                        change_start
-                            + changes[change_start..].partition_point(|(key, _)| key < &next_key)
-                    })
-                    .unwrap_or(changes.len());
-                work.push((
-                    BuiltNode {
-                        first_key: unescape_key(&entry.name),
-                        cid: entry_cid(entry),
-                        count: stored_link_subtree_count(entry),
-                    },
-                    change_start,
-                    change_end,
-                ));
+            let mut original = Vec::with_capacity(entries.len());
+            let mut change_start = 0usize;
+            let mut iter = entries.into_iter().peekable();
+            while let Some(entry) = iter.next() {
+                let change_end = if change_start == changes.len() {
+                    change_start
+                } else if let Some(next) = iter.peek() {
+                    let next_key = unescape_key_cow(&next.name);
+                    change_start
+                        + changes[change_start..]
+                            .partition_point(|(key, _)| key.as_str() < next_key.as_ref())
+                } else {
+                    changes.len()
+                };
+                let cid = entry_cid(&entry);
+                let count = stored_link_subtree_count(&entry);
+                let built = BuiltNode {
+                    first_key: unescape_key_owned(entry.name),
+                    cid,
+                    count,
+                };
+                original.push(built.clone());
+                work.push((built, change_start, change_end));
                 change_start = change_end;
             }
 
@@ -698,12 +876,13 @@ impl<S: Store> BTree<S> {
                 .filter(|(_, change_start, change_end)| change_start != change_end)
                 .count();
             let children = if parallel_children
+                && self.update_child_concurrency > 1
                 && changes.len() >= PARALLEL_STRING_UPDATE_MIN_CHANGES
                 && touched_children > 1
             {
                 self.update_string_children_parallel(work, changes)?
             } else {
-                let mut children = Vec::new();
+                let mut children = Vec::with_capacity(work.len());
                 for (child, change_start, change_end) in work {
                     if change_start == change_end {
                         children.push(child);
@@ -721,6 +900,18 @@ impl<S: Store> BTree<S> {
                 children
             };
 
+            if !original.is_empty()
+                && original.len() <= self.max_keys
+                && Self::children_unchanged(&original, &children)
+            {
+                let count = original.iter().map(|child| child.count).sum();
+                return Ok(vec![BuiltNode {
+                    first_key: original.into_iter().next().unwrap().first_key,
+                    cid: node,
+                    count,
+                }]);
+            }
+
             self.create_link_node_level(children).await
         })
     }
@@ -734,7 +925,7 @@ impl<S: Store> BTree<S> {
         // local LMDB. Run independent immutable root branches on a small,
         // fixed number of scoped workers so the backend can issue real
         // parallel reads without multiplying memory at every tree depth.
-        let worker_count = UPDATE_CHILD_CONCURRENCY.min(work.len()).max(1);
+        let worker_count = self.update_child_concurrency.min(work.len()).max(1);
         let work_per_worker = work.len().div_ceil(worker_count);
         std::thread::scope(|scope| {
             let handles = work
@@ -771,45 +962,145 @@ impl<S: Store> BTree<S> {
         })
     }
 
+    async fn verify_retained_blob(&self, entry: &TreeEntry) -> Result<(), BTreeError> {
+        let cid = entry_cid(entry);
+        if entry.size <= self.tree.chunk_size() as u64 {
+            let exists = self
+                .tree
+                .get_store()
+                .has(&cid.hash)
+                .await
+                .map_err(|err| HashTreeError::Store(err.to_string()))?;
+            if !exists {
+                return Err(HashTreeError::MissingChunk(hex::encode(cid.hash)).into());
+            }
+            return Ok(());
+        }
+        let _ = self
+            .tree
+            .get(&cid, None)
+            .await?
+            .ok_or_else(|| HashTreeError::MissingChunk(hex::encode(cid.hash)))?;
+        Ok(())
+    }
+
     async fn update_string_leaf(
         &self,
+        node: &Cid,
         entries: Vec<TreeEntry>,
         changes: &[(String, Option<String>)],
     ) -> Result<Vec<BuiltNode>, BTreeError> {
-        let mut final_entries = BTreeMap::new();
-        for entry in entries {
-            if entry.link_type != LinkType::Blob {
-                continue;
-            }
-            let cid = entry_cid(&entry);
-            let data = self
-                .tree
-                .get(&cid, None)
-                .await?
-                .ok_or_else(|| HashTreeError::MissingChunk(hex::encode(cid.hash)))?;
-            final_entries.insert(unescape_key(&entry.name), String::from_utf8(data)?);
-        }
-        for (key, value) in changes {
-            match value {
-                Some(value) => {
-                    final_entries.insert(key.clone(), value.clone());
+        let mut final_entries: Vec<(String, DirEntry)> =
+            Vec::with_capacity(entries.len() + changes.len());
+        let mut existing = entries.into_iter().peekable();
+        let mut change_idx = 0usize;
+        let mut changed = false;
+
+        while existing.peek().is_some() || change_idx < changes.len() {
+            match (existing.peek(), changes.get(change_idx)) {
+                (Some(entry), Some((change_key, change_value))) => {
+                    if entry.link_type != LinkType::Blob {
+                        let _ = existing.next();
+                        changed = true;
+                        continue;
+                    }
+                    let entry_key = unescape_key_cow(&entry.name);
+                    match entry_key.as_ref().cmp(change_key.as_str()) {
+                        Ordering::Less => {
+                            let entry = existing.next().unwrap();
+                            self.verify_retained_blob(&entry).await?;
+                            let key = unescape_key(&entry.name);
+                            final_entries.push((key, tree_entry_to_dir_entry(entry)));
+                        }
+                        Ordering::Equal => {
+                            let entry = existing.next().unwrap();
+                            match change_value {
+                                Some(value) => {
+                                    let (cid, size) = self.tree.put_file(value.as_bytes()).await?;
+                                    if !cid_equals(&entry_cid(&entry), &cid) || entry.size != size {
+                                        changed = true;
+                                    }
+                                    let dir_entry =
+                                        DirEntry::from_cid(escape_key(change_key), &cid)
+                                            .with_size(size)
+                                            .with_link_type(LinkType::Blob);
+                                    final_entries.push((change_key.clone(), dir_entry));
+                                }
+                                None => {
+                                    changed = true;
+                                }
+                            }
+                            change_idx += 1;
+                        }
+                        Ordering::Greater => {
+                            if let Some(value) = change_value {
+                                changed = true;
+                                let (cid, size) = self.tree.put_file(value.as_bytes()).await?;
+                                let dir_entry = DirEntry::from_cid(escape_key(change_key), &cid)
+                                    .with_size(size)
+                                    .with_link_type(LinkType::Blob);
+                                final_entries.push((change_key.clone(), dir_entry));
+                            }
+                            change_idx += 1;
+                        }
+                    }
                 }
-                None => {
-                    final_entries.remove(key);
+                (Some(_), None) => {
+                    let entry = existing.next().unwrap();
+                    if entry.link_type != LinkType::Blob {
+                        changed = true;
+                        continue;
+                    }
+                    self.verify_retained_blob(&entry).await?;
+                    let key = unescape_key(&entry.name);
+                    final_entries.push((key, tree_entry_to_dir_entry(entry)));
                 }
+                (None, Some((change_key, change_value))) => {
+                    if let Some(value) = change_value {
+                        changed = true;
+                        let (cid, size) = self.tree.put_file(value.as_bytes()).await?;
+                        let dir_entry = DirEntry::from_cid(escape_key(change_key), &cid)
+                            .with_size(size)
+                            .with_link_type(LinkType::Blob);
+                        final_entries.push((change_key.clone(), dir_entry));
+                    }
+                    change_idx += 1;
+                }
+                (None, None) => break,
             }
         }
 
-        let final_entries = final_entries.into_iter().collect::<Vec<_>>();
+        if final_entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !changed && final_entries.len() <= self.max_keys {
+            let count = final_entries.len() as u64;
+            let first_key = final_entries.into_iter().next().unwrap().0;
+            return Ok(vec![BuiltNode {
+                first_key,
+                cid: node.clone(),
+                count: Some(count),
+            }]);
+        }
+
         let ranges = balanced_chunk_ranges(final_entries.len(), self.max_keys);
         let mut nodes = Vec::with_capacity(ranges.len());
+        let mut iter = final_entries.into_iter();
         for range in ranges {
-            let chunk = &final_entries[range];
-            let cid = self.create_leaf(chunk).await?;
+            let chunk_len = range.end - range.start;
+            let mut dir_entries = Vec::with_capacity(chunk_len);
+            let mut first_key = None;
+            for (key, dir_entry) in iter.by_ref().take(chunk_len) {
+                if first_key.is_none() {
+                    first_key = Some(key);
+                }
+                dir_entries.push(dir_entry);
+            }
+            let cid = self.tree.put_directory(dir_entries).await?;
             nodes.push(BuiltNode {
-                first_key: chunk[0].0.clone(),
+                first_key: first_key.expect("non-empty balanced range"),
                 cid,
-                count: Some(chunk.len() as u64),
+                count: Some(chunk_len as u64),
             });
         }
         Ok(nodes)
@@ -819,45 +1110,78 @@ impl<S: Store> BTree<S> {
     where
         I: IntoIterator<Item = (String, Cid)>,
     {
-        let mut sorted: Vec<(String, Cid)> = items.into_iter().collect();
+        let sorted = sort_and_dedup_last_wins(items);
         if sorted.is_empty() {
             return Ok(None);
         }
 
-        sorted.sort_by(|left, right| left.0.cmp(&right.0));
-
-        let mut deduped = Vec::with_capacity(sorted.len());
-        for (key, cid) in sorted {
-            if let Some((last_key, last_cid)) = deduped.last_mut() {
-                if *last_key == key {
-                    *last_cid = cid;
-                    continue;
+        let chunk_count = sorted.len().div_ceil(self.max_keys);
+        let mut level = if self.update_child_concurrency > 1 && chunk_count >= 64 {
+            let worker_count = self.update_child_concurrency.min(chunk_count);
+            let chunks_per_worker = chunk_count.div_ceil(worker_count);
+            let items_per_worker = chunks_per_worker * self.max_keys;
+            std::thread::scope(|scope| {
+                let handles = sorted
+                    .chunks(items_per_worker)
+                    .map(|slice| {
+                        scope.spawn(move || {
+                            futures::executor::block_on(async {
+                                let mut built =
+                                    Vec::with_capacity(slice.len().div_ceil(self.max_keys));
+                                for chunk in slice.chunks(self.max_keys) {
+                                    let cid = self.create_leaf_with_links(chunk).await?;
+                                    built.push(BuiltNode {
+                                        first_key: chunk[0].0.clone(),
+                                        cid,
+                                        count: Some(chunk.len() as u64),
+                                    });
+                                }
+                                Ok::<_, BTreeError>(built)
+                            })
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let mut level = Vec::with_capacity(chunk_count);
+                for handle in handles {
+                    level.extend(
+                        handle
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
+                    );
                 }
-            }
-            deduped.push((key, cid));
-        }
-
-        let mut level = Vec::with_capacity(deduped.len().div_ceil(self.max_keys));
-        for chunk in deduped.chunks(self.max_keys) {
-            let cid = self.create_leaf_with_links(chunk).await?;
-            level.push(BuiltNode {
-                first_key: chunk[0].0.clone(),
-                cid,
-                count: Some(chunk.len() as u64),
-            });
-        }
-
-        while level.len() > 1 {
-            let mut next_level = Vec::with_capacity(level.len().div_ceil(self.max_keys));
-            for chunk in level.chunks(self.max_keys) {
-                let cid = self.create_internal_node(chunk).await?;
-                next_level.push(BuiltNode {
-                    first_key: chunk[0].first_key.clone(),
+                Ok::<_, BTreeError>(level)
+            })?
+        } else {
+            let mut level = Vec::with_capacity(chunk_count);
+            let mut iter = sorted.into_iter();
+            loop {
+                let mut entries = Vec::with_capacity(self.max_keys);
+                let mut first_key = None;
+                for (key, cid) in iter.by_ref().take(self.max_keys) {
+                    if first_key.is_none() {
+                        first_key = Some(key.clone());
+                    }
+                    entries.push(
+                        DirEntry::from_cid(escape_key_owned(key), &cid)
+                            .with_link_type(LinkType::File),
+                    );
+                }
+                let Some(first_key) = first_key else {
+                    break;
+                };
+                let count = entries.len() as u64;
+                let cid = self.tree.put_directory(entries).await?;
+                level.push(BuiltNode {
+                    first_key,
                     cid,
-                    count: chunk.iter().map(|child| child.count).sum(),
+                    count: Some(count),
                 });
             }
-            level = next_level;
+            level
+        };
+
+        while level.len() > 1 {
+            level = self.build_internal_level(&level).await?;
         }
 
         Ok(level.pop().map(|node| node.cid))
@@ -931,8 +1255,8 @@ impl<S: Store> BTreeLinkBulkBuilder<'_, S> {
             if lowest == highest && self.levels[lowest].len() == 1 {
                 return Ok(self.levels[lowest].pop().map(|node| node.cid));
             }
-            let children = std::mem::take(&mut self.levels[lowest]);
-            let parent = self.build_parent(&children).await?;
+            let parent = self.build_parent(&self.levels[lowest]).await?;
+            self.levels[lowest].clear();
             self.push_node(lowest + 1, parent).await?;
         }
     }
@@ -948,13 +1272,21 @@ impl<S: Store> BTreeLinkBulkBuilder<'_, S> {
         if self.leaf.is_empty() {
             return Ok(());
         }
-        let cid = self.index.create_leaf_with_links(&self.leaf).await?;
+        let count = self.leaf.len() as u64;
+        let first_key = self.leaf[0].0.clone();
+        let entries: Vec<DirEntry> = self
+            .leaf
+            .drain(..)
+            .map(|(key, cid)| {
+                DirEntry::from_cid(escape_key_owned(key), &cid).with_link_type(LinkType::File)
+            })
+            .collect();
+        let cid = self.index.tree.put_directory(entries).await?;
         let node = BuiltNode {
-            first_key: self.leaf[0].0.clone(),
+            first_key,
             cid,
-            count: Some(self.leaf.len() as u64),
+            count: Some(count),
         };
-        self.leaf.clear();
         self.push_node(0, node).await?;
         Ok(())
     }
@@ -972,8 +1304,8 @@ impl<S: Store> BTreeLinkBulkBuilder<'_, S> {
             if self.levels[level_index].len() < self.index.max_keys {
                 return Ok(());
             }
-            let children = std::mem::take(&mut self.levels[level_index]);
-            node = self.build_parent(&children).await?;
+            node = self.build_parent(&self.levels[level_index]).await?;
+            self.levels[level_index].clear();
             level_index += 1;
         }
     }
@@ -1013,7 +1345,7 @@ impl<S: Store> BTree<S> {
     where
         I: IntoIterator<Item = (String, Option<Cid>)>,
     {
-        let changes = changes.into_iter().collect::<BTreeMap<_, _>>();
+        let changes = sort_and_dedup_last_wins(changes);
         if changes.is_empty() {
             return Ok(BTreeLinkUpdate {
                 root: root.cloned(),
@@ -1021,7 +1353,6 @@ impl<S: Store> BTree<S> {
             });
         }
 
-        let changes = changes.into_iter().collect::<Vec<_>>();
         let Some(root) = root else {
             let root = self
                 .build_links(
@@ -1054,11 +1385,13 @@ impl<S: Store> BTree<S> {
             let entries = sort_entries(self.tree.list_directory_required(&node).await?);
             let mut update = if is_leaf_node(&entries) {
                 LinkNodeUpdate {
-                    nodes: self.update_link_leaf(entries, changes).await?,
+                    nodes: self.update_link_leaf(&node, entries, changes).await?,
                     superseded_nodes: Vec::new(),
                 }
             } else {
-                let work = Self::link_child_work(&entries, changes);
+                let work = Self::link_child_work(entries, changes);
+                let original: Vec<BuiltNode> =
+                    work.iter().map(|(child, _, _)| child.clone()).collect();
 
                 let touched_children = work
                     .iter()
@@ -1072,6 +1405,7 @@ impl<S: Store> BTree<S> {
                     self.update_link_children_parallel(work, changes).await?
                 } else {
                     let mut update = LinkNodeUpdate::default();
+                    update.nodes.reserve(work.len());
                     for (child, change_start, change_end) in work {
                         if change_start == change_end {
                             update.nodes.push(child);
@@ -1092,8 +1426,22 @@ impl<S: Store> BTree<S> {
                     update
                 };
 
+                let nodes = if !original.is_empty()
+                    && original.len() <= self.max_keys
+                    && Self::children_unchanged(&original, &children_update.nodes)
+                {
+                    let count = original.iter().map(|child| child.count).sum();
+                    vec![BuiltNode {
+                        first_key: original.into_iter().next().unwrap().first_key,
+                        cid: node.clone(),
+                        count,
+                    }]
+                } else {
+                    self.create_link_node_level(children_update.nodes).await?
+                };
+
                 LinkNodeUpdate {
-                    nodes: self.create_link_node_level(children_update.nodes).await?,
+                    nodes,
                     superseded_nodes: children_update.superseded_nodes,
                 }
             };
@@ -1105,6 +1453,7 @@ impl<S: Store> BTree<S> {
 
     async fn update_link_leaf(
         &self,
+        node: &Cid,
         entries: Vec<TreeEntry>,
         changes: &[(String, Option<Cid>)],
     ) -> Result<Vec<BuiltNode>, BTreeError> {
@@ -1114,6 +1463,7 @@ impl<S: Store> BTree<S> {
         let mut final_entries = Vec::with_capacity(entries.len() + changes.len());
         let mut existing = entries.into_iter().peekable();
         let mut change_idx = 0usize;
+        let mut changed = false;
         while existing.peek().is_some() || change_idx < changes.len() {
             match (existing.peek(), changes.get(change_idx)) {
                 (Some(entry), Some((change_key, change_cid))) => {
@@ -1121,19 +1471,31 @@ impl<S: Store> BTree<S> {
                     match entry_key.as_ref().cmp(change_key.as_str()) {
                         Ordering::Less => {
                             let entry = existing.next().unwrap();
+                            if entry.link_type != LinkType::File {
+                                changed = true;
+                            }
                             let cid = entry_cid(&entry);
                             let key = unescape_key_owned(entry.name);
                             final_entries.push((key, cid));
                         }
                         Ordering::Equal => {
-                            let _ = existing.next();
+                            let entry = existing.next().unwrap();
+                            if entry.link_type != LinkType::File {
+                                changed = true;
+                            }
                             if let Some(cid) = change_cid {
+                                if !cid_equals(&entry_cid(&entry), cid) {
+                                    changed = true;
+                                }
                                 final_entries.push((change_key.clone(), cid.clone()));
+                            } else {
+                                changed = true;
                             }
                             change_idx += 1;
                         }
                         Ordering::Greater => {
                             if let Some(cid) = change_cid {
+                                changed = true;
                                 final_entries.push((change_key.clone(), cid.clone()));
                             }
                             change_idx += 1;
@@ -1142,12 +1504,16 @@ impl<S: Store> BTree<S> {
                 }
                 (Some(_), None) => {
                     let entry = existing.next().unwrap();
+                    if entry.link_type != LinkType::File {
+                        changed = true;
+                    }
                     let cid = entry_cid(&entry);
                     let key = unescape_key_owned(entry.name);
                     final_entries.push((key, cid));
                 }
                 (None, Some((change_key, change_cid))) => {
                     if let Some(cid) = change_cid {
+                        changed = true;
                         final_entries.push((change_key.clone(), cid.clone()));
                     }
                     change_idx += 1;
@@ -1156,15 +1522,39 @@ impl<S: Store> BTree<S> {
             }
         }
 
+        if final_entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !changed && final_entries.len() <= self.max_keys {
+            let count = final_entries.len() as u64;
+            let first_key = final_entries.into_iter().next().unwrap().0;
+            return Ok(vec![BuiltNode {
+                first_key,
+                cid: node.clone(),
+                count: Some(count),
+            }]);
+        }
+
         let ranges = balanced_chunk_ranges(final_entries.len(), self.max_keys);
         let mut nodes = Vec::with_capacity(ranges.len());
+        let mut iter = final_entries.into_iter();
         for range in ranges {
-            let chunk = &final_entries[range];
-            let cid = self.create_leaf_with_links(chunk).await?;
+            let chunk_len = range.end - range.start;
+            let mut entries = Vec::with_capacity(chunk_len);
+            let mut first_key = None;
+            for (key, cid) in iter.by_ref().take(chunk_len) {
+                if first_key.is_none() {
+                    first_key = Some(key.clone());
+                }
+                entries.push(
+                    DirEntry::from_cid(escape_key_owned(key), &cid).with_link_type(LinkType::File),
+                );
+            }
+            let cid = self.tree.put_directory(entries).await?;
             nodes.push(BuiltNode {
-                first_key: chunk[0].0.clone(),
+                first_key: first_key.expect("non-empty balanced range"),
                 cid,
-                count: Some(chunk.len() as u64),
+                count: Some(chunk_len as u64),
             });
         }
         Ok(nodes)
@@ -1198,7 +1588,10 @@ impl<S: Store> BTree<S> {
         Ok(nodes.pop().map(|node| node.cid))
     }
 
-    async fn finish_insert(&self, result: InsertResult) -> Result<Cid, BTreeError> {
+    async fn finish_insert(&self, root: &Cid, result: InsertResult) -> Result<Cid, BTreeError> {
+        if result.unchanged {
+            return Ok(root.clone());
+        }
         if let Some(split) = result.split {
             return self
                 .create_internal_root(
@@ -1214,98 +1607,103 @@ impl<S: Store> BTree<S> {
         Ok(result.cid)
     }
 
-    fn get_recursive<'a>(&'a self, root: Cid, key: String) -> BTreeFuture<'a, Option<String>> {
-        Box::pin(async move {
-            let entries = self.tree.list_directory(&root).await?;
-            if is_leaf_node(&entries) {
-                let escaped = escape_key(&key);
-                let Some(entry) = entries.iter().find(|entry| entry.name == escaped) else {
-                    return Ok(None);
-                };
-                if entry.link_type != LinkType::Blob {
-                    return Ok(None);
-                }
-
-                let cid = entry_cid(entry);
-                let Some(data) = self.tree.get(&cid, None).await? else {
-                    return Ok(None);
-                };
-                return Ok(Some(String::from_utf8(data)?));
-            }
-
-            let child = find_child(&entries, &key);
-            self.get_recursive(entry_cid(&child), key).await
-        })
-    }
-
-    fn get_link_recursive<'a>(&'a self, root: Cid, key: String) -> BTreeFuture<'a, Option<Cid>> {
-        Box::pin(async move {
-            let entries = self.tree.list_directory(&root).await?;
-            if is_leaf_node(&entries) {
-                let escaped = escape_key(&key);
-                let Some(entry) = entries.iter().find(|entry| entry.name == escaped) else {
-                    return Ok(None);
-                };
-                if entry.link_type != LinkType::File {
-                    return Ok(None);
-                }
-                return Ok(Some(entry_cid(entry)));
-            }
-
-            let child = find_child(&entries, &key);
-            self.get_link_recursive(entry_cid(&child), key).await
-        })
-    }
-
     fn insert_recursive<'a>(
         &'a self,
         node: Cid,
-        key: String,
-        value: InsertValue,
+        key: &'a str,
+        value: InsertValue<'a>,
+        check_unchanged: bool,
     ) -> BTreeFuture<'a, InsertResult> {
         Box::pin(async move {
             let entries = self.tree.list_directory_required(&node).await?;
             if is_leaf_node(&entries) {
-                return self.insert_into_leaf(node, entries, key, value).await;
+                return self
+                    .insert_into_leaf(node, entries, key, value, check_unchanged)
+                    .await;
             }
-            self.insert_into_internal(node, entries, key, value).await
+            self.insert_into_internal(node, entries, key, value, check_unchanged)
+                .await
         })
     }
 
     fn insert_into_leaf<'a>(
         &'a self,
         node: Cid,
-        _entries: Vec<TreeEntry>,
-        key: String,
-        value: InsertValue,
+        mut entries: Vec<TreeEntry>,
+        key: &'a str,
+        value: InsertValue<'a>,
+        check_unchanged: bool,
     ) -> BTreeFuture<'a, InsertResult> {
         Box::pin(async move {
-            let escaped_key = escape_key(&key);
-            let (entry_cid, size, link_type) = match value {
+            let escaped_key = escape_key_cow(key);
+            let existing_pos = entries
+                .iter()
+                .position(|entry| entry.name == escaped_key.as_ref());
+
+            if check_unchanged {
+                if let Some(pos) = existing_pos {
+                    let existing = &entries[pos];
+                    match value {
+                        InsertValue::Link(target_cid) => {
+                            if existing.link_type == LinkType::File
+                                && cid_equals(&entry_cid(existing), target_cid)
+                            {
+                                return Ok(InsertResult::unchanged(node));
+                            }
+                        }
+                        InsertValue::String(val) => {
+                            if existing.link_type == LinkType::Blob {
+                                let cid = entry_cid(existing);
+                                if let Some(data) = self.tree.get(&cid, None).await? {
+                                    if data == val.as_bytes() {
+                                        return Ok(InsertResult::unchanged(node));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let (entry_cid_val, size, link_type) = match value {
                 InsertValue::String(value) => {
                     let (cid, size) = self.tree.put_file(value.as_bytes()).await?;
                     (cid, size, LinkType::Blob)
                 }
-                InsertValue::Link(cid) => (cid, 0, LinkType::File),
+                InsertValue::Link(cid) => (cid.clone(), 0, LinkType::File),
             };
 
-            let new_node = self
-                .set_node_entry(&node, &escaped_key, &entry_cid, size, link_type)
-                .await?;
+            let new_entry = TreeEntry {
+                name: escaped_key.into_owned(),
+                hash: entry_cid_val.hash,
+                size,
+                link_type,
+                key: entry_cid_val.key,
+                meta: None,
+            };
+            if let Some(pos) = existing_pos {
+                entries[pos] = new_entry;
+            } else {
+                entries.push(new_entry);
+            }
 
-            let new_entries = self.tree.list_directory_required(&new_node).await?;
-            if new_entries.len() > self.max_keys {
+            if entries.len() > self.max_keys {
+                let split = self.split_leaf(entries).await?;
                 return Ok(InsertResult {
-                    cid: new_node,
-                    count: count_link_entries_or_subtrees(self, &new_entries, true).await?,
-                    split: Some(self.split_leaf(new_entries).await?),
+                    cid: node,
+                    count: split.left_count + split.right_count,
+                    split: Some(split),
+                    unchanged: false,
                 });
             }
 
+            let count = count_link_entries(&entries);
+            let new_node = self.create_node_from_entries_owned(entries).await?;
             Ok(InsertResult {
                 cid: new_node,
-                count: count_link_entries_or_subtrees(self, &new_entries, true).await?,
+                count,
                 split: None,
+                unchanged: false,
             })
         })
     }
@@ -1313,55 +1711,68 @@ impl<S: Store> BTree<S> {
     fn insert_into_internal<'a>(
         &'a self,
         node: Cid,
-        entries: Vec<TreeEntry>,
-        key: String,
-        value: InsertValue,
+        mut entries: Vec<TreeEntry>,
+        key: &'a str,
+        value: InsertValue<'a>,
+        check_unchanged: bool,
     ) -> BTreeFuture<'a, InsertResult> {
         Box::pin(async move {
-            let child = find_child(&entries, &key);
-            let child_name = child.name.clone();
-            let child_cid = entry_cid(&child);
-            let result = self.insert_recursive(child_cid, key, value).await?;
-
-            let mut new_node = self
-                .set_node_entry(&node, &child_name, &result.cid, result.count, LinkType::Dir)
+            let child_idx = find_child_index(&entries, key);
+            let child_cid = entry_cid(&entries[child_idx]);
+            let result = self
+                .insert_recursive(child_cid, key, value, check_unchanged)
                 .await?;
-
-            if let Some(split) = result.split {
-                new_node = self.remove_node_entry(&new_node, &child_name).await?;
-                new_node = self
-                    .set_node_entry(
-                        &new_node,
-                        &escape_key(&split.left_first_key),
-                        &split.left,
-                        split.left_count,
-                        LinkType::Dir,
-                    )
-                    .await?;
-                new_node = self
-                    .set_node_entry(
-                        &new_node,
-                        &escape_key(&split.right_first_key),
-                        &split.right,
-                        split.right_count,
-                        LinkType::Dir,
-                    )
-                    .await?;
+            if result.unchanged {
+                return Ok(InsertResult::unchanged(node));
             }
 
-            let new_entries = self.tree.list_directory_required(&new_node).await?;
-            if new_entries.len() > self.max_keys {
+            if let Some(split) = result.split {
+                let left_name = escape_key(&split.left_first_key);
+                let right_name = escape_key(&split.right_first_key);
+                entries.swap_remove(child_idx);
+                entries.retain(|existing| existing.name != left_name && existing.name != right_name);
+                entries.push(TreeEntry {
+                    name: left_name,
+                    hash: split.left.hash,
+                    size: split.left_count,
+                    link_type: LinkType::Dir,
+                    key: split.left.key,
+                    meta: None,
+                });
+                entries.push(TreeEntry {
+                    name: right_name,
+                    hash: split.right.hash,
+                    size: split.right_count,
+                    link_type: LinkType::Dir,
+                    key: split.right.key,
+                    meta: None,
+                });
+            } else {
+                let child = &mut entries[child_idx];
+                child.hash = result.cid.hash;
+                child.key = result.cid.key;
+                child.size = result.count;
+                child.link_type = LinkType::Dir;
+                child.meta = None;
+            }
+
+            if entries.len() > self.max_keys {
+                let split = self.split_internal(entries).await?;
                 return Ok(InsertResult {
-                    cid: new_node,
-                    count: count_link_entries_or_subtrees(self, &new_entries, true).await?,
-                    split: Some(self.split_internal(new_entries).await?),
+                    cid: node,
+                    count: split.left_count + split.right_count,
+                    split: Some(split),
+                    unchanged: false,
                 });
             }
 
+            let count = count_link_entries_or_subtrees(self, &entries, true).await?;
+            let new_node = self.create_node_from_entries_owned(entries).await?;
             Ok(InsertResult {
                 cid: new_node,
-                count: count_link_entries_or_subtrees(self, &new_entries, true).await?,
+                count,
                 split: None,
+                unchanged: false,
             })
         })
     }
@@ -1468,104 +1879,124 @@ impl<S: Store> BTree<S> {
         Ok(self.tree.put_directory(dir_entries).await?)
     }
 
-    // B-tree nodes already have an immutable identity. Generic directory edits
-    // permit absent directories, so use strict reads even for mutation reloads.
-    async fn set_node_entry(
+    async fn create_node_from_entries_owned(
         &self,
-        node: &Cid,
-        name: &str,
-        cid: &Cid,
-        size: u64,
-        link_type: LinkType,
+        entries: Vec<TreeEntry>,
     ) -> Result<Cid, BTreeError> {
-        let entry = DirEntry::from_cid(name, cid)
-            .with_size(size)
-            .with_link_type(link_type);
-        self.edit_node_entry(node, name, Some(entry)).await
-    }
-
-    async fn remove_node_entry(&self, node: &Cid, name: &str) -> Result<Cid, BTreeError> {
-        self.edit_node_entry(node, name, None).await
-    }
-
-    async fn edit_node_entry(
-        &self,
-        node: &Cid,
-        name: &str,
-        entry: Option<DirEntry>,
-    ) -> Result<Cid, BTreeError> {
-        let mut entries = self
-            .tree
-            .list_directory_required(node)
-            .await?
+        let dir_entries = entries
             .into_iter()
-            .filter(|existing| existing.name != name)
             .map(tree_entry_to_dir_entry)
             .collect::<Vec<_>>();
-        entries.extend(entry);
-        Ok(self.tree.put_directory(entries).await?)
+        Ok(self.tree.put_directory(dir_entries).await?)
     }
 
-    fn delete_recursive<'a>(&'a self, root: Cid, key: String) -> BTreeFuture<'a, Option<Cid>> {
+    fn delete_recursive<'a>(&'a self, root: Cid, key: &'a str) -> BTreeFuture<'a, DeleteResult> {
         Box::pin(async move {
-            let entries = self.tree.list_directory_required(&root).await?;
+            let mut entries = self.tree.list_directory_required(&root).await?;
             if is_leaf_node(&entries) {
-                let escaped = escape_key(&key);
-                if !entries.iter().any(|entry| entry.name == escaped) {
-                    return Ok(Some(root));
-                }
+                let escaped = escape_key_cow(key);
+                let Some(pos) = entries
+                    .iter()
+                    .position(|entry| entry.name == escaped.as_ref())
+                else {
+                    return Ok(DeleteResult::unchanged(root));
+                };
 
-                let new_root = self.remove_node_entry(&root, &escaped).await?;
-                let new_entries = self.tree.list_directory_required(&new_root).await?;
-                if new_entries.is_empty() {
-                    return Ok(None);
+                entries.swap_remove(pos);
+                if entries.is_empty() {
+                    return Ok(DeleteResult {
+                        cid: None,
+                        count: Some(0),
+                        unchanged: false,
+                    });
                 }
-                return Ok(Some(new_root));
+                let count = count_link_entries(&entries);
+                let new_root = self.create_node_from_entries_owned(entries).await?;
+                return Ok(DeleteResult {
+                    cid: Some(new_root),
+                    count: Some(count),
+                    unchanged: false,
+                });
             }
 
-            let child = find_child(&entries, &key);
-            let child_name = child.name.clone();
-            let new_child = self.delete_recursive(entry_cid(&child), key).await?;
+            let child_idx = find_child_index(&entries, key);
+            let child_cid = entry_cid(&entries[child_idx]);
+            let child_result = self.delete_recursive(child_cid.clone(), key).await?;
+            if child_result.unchanged {
+                return Ok(DeleteResult::unchanged(root));
+            }
 
-            let Some(new_child) = new_child else {
-                let new_root = self.remove_node_entry(&root, &child_name).await?;
-                let new_entries = self.tree.list_directory_required(&new_root).await?;
-                if new_entries.is_empty() {
-                    return Ok(None);
+            let Some(new_child) = child_result.cid else {
+                entries.swap_remove(child_idx);
+                if entries.is_empty() {
+                    return Ok(DeleteResult {
+                        cid: None,
+                        count: Some(0),
+                        unchanged: false,
+                    });
                 }
-                if new_entries.len() == 1 && new_entries[0].link_type == LinkType::Dir {
-                    return Ok(Some(entry_cid(&new_entries[0])));
+                if entries.len() == 1 && entries[0].link_type == LinkType::Dir {
+                    return Ok(DeleteResult {
+                        cid: Some(entry_cid(&entries[0])),
+                        count: stored_link_subtree_count(&entries[0]),
+                        unchanged: false,
+                    });
                 }
-                return Ok(Some(new_root));
+                let count = entries
+                    .iter()
+                    .map(stored_link_subtree_count)
+                    .sum::<Option<u64>>();
+                let new_root = self.create_node_from_entries_owned(entries).await?;
+                return Ok(DeleteResult {
+                    cid: Some(new_root),
+                    count,
+                    unchanged: false,
+                });
             };
 
-            if cid_equals(&new_child, &entry_cid(&child)) {
-                return Ok(Some(root));
+            if cid_equals(&new_child, &child_cid) {
+                return Ok(DeleteResult::unchanged(root));
             }
 
-            let updated = self
-                .set_node_entry(
-                    &root,
-                    &child_name,
-                    &new_child,
+            let child_count = match child_result.count {
+                Some(count) => count,
+                None => {
                     count_link_entries_or_subtrees(
                         self,
                         &self.tree.list_directory_required(&new_child).await?,
                         true,
                     )
-                    .await?,
-                    LinkType::Dir,
-                )
-                .await?;
-            Ok(Some(updated))
+                    .await?
+                }
+            };
+            let child = &mut entries[child_idx];
+            child.hash = new_child.hash;
+            child.key = new_child.key;
+            child.size = child_count;
+            child.link_type = LinkType::Dir;
+            child.meta = None;
+
+            let count = entries
+                .iter()
+                .map(stored_link_subtree_count)
+                .sum::<Option<u64>>();
+            let updated = self.create_node_from_entries_owned(entries).await?;
+            Ok(DeleteResult {
+                cid: Some(updated),
+                count,
+                unchanged: false,
+            })
         })
     }
 
-    fn traverse_in_order<'a>(&'a self, node: Cid) -> BTreeFuture<'a, Vec<(String, String)>> {
+    fn traverse_in_order<'a>(
+        &'a self,
+        node: Cid,
+        out: &'a mut Vec<(String, String)>,
+    ) -> BTreeFuture<'a, ()> {
         Box::pin(async move {
             let entries = self.tree.list_directory(&node).await?;
             let sorted = sort_entries(entries);
-            let mut out = Vec::new();
 
             if is_leaf_node(&sorted) {
                 for entry in sorted {
@@ -1574,160 +2005,155 @@ impl<S: Store> BTree<S> {
                     }
                     let cid = entry_cid(&entry);
                     if let Some(data) = self.tree.get(&cid, None).await? {
-                        out.push((unescape_key(&entry.name), String::from_utf8(data)?));
+                        out.push((unescape_key_owned(entry.name), String::from_utf8(data)?));
                     }
                 }
-                return Ok(out);
+                return Ok(());
             }
 
             for child in sorted {
-                out.extend(self.traverse_in_order(entry_cid(&child)).await?);
+                self.traverse_in_order(entry_cid(&child), out).await?;
             }
-            Ok(out)
+            Ok(())
         })
     }
 
-    fn traverse_links_in_order<'a>(&'a self, node: Cid) -> BTreeFuture<'a, Vec<(String, Cid)>> {
+    fn traverse_links_in_order<'a>(
+        &'a self,
+        node: Cid,
+        out: &'a mut Vec<(String, Cid)>,
+    ) -> BTreeFuture<'a, ()> {
         Box::pin(async move {
             let entries = self.tree.list_directory(&node).await?;
             let sorted = sort_entries(entries);
-            let mut out = Vec::new();
 
             if is_leaf_node(&sorted) {
                 for entry in sorted {
                     if entry.link_type == LinkType::File {
-                        out.push((unescape_key(&entry.name), entry_cid(&entry)));
+                        let cid = entry_cid(&entry);
+                        out.push((unescape_key_owned(entry.name), cid));
                     }
                 }
-                return Ok(out);
+                return Ok(());
             }
 
             for child in sorted {
-                out.extend(self.traverse_links_in_order(entry_cid(&child)).await?);
+                self.traverse_links_in_order(entry_cid(&child), out).await?;
             }
-            Ok(out)
+            Ok(())
         })
     }
 
     fn range_traverse<'a>(
         &'a self,
         node: Cid,
-        start: Option<String>,
-        end: Option<String>,
-    ) -> BTreeFuture<'a, Vec<(String, String)>> {
+        start: Option<&'a str>,
+        end: Option<&'a str>,
+        limit: Option<usize>,
+        out: &'a mut Vec<(String, String)>,
+    ) -> BTreeFuture<'a, ()> {
         Box::pin(async move {
+            if limit.is_some_and(|limit| out.len() >= limit) {
+                return Ok(());
+            }
             let entries = self.tree.list_directory(&node).await?;
             let sorted = sort_entries(entries);
-            let mut out = Vec::new();
 
             if is_leaf_node(&sorted) {
-                for entry in sorted {
+                let first_idx = start.map_or(0, |start| {
+                    sorted.partition_point(|entry| unescape_key_cow(&entry.name).as_ref() < start)
+                });
+                for entry in sorted.into_iter().skip(first_idx) {
                     if entry.link_type != LinkType::Blob {
                         continue;
                     }
-                    let key = unescape_key(&entry.name);
-                    if start.as_ref().is_some_and(|start| key < *start) {
-                        continue;
-                    }
-                    if end.as_ref().is_some_and(|end| key >= *end) {
-                        return Ok(out);
+                    if end.is_some_and(|end| unescape_key_cow(&entry.name).as_ref() >= end) {
+                        return Ok(());
                     }
 
                     let cid = entry_cid(&entry);
                     if let Some(data) = self.tree.get(&cid, None).await? {
-                        out.push((key, String::from_utf8(data)?));
+                        out.push((unescape_key_owned(entry.name), String::from_utf8(data)?));
+                        if limit.is_some_and(|limit| out.len() >= limit) {
+                            return Ok(());
+                        }
                     }
                 }
-                return Ok(out);
+                return Ok(());
             }
 
-            for (index, child) in sorted.iter().enumerate() {
-                let child_min = unescape_key(&child.name);
-                let child_max = sorted.get(index + 1).map(|entry| unescape_key(&entry.name));
-
-                if start.as_ref().is_some_and(|start| {
-                    child_max
-                        .as_ref()
-                        .is_some_and(|child_max| child_max <= start)
-                }) {
-                    continue;
-                }
-                if end.as_ref().is_some_and(|end| child_min >= *end) {
-                    return Ok(out);
+            let first_child = range_first_child_index(&sorted, start);
+            for child in &sorted[first_child..] {
+                if end.is_some_and(|end| unescape_key_cow(&child.name).as_ref() >= end) {
+                    return Ok(());
                 }
 
-                out.extend(
-                    self.range_traverse(entry_cid(child), start.clone(), end.clone())
-                        .await?,
-                );
+                self.range_traverse(entry_cid(child), start, end, limit, out)
+                    .await?;
+                if limit.is_some_and(|limit| out.len() >= limit) {
+                    return Ok(());
+                }
             }
 
-            Ok(out)
+            Ok(())
         })
     }
 
     fn range_link_traverse<'a>(
         &'a self,
         node: Cid,
-        start: Option<String>,
-        end: Option<String>,
-    ) -> BTreeFuture<'a, Vec<(String, Cid)>> {
+        start: Option<&'a str>,
+        end: Option<&'a str>,
+        out: &'a mut Vec<(String, Cid)>,
+    ) -> BTreeFuture<'a, ()> {
         Box::pin(async move {
             let entries = self.tree.list_directory(&node).await?;
             let sorted = sort_entries(entries);
-            let mut out = Vec::new();
 
             if is_leaf_node(&sorted) {
-                for entry in sorted {
+                let first_idx = start.map_or(0, |start| {
+                    sorted.partition_point(|entry| unescape_key_cow(&entry.name).as_ref() < start)
+                });
+                for entry in sorted.into_iter().skip(first_idx) {
                     if entry.link_type != LinkType::File {
                         continue;
                     }
-                    let key = unescape_key(&entry.name);
-                    if start.as_ref().is_some_and(|start| key < *start) {
-                        continue;
+                    if end.is_some_and(|end| unescape_key_cow(&entry.name).as_ref() >= end) {
+                        return Ok(());
                     }
-                    if end.as_ref().is_some_and(|end| key >= *end) {
-                        return Ok(out);
-                    }
-                    out.push((key, entry_cid(&entry)));
+                    let cid = entry_cid(&entry);
+                    out.push((unescape_key_owned(entry.name), cid));
                 }
-                return Ok(out);
+                return Ok(());
             }
 
-            for (index, child) in sorted.iter().enumerate() {
-                let child_min = unescape_key(&child.name);
-                let child_max = sorted.get(index + 1).map(|entry| unescape_key(&entry.name));
-
-                if start.as_ref().is_some_and(|start| {
-                    child_max
-                        .as_ref()
-                        .is_some_and(|child_max| child_max <= start)
-                }) {
-                    continue;
-                }
-                if end.as_ref().is_some_and(|end| child_min >= *end) {
-                    return Ok(out);
+            let first_child = range_first_child_index(&sorted, start);
+            for child in &sorted[first_child..] {
+                if end.is_some_and(|end| unescape_key_cow(&child.name).as_ref() >= end) {
+                    return Ok(());
                 }
 
-                out.extend(
-                    self.range_link_traverse(entry_cid(child), start.clone(), end.clone())
-                        .await?,
-                );
+                self.range_link_traverse(entry_cid(child), start, end, out)
+                    .await?;
             }
 
-            Ok(out)
+            Ok(())
         })
     }
 
     fn range_link_traverse_limited<'a>(
         &'a self,
         node: Cid,
-        start: Option<String>,
-        end: Option<String>,
+        start: Option<&'a str>,
+        end: Option<&'a str>,
         limit: usize,
         required: bool,
-    ) -> BTreeFuture<'a, Vec<(String, Cid)>> {
+        out: &'a mut Vec<(String, Cid)>,
+    ) -> BTreeFuture<'a, ()> {
         Box::pin(async move {
+            if out.len() >= limit {
+                return Ok(());
+            }
             let entries = if required {
                 self.tree.list_directory_required(&node).await?
             } else {
@@ -1737,63 +2163,41 @@ impl<S: Store> BTree<S> {
             if required {
                 validate_required_link_node(&sorted)?;
             }
-            let mut out = Vec::new();
 
             if is_leaf_node(&sorted) {
-                for entry in sorted {
+                let first_idx = start.map_or(0, |start| {
+                    sorted.partition_point(|entry| unescape_key_cow(&entry.name).as_ref() < start)
+                });
+                for entry in sorted.into_iter().skip(first_idx) {
                     if entry.link_type != LinkType::File {
                         continue;
                     }
-                    let key = unescape_key(&entry.name);
-                    if start.as_ref().is_some_and(|start| key < *start) {
-                        continue;
+                    if end.is_some_and(|end| unescape_key_cow(&entry.name).as_ref() >= end) {
+                        return Ok(());
                     }
-                    if end.as_ref().is_some_and(|end| key >= *end) {
-                        return Ok(out);
-                    }
-                    out.push((key, entry_cid(&entry)));
+                    let cid = entry_cid(&entry);
+                    out.push((unescape_key_owned(entry.name), cid));
                     if out.len() >= limit {
-                        return Ok(out);
+                        return Ok(());
                     }
                 }
-                return Ok(out);
+                return Ok(());
             }
 
-            for (index, child) in sorted.iter().enumerate() {
-                let child_min = unescape_key(&child.name);
-                let child_max = sorted.get(index + 1).map(|entry| unescape_key(&entry.name));
-
-                if start.as_ref().is_some_and(|start| {
-                    child_max
-                        .as_ref()
-                        .is_some_and(|child_max| child_max <= start)
-                }) {
-                    continue;
-                }
-                if end.as_ref().is_some_and(|end| child_min >= *end) {
-                    return Ok(out);
+            let first_child = range_first_child_index(&sorted, start);
+            for child in &sorted[first_child..] {
+                if end.is_some_and(|end| unescape_key_cow(&child.name).as_ref() >= end) {
+                    return Ok(());
                 }
 
-                let remaining = limit.saturating_sub(out.len());
-                if remaining == 0 {
-                    return Ok(out);
-                }
-                out.extend(
-                    self.range_link_traverse_limited(
-                        entry_cid(child),
-                        start.clone(),
-                        end.clone(),
-                        remaining,
-                        required,
-                    )
-                    .await?,
-                );
+                self.range_link_traverse_limited(entry_cid(child), start, end, limit, required, out)
+                    .await?;
                 if out.len() >= limit {
-                    return Ok(out);
+                    return Ok(());
                 }
             }
 
-            Ok(out)
+            Ok(())
         })
     }
 
@@ -1822,9 +2226,9 @@ impl<S: Store> BTree<S> {
             }
 
             for pair in entries.windows(2) {
-                let left = unescape_key(&pair[0].name);
-                let right = unescape_key(&pair[1].name);
-                if left >= right {
+                let left = unescape_key_cow(&pair[0].name);
+                let right = unescape_key_cow(&pair[1].name);
+                if left.as_ref() >= right.as_ref() {
                     return Err(BTreeError::InvalidLinkTree(format!(
                         "node {} keys are not strictly ordered: `{left}` then `{right}`",
                         hex::encode(node.hash)
@@ -1916,9 +2320,9 @@ impl<S: Store> BTree<S> {
             }
 
             for pair in entries.windows(2) {
-                let left = unescape_key(&pair[0].name);
-                let right = unescape_key(&pair[1].name);
-                if left >= right {
+                let left = unescape_key_cow(&pair[0].name);
+                let right = unescape_key_cow(&pair[1].name);
+                if left.as_ref() >= right.as_ref() {
                     return Err(BTreeError::InvalidValueTree(format!(
                         "node {} keys are not strictly ordered: `{left}` then `{right}`",
                         hex::encode(node.hash)
@@ -2001,6 +2405,59 @@ struct InsertResult {
     cid: Cid,
     count: u64,
     split: Option<SplitResult>,
+    unchanged: bool,
+}
+
+impl InsertResult {
+    fn unchanged(cid: Cid) -> Self {
+        Self {
+            cid,
+            count: 0,
+            split: None,
+            unchanged: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DeleteResult {
+    cid: Option<Cid>,
+    count: Option<u64>,
+    unchanged: bool,
+}
+
+impl DeleteResult {
+    fn unchanged(cid: Cid) -> Self {
+        Self {
+            cid: Some(cid),
+            count: None,
+            unchanged: true,
+        }
+    }
+}
+
+fn sort_and_dedup_last_wins<T, I>(items: I) -> Vec<(String, T)>
+where
+    I: IntoIterator<Item = (String, T)>,
+{
+    let mut sorted: Vec<(String, T)> = items.into_iter().collect();
+    if sorted.len() <= 1 {
+        return sorted;
+    }
+    sorted.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut write = 0usize;
+    for read in 1..sorted.len() {
+        if sorted[write].0 == sorted[read].0 {
+            sorted.swap(write, read);
+        } else {
+            write += 1;
+            if write != read {
+                sorted.swap(write, read);
+            }
+        }
+    }
+    sorted.truncate(write + 1);
+    sorted
 }
 
 pub fn escape_key(key: &str) -> String {
@@ -2008,6 +2465,13 @@ pub fn escape_key(key: &str) -> String {
         Cow::Borrowed(s) => s.to_owned(),
         Cow::Owned(s) => s,
     }
+}
+
+fn escape_key_owned(key: String) -> String {
+    if !key.bytes().any(|b| b == b'%' || b == b'/' || b == 0) {
+        return key;
+    }
+    escape_key(&key)
 }
 
 pub(crate) fn escape_key_cow(key: &str) -> Cow<'_, str> {
@@ -2081,14 +2545,24 @@ fn cid_equals(left: &Cid, right: &Cid) -> bool {
 }
 
 fn validate_required_link_node(entries: &[TreeEntry]) -> Result<(), BTreeError> {
-    if !(entries
+    let all_files = entries.iter().all(|entry| entry.link_type == LinkType::File);
+    let all_dirs = !all_files && entries.iter().all(|entry| entry.link_type == LinkType::Dir);
+    if !all_files && !all_dirs {
+        return Err(BTreeError::InvalidLinkTree(
+            "invalid node in required link traversal".into(),
+        ));
+    }
+    let has_percent = entries
         .iter()
-        .all(|entry| entry.link_type == LinkType::File)
-        || entries.iter().all(|entry| entry.link_type == LinkType::Dir))
-        || entries
+        .any(|entry| entry.name.as_bytes().contains(&b'%'));
+    let strictly_ordered = if !has_percent {
+        entries.windows(2).all(|pair| pair[0].name < pair[1].name)
+    } else {
+        entries
             .windows(2)
-            .any(|pair| compare_unescaped_names(&pair[0].name, &pair[1].name) != Ordering::Less)
-    {
+            .all(|pair| compare_unescaped_names(&pair[0].name, &pair[1].name) == Ordering::Less)
+    };
+    if !strictly_ordered {
         return Err(BTreeError::InvalidLinkTree(
             "invalid node in required link traversal".into(),
         ));
@@ -2101,7 +2575,26 @@ fn is_leaf_node(entries: &[TreeEntry]) -> bool {
 }
 
 fn sort_entries(mut entries: Vec<TreeEntry>) -> Vec<TreeEntry> {
-    entries.sort_by(|left, right| compare_unescaped_names(&left.name, &right.name));
+    if entries.len() <= 1 {
+        return entries;
+    }
+    let has_percent = entries
+        .iter()
+        .any(|entry| entry.name.as_bytes().contains(&b'%'));
+    if !has_percent {
+        if entries.windows(2).all(|pair| pair[0].name <= pair[1].name) {
+            return entries;
+        }
+        entries.sort_by(|left, right| left.name.cmp(&right.name));
+        return entries;
+    }
+    if entries
+        .windows(2)
+        .all(|pair| compare_unescaped_names(&pair[0].name, &pair[1].name) != Ordering::Greater)
+    {
+        return entries;
+    }
+    entries.sort_by_cached_key(|entry| unescape_key(&entry.name));
     entries
 }
 
@@ -2112,18 +2605,53 @@ fn compare_unescaped_names(left: &str, right: &str) -> Ordering {
     unescape_key_cow(left).cmp(&unescape_key_cow(right))
 }
 
-fn find_child(entries: &[TreeEntry], key: &str) -> TreeEntry {
-    let sorted = sort_entries(entries.to_vec());
-    for window in sorted.windows(2) {
-        let next_name = unescape_key_cow(&window[1].name);
-        if key < next_name.as_ref() {
-            return window[0].clone();
+fn range_first_child_index(sorted: &[TreeEntry], start: Option<&str>) -> usize {
+    let Some(start) = start else {
+        return 0;
+    };
+    if sorted.len() <= 1 {
+        return 0;
+    }
+    // Skip every child whose next sibling separator is <= `start`.
+    sorted[1..].partition_point(|entry| unescape_key_cow(&entry.name).as_ref() <= start)
+}
+
+fn find_child_index(entries: &[TreeEntry], key: &str) -> usize {
+    assert!(!entries.is_empty(), "internal nodes must have children");
+    // Single allocation-free pass: find the largest unescaped separator <= `key`
+    // (breaking ties by later index, matching stable sort + windows(2)), or fall
+    // back to the smallest separator when `key` precedes all separators.
+    let mut min_idx = 0usize;
+    let mut min_key = unescape_key_cow(&entries[0].name);
+    let mut best_le_idx: Option<usize> = (min_key.as_ref() <= key).then_some(0);
+    let mut best_le_key: Option<Cow<'_, str>> = None;
+
+    for (idx, entry) in entries.iter().enumerate().skip(1) {
+        let entry_key = unescape_key_cow(&entry.name);
+        if entry_key.as_ref() <= key {
+            let is_better = match best_le_idx {
+                None => true,
+                Some(prev_idx) => {
+                    let prev_key = best_le_key.as_deref().unwrap_or_else(|| {
+                        debug_assert_eq!(prev_idx, min_idx);
+                        min_key.as_ref()
+                    });
+                    entry_key.as_ref() >= prev_key
+                }
+            };
+            if is_better {
+                best_le_idx = Some(idx);
+                best_le_key = Some(entry_key);
+                continue;
+            }
+        }
+        if best_le_idx.is_none() && entry_key.as_ref() < min_key.as_ref() {
+            min_idx = idx;
+            min_key = entry_key;
         }
     }
-    sorted
-        .last()
-        .cloned()
-        .expect("internal nodes must have children")
+
+    best_le_idx.unwrap_or(min_idx)
 }
 
 fn entry_cid(entry: &TreeEntry) -> Cid {
@@ -2134,7 +2662,8 @@ fn entry_cid(entry: &TreeEntry) -> Cid {
 }
 
 fn tree_entry_to_dir_entry(entry: TreeEntry) -> DirEntry {
-    let mut out = DirEntry::from_cid(&entry.name, &entry_cid(&entry))
+    let cid = entry_cid(&entry);
+    let mut out = DirEntry::from_cid(entry.name, &cid)
         .with_size(entry.size)
         .with_link_type(entry.link_type);
     if let Some(meta) = entry.meta {

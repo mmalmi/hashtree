@@ -22,6 +22,7 @@ fn cid_from_hex(hex: &str) -> Cid {
 struct CountingStore {
     inner: MemoryStore,
     gets: AtomicUsize,
+    puts: AtomicUsize,
 }
 
 impl CountingStore {
@@ -29,14 +30,24 @@ impl CountingStore {
         self.gets.store(0, Ordering::Relaxed);
     }
 
+    fn reset(&self) {
+        self.gets.store(0, Ordering::Relaxed);
+        self.puts.store(0, Ordering::Relaxed);
+    }
+
     fn gets(&self) -> usize {
         self.gets.load(Ordering::Relaxed)
+    }
+
+    fn puts(&self) -> usize {
+        self.puts.load(Ordering::Relaxed)
     }
 }
 
 #[async_trait]
 impl Store for CountingStore {
     async fn put(&self, hash: Hash, data: Vec<u8>) -> Result<bool, StoreError> {
+        self.puts.fetch_add(1, Ordering::Relaxed);
         self.inner.put(hash, data).await
     }
 
@@ -1221,5 +1232,222 @@ fn repeated_reverse_order_link_updates_stay_balanced() {
         );
         let validation = btree.validate_link_tree(Some(&root)).await.unwrap();
         assert_eq!(validation.links, 400);
+    });
+}
+
+#[test]
+fn single_entry_insert_and_delete_avoid_redundant_reads_and_orphaned_split_writes() {
+    block_on(async {
+        let store = Arc::new(CountingStore::default());
+        let btree = BTree::new(Arc::clone(&store), BTreeOptions { order: Some(4) });
+
+        // Single-leaf split: order 4 => max_keys 3, 4th insert splits into left + right + root = 3 puts, 1 get.
+        let mut leaf_root = btree
+            .build_links([
+                ("a".into(), cid_from_seed(1)),
+                ("b".into(), cid_from_seed(2)),
+                ("c".into(), cid_from_seed(3)),
+            ])
+            .await
+            .unwrap()
+            .unwrap();
+        store.reset();
+        leaf_root = btree
+            .insert_link(Some(&leaf_root), "d", &cid_from_seed(4))
+            .await
+            .unwrap();
+        assert_eq!(store.gets(), 1, "leaf split should read the leaf once");
+        assert_eq!(
+            store.puts(),
+            3,
+            "leaf split should write left, right, and new root without an orphaned oversized leaf"
+        );
+        assert_eq!(btree.count_stored_links(Some(&leaf_root)).await.unwrap(), Some(4));
+
+        // Unchanged insert on a 3-level tree reads only the root-to-leaf path and writes nothing.
+        let root = btree
+            .build_links((0..24usize).map(|i| (format!("k:{i:03}"), cid_from_seed(i))))
+            .await
+            .unwrap()
+            .unwrap();
+        store.reset();
+        let unchanged = btree
+            .insert_link(Some(&root), "k:010", &cid_from_seed(10))
+            .await
+            .unwrap();
+        assert_eq!(unchanged, root);
+        assert!(store.gets() <= 3, "unchanged insert read {} nodes", store.gets());
+        assert_eq!(store.puts(), 0, "unchanged insert must not write");
+
+        // Delete on a 3-level tree reads only one path (<= 3 gets) and writes only the updated path (<= 3 puts).
+        store.reset();
+        let deleted = btree.delete(&root, "k:010").await.unwrap().unwrap();
+        assert!(store.gets() <= 3, "delete read {} nodes", store.gets());
+        assert!(store.puts() <= 3, "delete wrote {} nodes", store.puts());
+        assert_eq!(btree.get_link(Some(&deleted), "k:010").await.unwrap(), None);
+        assert_eq!(btree.count_stored_links(Some(&deleted)).await.unwrap(), Some(23));
+    });
+}
+
+#[test]
+fn noop_bulk_link_update_performs_zero_store_writes() {
+    block_on(async {
+        let store = Arc::new(CountingStore::default());
+        let serial =
+            BTree::new(Arc::clone(&store), BTreeOptions { order: Some(8) }).with_update_concurrency(1);
+        let parallel =
+            BTree::new(Arc::clone(&store), BTreeOptions { order: Some(8) }).with_update_concurrency(4);
+        let root = serial
+            .build_links((0..512usize).map(|i| (format!("k:{i:04}"), cid_from_seed(i))))
+            .await
+            .unwrap()
+            .unwrap();
+        let changes: Vec<(String, Option<Cid>)> = (0..512usize)
+            .step_by(4)
+            .map(|i| (format!("k:{i:04}"), Some(cid_from_seed(i))))
+            .chain((0..32usize).map(|i| (format!("absent:{i:04}"), None)))
+            .collect();
+
+        for btree in [&serial, &parallel] {
+            store.reset();
+            let report = btree
+                .update_links_with_superseded(Some(&root), changes.clone())
+                .await
+                .unwrap();
+            assert_eq!(report.root, Some(root.clone()));
+            assert!(report.superseded_nodes.is_empty());
+            assert_eq!(store.puts(), 0, "no-op bulk update must not rewrite unchanged nodes");
+        }
+    });
+}
+
+#[test]
+fn bulk_string_update_reuses_unchanged_blobs_without_rewriting_them() {
+    block_on(async {
+        let store = Arc::new(CountingStore::default());
+        let btree =
+            BTree::new(Arc::clone(&store), BTreeOptions { order: Some(8) }).with_update_concurrency(1);
+        let initial: Vec<(String, String)> = (0..64usize)
+            .map(|i| (format!("k:{i:03}"), format!("val:{i:03}")))
+            .collect();
+        let root = btree.build(initial.clone()).await.unwrap().unwrap();
+
+        store.reset();
+        let updated = btree
+            .update(
+                Some(&root),
+                [
+                    ("k:005".to_string(), Some("updated:005".to_string())),
+                    ("k:050".to_string(), Some("updated:050".to_string())),
+                ],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            store.puts() <= 10,
+            "updating 2 string keys wrote {} blobs instead of reusing unchanged values",
+            store.puts()
+        );
+        assert_eq!(
+            btree.get(Some(&updated), "k:005").await.unwrap().as_deref(),
+            Some("updated:005")
+        );
+        assert_eq!(
+            btree.get(Some(&updated), "k:050").await.unwrap().as_deref(),
+            Some("updated:050")
+        );
+        assert_eq!(
+            btree.get(Some(&updated), "k:004").await.unwrap().as_deref(),
+            Some("val:004")
+        );
+        assert_eq!(btree.entries(Some(&updated)).await.unwrap().len(), 64);
+    });
+}
+
+#[test]
+fn merge_links_and_merge_match_map_semantics_and_short_circuit_equal_roots() {
+    block_on(async {
+        let store = Arc::new(CountingStore::default());
+        let btree = BTree::new(Arc::clone(&store), BTreeOptions { order: Some(8) });
+
+        let base_links: BTreeMap<String, Cid> = (0..100usize)
+            .map(|i| (format!("k:{i:03}"), cid_from_seed(i)))
+            .collect();
+        let other_links: BTreeMap<String, Cid> = (50..150usize)
+            .map(|i| (format!("k:{i:03}"), cid_from_seed(i + 1000)))
+            .collect();
+        let base_root = btree.build_links(base_links.clone()).await.unwrap().unwrap();
+        let other_root = btree.build_links(other_links.clone()).await.unwrap().unwrap();
+
+        // Identical root short-circuit does zero reads and writes.
+        store.reset();
+        assert_eq!(
+            btree
+                .merge_links(Some(&base_root), Some(&base_root), true)
+                .await
+                .unwrap(),
+            Some(base_root.clone())
+        );
+        assert_eq!(store.gets(), 0);
+        assert_eq!(store.puts(), 0);
+
+        for prefer_other in [false, true] {
+            let merged = btree
+                .merge_links(Some(&base_root), Some(&other_root), prefer_other)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut expected = base_links.clone();
+            for (k, v) in &other_links {
+                if prefer_other || !expected.contains_key(k) {
+                    expected.insert(k.clone(), v.clone());
+                }
+            }
+            assert_eq!(
+                btree.links_entries(Some(&merged)).await.unwrap(),
+                expected.into_iter().collect::<Vec<_>>()
+            );
+            assert_eq!(btree.count_stored_links(Some(&merged)).await.unwrap(), Some(150));
+        }
+
+        // String merge in both modes + identical root short-circuit.
+        let base_str: BTreeMap<String, String> = (0..60usize)
+            .map(|i| (format!("s:{i:03}"), format!("base:{i}")))
+            .collect();
+        let other_str: BTreeMap<String, String> = (30..90usize)
+            .map(|i| (format!("s:{i:03}"), format!("other:{i}")))
+            .collect();
+        let base_str_root = btree.build(base_str.clone()).await.unwrap().unwrap();
+        let other_str_root = btree.build(other_str.clone()).await.unwrap().unwrap();
+
+        store.reset();
+        assert_eq!(
+            btree
+                .merge(Some(&base_str_root), Some(&base_str_root), false)
+                .await
+                .unwrap(),
+            Some(base_str_root.clone())
+        );
+        assert_eq!(store.gets(), 0);
+        assert_eq!(store.puts(), 0);
+
+        for prefer_other in [false, true] {
+            let merged = btree
+                .merge(Some(&base_str_root), Some(&other_str_root), prefer_other)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut expected = base_str.clone();
+            for (k, v) in &other_str {
+                if prefer_other || !expected.contains_key(k) {
+                    expected.insert(k.clone(), v.clone());
+                }
+            }
+            assert_eq!(
+                btree.entries(Some(&merged)).await.unwrap(),
+                expected.into_iter().collect::<Vec<_>>()
+            );
+        }
     });
 }

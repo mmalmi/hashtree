@@ -241,7 +241,7 @@ impl Store for MissingReadStore {
 }
 
 #[test]
-fn single_entry_mutation_reload_is_strict_after_successful_descent() {
+fn single_entry_mutation_reads_each_node_once_strictly_without_reloading() {
     block_on(async {
         for deleting in [false, true] {
             let store = Arc::new(MissingReadStore::default());
@@ -252,15 +252,41 @@ fn single_entry_mutation_reload_is_strict_after_successful_descent() {
                 .unwrap()
                 .unwrap();
             *store.target.lock().unwrap() = Some(root.hash);
-            // Insert: get_link, descent, mutation reload. Delete: descent, reload.
-            store
-                .omit_at
-                .store(if deleting { 2 } else { 3 }, Ordering::SeqCst);
+            // Missing on the single required descent read must fail strictly.
+            store.omit_at.store(1, Ordering::SeqCst);
             if deleting {
                 missing(index.delete(&root, "a").await, &root);
             } else {
                 missing(index.insert_link(Some(&root), "c", &target(3)).await, &root);
             }
+            assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+
+            // When the single read succeeds, mutations must not reload `root`.
+            store.reads.store(0, Ordering::SeqCst);
+            store.omit_at.store(2, Ordering::SeqCst);
+            if deleting {
+                let updated = index.delete(&root, "a").await.unwrap().unwrap();
+                assert_eq!(index.get_link(Some(&updated), "a").await.unwrap(), None);
+                assert_eq!(
+                    index.get_link(Some(&updated), "b").await.unwrap(),
+                    Some(target(2))
+                );
+            } else {
+                let updated = index
+                    .insert_link(Some(&root), "c", &target(3))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    index.get_link(Some(&updated), "c").await.unwrap(),
+                    Some(target(3))
+                );
+            }
+            assert_eq!(
+                store.reads.load(Ordering::SeqCst),
+                1,
+                "single-entry mutation must not reload root after descent"
+            );
+            store.omit_at.store(0, Ordering::SeqCst);
             assert_eq!(
                 index.get_link(Some(&root), "a").await.unwrap(),
                 Some(target(1))
