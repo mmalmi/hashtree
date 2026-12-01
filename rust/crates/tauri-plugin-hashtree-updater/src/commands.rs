@@ -75,15 +75,17 @@ pub(crate) async fn download_and_install<R: Runtime>(
     kind: Option<String>,
     executable: Option<bool>,
 ) -> Result<UpdateMetadata> {
+    if destination.is_some() || kind.is_some() || executable.is_some() {
+        return Err(crate::error::Error::Config(
+            "frontend install target overrides are not permitted".to_string(),
+        ));
+    }
     let ctx = context_from_app(&app);
     let on_event = Arc::new(move |event: CoreDownloadEvent| {
         let _ = on_event.send(DownloadEvent::from(event));
     });
-    let overrides = InstallOverrides {
-        destination,
-        kind,
-        executable: executable.unwrap_or(false),
-    };
-    let result = ctx.download_and_install(overrides, Some(on_event)).await?;
+    let result = ctx
+        .download_and_install(InstallOverrides::default(), Some(on_event))
+        .await?;
     Ok(UpdateMetadata::from(result))
 }

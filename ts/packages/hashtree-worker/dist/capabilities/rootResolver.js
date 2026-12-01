@@ -1,10 +1,12 @@
 import { HASHTREE_ROOT_KINDS, parseHashtreeRootEvent } from '@hashtree/nostr';
 import { nip19 } from 'nostr-tools';
+import { verifyEvent } from 'nostr-tools/pure';
 import { getCachedRootInfo, setCachedRoot } from '../relay/treeRootCache.js';
 export const DEFAULT_ROOT_RESOLVE_TIMEOUT_MS = 15_000;
 export const DEFAULT_ROOT_RESOLVE_SETTLE_MS = 500;
 const MAX_TREE_ROOT_EVENTS = 8;
 const DEFAULT_ROOT_RESOLVE_RELAYS = [
+    'wss://relay.ditto.pub',
     'wss://relay.damus.io',
     'wss://relay.primal.net',
     'wss://relay.nostr.band',
@@ -13,10 +15,7 @@ const DEFAULT_ROOT_RESOLVE_RELAYS = [
 function withUniqueRelays(relays) {
     const seen = new Set();
     const result = [];
-    const configuredRelays = (relays ?? []).map((relay) => relay.trim()).filter(Boolean);
-    const relayCandidates = configuredRelays.length > 0
-        ? configuredRelays
-        : DEFAULT_ROOT_RESOLVE_RELAYS;
+    const relayCandidates = relays === undefined ? DEFAULT_ROOT_RESOLVE_RELAYS : relays;
     for (const relay of relayCandidates) {
         const normalized = relay.trim();
         if (!normalized || seen.has(normalized))
@@ -154,7 +153,16 @@ function openRelaySubscriptions(relays, filter, handlers, nostrSubscribe) {
                 return;
             }
             if (message[0] === 'EVENT' && message[2] && typeof message[2] === 'object') {
-                handlers.onEvent?.(message[2], relay);
+                const candidate = message[2];
+                try {
+                    if (!verifyEvent(candidate)) {
+                        return;
+                    }
+                }
+                catch {
+                    return;
+                }
+                handlers.onEvent?.(candidate, relay);
                 return;
             }
             if (message[0] === 'EOSE' || message[0] === 'CLOSED') {
@@ -242,8 +250,11 @@ async function queryLatestTreeRoot(relays, npub, treeName, timeoutMs, settleMs, 
             limit: MAX_TREE_ROOT_EVENTS,
         }, {
             onEvent(event) {
+                if (event.pubkey !== pubkey) {
+                    return;
+                }
                 const parsed = parseHashtreeRootEvent(event);
-                if (!parsed || parsed.treeName !== treeName) {
+                if (!parsed || parsed.event.pubkey !== pubkey || parsed.treeName !== treeName) {
                     return;
                 }
                 const nextRecord = updateLatestRecord(latestRecord, event.created_at ?? 0, event.id ?? '', parsed.rootCid);
@@ -384,8 +395,11 @@ export async function watchRootPathFromRelays(tree, relays, npub, path, onUpdate
         limit: MAX_TREE_ROOT_EVENTS,
     }, {
         onEvent(event) {
+            if (event.pubkey !== pubkey) {
+                return;
+            }
             const parsed = parseHashtreeRootEvent(event);
-            if (!parsed || parsed.treeName !== treeName) {
+            if (!parsed || parsed.event.pubkey !== pubkey || parsed.treeName !== treeName) {
                 return;
             }
             const nextRecord = updateLatestRecord(treeRecord, event.created_at ?? 0, event.id ?? '', parsed.rootCid);

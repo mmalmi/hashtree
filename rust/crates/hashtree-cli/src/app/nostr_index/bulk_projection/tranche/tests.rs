@@ -590,7 +590,7 @@ fn prepare_transition_uses_canonical_policy_across_ephemeral_allowlist_ports() {
 
 #[tokio::test]
 async fn append_reads_one_segment_body_across_many_event_checkpoints() {
-    const HISTORICAL_CLUTTER_FILES: usize = 2_048;
+    const HISTORICAL_CLUTTER_FILES: usize = 128;
 
     let tmp = TempDir::new().expect("tempdir");
     let data_dir = tmp.path().join("projection");

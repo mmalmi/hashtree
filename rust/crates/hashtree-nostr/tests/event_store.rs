@@ -736,16 +736,23 @@ fn lossy_author_listing_skips_missing_event_blobs() {
     });
 }
 
+fn signed_snapshot_event(kind: u32, tags: Vec<Vec<String>>) -> StoredNostrEvent {
+    let keys = Keys::generate();
+    let parsed_tags = tags
+        .into_iter()
+        .map(|raw| Tag::parse(raw).expect("tag"))
+        .collect::<Vec<_>>();
+    let signed = EventBuilder::new(Kind::Custom(kind as u16), "")
+        .tags(parsed_tags)
+        .custom_created_at(Timestamp::from_secs(10))
+        .sign_with_keys(&keys)
+        .expect("sign snapshot event");
+    stored_event_from_nostr_sdk_event(&signed)
+}
+
 #[test]
 fn signed_event_json_snapshot_roundtrips_deterministically() {
-    let event = event(
-        "1195275911eb877e6687b4f8a3495de1e0719280e7fc1fb229a9de37b2d87bea",
-        &"a".repeat(64),
-        10,
-        30078,
-        "",
-        &"2".repeat(128),
-    );
+    let event = signed_snapshot_event(30078, Vec::new());
     let encoded = encode_signed_event_json(&event).unwrap();
     let decoded = decode_signed_event_json(&encoded).unwrap();
 
@@ -760,22 +767,15 @@ fn signed_event_json_snapshot_roundtrips_deterministically() {
 fn stores_and_reads_public_signed_event_snapshots() {
     block_on(async {
         let store = Arc::new(MemoryStore::new());
-        let event = StoredNostrEvent {
-            tags: vec![
+        let event = signed_snapshot_event(
+            HASHTREE_ROOT_KIND,
+            vec![
                 vec!["d".to_string(), "videos/demo".to_string()],
                 vec!["l".to_string(), "hashtree".to_string()],
                 vec!["hash".to_string(), "3".repeat(64)],
                 vec!["key".to_string(), "4".repeat(64)],
             ],
-            ..event(
-                "1195275911eb877e6687b4f8a3495de1e0719280e7fc1fb229a9de37b2d87bea",
-                &"a".repeat(64),
-                10,
-                HASHTREE_ROOT_KIND,
-                "",
-                &"2".repeat(128),
-            )
-        };
+        );
 
         let snapshot = store_signed_event_snapshot(Arc::clone(&store), &event)
             .await
@@ -791,23 +791,16 @@ fn stores_and_reads_public_signed_event_snapshots() {
 
 #[test]
 fn parses_hashtree_root_events_from_signed_snapshots() {
-    let event = StoredNostrEvent {
-        tags: vec![
+    let event = signed_snapshot_event(
+        HASHTREE_ROOT_KIND,
+        vec![
             vec!["d".to_string(), "videos/demo".to_string()],
             vec!["l".to_string(), "hashtree".to_string()],
             vec!["hash".to_string(), "3".repeat(64)],
             vec!["encryptedKey".to_string(), "6".repeat(64)],
             vec!["keyId".to_string(), "7".repeat(64)],
         ],
-        ..event(
-            "1195275911eb877e6687b4f8a3495de1e0719280e7fc1fb229a9de37b2d87bea",
-            &"a".repeat(64),
-            10,
-            HASHTREE_ROOT_KIND,
-            "",
-            &"2".repeat(128),
-        )
-    };
+    );
 
     let parsed = parse_hashtree_root_event(&event).unwrap().unwrap();
 
@@ -821,25 +814,34 @@ fn parses_hashtree_root_events_from_signed_snapshots() {
 
 #[test]
 fn parses_legacy_hashtree_root_events() {
-    let event = StoredNostrEvent {
-        tags: vec![
+    let event = signed_snapshot_event(
+        HASHTREE_LEGACY_ROOT_KIND,
+        vec![
             vec!["d".to_string(), "videos/demo".to_string()],
             vec!["l".to_string(), "hashtree".to_string()],
             vec!["hash".to_string(), "3".repeat(64)],
         ],
-        ..event(
-            "1195275911eb877e6687b4f8a3495de1e0719280e7fc1fb229a9de37b2d87bea",
-            &"a".repeat(64),
-            10,
-            HASHTREE_LEGACY_ROOT_KIND,
-            "",
-            &"2".repeat(128),
-        )
-    };
+    );
 
     let parsed = parse_hashtree_root_event(&event).unwrap().unwrap();
 
     assert_eq!(parsed.tree_name, "videos/demo");
+}
+
+#[test]
+fn rejects_forged_signed_event_snapshots() {
+    let mut forged = signed_snapshot_event(
+        HASHTREE_ROOT_KIND,
+        vec![
+            vec!["d".to_string(), "videos/demo".to_string()],
+            vec!["l".to_string(), "hashtree".to_string()],
+            vec!["hash".to_string(), "3".repeat(64)],
+        ],
+    );
+    forged.sig = "0".repeat(128);
+    assert!(encode_signed_event_json(&forged).is_err());
+    assert!(decode_signed_event_json(&serde_json::to_vec(&forged).unwrap()).is_err());
+    assert!(parse_hashtree_root_event(&forged).is_err());
 }
 
 #[test]
@@ -1501,7 +1503,10 @@ fn bulk_event_blob_load_identifies_the_failing_cid_and_sequence() {
             .await
             .expect_err("missing event blob should fail");
         let message = error.to_string();
-        assert!(message.contains(&cids[1].to_string()), "{message}");
+        assert!(message.contains(&hex::encode(cids[1].hash)), "{message}");
+        if let Some(key) = cids[1].key {
+            assert!(!message.contains(&hex::encode(key)), "{message}");
+        }
         assert!(message.contains("sequence 1"), "{message}");
     });
 }
@@ -2442,7 +2447,8 @@ fn missing_parameterized_replaceable_winner_blob_does_not_block_new_winner() {
 #[test]
 fn get_verified_by_ids_matches_single_lookups_for_present_and_absent_events() {
     block_on(async {
-        let store = NostrEventStore::new(Arc::new(MemoryStore::new())).with_index_read_concurrency(4);
+        let store =
+            NostrEventStore::new(Arc::new(MemoryStore::new())).with_index_read_concurrency(4);
         let keys = Keys::parse(&format!("{:064x}", 42)).unwrap();
         let events: Vec<StoredNostrEvent> = (0..12u64)
             .map(|i| {
@@ -2474,7 +2480,10 @@ fn get_verified_by_ids_matches_single_lookups_for_present_and_absent_events() {
                 .await
                 .unwrap()
                 .expect("single lookup");
-            assert_eq!(batch.get(&event.id).unwrap().as_stored(), single.as_stored());
+            assert_eq!(
+                batch.get(&event.id).unwrap().as_stored(),
+                single.as_stored()
+            );
         }
     });
 }

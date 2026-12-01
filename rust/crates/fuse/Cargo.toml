@@ -1,6 +1,6 @@
 [package]
 name = "hashtree-fuse"
-version = "0.3.0"
+version = "0.3.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -20,7 +20,7 @@ fuse = ["dep:fuser", "dep:libc"]
 
 [target.'cfg(target_os = "linux")'.dependencies.fuser]
 package = "hashtree-fuser"
-version = "=0.14.0-hashtree.1"
+version = "=0.14.0-hashtree.2"
 path = "../../vendor/fuser"
 optional = true
 default-features = false
@@ -28,7 +28,7 @@ features = ["abi-7-12", "abi-7-18"]
 
 [target.'cfg(not(target_os = "linux"))'.dependencies.fuser]
 package = "hashtree-fuser"
-version = "=0.14.0-hashtree.1"
+version = "=0.14.0-hashtree.2"
 path = "../../vendor/fuser"
 optional = true
 features = ["abi-7-12", "abi-7-18"]

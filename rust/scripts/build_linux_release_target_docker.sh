@@ -120,6 +120,8 @@ docker_mounts=(
 read -r -d '' build_command <<EOF || true
 set -euo pipefail
 export PATH="\${CARGO_HOME:-/usr/local/cargo}/bin:\$PATH"
+export CARGO_HOME="/target-dir/.cargo-home"
+mkdir -p "\$CARGO_HOME"
 package_dir="/target-dir/release-apks/${TARGET}"
 mkdir -p "\$package_dir"
 cat > "\$package_dir/inputs.txt" <<'PINNED_APKS'
@@ -147,6 +149,7 @@ cargo build --release --target ${TARGET} --target-dir /target-dir \\
     -p hashtree-cli \\
     --features hashtree-cli/fips-webrtc \\
     \$locked_flag
+rm -rf "\$CARGO_HOME/registry/src"
 EOF
 
 "$DOCKER_BIN" run --rm --platform "$platform" \

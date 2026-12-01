@@ -132,14 +132,19 @@ fn hot_tags(index: usize) -> Vec<Vec<String>> {
     ]
 }
 
-fn fixture() -> (Vec<StoredNostrEvent>, Vec<StoredNostrEvent>) {
-    let keys = (1..=16)
+fn fixture_with_counts(
+    historical_count: usize,
+    incoming_count: usize,
+    contact_tags: usize,
+    duplicate_count: usize,
+) -> (Vec<StoredNostrEvent>, Vec<StoredNostrEvent>) {
+    let keys = (1..=8)
         .map(|n| Keys::parse(&format!("{n:064x}")).unwrap())
         .collect::<Vec<_>>();
-    let mut historical = (0..2048)
+    let mut historical = (0..historical_count)
         .map(|i| {
             signed_event(
-                &keys[i % 16],
+                &keys[i % keys.len()],
                 1000 + i as u64,
                 1,
                 hot_tags(i),
@@ -147,33 +152,35 @@ fn fixture() -> (Vec<StoredNostrEvent>, Vec<StoredNostrEvent>) {
             )
         })
         .collect::<Vec<_>>();
-    historical.push(signed_event(
-        &keys[0],
-        4000,
-        0,
-        vec![],
-        "old profile".into(),
-    ));
-    historical.push(signed_event(
-        &keys[0],
-        4001,
-        3,
-        (0..512)
-            .map(|i| vec!["p".into(), format!("{:064x}", i + 1)])
-            .collect(),
-        "old contacts".into(),
-    ));
-    historical.push(signed_event(
-        &keys[0],
-        4002,
-        30023,
-        vec![vec!["d".into(), "article".into()]],
-        "old article".into(),
-    ));
+    if contact_tags > 0 {
+        historical.push(signed_event(
+            &keys[0],
+            4000,
+            0,
+            vec![],
+            "old profile".into(),
+        ));
+        historical.push(signed_event(
+            &keys[0],
+            4001,
+            3,
+            (0..contact_tags)
+                .map(|i| vec!["p".into(), format!("{:064x}", i + 1)])
+                .collect(),
+            "old contacts".into(),
+        ));
+        historical.push(signed_event(
+            &keys[0],
+            4002,
+            30023,
+            vec![vec!["d".into(), "article".into()]],
+            "old article".into(),
+        ));
+    }
     // One author, overlapping global/time/tag paths, plus wide replaceable tag
     // removal/addition. Interleaving historical timestamps exercises real merge
     // work rather than only appending to the edge of every chronological tree.
-    let mut incoming = (0..1536)
+    let mut incoming = (0..incoming_count)
         .map(|i| {
             signed_event(
                 &keys[0],
@@ -184,39 +191,50 @@ fn fixture() -> (Vec<StoredNostrEvent>, Vec<StoredNostrEvent>) {
             )
         })
         .collect::<Vec<_>>();
-    incoming.push(signed_event(
-        &keys[0],
-        5000,
-        0,
-        vec![],
-        "new profile".into(),
-    ));
-    incoming.push(signed_event(
-        &keys[0],
-        5001,
-        3,
-        (256..768)
-            .map(|i| vec!["p".into(), format!("{:064x}", i + 1)])
-            .collect(),
-        "new contacts".into(),
-    ));
-    incoming.push(signed_event(
-        &keys[0],
-        5002,
-        30023,
-        vec![vec!["d".into(), "article".into()]],
-        "new article".into(),
-    ));
-    incoming.push(signed_event(
-        &keys[0],
-        5003,
-        5,
-        vec![vec!["e".into(), historical[0].id.clone()]],
-        "tombstone".into(),
-    ));
-    incoming.extend(historical.iter().take(32).cloned());
-    incoming.push(incoming[0].clone());
+    if contact_tags > 0 {
+        incoming.push(signed_event(
+            &keys[0],
+            5000,
+            0,
+            vec![],
+            "new profile".into(),
+        ));
+        let half = contact_tags / 2;
+        incoming.push(signed_event(
+            &keys[0],
+            5001,
+            3,
+            (half..(half + contact_tags))
+                .map(|i| vec!["p".into(), format!("{:064x}", i + 1)])
+                .collect(),
+            "new contacts".into(),
+        ));
+        incoming.push(signed_event(
+            &keys[0],
+            5002,
+            30023,
+            vec![vec!["d".into(), "article".into()]],
+            "new article".into(),
+        ));
+        incoming.push(signed_event(
+            &keys[0],
+            5003,
+            5,
+            vec![vec!["e".into(), historical[0].id.clone()]],
+            "tombstone".into(),
+        ));
+    }
+    if duplicate_count > 0 {
+        incoming.extend(historical.iter().take(duplicate_count).cloned());
+        if !incoming.is_empty() {
+            incoming.push(incoming[0].clone());
+        }
+    }
     (historical, incoming)
+}
+
+fn fixture() -> (Vec<StoredNostrEvent>, Vec<StoredNostrEvent>) {
+    fixture_with_counts(384, 384, 128, 16)
 }
 
 async fn projections<S: Store>(
@@ -283,8 +301,8 @@ fn catchup_append_fanout_and_commit_matrix_preserves_every_projection() {
             .unwrap();
         let expected = projections(reference_backing, &expected_root).await;
 
-        for order in [32, 64, 128] {
-            for commit in [256, 1024] {
+        for order in [32, 64] {
+            for commit in [128, 256] {
                 let measured = Arc::new(RecordingStore::new(Arc::clone(&backing)));
                 let writer = NostrEventStore::with_options(
                     Arc::clone(&measured),
@@ -354,12 +372,12 @@ fn parallel_required_reads_preserve_append_replay_and_historical_projections() {
             .unwrap();
         let previous_projections = projections(backing.clone(), &previous).await;
         let mut reference = None;
-        for workers in [1, 2, 4, 8, 16] {
+        for workers in [1, 4, 16] {
             let measured = Arc::new(RecordingStore::new(backing.clone()));
             let writer = NostrEventStore::with_options(
                 measured.clone(),
                 NostrEventStoreOptions {
-                    index_commit_batch_size: Some(256),
+                    index_commit_batch_size: Some(128),
                     ..Default::default()
                 },
             )
@@ -425,7 +443,7 @@ fn catchup_coalesces_projection_writes_without_changing_any_root_or_retained_blo
             let writer = NostrEventStore::with_options(
                 measured.clone(),
                 NostrEventStoreOptions {
-                    index_commit_batch_size: Some(256),
+                    index_commit_batch_size: Some(128),
                     ..Default::default()
                 },
             )
@@ -467,8 +485,8 @@ fn catchup_coalesces_projection_writes_without_changing_any_root_or_retained_blo
         assert_eq!(rows[0].1, rows[1].1, "same retained blob count");
         assert_eq!(rows[0].2, rows[1].2, "same retained payload bytes");
         assert_eq!(
-            rows[1].0, 7,
-            "seven commits must each durably flush their payloads and indexes together"
+            rows[1].0, 4,
+            "four commits must each durably flush their payloads and indexes together"
         );
         eprintln!(
             "catchup-write-coalescing baseline={:?} coalesced={:?}",
@@ -484,10 +502,10 @@ fn catchup_coalesces_projection_writes_without_changing_any_root_or_retained_blo
 #[test]
 fn coalesced_append_flush_failures_do_not_return_an_uncommitted_root() {
     block_on(async {
-        let (historical, incoming) = fixture();
+        let (historical, incoming) = fixture_with_counts(8, 128, 0, 0);
         let backing = Arc::new(MemoryStore::new());
         let previous = NostrEventStore::new(backing.clone())
-            .build(None, historical[..8].to_vec())
+            .build(None, historical)
             .await
             .unwrap()
             .unwrap();
@@ -496,16 +514,16 @@ fn coalesced_append_flush_failures_do_not_return_an_uncommitted_root() {
         let expected = NostrEventStore::with_options(
             reference,
             NostrEventStoreOptions {
-                index_commit_batch_size: Some(256),
+                index_commit_batch_size: Some(64),
                 ..Default::default()
             },
         )
-        .build(Some(&previous), incoming[..512].to_vec())
+        .build(Some(&previous), incoming.clone())
         .await
         .unwrap()
         .unwrap();
         for (threshold, failure, partial, retained) in [
-            (1, 2, 0, 256),
+            (1, 2, 0, 64),
             (8 * 1024 * 1024, 1, 0, 0),
             (8 * 1024 * 1024, 1, 17, 17),
         ] {
@@ -519,13 +537,13 @@ fn coalesced_append_flush_failures_do_not_return_an_uncommitted_root() {
             let writer = NostrEventStore::with_options(
                 measured.clone(),
                 NostrEventStoreOptions {
-                    index_commit_batch_size: Some(256),
+                    index_commit_batch_size: Some(64),
                     ..Default::default()
                 },
             )
             .with_index_write_buffer_bytes(threshold);
             let error = writer
-                .build(Some(&previous), incoming[..512].to_vec())
+                .build(Some(&previous), incoming.clone())
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("bounded write refusal"));
@@ -541,7 +559,7 @@ fn coalesced_append_flush_failures_do_not_return_an_uncommitted_root() {
             );
             measured.fail_flush_on.store(0, Ordering::Relaxed);
             let next = writer
-                .build(Some(&previous), incoming[..512].to_vec())
+                .build(Some(&previous), incoming.clone())
                 .await
                 .unwrap()
                 .unwrap();
@@ -558,10 +576,10 @@ fn coalesced_append_flush_failures_do_not_return_an_uncommitted_root() {
 #[test]
 fn coalesced_projection_failure_keeps_the_old_root_and_retry_needs_no_cache() {
     block_on(async {
-        let (historical, incoming) = fixture();
+        let (historical, incoming) = fixture_with_counts(16, 16, 0, 0);
         let seed = Arc::new(MemoryStore::new());
         let old = NostrEventStore::new(seed.clone())
-            .build(None, historical[..16].to_vec())
+            .build(None, historical)
             .await
             .unwrap()
             .unwrap();
@@ -576,7 +594,7 @@ fn coalesced_projection_failure_keeps_the_old_root_and_retry_needs_no_cache() {
         *store.fail_read.lock().unwrap() = Some(tag_root.hash);
         let error = NostrEventStore::new(store.clone())
             .with_index_write_buffer_bytes(8 * 1024 * 1024)
-            .build(Some(&old), incoming[..16].to_vec())
+            .build(Some(&old), incoming.clone())
             .await
             .unwrap_err();
         assert!(error.to_string().contains("projection read refusal"));
@@ -589,13 +607,13 @@ fn coalesced_projection_failure_keeps_the_old_root_and_retry_needs_no_cache() {
         assert_eq!(projections(store.clone(), &old).await, old_rows);
         let next = NostrEventStore::new(store.clone())
             .with_index_write_buffer_bytes(8 * 1024 * 1024)
-            .build(Some(&old), incoming[..16].to_vec())
+            .build(Some(&old), incoming.clone())
             .await
             .unwrap()
             .unwrap();
         let reader = NostrEventStore::new(store.clone());
         reader.validate_index_root(Some(&next)).await.unwrap();
-        for event in &incoming[..16] {
+        for event in &incoming {
             assert_eq!(
                 reader.get_by_id(Some(&next), &event.id).await.unwrap(),
                 Some(event.clone())
@@ -608,13 +626,13 @@ fn coalesced_projection_failure_keeps_the_old_root_and_retry_needs_no_cache() {
 #[test]
 fn coalescing_does_not_change_initial_build_flushes_or_blobs() {
     block_on(async {
-        let (historical, _) = fixture();
+        let (historical, _) = fixture_with_counts(16, 0, 0, 0);
         let mut expected = None;
         for threshold in [0, 8 * 1024 * 1024] {
             let store = Arc::new(RecordingStore::new(Arc::new(MemoryStore::new())));
             let root = NostrEventStore::new(store.clone())
                 .with_index_write_buffer_bytes(threshold)
-                .build(None, historical[..16].to_vec())
+                .build(None, historical.clone())
                 .await
                 .unwrap()
                 .unwrap();

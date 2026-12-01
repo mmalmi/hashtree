@@ -121,11 +121,21 @@ impl Inner {
         }
         let loss_msat = state.account.loss_msat();
         if std::mem::take(&mut state.resync) {
-            // Charges since the last save were never recorded here. The first
-            // balance after a restart is the baseline, not a loss.
-            state.account.charged_msat = state.account.charged_msat.saturating_add(loss_msat);
-            state.stats.resynced_msat += loss_msat;
-            return;
+            // Charges since the last save were never recorded here, so the
+            // first balance after a restart is the baseline. A provider may
+            // never use resync to invent unbounded debt: unauthenticated
+            // carriers cannot hold grace debt, and authenticated grace debt
+            // cannot exceed `max_prepaid_msat`.
+            let min_resync_balance = if self.transport.authenticates_peer() {
+                -i64::try_from(self.policy.max_prepaid_msat).unwrap_or(i64::MAX)
+            } else {
+                0
+            };
+            if balance_msat >= min_resync_balance {
+                state.account.charged_msat = state.account.charged_msat.saturating_add(loss_msat);
+                state.stats.resynced_msat += loss_msat;
+                return;
+            }
         }
         if loss_msat > self.policy.max_loss_msat {
             state.account.blocked = Some(format!(
@@ -377,6 +387,10 @@ impl PaidBuyer {
     /// `max_tariff`, in which case it must not be funded.
     pub fn quoted(&self, request: &InFlight, quote: &Quote) -> bool {
         let mut state = self.inner.state();
+        if quote.price_msat > self.inner.policy.max_tariff.price_msat(quote.size) {
+            state.stats.declined_price += 1;
+            return false;
+        }
         self.inner
             .note_balance(&mut state, quote.balance_msat, Some(request));
         state.terms = Some(Terms {
@@ -385,10 +399,6 @@ impl PaidBuyer {
             min_topup_sat: quote.min_topup_sat,
             lock: quote.lock,
         });
-        if quote.price_msat > self.inner.policy.max_tariff.price_msat(quote.size) {
-            state.stats.declined_price += 1;
-            return false;
-        }
         true
     }
 

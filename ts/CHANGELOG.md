@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+## TypeScript runtime 0.5.55 - 2026-12-01
+
+- Core 0.4.3 verifies SHA-256 digests and enforces a 128-level recursion cap in
+  `verifyTree`, bounds Blossom single and batch response sizes, validates
+  32-byte hashes and 64-hex keys, checks decoded MessagePack nesting and tree
+  node fields, and bounds BEP52 Merkle proof geometry.
+- Index 0.1.16 caps acronym search expansion word length at 256 characters to
+  prevent ReDoS on pathological queries.
+- Git 0.1.11 rejects unsafe characters and traversal segments in `htree://`
+  URIs and validates root encryption key hex lengths.
+- Nostr 0.2.8 verifies Nostr event IDs and Schnorr signatures via `nostr-tools`
+  across root resolvers and signed event snapshots, validates MessagePack text
+  fields, and rejects unsafe permalink path segments.
+- Worker 0.4.35 verifies relay root events before accepting or caching roots,
+  validates Blossom hash hex and HTTP/loopback runtime server URLs, hardens
+  `nostr-wasm` key/entropy/hex validation, and sanitizes downloaded media
+  filenames.
+
+## TypeScript runtime 0.5.54 - 2026-11-28
+
+- FIPS transport 0.5.5 requires the corrected FIPS runtime 0.0.67 core and
+  WebRTC peers. The cohort preserves active-peer replay protection when inactive
+  history reaches its limit, and prevents overlapping offers or shutdown from
+  creating extra WebRTC connections. Discovery retains the accepted 64-hop limit.
+- Worker 0.4.34 and Nostr pubsub adapter 0.1.12 keep their existing runtime 0.5.53
+  archives. Consumers must apply the complete FIPS cohort at root overrides so
+  transitive TCP dependencies use the same corrected core.
+
+## TypeScript runtime 0.5.53 - 2026-11-26
+
+- FIPS transport 0.5.4 stops connection and stream work when its caller cancels,
+  without interrupting independent requests. It retains bounded direct retries,
+  per-lookup miss tracking, and hash verification before returning or caching bytes.
+- Nostr pubsub adapter 0.1.12 stops an injected verifier when the query timer
+  expires, even if the wall clock has not yet reached the deadline.
+- FIPS transport uses FIPS runtime 0.0.66, including its 64-hop discovery budget
+  and correction for malformed retained peer announcements. Transport, adapter,
+  and worker 0.4.34 pin nostr-pubsub 0.5.42. Worker checks use social graph 4.2.6.
+
 ## TypeScript runtime 0.5.52 - 2026-11-22
 
 - FIPS transport 0.5.3 uses the authenticated Nostr key to count peers reached

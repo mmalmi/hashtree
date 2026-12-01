@@ -26,6 +26,9 @@ formal/**/.tools/
 formal/**/states/
 tmp/
 apps/iris-files/scripts/probe-video-sidebar.mjs
+__pycache__/
+*.pyc
+rust/vendor/lmdb-master-sys/tests/fixtures/
 
 # Editor directories and files
 .vscode/*

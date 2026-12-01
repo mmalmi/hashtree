@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [master]
 
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+
 jobs:
   typescript:
     name: TypeScript
@@ -19,8 +23,8 @@ jobs:
 
       - name: Install FIPS transport system dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
             libdbus-1-dev \
             pkg-config
 
@@ -38,6 +42,18 @@ jobs:
 
       - name: Setup Rust for TCP blob interoperability
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust interoperability fixture
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust/target/
+          key: ${{ runner.os }}-cargo-v2-typescript-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-v2-typescript-
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -96,8 +112,8 @@ jobs:
 
       - name: Install Linux system dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
             libdbus-1-dev \
             libfuse3-dev \
             pkg-config
@@ -113,10 +129,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             rust/target/
-          key: ${{ runner.os }}-cargo-pool-migration-${{ hashFiles('rust/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-v2-pool-migration-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-pool-migration-
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-cargo-v2-pool-migration-
+            ${{ runner.os }}-cargo-v2-
 
       - name: Run Pool migration systemd gate
         run: bash scripts/release-gate.sh --lane pool-migration-systemd
@@ -131,17 +147,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Reclaim runner disk space
-        run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
-          sudo docker image prune -af || true
-          df -h /
-
       - name: Install Linux system dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
             libdbus-1-dev \
             libfuse3-dev \
             pkg-config
@@ -161,49 +170,25 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             rust/target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-v2-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-cargo-v2-
 
       - name: Run default-feature Rust gate
         run: bash ../scripts/release-gate.sh --lane rust
-
-  nostr-package:
-    name: Nostr Index Package
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      CARGO_BUILD_JOBS: '2'
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      # Source tests run in rust-tests; keep the standalone package build here.
-      - name: Compile the locked indexing library package
-        working-directory: rust
-        run: cargo package --locked -p hashtree-nostr
-      - name: Preserve the verified library package
-        uses: actions/upload-artifact@v4
-        with:
-          name: verified-nostr-package
-          path: rust/target/package/hashtree-nostr-*.crate
-          if-no-files-found: error
 
   cli-package:
     name: CLI Package
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      CARGO_BUILD_JOBS: '2'
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_BUILD_JOBS: '4'
     steps:
       - uses: actions/checkout@v4
       - name: Install package build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libdbus-1-dev libfuse3-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
       - name: Cache package dependencies
         uses: actions/cache@v4
@@ -212,28 +197,39 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            rust/target/package/
-          key: ${{ runner.os }}-cargo-cli-package-${{ hashFiles('rust/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-v2-cli-package-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-cli-package-
-      - name: Compile the locked modern Git helper package
+            ${{ runner.os }}-cargo-v2-cli-package-
+      - name: Check Blossom with its normal dependencies
+        working-directory: rust
+        run: cargo check --locked -p hashtree-blossom --lib
+      - name: Compile the locked publishable packages
         working-directory: rust
         run: |
-          rm -f target/package/git-remote-htree-*.crate
-          cargo package --locked -p git-remote-htree
+          rm -f target/package/hashtree-nostr-*.crate target/package/git-remote-htree-*.crate target/package/hashtree-cli-*.crate
+          cargo package --locked \
+            -p hashtree-config -p hashtree-core -p hashtree-blossom \
+            -p hashtree-lmdb-master-sys -p hashtree-heed -p hashtree-lmdb \
+            -p hashtree-nostr-social-graph-heed -p hashtree-fs -p hashtree-resolver \
+            -p hashtree-client -p hashtree-index -p hashtree-collection \
+            -p hashtree-nostr -p hashtree-nostr-pubsub -p git-remote-htree \
+            -p hashtree-bittorrent -p hashtree-fuser -p hashtree-fuse \
+            -p hashtree-network -p hashtree-fips-transport -p hashtree-updater \
+            -p hashtree-peer-payments -p hashtree-fips-credit-link \
+            -p hashtree-paid-retrieval -p hashtree-cli
+      - name: Preserve the verified library package
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-nostr-package
+          path: rust/target/package/hashtree-nostr-*.crate
+          if-no-files-found: error
       - name: Preserve the verified Git helper package
         uses: actions/upload-artifact@v4
         with:
           name: verified-git-helper-package
           path: rust/target/package/git-remote-htree-*.crate
           if-no-files-found: error
-      - name: Compile the locked publishable CLI package
-        working-directory: rust
-        run: |
-          rm -f target/package/hashtree-cli-*.crate
-          cargo package --locked -p hashtree-cli -p git-remote-htree \
-            -p hashtree-fips-credit-link -p hashtree-peer-payments -p hashtree-paid-retrieval
-      - name: Preserve the verified package
+      - name: Preserve the verified CLI package
         uses: actions/upload-artifact@v4
         with:
           name: verified-cli-package
@@ -258,9 +254,9 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             rust/target/
-          key: ${{ runner.os }}-cargo-updater-${{ hashFiles('rust/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-v2-updater-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-updater-
+            ${{ runner.os }}-cargo-v2-updater-
 
       - name: Verify macOS updater installation
         working-directory: rust
@@ -300,10 +296,9 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             rust/target/
-          key: ${{ runner.os }}-cargo-windows-storage-${{ hashFiles('rust/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-v2-windows-storage-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-windows-storage-
-            ${{ runner.os }}-x86_64-pc-windows-msvc-cargo-
+            ${{ runner.os }}-cargo-v2-windows-storage-
 
       - name: Test LMDB storage on Windows
         run: cargo nextest run --locked -p hashtree-lmdb --lib --no-fail-fast
@@ -326,13 +321,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Reclaim runner disk space
-        run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
-          sudo docker image prune -af || true
-          df -h /
-
       - name: Ensure FUSE device is available
         run: |
           sudo modprobe fuse || true
@@ -346,10 +334,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             rust/target/
-          key: ${{ runner.os }}-cargo-fuse-${{ hashFiles('rust/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-v2-fuse-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-fuse-
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-cargo-v2-fuse-
+            ${{ runner.os }}-cargo-v2-
 
       - name: Run FUSE mount smoke test in privileged Docker
         run: bash rust/scripts/run_fuse_smoke_in_docker.sh
@@ -376,8 +364,8 @@ jobs:
 
       - name: Install peripheral system dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
             libayatana-appindicator3-dev \
             libdbus-1-dev \
             libgtk-3-dev \
@@ -401,10 +389,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             rust/target/
-          key: ${{ runner.os }}-cargo-peripheral-${{ hashFiles('rust/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-v2-peripheral-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-peripheral-
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-cargo-v2-peripheral-
+            ${{ runner.os }}-cargo-v2-
 
       - name: Run peripheral Rust gate
         run: bash ../scripts/release-gate.sh --lane rust-peripheral
@@ -421,8 +409,8 @@ jobs:
 
       - name: Install FIPS system dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
             libdbus-1-dev \
             pkg-config
 
@@ -441,10 +429,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             rust/target/
-          key: ${{ runner.os }}-cargo-fips-${{ hashFiles('rust/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-v2-fips-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-fips-
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-cargo-v2-fips-
+            ${{ runner.os }}-cargo-v2-
 
       - name: Run isolated FIPS WebRTC gate
         run: bash ../scripts/release-gate.sh --lane fips

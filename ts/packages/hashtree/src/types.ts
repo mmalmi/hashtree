@@ -179,13 +179,18 @@ export function toHex(hash: Hash): HashHex {
   return Array.from(hash).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
+const HEX_BYTES_RE = /^(?:[0-9a-fA-F]{2})*$/;
+
 /**
  * Convert hex string to hash
  */
 export function fromHex(hex: HashHex): Hash {
+  if (!HEX_BYTES_RE.test(hex)) {
+    throw new Error('Invalid hex string');
+  }
   const bytes = new Uint8Array(hex.length / 2);
   for (let i = 0; i < bytes.length; i++) {
-    bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
+    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   }
   return bytes;
 }

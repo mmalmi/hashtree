@@ -15,7 +15,10 @@ pub(super) fn status(paid: &DaemonPaidRetrieval) -> Value {
 
 fn selling(side: &SellingSide) -> Value {
     let config = side.provider.seller().config();
-    let accounts = side.provider.accounts();
+    let mut accounts = side.provider.accounts();
+    if let Some(http_provider) = &side.http_provider {
+        accounts.extend(http_provider.accounts());
+    }
     let held_msat: i64 = accounts
         .iter()
         .map(|account| account.balance_msat().max(0))

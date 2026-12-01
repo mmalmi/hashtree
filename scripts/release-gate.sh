@@ -53,6 +53,7 @@ esac
 if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
   unset CARGO_TARGET_DIR
 fi
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 
 # The CLI test binary exercises hundreds of LMDB/server fixtures in one
 # process. Linux shells commonly default to 1,024 file descriptors, which can
@@ -131,7 +132,28 @@ run_pool_migration_systemd_gate() {
       -- --test-threads=1 || exit $?
     cargo test --locked -p hashtree-cli --bin htree \
       fd_census::tests -- --test-threads=1 || exit $?
-    cargo test --locked -p hashtree-cli --test pool_migration \
+    local controller_fixture_bin
+    controller_fixture_bin="$(
+      cargo test --locked -p hashtree-cli --bin htree --no-run --message-format=json \
+        | python3 -c '
+import json, sys
+for line in sys.stdin:
+    try:
+        artifact = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if (
+        artifact.get("reason") == "compiler-artifact"
+        and artifact.get("target", {}).get("name") == "htree"
+        and artifact.get("profile", {}).get("test") is True
+        and artifact.get("executable")
+    ):
+        print(artifact["executable"])
+        break
+'
+    )"
+    HTREE_POOL_CONTROLLER_FIXTURE_BIN="$controller_fixture_bin" \
+      cargo test --locked -p hashtree-cli --test pool_migration \
       -- --ignored --test-threads=1 || exit $?
   )
 }

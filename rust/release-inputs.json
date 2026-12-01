@@ -8,7 +8,9 @@
     "windows_20261112": "https://github.com/mmalmi/hashtree/actions/runs/44292964809",
     "windows_20261112_official": "https://github.com/actions/runner-images/blob/3bad2097e709336d1860e86cf52d9a9368ba65b0/images/windows/Windows2022-Readme.md",
     "windows_20261116": "https://github.com/curl/curl/actions/runs/44907236048/job/136855318107",
-    "windows_20261116_official": "https://github.com/actions/runner-images/blob/b47f3f6dc25e42d39230fef67b53c60044baa7f3/images/windows/Windows2022-Readme.md"
+    "windows_20261116_official": "https://github.com/actions/runner-images/blob/b47f3f6dc25e42d39230fef67b53c60044baa7f3/images/windows/Windows2022-Readme.md",
+    "windows_20261123": "https://github.com/mmalmi/hashtree/actions/runs/46413476761/job/141830241853",
+    "windows_20261123_official": "https://github.com/actions/runner-images/blob/2de05d9dcc9c5a9f28c8810d78f80e8f3d717e57/images/windows/Windows2022-Readme.md"
   },
   "linux": {
     "aarch64-unknown-linux-musl": {
@@ -176,19 +178,19 @@
         },
         {
           "name": "libexpat",
-          "version": "2.10.0-r0",
-          "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64/libexpat-2.10.0-r0.apk",
-          "sha256": "cceec3fb87a26a0d8fb5da40eaeb03db5c688c055bea0eb9502393d32510f37a",
-          "size": 63773,
-          "filename": "libexpat-2.10.0-r0.apk"
+          "version": "2.11.0-r0",
+          "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64/libexpat-2.11.0-r0.apk",
+          "sha256": "fd28ec2d3e5d8c6e424d957f4cdbf69c02725c3ac56b19bf7267c02facaaa7ec",
+          "size": 66060,
+          "filename": "libexpat-2.11.0-r0.apk"
         },
         {
           "name": "libffi",
-          "version": "3.4.8-r0",
-          "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64/libffi-3.4.8-r0.apk",
-          "sha256": "9391f60a14c146655deaf65115563bc8dcd749cf0f93ec567e6443f2ed7d3bfc",
-          "size": 17599,
-          "filename": "libffi-3.4.8-r0.apk"
+          "version": "3.8.2-r0",
+          "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64/libffi-3.8.2-r0.apk",
+          "sha256": "e29da42c85b8c3cbc4dfd08c9926b23c2e7ee98a84be6724b50b22208da3109a",
+          "size": 19068,
+          "filename": "libffi-3.8.2-r0.apk"
         },
         {
           "name": "libidn2",
@@ -240,11 +242,11 @@
         },
         {
           "name": "libxml2",
-          "version": "2.13.9-r1",
-          "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64/libxml2-2.13.9-r1.apk",
-          "sha256": "e358e1c32ba6923386263dd641a6e4bcb56a0345fecadef9ef1103892cf3d81d",
-          "size": 497173,
-          "filename": "libxml2-2.13.9-r1.apk"
+          "version": "2.13.9-r2",
+          "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64/libxml2-2.13.9-r2.apk",
+          "sha256": "371a40f73b2a2c8670397f749b23ad3f06b0bc376cca5a7e42ab312691faf4e9",
+          "size": 497719,
+          "filename": "libxml2-2.13.9-r2.apk"
         },
         {
           "name": "linux-headers",
@@ -549,19 +551,19 @@
         },
         {
           "name": "libexpat",
-          "version": "2.10.0-r0",
-          "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/libexpat-2.10.0-r0.apk",
-          "sha256": "8ff83a897b5393832edbd2a7500c37bab685a17d7821925d95460f01747dbac2",
-          "size": 63751,
-          "filename": "libexpat-2.10.0-r0.apk"
+          "version": "2.11.0-r0",
+          "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/libexpat-2.11.0-r0.apk",
+          "sha256": "58198ddd87e8689edb21ebae5ac4d11034b2ad0bf032befea9740be13c61d872",
+          "size": 65382,
+          "filename": "libexpat-2.11.0-r0.apk"
         },
         {
           "name": "libffi",
-          "version": "3.4.8-r0",
-          "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/libffi-3.4.8-r0.apk",
-          "sha256": "9a75cb9024693c1e52c3d8d7c9afb7c79e6e20f6c08df28effdb8dd816095083",
-          "size": 18222,
-          "filename": "libffi-3.4.8-r0.apk"
+          "version": "3.8.2-r0",
+          "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/libffi-3.8.2-r0.apk",
+          "sha256": "182529c1b7bac25527fcc1ac2f74209ededa60c37b508328426a9f746faebcfe",
+          "size": 21338,
+          "filename": "libffi-3.8.2-r0.apk"
         },
         {
           "name": "libidn2",
@@ -613,11 +615,11 @@
         },
         {
           "name": "libxml2",
-          "version": "2.13.9-r1",
-          "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/libxml2-2.13.9-r1.apk",
-          "sha256": "be361698c6f728f492b99550e99e898ae478940fe593d8c11b14c5f3d1b5a938",
-          "size": 496663,
-          "filename": "libxml2-2.13.9-r1.apk"
+          "version": "2.13.9-r2",
+          "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/libxml2-2.13.9-r2.apk",
+          "sha256": "860fee4cdcb0e6c0ce44fcb12e1bf7f9ff0159bc23a48be96223d7c4495204f6",
+          "size": 497117,
+          "filename": "libxml2-2.13.9-r2.apk"
         },
         {
           "name": "linux-headers",
@@ -829,6 +831,12 @@
             "windows_sdk_version": "10.0.26100.0",
             "visual_studio_version": "17.14.37906.3",
             "image_version": "20261116.370.1"
+          },
+          {
+            "msvc_tools_version": "14.44.35207",
+            "windows_sdk_version": "10.0.26100.0",
+            "visual_studio_version": "17.14.37906.3",
+            "image_version": "20261123.376.1"
           }
         ]
       },

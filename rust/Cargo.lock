@@ -3685,7 +3685,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-bittorrent"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "cc",
@@ -3812,7 +3812,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-client"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3835,7 +3835,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-collection"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -3850,7 +3850,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-config"
-version = "0.2.83"
+version = "0.2.84"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
@@ -3905,7 +3905,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-ffi"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "axum",
  "futures",
@@ -3934,7 +3934,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-fips-transport"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "async-trait",
  "hashtree-core",
@@ -3954,7 +3954,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-fs"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "hashtree-core",
@@ -3969,7 +3969,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-fuse"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "futures",
  "hashtree-core",
@@ -3982,7 +3982,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-fuser"
-version = "0.14.0-hashtree.1"
+version = "0.14.0-hashtree.2"
 dependencies = [
  "bincode",
  "clap",
@@ -4001,7 +4001,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-heed"
-version = "0.20.5-hashtree.2"
+version = "0.20.5-hashtree.3"
 dependencies = [
  "bitflags 2.13.0",
  "byteorder",
@@ -4019,7 +4019,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-index"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -4032,7 +4032,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-lmdb"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -4051,7 +4051,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-lmdb-master-sys"
-version = "0.2.6-hashtree.2"
+version = "0.2.6-hashtree.3"
 dependencies = [
  "bindgen 0.71.1",
  "cc",
@@ -4066,7 +4066,7 @@ version = "0.2.82"
 
 [[package]]
 name = "hashtree-network"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -4076,7 +4076,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-nostr"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -4100,7 +4100,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-nostr-pubsub"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "hashtree-core",
@@ -4112,7 +4112,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-nostr-social-graph-heed"
-version = "0.2.1-hashtree.1"
+version = "0.2.1-hashtree.2"
 dependencies = [
  "hashtree-heed",
  "nostr-social-graph",
@@ -4163,7 +4163,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-resolver"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-trait",
  "futures",
@@ -4180,7 +4180,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-s3"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -4205,7 +4205,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-updater"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "flate2",
@@ -5554,9 +5554,9 @@ dependencies = [
 
 [[package]]
 name = "nostr-pubsub"
-version = "0.1.22"
+version = "0.1.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30d7f47d8b4a1785dcb667abaf69a02b39b9978a6c72a2af444ad60560e48fe2"
+checksum = "aaf0527b041e92a7c1c5a404e07457cd917e85644dae2f1ca43b9f5c2ea498f5"
 dependencies = [
  "async-trait",
  "nostr",
@@ -5607,9 +5607,9 @@ dependencies = [
 
 [[package]]
 name = "nostr-pubsub-social-graph"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f7f5d8b5ae252baf6bba6f1fafcd4d0df80a2a9b31eaccc3786016e35f25abd"
+checksum = "d5f30fb3320c0c24c66763a2aafa06b79f300611003e733f5268fbe5c5c00539"
 dependencies = [
  "async-trait",
  "nostr",
@@ -5617,6 +5617,7 @@ dependencies = [
  "nostr-social-graph",
  "nostr-social-memory",
  "thiserror 2.0.18",
+ "uuid",
 ]
 
 [[package]]
@@ -5654,9 +5655,9 @@ dependencies = [
 
 [[package]]
 name = "nostr-social-graph"
-version = "0.2.1"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c791a910d0dfe97088bb9ebac2b0551e21102ae4f272ad2a8b20cec27e188402"
+checksum = "89114d095777d8a8f74f420162b79637a12c1518135fde5fa04f1ec95c014272"
 dependencies = [
  "hex",
  "indexmap 2.14.0",
@@ -8729,7 +8730,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-hashtree-updater"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "hashtree-blossom",
  "hashtree-core",

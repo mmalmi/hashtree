@@ -35,7 +35,9 @@ pub fn ws_data_with_client_pubkey(
     ws: WebSocketUpgrade,
     client_pubkey: Option<String>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state, client_pubkey))
+    ws.max_message_size(1024 * 1024)
+        .max_frame_size(1024 * 1024)
+        .on_upgrade(move |socket| handle_socket(socket, state, client_pubkey))
 }
 
 async fn handle_socket(socket: WebSocket, state: AppState, client_pubkey: Option<String>) {
@@ -185,6 +187,9 @@ async fn forward_upstream_nostr_message(
             let event = event.into_owned();
             let key = (client_id, subscription_id.to_string());
             let event_id = event.id.to_hex();
+            if event.verify().is_err() {
+                return;
+            }
             let inserted = {
                 let mut seen_events = state.ws_relay.upstream_seen_events.lock().await;
                 seen_events.entry(key).or_default().insert(event_id)
@@ -451,10 +456,11 @@ async fn handle_message(client_id: u64, msg: Message, state: &AppState) {
                                     filters,
                                 } => {
                                     let subscription_id = subscription_id.into_owned();
-                                    let filters = filters
+                                    let mut filters = filters
                                         .into_iter()
                                         .map(|filter| filter.into_owned())
                                         .collect::<Vec<_>>();
+                                    filters.truncate(32);
                                     let local_events = match relay
                                         .register_subscription_query(
                                             client_id,

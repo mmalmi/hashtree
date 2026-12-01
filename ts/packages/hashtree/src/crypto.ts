@@ -266,7 +266,7 @@ export function keyToHex(key: EncryptionKey): string {
 
 /** Convert hex string to key */
 export function keyFromHex(hex: string): EncryptionKey {
-  if (hex.length !== 64) {
+  if (!/^[0-9a-fA-F]{64}$/.test(hex)) {
     throw new Error('Key hex must be 64 characters (32 bytes)');
   }
   const key = new Uint8Array(32);

@@ -833,6 +833,7 @@ fn deferred_edges_exhaustively_match_short_immediate_sequences() {
     ];
     let mut case_number = 0usize;
 
+    let mut cases = Vec::new();
     for initial in 0..4 {
         for sequence_len in 0..=3u32 {
             for encoded_sequence in 0..4usize.pow(sequence_len) {
@@ -850,104 +851,114 @@ fn deferred_edges_exhaustively_match_short_immediate_sequences() {
                 );
                 assert_eq!(logical_key.len(), ENTRY_CHUNK_SIZE);
                 let child_key = format!("{logical_key}:child");
-
-                for spool in [&baseline, &optimized] {
-                    let mut wtxn = spool.env.write_txn().unwrap();
-                    if initial == 2 || initial == 3 {
-                        spool
-                            .put_entry(&mut wtxn, NostrEventIndex::ById, &child_key, &child_cid)
-                            .unwrap();
-                    }
-                    if initial == 1 || initial == 3 {
-                        spool
-                            .put_entry(&mut wtxn, NostrEventIndex::ById, &logical_key, &cid_a)
-                            .unwrap();
-                    }
-                    wtxn.commit().unwrap();
-                }
-
-                let mut baseline_txn = baseline.env.write_txn().unwrap();
-                for mutation in &sequence {
-                    match mutation {
-                        Mutation::EnsureChildren => baseline
-                            .put_entry(
-                                &mut baseline_txn,
-                                NostrEventIndex::ById,
-                                &child_key,
-                                &child_cid,
-                            )
-                            .unwrap(),
-                        Mutation::SetA => baseline
-                            .put_entry(
-                                &mut baseline_txn,
-                                NostrEventIndex::ById,
-                                &logical_key,
-                                &cid_a,
-                            )
-                            .unwrap(),
-                        Mutation::SetB => baseline
-                            .put_entry(
-                                &mut baseline_txn,
-                                NostrEventIndex::ById,
-                                &logical_key,
-                                &cid_b,
-                            )
-                            .unwrap(),
-                        Mutation::RemoveCid => baseline
-                            .remove_entry(&mut baseline_txn, NostrEventIndex::ById, &logical_key)
-                            .unwrap(),
-                    }
-                }
-                baseline_txn.commit().unwrap();
-
-                let mut mutations = SpoolEdgeMutations::new();
-                for mutation in &sequence {
-                    match mutation {
-                        Mutation::EnsureChildren => BulkProjectionSpool::defer_put_entry(
-                            &mut mutations,
-                            NostrEventIndex::ById,
-                            &child_key,
-                            &child_cid,
-                        ),
-                        Mutation::SetA => BulkProjectionSpool::defer_put_entry(
-                            &mut mutations,
-                            NostrEventIndex::ById,
-                            &logical_key,
-                            &cid_a,
-                        ),
-                        Mutation::SetB => BulkProjectionSpool::defer_put_entry(
-                            &mut mutations,
-                            NostrEventIndex::ById,
-                            &logical_key,
-                            &cid_b,
-                        ),
-                        Mutation::RemoveCid => BulkProjectionSpool::defer_remove_entry(
-                            &mut mutations,
-                            NostrEventIndex::ById,
-                            &logical_key,
-                        ),
-                    }
-                }
-                let mut optimized_txn = optimized.env.write_txn().unwrap();
-                optimized
-                    .apply_deferred_edge_mutations(&mut optimized_txn, mutations)
-                    .unwrap();
-                optimized_txn.commit().unwrap();
-
-                let physical_key =
-                    entry_edge_key(NostrEventIndex::ById, &[0; 32], logical_key.as_bytes());
-                let baseline_txn = baseline.env.read_txn().unwrap();
-                let optimized_txn = optimized.env.read_txn().unwrap();
-                assert_eq!(
-                    optimized
-                        .entries
-                        .get(&optimized_txn, &physical_key)
-                        .unwrap(),
-                    baseline.entries.get(&baseline_txn, &physical_key).unwrap(),
-                    "initial={initial} sequence={sequence:?}"
-                );
+                cases.push((initial, sequence, logical_key, child_key));
             }
         }
+    }
+
+    for spool in [&baseline, &optimized] {
+        let mut wtxn = spool.env.write_txn().unwrap();
+        for (initial, _, logical_key, child_key) in &cases {
+            if *initial == 2 || *initial == 3 {
+                spool
+                    .put_entry(&mut wtxn, NostrEventIndex::ById, child_key, &child_cid)
+                    .unwrap();
+            }
+            if *initial == 1 || *initial == 3 {
+                spool
+                    .put_entry(&mut wtxn, NostrEventIndex::ById, logical_key, &cid_a)
+                    .unwrap();
+            }
+        }
+        wtxn.commit().unwrap();
+    }
+
+    let mut baseline_txn = baseline.env.write_txn().unwrap();
+    let mut mutations = SpoolEdgeMutations::new();
+    for (_, sequence, logical_key, child_key) in &cases {
+        for mutation in sequence {
+            match mutation {
+                Mutation::EnsureChildren => {
+                    baseline
+                        .put_entry(
+                            &mut baseline_txn,
+                            NostrEventIndex::ById,
+                            child_key,
+                            &child_cid,
+                        )
+                        .unwrap();
+                    BulkProjectionSpool::defer_put_entry(
+                        &mut mutations,
+                        NostrEventIndex::ById,
+                        child_key,
+                        &child_cid,
+                    );
+                }
+                Mutation::SetA => {
+                    baseline
+                        .put_entry(
+                            &mut baseline_txn,
+                            NostrEventIndex::ById,
+                            logical_key,
+                            &cid_a,
+                        )
+                        .unwrap();
+                    BulkProjectionSpool::defer_put_entry(
+                        &mut mutations,
+                        NostrEventIndex::ById,
+                        logical_key,
+                        &cid_a,
+                    );
+                }
+                Mutation::SetB => {
+                    baseline
+                        .put_entry(
+                            &mut baseline_txn,
+                            NostrEventIndex::ById,
+                            logical_key,
+                            &cid_b,
+                        )
+                        .unwrap();
+                    BulkProjectionSpool::defer_put_entry(
+                        &mut mutations,
+                        NostrEventIndex::ById,
+                        logical_key,
+                        &cid_b,
+                    );
+                }
+                Mutation::RemoveCid => {
+                    baseline
+                        .remove_entry(&mut baseline_txn, NostrEventIndex::ById, logical_key)
+                        .unwrap();
+                    BulkProjectionSpool::defer_remove_entry(
+                        &mut mutations,
+                        NostrEventIndex::ById,
+                        logical_key,
+                    );
+                }
+            }
+        }
+    }
+    baseline_txn.commit().unwrap();
+
+    let mut optimized_txn = optimized.env.write_txn().unwrap();
+    optimized
+        .apply_deferred_edge_mutations(&mut optimized_txn, mutations)
+        .unwrap();
+    optimized_txn.commit().unwrap();
+
+    let baseline_txn = baseline.env.read_txn().unwrap();
+    let optimized_txn = optimized.env.read_txn().unwrap();
+    for (initial, sequence, logical_key, _) in &cases {
+        let physical_key = entry_edge_key(NostrEventIndex::ById, &[0; 32], logical_key.as_bytes());
+        assert_eq!(
+            optimized
+                .entries
+                .get(&optimized_txn, &physical_key)
+                .unwrap(),
+            baseline.entries.get(&baseline_txn, &physical_key).unwrap(),
+            "initial={initial} sequence={sequence:?}"
+        );
     }
 }
 

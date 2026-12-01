@@ -34,7 +34,7 @@ const PLAYABLE_MEDIA_EXTENSION_SET = new Set([
     '.oga',
     '.opus',
 ]);
-const MIME_TYPES = {
+const MIME_TYPES = Object.assign(Object.create(null), {
     mp4: 'video/mp4',
     m4v: 'video/mp4',
     webm: 'video/webm',
@@ -54,7 +54,17 @@ const MIME_TYPES = {
     jpeg: 'image/jpeg',
     png: 'image/png',
     webp: 'image/webp',
-};
+});
+function sanitizeDownloadFilename(rawPath) {
+    const leaf = (rawPath || '').split(/[\\/]/).pop() || '';
+    const cleaned = leaf
+        .replace(/[\r\n\u0000-\u001f\u007f"\\;]/g, '_')
+        .trim();
+    if (!cleaned || cleaned === '.' || cleaned === '..') {
+        return 'file';
+    }
+    return cleaned;
+}
 // Timeout for considering a stream "done" (no updates)
 const LIVE_STREAM_TIMEOUT = 10000; // 10 seconds
 const ROOT_WAIT_TIMEOUT_MS = 15000;
@@ -1158,12 +1168,13 @@ async function streamSwResponse(requestId, cid, totalSize, options) {
     // Build headers
     const headers = {
         'Content-Type': mimeType,
+        'X-Content-Type-Options': 'nosniff',
         'Accept-Ranges': 'bytes',
         'Cache-Control': cacheControl,
         'Content-Length': String(contentLength),
     };
     if (download) {
-        const filename = path || 'file';
+        const filename = sanitizeDownloadFilename(path);
         headers['Content-Disposition'] = `attachment; filename="${filename}"`;
     }
     // Determine status (206 for range requests)
@@ -1218,11 +1229,12 @@ async function streamUnknownSizeSwResponse(requestId, cid, options) {
     }
     const headers = {
         'Content-Type': mimeType,
+        'X-Content-Type-Options': 'nosniff',
         'Accept-Ranges': 'bytes',
         'Cache-Control': cacheControl,
     };
     if (download) {
-        headers['Content-Disposition'] = `attachment; filename="${path || 'file'}"`;
+        headers['Content-Disposition'] = `attachment; filename="${sanitizeDownloadFilename(path)}"`;
     }
     mediaPort.postMessage({
         type: 'headers',
@@ -1270,11 +1282,12 @@ function sendBufferedSwResponse(requestId, data, options) {
     }
     const headers = {
         'Content-Type': mimeType,
+        'X-Content-Type-Options': 'nosniff',
         'Content-Length': String(data.length),
         'Cache-Control': cacheControl,
     };
     if (download) {
-        headers['Content-Disposition'] = `attachment; filename="${path || 'file'}"`;
+        headers['Content-Disposition'] = `attachment; filename="${sanitizeDownloadFilename(path)}"`;
     }
     mediaPort.postMessage({
         type: 'headers',

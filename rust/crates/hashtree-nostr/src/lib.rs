@@ -498,13 +498,13 @@ enum ReplaceableDecision {
 }
 
 pub fn encode_signed_event_json(event: &StoredNostrEvent) -> Result<Vec<u8>, NostrEventStoreError> {
-    let normalized = normalize_signed_event(event.clone())?;
-    Ok(serde_json::to_vec(&normalized)?)
+    let verified = VerifiedStoredNostrEvent::try_from(event.clone())?;
+    Ok(serde_json::to_vec(verified.as_stored())?)
 }
 
 pub fn decode_signed_event_json(data: &[u8]) -> Result<StoredNostrEvent, NostrEventStoreError> {
     let decoded: StoredNostrEvent = serde_json::from_slice(data)?;
-    normalize_signed_event(decoded)
+    Ok(VerifiedStoredNostrEvent::try_from(decoded)?.into_stored())
 }
 
 pub fn encode_stored_event_msgpack(
@@ -608,7 +608,7 @@ fn verify_nostr_sdk_event(event: &Event) -> Result<(), NostrEventStoreError> {
 pub fn parse_hashtree_root_event(
     event: &StoredNostrEvent,
 ) -> Result<Option<ParsedHashtreeRootEvent>, NostrEventStoreError> {
-    let normalized = normalize_signed_event(event.clone())?;
+    let normalized = VerifiedStoredNostrEvent::try_from(event.clone())?.into_stored();
     if !is_hashtree_root_kind(normalized.kind) {
         return Ok(None);
     }
@@ -1021,7 +1021,7 @@ impl<S: Store> NostrEventStore<S> {
     {
         let mut blobs = stream::iter(cids.into_iter().enumerate().map(
             |(sequence, cid)| async move {
-                let cid_text = cid.to_string();
+                let cid_text = hex::encode(cid.hash);
                 let stored_bytes = self
                     .store
                     .get(&cid.hash)
@@ -1183,7 +1183,7 @@ impl<S: Store> NostrEventStore<S> {
     {
         let mut events = stream::iter(cids.into_iter().enumerate().map(
             |(sequence, cid)| async move {
-                let cid_text = cid.to_string();
+                let cid_text = hex::encode(cid.hash);
                 self.read_stored_event(&cid)
                     .await
                     .map(|event| (sequence, event))
@@ -1786,30 +1786,29 @@ impl<S: Store> NostrEventStore<S> {
                 }
                 pending_existing.push((sequence, normalized, existing_cid));
             }
-            let mut loaded_existing: Vec<
-                Option<Result<StoredNostrEvent, NostrEventStoreError>>,
-            > = if existing_cids_to_load.is_empty() {
-                Vec::new()
-            } else {
-                let mut results: Vec<Option<Result<StoredNostrEvent, NostrEventStoreError>>> =
-                    std::iter::repeat_with(|| None)
-                        .take(pending_existing.len())
-                        .collect();
-                let writer_ref = &buffered_writer;
-                let fetched = stream::iter(existing_cids_to_load.into_iter().map(
-                    |(slot, cid)| async move {
-                        let res = writer_ref.read_stored_event(&cid).await;
-                        (slot, res)
-                    },
-                ))
-                .buffer_unordered(EVENT_BLOB_WRITE_CONCURRENCY)
-                .collect::<Vec<_>>()
-                .await;
-                for (slot, res) in fetched {
-                    results[slot] = Some(res);
-                }
-                results
-            };
+            let mut loaded_existing: Vec<Option<Result<StoredNostrEvent, NostrEventStoreError>>> =
+                if existing_cids_to_load.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut results: Vec<Option<Result<StoredNostrEvent, NostrEventStoreError>>> =
+                        std::iter::repeat_with(|| None)
+                            .take(pending_existing.len())
+                            .collect();
+                    let writer_ref = &buffered_writer;
+                    let fetched = stream::iter(existing_cids_to_load.into_iter().map(
+                        |(slot, cid)| async move {
+                            let res = writer_ref.read_stored_event(&cid).await;
+                            (slot, res)
+                        },
+                    ))
+                    .buffer_unordered(EVENT_BLOB_WRITE_CONCURRENCY)
+                    .collect::<Vec<_>>()
+                    .await;
+                    for (slot, res) in fetched {
+                        results[slot] = Some(res);
+                    }
+                    results
+                };
 
             let mut prepared_events = Vec::with_capacity(pending_existing.len());
             for (slot, (sequence, normalized, existing_cid)) in
@@ -1817,10 +1816,7 @@ impl<S: Store> NostrEventStore<S> {
             {
                 let previous = match existing_cid {
                     Some(existing_cid) => {
-                        match loaded_existing[slot]
-                            .take()
-                            .expect("loaded existing event")
-                        {
+                        match loaded_existing[slot].take().expect("loaded existing event") {
                             Ok(existing)
                                 if is_replaceable_kind(normalized.kind)
                                     || is_parameterized_replaceable_kind(normalized.kind) =>
@@ -2058,10 +2054,10 @@ impl<S: Store> NostrEventStore<S> {
 
         if let Some(missing) = scan.missing_parameterized.first() {
             return Err(NostrEventStoreError::Validation(format!(
-                "{} parameterized event blobs are missing; first key={key} cid={cid}",
+                "{} parameterized event blobs are missing; first key={key} hash={hash}",
                 scan.missing_parameterized.len(),
                 key = missing.key,
-                cid = missing.cid,
+                hash = hex::encode(missing.cid.hash),
             )));
         }
 
@@ -2345,10 +2341,18 @@ impl<S: Store> NostrEventStore<S> {
         root: Option<&Cid>,
         event_id: &str,
     ) -> Result<Option<VerifiedStoredNostrEvent>, NostrEventStoreError> {
-        self.get_by_id(root, event_id)
-            .await?
-            .map(VerifiedStoredNostrEvent::try_from)
-            .transpose()
+        let expected_id = validate_lower_hex(event_id, 64, "event id")?;
+        let Some(event) = self.get_by_id(root, &expected_id).await? else {
+            return Ok(None);
+        };
+        let verified = VerifiedStoredNostrEvent::try_from(event)?;
+        if verified.as_stored().id != expected_id {
+            return Err(NostrEventStoreError::Validation(format!(
+                "stored event id {} does not match requested id {expected_id}",
+                verified.as_stored().id
+            )));
+        }
+        Ok(Some(verified))
     }
 
     /// Batch-fetch and verify multiple events by ID using one manifest read,
@@ -2383,7 +2387,14 @@ impl<S: Store> NostrEventStore<S> {
         let mut verified = BTreeMap::new();
         for ((id, _), maybe_event) in entries.into_iter().zip(blobs) {
             if let Some(event) = maybe_event {
-                verified.insert(id, VerifiedStoredNostrEvent::try_from(event)?);
+                let verified_event = VerifiedStoredNostrEvent::try_from(event)?;
+                if verified_event.as_stored().id != id {
+                    return Err(NostrEventStoreError::Validation(format!(
+                        "stored event id {} does not match requested id {id}",
+                        verified_event.as_stored().id
+                    )));
+                }
+                verified.insert(id, verified_event);
             }
         }
         Ok(verified)

@@ -259,10 +259,19 @@ fn generate_and_save_key(petname: &str) -> Result<StoredKey> {
     }
     ensure_aliases_file_hint();
 
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&keys_path)?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&keys_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
 
     let nsec = keys
         .secret_key()

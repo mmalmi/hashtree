@@ -26,10 +26,37 @@ pub struct FakeMint {
     tokens: Mutex<HashMap<String, Issued>>,
 }
 
+fn base64url_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
 impl FakeMint {
     pub fn issue(&self, mint: &str, amount_sat: u64) -> String {
         let mut tokens = self.tokens.lock().unwrap();
-        let token = format!("cashuFake{}", tokens.len());
+        let seq = tokens.len();
+        let payload = format!(
+            r#"{{"token":[{{"mint":"{}","proofs":[{{"id":"fake-{}","amount":{}}}]}}],"unit":"sat"}}"#,
+            mint.replace('\\', "\\\\").replace('"', "\\\""),
+            seq,
+            amount_sat
+        );
+        let token = format!("cashuA{}", base64url_encode(payload.as_bytes()));
         let issued = Issued {
             mint: mint.to_owned(),
             amount_sat,

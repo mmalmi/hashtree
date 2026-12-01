@@ -2084,7 +2084,10 @@ fn pool_manifest_cache_reloads_cross_process_member_updates() {
 
     let pool_b = PoolStore::open(&catalog, PoolStoreConfig::default()).expect("pool b");
     // Warm pool_b's cached manifest bytes with an initial read.
-    assert_eq!(pool_b.get_sync(&first_hash).expect("get first"), Some(first.to_vec()));
+    assert_eq!(
+        pool_b.get_sync(&first_hash).expect("get first"),
+        Some(first.to_vec())
+    );
 
     // Add a second member through pool_a, drain m1, and write a new blob to m2.
     let m2 = pool_a
@@ -2134,8 +2137,14 @@ fn pool_stats_bounded_and_members_summary_match_exact_counts() {
     assert_eq!(single_members.len(), 1);
     assert_eq!(single_members[0].id, m1);
     assert_eq!(single_members[0].located_blobs, items.len() as u64);
-    assert_eq!(single_summary[0].located_blobs, single_members[0].located_blobs);
-    assert_eq!(single_summary[0].logical_bytes, single_members[0].logical_bytes);
+    assert_eq!(
+        single_summary[0].located_blobs,
+        single_members[0].located_blobs
+    );
+    assert_eq!(
+        single_summary[0].logical_bytes,
+        single_members[0].logical_bytes
+    );
 
     let m2 = pool
         .add_member(PoolMemberConfig::new(temp.path().join("m2"), 1024 * 1024))
@@ -2153,7 +2162,9 @@ fn pool_stats_bounded_and_members_summary_match_exact_counts() {
         assert_eq!(exact_member.located_blobs, fast_member.located_blobs);
         assert_eq!(exact_member.logical_bytes, fast_member.logical_bytes);
     }
-    assert!(multi_summary.iter().any(|m| m.id == m2 && m.located_blobs == 1));
+    assert!(multi_summary
+        .iter()
+        .any(|m| m.id == m2 && m.located_blobs == 1));
 }
 
 #[cfg(unix)]
@@ -2220,8 +2231,12 @@ fn put_many_optimistic_large_packed_batch_verifies_and_detects_pack_corruption()
     let mut cfg = PoolStoreConfig::default();
     cfg.temperature.enabled = false;
     let pool = PoolStore::open(&catalog, cfg).expect("open pool");
-    let member_cfg = PoolMemberConfig::new(member_dir, 64 * 1024 * 1024)
-        .with_external_blobs(files_dir.clone(), 1, true, Some(64 * 1024));
+    let member_cfg = PoolMemberConfig::new(member_dir, 64 * 1024 * 1024).with_external_blobs(
+        files_dir.clone(),
+        1,
+        true,
+        Some(64 * 1024),
+    );
     let member_id = pool.add_member(member_cfg).expect("add packed member");
 
     // 320 blobs crosses the >= 128 parallel lookup/prewarm threshold and spans multiple packs.
@@ -2261,7 +2276,10 @@ fn put_many_optimistic_large_packed_batch_verifies_and_detects_pack_corruption()
         crate::VerifyBatchOutcome::Verified
     ));
     for (hash, expected) in &items {
-        assert_eq!(pool.get_sync(hash).expect("get_sync").as_deref(), Some(expected.as_slice()));
+        assert_eq!(
+            pool.get_sync(hash).expect("get_sync").as_deref(),
+            Some(expected.as_slice())
+        );
     }
 
     // Corrupting a byte inside a pack file must be detected as Corrupt by verify_many_committed_sync.

@@ -322,7 +322,7 @@ async fn grace_serves_an_authenticated_peer_before_payment() {
 
     // Paying the debt restores service.
     let token = seller.mint.issue(MINT, 1);
-    seller.ask(pay([1; 16], &token)).await;
+    seller.ask_as(Some("peer-a"), pay([1; 16], &token)).await;
     assert!(matches!(
         seller.ask_as(Some("peer-a"), get(other, u64::MAX)).await,
         Reply::Data {

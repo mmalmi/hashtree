@@ -13,6 +13,14 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = {
     "hashtree-core": ("crates/hashtree-core", "0.2.91"),
+    "hashtree-config": ("crates/hashtree-config", "0.2.84"),
+    "hashtree-fs": ("crates/hashtree-fs", "0.3.1"),
+    "hashtree-resolver": ("crates/hashtree-resolver", "0.3.2"),
+    "hashtree-client": ("crates/hashtree-client", "0.2.1"),
+    "hashtree-index": ("crates/hashtree-index", "0.3.1"),
+    "hashtree-collection": ("crates/hashtree-collection", "0.3.1"),
+    "hashtree-nostr": ("crates/hashtree-nostr", "0.4.1"),
+    "hashtree-nostr-pubsub": ("crates/hashtree-nostr-pubsub", "0.4.1"),
     "git-remote-htree": ("crates/git-remote-htree", "0.2.90"),
     "hashtree-blossom": ("crates/hashtree-blossom", "0.2.83"),
     "hashtree-lmdb": ("crates/hashtree-lmdb", "0.2.89"),

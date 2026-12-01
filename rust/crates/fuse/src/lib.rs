@@ -520,7 +520,9 @@ impl<S: Store> HashtreeFuse<S> {
         let mut out = Vec::with_capacity(entries.len());
 
         for entry in entries {
-            if Self::is_directory_refresh_sentinel(&entry.name) {
+            if Self::is_directory_refresh_sentinel(&entry.name)
+                || self.ensure_valid_name(&entry.name).is_err()
+            {
                 continue;
             }
             let child_inode = self.get_or_create_child_inode(inode, &entry.name)?;
@@ -751,7 +753,12 @@ impl<S: Store> HashtreeFuse<S> {
     }
 
     fn ensure_valid_name(&self, name: &str) -> Result<(), FsError> {
-        if name.is_empty() || name.contains('/') || Self::is_directory_refresh_sentinel(name) {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains(['/', '\0'])
+            || Self::is_directory_refresh_sentinel(name)
+        {
             return Err(FsError::InvalidName);
         }
         Ok(())

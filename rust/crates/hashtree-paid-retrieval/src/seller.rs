@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hashtree_core::sha256;
+use tokio::sync::Semaphore;
+
+const MAX_CONCURRENT_REDEMPTIONS: usize = 32;
 
 use crate::books::Books;
 use crate::ledger::{AccountBalance, Charge, Ledger, LedgerConfig, PaymentStart, Settlement};
@@ -102,6 +105,7 @@ struct Inner {
     receiver: Arc<dyn PaymentReceiver>,
     config: ProviderConfig,
     books: Arc<Books>,
+    redemptions: Arc<Semaphore>,
 }
 
 impl Inner {
@@ -246,6 +250,7 @@ impl PaidSeller {
                 receiver,
                 config,
                 books: Arc::new(Books::new(ledger, store)),
+                redemptions: Arc::new(Semaphore::new(MAX_CONCURRENT_REDEMPTIONS)),
             }),
         }
     }
@@ -347,6 +352,9 @@ impl PaidSeller {
         {
             return refuse(ErrorCode::Mint, "mint is not accepted");
         }
+        let Ok(permit) = self.inner.redemptions.clone().try_acquire_owned() else {
+            return refuse(ErrorCode::Retry, "redemption queue is busy");
+        };
         let redemption = PendingRedemption {
             token: sha256(token.as_bytes()),
             account,
@@ -372,8 +380,10 @@ impl PaidSeller {
         // Redeeming must finish even if this connection goes away: a redeemed
         // token that is not credited would be lost to the client.
         let inner = Arc::clone(&self.inner);
-        let settled =
-            tokio::spawn(async move { inner.settle(redemption, &mint, &token, settlement).await });
+        let settled = tokio::spawn(async move {
+            let _permit = permit;
+            inner.settle(redemption, &mint, &token, settlement).await
+        });
         match settled.await {
             Ok(Ok((credited_msat, balance_msat))) => Reply::Paid {
                 payment,

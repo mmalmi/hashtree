@@ -459,14 +459,24 @@ fn validate_upload_payload(
     Ok(())
 }
 
+fn sanitize_reason_header(reason: &str) -> String {
+    reason
+        .chars()
+        .filter(|ch| ch.is_ascii() && !ch.is_ascii_control())
+        .take(256)
+        .collect()
+}
+
 fn blossom_json_error(status: StatusCode, reason: impl Into<String>) -> Response<Body> {
     let reason = reason.into();
+    let header_reason = sanitize_reason_header(&reason);
+    let body = serde_json::json!({ "error": reason }).to_string();
     Response::builder()
         .status(status)
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header("X-Reason", reason.as_str())
+        .header("X-Reason", header_reason)
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(format!(r#"{{"error":"{}"}}"#, reason)))
+        .body(Body::from(body))
         .unwrap()
 }
 
@@ -476,13 +486,15 @@ fn blossom_retryable_json_error(
     retry_after_seconds: u64,
 ) -> Response<Body> {
     let reason = reason.into();
+    let header_reason = sanitize_reason_header(&reason);
+    let body = serde_json::json!({ "error": reason }).to_string();
     Response::builder()
         .status(status)
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header("X-Reason", reason.as_str())
+        .header("X-Reason", header_reason)
         .header(header::RETRY_AFTER, retry_after_seconds.to_string())
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(format!(r#"{{"error":"{}"}}"#, reason)))
+        .body(Body::from(body))
         .unwrap()
 }
 
@@ -522,13 +534,16 @@ fn blob_write_error_response(error: BlobWriteError) -> Response<Body> {
         BlobWriteError::Busy(reason) => {
             blossom_retryable_json_error(StatusCode::SERVICE_UNAVAILABLE, reason, 2)
         }
-        BlobWriteError::Storage(error) => Response::builder()
-            .status(StatusCode::INTERNAL_SERVER_ERROR)
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header("X-Reason", "Storage error")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(format!(r#"{{"error":"{}"}}"#, error)))
-            .unwrap(),
+        BlobWriteError::Storage(error) => {
+            let body = serde_json::json!({ "error": error.to_string() }).to_string();
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header("X-Reason", "Storage error")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        }
     }
 }
 
@@ -885,7 +900,7 @@ pub async fn head_upload(State(state): State<AppState>, headers: HeaderMap) -> i
         let auth = verify_blossom_auth(&headers, "upload", Some(&sha256_hex));
         let can_upload_raw = auth
             .as_ref()
-            .map(|auth| can_accept_upload_author(&state, &auth.pubkey))
+            .map(|auth| is_allowed_write_author(&state, &auth.pubkey))
             .unwrap_or(false);
         if !can_upload_raw {
             let status = if auth.is_err() {
@@ -1740,7 +1755,7 @@ pub async fn upload_blob(
     if let Err((status, reason)) = validate_upload_payload(
         &body,
         &content_type,
-        can_upload,
+        is_allowed_author,
         state.require_random_untrusted_ingest,
     ) {
         return blossom_json_error(status, reason);
@@ -2159,7 +2174,7 @@ async fn upload_decoded_blob_batch(
         if let Err((status, reason)) = validate_upload_payload(
             &data,
             &content_type,
-            can_upload,
+            is_allowed_author,
             state.require_random_untrusted_ingest,
         ) {
             return blossom_json_error(status, reason);
@@ -2271,12 +2286,26 @@ pub async fn upload_blob_batch(
         Ok(auth) => auth,
         Err(response) => return *response,
     };
+    if payload.blobs.len() > MAX_BATCH_UPLOAD_BLOBS {
+        return blossom_json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Batch contains too many blobs",
+        );
+    }
     let mut blobs = Vec::with_capacity(payload.blobs.len());
+    let mut decoded_total = 0usize;
     for blob in payload.blobs {
         let data = match base64::engine::general_purpose::STANDARD.decode(blob.data.as_bytes()) {
             Ok(data) => data,
             Err(_) => return blossom_json_error(StatusCode::BAD_REQUEST, "Invalid blob data"),
         };
+        decoded_total = decoded_total.saturating_add(data.len());
+        if decoded_total > MAX_BATCH_UPLOAD_BYTES {
+            return blossom_json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Batch exceeds maximum upload size",
+            );
+        }
         blobs.push(DecodedBatchUploadBlob {
             sha256: blob.sha256,
             content_type: blob.content_type,
@@ -2406,8 +2435,12 @@ pub async fn delete_blob(
 
     // Remove this user's ownership (blob only deleted when no owners remain)
     let store = state.store.clone();
+    let blob_cache = state.blob_cache.clone();
     match run_blob_write(move || store.delete_blossom_blob(&sha256_bytes, &pubkey_bytes)).await {
         Ok(Ok(fully_deleted)) => {
+            if fully_deleted {
+                blob_cache.remove(&sha256_hex);
+            }
             // Return 200 OK whether blob was fully deleted or just removed from user's list
             // The client doesn't need to know if other owners still exist
             Response::builder()

@@ -1,6 +1,7 @@
 import { MemoryStore, nhashDecode, toHex, type Hash, type Store } from '@hashtree/core';
 import { HASHTREE_ROOT_KIND, readTreeEventSnapshot } from '@hashtree/nostr';
 import { nip19 } from 'nostr-tools';
+import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { SignedEvent } from '../src/relay/protocol';
 import {
@@ -61,21 +62,17 @@ class CountingStore implements Store {
   }
 }
 
-const pubkey = 'f'.repeat(64);
+const secretKey = generateSecretKey();
+const pubkey = getPublicKey(secretKey);
 const npub = nip19.npubEncode(pubkey);
-let eventSequence = 0;
 
-function rootEvent(treeName: string, hashByte: number, createdAt: number, id?: string): SignedEvent {
-  eventSequence++;
-  return {
-    id: id ?? eventSequence.toString(16).padStart(64, '0'),
-    pubkey,
+function rootEvent(treeName: string, hashByte: number, createdAt: number): SignedEvent {
+  return finalizeEvent({
     kind: HASHTREE_ROOT_KIND,
     content: '',
     tags: [['d', treeName], ['l', 'hashtree'], ['hash', hashByte.toString(16).padStart(2, '0').repeat(32)]],
     created_at: createdAt,
-    sig: 'a'.repeat(128),
-  };
+  }, secretKey);
 }
 
 async function settle(): Promise<void> {
@@ -208,12 +205,14 @@ describe('tree root event bursts', () => {
   });
 
   it('keeps the lower event id for same-second roots within one burst', async () => {
-    const high = rootEvent('docs', 1, 2_000, 'b'.repeat(64));
-    const low = rootEvent('docs', 2, 2_000, 'a'.repeat(64));
+    const first = rootEvent('docs', 1, 2_000);
+    const second = rootEvent('docs', 2, 2_000);
+    const [low, high] = first.id < second.id ? [first, second] : [second, first];
+    const expectedHash = low.tags.find((tag) => tag[0] === 'hash')?.[1];
 
     await Promise.all([handleTreeRootEvent(high), handleTreeRootEvent(low), handleTreeRootEvent(high)]);
 
-    expect(toHex((await getCachedRootInfo(npub, 'docs'))!.hash)).toBe('02'.repeat(32));
+    expect(toHex((await getCachedRootInfo(npub, 'docs'))!.hash)).toBe(expectedHash);
     expect(notifications.at(-1)?.record.updatedAt).toBe(2_000);
     expect(notifications.length).toBeLessThanOrEqual(1);
   });

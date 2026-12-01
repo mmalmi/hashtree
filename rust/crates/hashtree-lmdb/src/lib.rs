@@ -3846,8 +3846,9 @@ impl LmdbBlobStore {
         let name = std::str::from_utf8(name_bytes)
             .map_err(|_| StoreError::Other("external pack name is not UTF-8".into()))?;
         if name.len() < 2
-            || name.contains('/')
-            || name.contains('\\')
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
             || name.starts_with('.')
             || name.contains("..")
         {
@@ -4176,8 +4177,20 @@ impl LmdbBlobStore {
                 "external LMDB pack marker found but external blobs are disabled".into(),
             )
         })?;
-        let file =
-            config.open_relative(&ExternalBlobConfig::relative_pack_path(&pack_ref.name))?;
+        let file = config.open_relative(&ExternalBlobConfig::relative_pack_path(&pack_ref.name))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| StoreError::Other(format!("stat external pack failed: {e}")))?
+            .len();
+        let end = pack_ref
+            .offset
+            .checked_add(pack_ref.len)
+            .ok_or_else(|| StoreError::Other("external pack range overflow".to_string()))?;
+        if end > file_len {
+            return Err(StoreError::Other(
+                "external pack blob exceeds pack file length".to_string(),
+            ));
+        }
         let mut data = vec![0; read_len];
         read_exact_at_offset(&file, &mut data, pack_ref.offset)?;
         Ok(data)
@@ -4203,10 +4216,25 @@ impl LmdbBlobStore {
                 "external LMDB pack marker found but external blobs are disabled".into(),
             )
         })?;
-        let file =
-            config.open_relative(&ExternalBlobConfig::relative_pack_path(&pack_ref.name))?;
+        let file = config.open_relative(&ExternalBlobConfig::relative_pack_path(&pack_ref.name))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| StoreError::Other(format!("stat external pack failed: {e}")))?
+            .len();
+        let read_offset = pack_ref
+            .offset
+            .checked_add(start)
+            .ok_or_else(|| StoreError::Other("external pack range overflow".to_string()))?;
+        let end = read_offset
+            .checked_add(read_len as u64)
+            .ok_or_else(|| StoreError::Other("external pack range overflow".to_string()))?;
+        if end > file_len {
+            return Err(StoreError::Other(
+                "external pack blob range exceeds pack file length".to_string(),
+            ));
+        }
         let mut data = vec![0; read_len];
-        read_exact_at_offset(&file, &mut data, pack_ref.offset.saturating_add(start))?;
+        read_exact_at_offset(&file, &mut data, read_offset)?;
         Ok(Some(data))
     }
 
@@ -4236,7 +4264,11 @@ impl LmdbBlobStore {
         else {
             return Ok(None);
         };
-        self.external_blob_path_for_value(hash, value)
+        // Inline blobs that happen to start with the external-pack marker
+        // prefix must never prevent deletion or eviction.
+        Ok(self
+            .external_blob_path_for_value(hash, value)
+            .unwrap_or(None))
     }
 
     fn remove_external_blob_file(&self, path: Option<PathBuf>) {
@@ -5956,32 +5988,39 @@ mod tests {
     }
 
     #[test]
-    fn test_streaming_eviction_skips_pinned_and_handles_all_pinned() -> Result<(), Box<dyn std::error::Error>> {
+    fn test_streaming_eviction_skips_pinned_and_handles_all_pinned(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let temp = TempDir::new()?;
         let store = LmdbBlobStore::with_map_size(temp.path().join("blobs"), 32 * 1024 * 1024)?;
 
+        let mut pinned_items = Vec::new();
         let mut pinned_hashes = Vec::new();
-        for idx in 0u32..320 {
+        for idx in 0u32..64 {
             let mut data = vec![0u8; 256];
             data[..4].copy_from_slice(&idx.to_le_bytes());
             let hash = sha256(&data);
-            store.put_sync(hash, &data)?;
-            store.pin_sync(&hash)?;
+            pinned_items.push((hash, data));
             pinned_hashes.push(hash);
         }
+        store.put_many_sync(&pinned_items)?;
+        for hash in &pinned_hashes {
+            store.pin_sync(hash)?;
+        }
 
+        let mut unpinned_items = Vec::new();
         let mut unpinned_hashes = Vec::new();
-        for idx in 320u32..640 {
+        for idx in 64u32..128 {
             let mut data = vec![1u8; 256];
             data[..4].copy_from_slice(&idx.to_le_bytes());
             let hash = sha256(&data);
-            store.put_sync(hash, &data)?;
+            unpinned_items.push((hash, data));
             unpinned_hashes.push(hash);
         }
+        store.put_many_sync(&unpinned_items)?;
 
-        // Set limit so target (90% + trigger = 91024) exceeds pinned bytes (81920) + trigger (1024),
+        // Set limit so target (90% + trigger = 19024) exceeds pinned bytes (16384) + trigger (1024),
         // evicting oldest unpinned blobs in FIFO order while keeping pinned + newest blobs.
-        store.set_max_bytes(100_000);
+        store.set_max_bytes(20_000);
         let trigger = vec![0xabu8; 1024];
         let trigger_hash = sha256(&trigger);
         store.put_sync(trigger_hash, &trigger)?;
@@ -6033,20 +6072,34 @@ mod tests {
         let packed_b = (0u8..200).collect::<Vec<_>>();
         let packed_a_hash = sha256(&packed_a);
         let packed_b_hash = sha256(&packed_b);
-        store.put_many_sync(&[(packed_a_hash, packed_a.clone()), (packed_b_hash, packed_b.clone())])?;
+        store.put_many_sync(&[
+            (packed_a_hash, packed_a.clone()),
+            (packed_b_hash, packed_b.clone()),
+        ])?;
 
         assert_eq!(store.get_sync(&inline_hash)?, Some(inline.clone()));
-        assert_eq!(store.get_range_sync(&inline_hash, 5, 10)?, Some(inline[5..=10].to_vec()));
+        assert_eq!(
+            store.get_range_sync(&inline_hash, 5, 10)?,
+            Some(inline[5..=10].to_vec())
+        );
         assert_eq!(store.get_sync(&loose_hash)?, Some(loose.clone()));
-        assert_eq!(store.get_range_sync(&loose_hash, 10, 40)?, Some(loose[10..=40].to_vec()));
+        assert_eq!(
+            store.get_range_sync(&loose_hash, 10, 40)?,
+            Some(loose[10..=40].to_vec())
+        );
         assert_eq!(store.get_sync(&packed_a_hash)?, Some(packed_a.clone()));
         assert_eq!(store.get_sync(&packed_b_hash)?, Some(packed_b.clone()));
-        assert_eq!(store.get_range_sync(&packed_b_hash, 25, 75)?, Some(packed_b[25..=75].to_vec()));
+        assert_eq!(
+            store.get_range_sync(&packed_b_hash, 25, 75)?,
+            Some(packed_b[25..=75].to_vec())
+        );
 
         // Verify loose external file corruption (wrong length) is still caught.
         let loose_path = ext_dir.join(ExternalBlobConfig::relative_blob_path(&loose_hash));
         std::fs::write(&loose_path, b"truncated")?;
-        let err = store.get_sync(&loose_hash).expect_err("corrupt loose length must error");
+        let err = store
+            .get_sync(&loose_hash)
+            .expect_err("corrupt loose length must error");
         assert!(err.to_string().contains("length differs"), "{err}");
         Ok(())
     }

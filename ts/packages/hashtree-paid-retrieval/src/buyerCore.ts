@@ -150,12 +150,18 @@ export class BuyerCore {
     if (this.inFlight > own || this.account.blocked !== null) return;
     const loss = lossMsat(this.account);
     if (this.resync) {
-      // Charges since the last save were never recorded here. The first
-      // balance after a restart is the baseline, not a loss.
+      // Charges since the last save were never recorded here, so the first
+      // balance after a restart is the baseline. A provider may never use
+      // resync to invent unbounded debt.
       this.resync = false;
-      this.account.chargedMsat = saturate(this.account.chargedMsat + loss);
-      this.stats.resyncedMsat = saturate(this.stats.resyncedMsat + loss);
-      return;
+      const minResyncBalance = this.transport.authenticatesPeer?.()
+        ? -this.policy.maxPrepaidMsat
+        : 0n;
+      if (balanceMsat >= minResyncBalance) {
+        this.account.chargedMsat = saturate(this.account.chargedMsat + loss);
+        this.stats.resyncedMsat = saturate(this.stats.resyncedMsat + loss);
+        return;
+      }
     }
     if (loss > this.policy.maxLossMsat) this.block(loss);
   }

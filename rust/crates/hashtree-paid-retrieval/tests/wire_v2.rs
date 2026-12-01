@@ -211,3 +211,83 @@ async fn the_lock_key_in_a_quote_reaches_the_wallet() {
     assert_eq!(reply, BlobReply::Data(data));
     assert_eq!(*wallet.1.lock().unwrap(), vec![Some([2; 33])]);
 }
+
+#[tokio::test]
+async fn an_authenticated_peer_cannot_spend_another_peers_account() {
+    let seller = Seller::new();
+    let (hash, data) = seller.add(1, 4_096).await;
+    let (second, _) = seller.add(2, 4_096).await;
+    let wallet = FakeWallet::funded(&seller.mint, 21);
+
+    // Fund peer-a's authenticated account.
+    let mut direct = Arc::into_inner(DirectTransport::new(&seller.provider)).unwrap();
+    direct.peer = Some("peer-a".into());
+    let transport = Arc::new(Authenticated(Arc::new(direct)));
+    let route = PaidBlobRoute::new("seller", transport, wallet, policy());
+    assert_eq!(
+        route.route(BlobRequest { hash, htl: 0 }).await.unwrap(),
+        BlobReply::Data(data)
+    );
+    let balance_before = seller.provider.accounts()[0].balance_msat();
+    assert_eq!(balance_before, 4_000);
+
+    // peer-b naming peer-a's account_for_peer("peer-a") gets its own isolated
+    // subaccount (zero balance -> Quote), never spending peer-a's balance.
+    let raw_request = Request::Get {
+        hash: second.into(),
+        account: Some(account_for_peer("peer-a")),
+        max_msat: u64::MAX,
+        htl: 0,
+        payment: None,
+    }
+    .encode();
+    let raw_reply = seller.provider.handle(Some("peer-b"), &raw_request).await;
+    let reply = Reply::decode(&raw_reply).unwrap();
+    assert!(matches!(
+        reply,
+        Reply::Quote(quote) if quote.balance_msat == 0
+    ));
+    let peer_a_account = seller
+        .provider
+        .accounts()
+        .into_iter()
+        .find(|a| a.account == account_for_peer("peer-a"))
+        .unwrap();
+    assert_eq!(peer_a_account.balance_msat(), balance_before);
+}
+
+#[tokio::test]
+async fn an_unauthenticated_client_cannot_spend_a_peers_account() {
+    let seller = Seller::new();
+    let (hash, data) = seller.add(1, 4_096).await;
+    let (second, _) = seller.add(2, 4_096).await;
+    let wallet = FakeWallet::funded(&seller.mint, 21);
+
+    // Fund peer-a's authenticated account.
+    let mut direct = Arc::into_inner(DirectTransport::new(&seller.provider)).unwrap();
+    direct.peer = Some("peer-a".into());
+    let transport = Arc::new(Authenticated(Arc::new(direct)));
+    let route = PaidBlobRoute::new("seller", transport, wallet, policy());
+    assert_eq!(
+        route.route(BlobRequest { hash, htl: 0 }).await.unwrap(),
+        BlobReply::Data(data)
+    );
+
+    // An unauthenticated caller naming account_for_peer("peer-a") must be rejected.
+    let stolen = seller
+        .ask(Request::Get {
+            hash: second.into(),
+            account: Some(account_for_peer("peer-a")),
+            max_msat: u64::MAX,
+            htl: 0,
+            payment: None,
+        })
+        .await;
+    assert!(matches!(
+        stolen,
+        Reply::Error {
+            code: ErrorCode::Bad,
+            ..
+        }
+    ));
+}

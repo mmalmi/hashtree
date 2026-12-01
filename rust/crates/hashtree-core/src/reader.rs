@@ -247,11 +247,13 @@ impl<S: Store> TreeReader<S> {
         // Single blob - just slice it
         if !is_tree_node(&data) {
             let start_idx = start as usize;
-            let end_idx = end.map(|e| e as usize).unwrap_or(data.len());
-            if start_idx >= data.len() {
+            let end_idx = end
+                .map(|e| e as usize)
+                .unwrap_or(data.len())
+                .min(data.len());
+            if start_idx >= end_idx {
                 return Ok(Some(vec![]));
             }
-            let end_idx = end_idx.min(data.len());
             return Ok(Some(data[start_idx..end_idx].to_vec()));
         }
 
@@ -276,7 +278,9 @@ impl<S: Store> TreeReader<S> {
         }
 
         // Calculate total size and actual end
-        let total_size: u64 = chunks_info.iter().map(|(_, _, size)| size).sum();
+        let total_size: u64 = chunks_info
+            .iter()
+            .fold(0u64, |acc, (_, _, size)| acc.saturating_add(*size));
         let actual_end = end.unwrap_or(total_size).min(total_size);
 
         if start >= actual_end {
@@ -284,12 +288,13 @@ impl<S: Store> TreeReader<S> {
         }
 
         // Find chunks that overlap with [start, actual_end)
-        let mut result = Vec::with_capacity((actual_end - start) as usize);
+        let reserve_cap = (actual_end - start).min(64 * 1024 * 1024) as usize;
+        let mut result = Vec::with_capacity(reserve_cap);
 
         for (cid, chunk_start, chunk_size) in &chunks_info {
             let chunk_start = *chunk_start;
             let chunk_size = *chunk_size;
-            let chunk_end = chunk_start + chunk_size;
+            let chunk_end = chunk_start.saturating_add(chunk_size);
 
             // Check if this chunk overlaps with our range
             if chunk_end > start && chunk_start < actual_end {

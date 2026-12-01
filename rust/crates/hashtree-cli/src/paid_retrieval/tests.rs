@@ -804,12 +804,27 @@ url = "{gateway}""#
     assert_eq!(sold["provider"]["http"], true);
     assert_eq!(sold["provider"]["accounts"], 1);
     assert_eq!(sold["provider"]["held_msat"], 3000);
-    // HTTP authenticates nobody: the account is the buyer's bearer id.
+    // HTTP authenticates nobody: the account is the buyer's bearer id,
+    // kept isolated from the FIPS peer ledger.
     let bearer = buying.buying.as_ref().unwrap().routes[0]
         .route
         .account_state()
         .account;
-    let sold_accounts = selling.selling.as_ref().unwrap().provider.accounts();
+    assert!(selling
+        .selling
+        .as_ref()
+        .unwrap()
+        .provider
+        .accounts()
+        .is_empty());
+    let sold_accounts = selling
+        .selling
+        .as_ref()
+        .unwrap()
+        .http_provider
+        .as_ref()
+        .unwrap()
+        .accounts();
     assert_eq!(sold_accounts.len(), 1);
     assert_eq!(sold_accounts[0].account, bearer);
 

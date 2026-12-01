@@ -221,11 +221,15 @@ export class BlossomTransport {
   }
 
   async stat(hashHex: string): Promise<{ size: number | null } | null> {
+    if (!/^[0-9a-f]{64}$/i.test(hashHex)) {
+      return null;
+    }
+    const normalizedHashHex = hashHex.toLowerCase();
     for (const server of this.getReadServers()) {
       try {
         const response = await withHeadFetchSlot(async () => await fetch(
-          `${server.url}/${hashHex}.bin`,
-          { method: 'HEAD', signal: AbortSignal.timeout(this.fetchTimeoutMs) },
+          `${server.url}/${normalizedHashHex}.bin`,
+          { method: 'HEAD', credentials: 'omit', signal: AbortSignal.timeout(this.fetchTimeoutMs) },
         ));
         if (!response.ok) {
           continue;

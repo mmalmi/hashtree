@@ -785,16 +785,16 @@ impl<S: Store> NostrBridge<S> {
     }
 
     async fn connect_client(&self) -> Result<Client> {
-        let client = if let Some(max_size) = self.config.relay_event_max_size {
+        let mut opts = ClientOptions::new().verify_subscriptions(true);
+        if let Some(max_size) = self.config.relay_event_max_size {
             let mut limits = RelayLimits::default();
             limits.events.max_size = Some(max_size);
-            Client::builder()
-                .signer(Keys::generate())
-                .opts(ClientOptions::new().relay_limits(limits))
-                .build()
-        } else {
-            Client::new(Keys::generate())
-        };
+            opts = opts.relay_limits(limits);
+        }
+        let client = Client::builder()
+            .signer(Keys::generate())
+            .opts(opts)
+            .build();
         for relay in &self.config.relays {
             client
                 .add_relay(relay)
@@ -1813,8 +1813,12 @@ impl<S: Store> NostrBridge<S> {
             successful_relays = successful_relays.saturating_add(1);
             relay_negentropy_support.insert(relay.clone(), fetched_from_relay.supports_negentropy);
             events_seen = events_seen.saturating_add(fetched_from_relay.events_seen);
+            let allowed_authors: BTreeSet<&str> = author_batch.iter().map(String::as_str).collect();
             for event in fetched_from_relay.events {
-                if event.kind == METADATA_KIND && self.kind_allowed(event.kind) {
+                if event.kind == METADATA_KIND
+                    && self.kind_allowed(event.kind)
+                    && allowed_authors.contains(event.pubkey.as_str())
+                {
                     fetched_by_author
                         .entry(event.pubkey.clone())
                         .or_default()
@@ -2473,6 +2477,16 @@ impl<S: Store> NostrBridge<S> {
                 .await
                 .map(|events| events.to_vec())
                 .map_err(|err| CrawlError::Nostr(err.to_string()))?;
+            let events: Vec<_> = events
+                .into_iter()
+                .filter(|event| {
+                    event.pubkey == pubkey
+                        && match kind {
+                            Some(expected_kind) => event.kind.as_u16() == expected_kind,
+                            None => self.kind_allowed(u32::from(event.kind.as_u16())),
+                        }
+                })
+                .collect();
             let fetched_count = events.len();
             events_seen = events_seen.saturating_add(fetched_count);
             if fetched_count == 0 {

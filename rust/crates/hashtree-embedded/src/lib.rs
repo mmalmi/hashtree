@@ -130,12 +130,22 @@ impl HostDaemonRuntime {
         self.status().base_url
     }
 
+    pub fn try_base_url(&self) -> Option<String> {
+        self.info
+            .as_ref()
+            .map(|info| format!("http://{}", info.addr))
+    }
+
     pub fn self_npub(&self) -> &str {
         &self
             .info
             .as_ref()
             .expect("host daemon identity requested after shutdown")
             .npub
+    }
+
+    pub fn try_self_npub(&self) -> Option<&str> {
+        self.info.as_ref().map(|info| info.npub.as_str())
     }
 
     pub fn reload(&mut self) -> Result<HostDaemonStatus> {

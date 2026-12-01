@@ -65,6 +65,7 @@ impl HttpPaidTransport {
         let client = reqwest::Client::builder()
             .redirect(redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
+            .pool_idle_timeout(Duration::from_secs(15))
             .build()
             .context("Failed to build the paid gateway HTTP client")?;
         Ok(Self { client, url })

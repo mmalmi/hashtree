@@ -184,13 +184,17 @@ impl AccountState {
 /// Keeps one account in one file, replaced atomically on every save.
 pub struct FileAccountStore {
     path: PathBuf,
+    write_lock: std::sync::Mutex<()>,
 }
 
 impl FileAccountStore {
     /// `path` is the account file; its directory must exist. Keep it private:
     /// the file holds the account's bearer id and unredeemed tokens.
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            write_lock: std::sync::Mutex::new(()),
+        }
     }
 
     /// The saved account, or `None` when nothing was saved yet.
@@ -203,13 +207,35 @@ impl FileAccountStore {
     }
 
     fn write(&self, account: &AccountState) -> io::Result<()> {
+        static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut temporary = self.path.clone().into_os_string();
-        temporary.push(".tmp");
+        temporary.push(format!(".tmp.{}.{seq}", std::process::id()));
         let temporary = PathBuf::from(temporary);
-        let mut file = File::create(&temporary)?;
-        file.write_all(&account.encode())?;
-        file.sync_all()?;
-        fs::rename(&temporary, &self.path)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        if let Err(error) = file
+            .write_all(&account.encode())
+            .and_then(|()| file.sync_all())
+        {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+        drop(file);
+        if let Err(error) = fs::rename(&temporary, &self.path) {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
         #[cfg(unix)]
         if let Some(dir) = self.path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             File::open(dir)?.sync_all()?;

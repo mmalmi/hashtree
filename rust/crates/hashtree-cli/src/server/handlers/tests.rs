@@ -4092,16 +4092,8 @@ async fn serve_raw_blob_plain_get_populates_cache_in_single_read() {
     let hash_hex = store.put_blob(data).unwrap();
     let hash = from_hex(&hash_hex).unwrap();
 
-    let first = serve_raw_blob_with_range(
-        &state,
-        hash,
-        HeaderMap::new(),
-        true,
-        true,
-        false,
-        false,
-    )
-    .await;
+    let first =
+        serve_raw_blob_with_range(&state, hash, HeaderMap::new(), true, true, false, false).await;
     assert_eq!(first.status(), StatusCode::OK);
     let first_body = to_bytes(first.into_body(), usize::MAX).await.unwrap();
     assert_eq!(first_body.as_ref(), data);
@@ -4112,16 +4104,8 @@ async fn serve_raw_blob_plain_get_populates_cache_in_single_read() {
 
     // Delete from store to prove subsequent plain GET serves straight from zero-copy cache.
     assert!(store.router().delete_sync(&hash).unwrap());
-    let second = serve_raw_blob_with_range(
-        &state,
-        hash,
-        HeaderMap::new(),
-        true,
-        true,
-        false,
-        false,
-    )
-    .await;
+    let second =
+        serve_raw_blob_with_range(&state, hash, HeaderMap::new(), true, true, false, false).await;
     assert_eq!(second.status(), StatusCode::OK);
     let second_body = to_bytes(second.into_body(), usize::MAX).await.unwrap();
     assert_eq!(second_body.as_ref(), data);

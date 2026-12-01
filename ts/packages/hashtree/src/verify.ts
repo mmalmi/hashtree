@@ -2,11 +2,14 @@
  * Tree verification utilities
  */
 
-import { Store, Hash, toHex } from './types.js';
+import { Store, Hash, toHex, hashEquals } from './types.js';
 import { tryDecodeTreeNode } from './codec.js';
+import { sha256 } from './hash.js';
+
+const MAX_VERIFY_TREE_DEPTH = 128;
 
 /**
- * Verify tree integrity - checks that all referenced hashes exist
+ * Verify tree integrity - checks that all referenced hashes exist and match SHA-256
  */
 export async function verifyTree(
   store: Store,
@@ -14,8 +17,13 @@ export async function verifyTree(
 ): Promise<{ valid: boolean; missing: Hash[] }> {
   const missing: Hash[] = [];
   const visited = new Set<string>();
+  let corrupted = false;
 
-  async function check(hash: Hash): Promise<void> {
+  async function check(hash: Hash, depth: number): Promise<void> {
+    if (depth > MAX_VERIFY_TREE_DEPTH) {
+      corrupted = true;
+      return;
+    }
     const hex = toHex(hash);
     if (visited.has(hex)) return;
     visited.add(hex);
@@ -26,15 +34,21 @@ export async function verifyTree(
       return;
     }
 
+    const computed = await sha256(data);
+    if (!hashEquals(computed, hash)) {
+      corrupted = true;
+      return;
+    }
+
     const node = tryDecodeTreeNode(data);
     if (node) {
       for (const link of node.links) {
-        await check(link.hash);
+        await check(link.hash, depth + 1);
       }
     }
   }
 
-  await check(rootHash);
+  await check(rootHash, 0);
 
-  return { valid: missing.length === 0, missing };
+  return { valid: missing.length === 0 && !corrupted, missing };
 }

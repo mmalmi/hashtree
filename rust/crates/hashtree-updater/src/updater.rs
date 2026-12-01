@@ -224,7 +224,7 @@ where
             .progress_chunk
             .unwrap_or(DEFAULT_PROGRESS_CHUNK)
             .max(1);
-        let mut buf = Vec::with_capacity(total as usize);
+        let mut buf = Vec::with_capacity(total.min(64 * 1024 * 1024) as usize);
         let mut offset = 0u64;
         while offset < total {
             let end = (offset + chunk).min(total);

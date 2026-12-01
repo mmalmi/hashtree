@@ -1,6 +1,6 @@
 [package]
 name = "hashtree-nostr-social-graph-heed"
-version = "0.2.1-hashtree.1"
+version = "0.2.1-hashtree.2"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/mmalmi/nostr-social-graph"
@@ -14,8 +14,8 @@ name = "nostr_social_graph_heed"
 path = "src/lib.rs"
 
 [dependencies]
-heed = { package = "hashtree-heed", version = "=0.20.5-hashtree.2", path = "../heed", features = ["read-txn-no-tls"] }
-nostr-social-graph = "0.2.1"
+heed = { package = "hashtree-heed", version = "=0.20.5-hashtree.3", path = "../heed", features = ["read-txn-no-tls"] }
+nostr-social-graph = "=0.2.4"
 thiserror = "2"
 
 [dev-dependencies]

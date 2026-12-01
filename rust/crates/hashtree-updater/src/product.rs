@@ -427,7 +427,7 @@ pub fn safe_download_file_name(name: &str, fallback_name: &str) -> String {
             out.push('_');
         }
     }
-    if out.is_empty() {
+    if out.is_empty() || out.bytes().all(|byte| byte == b'.') {
         fallback_name.to_string()
     } else {
         out

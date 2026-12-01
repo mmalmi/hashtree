@@ -104,6 +104,21 @@ const IRIS_GIT_WEB_BASE_URL: &str = "https://git.iris.to/#";
 const LOCAL_DAEMON_QUERY_TIMEOUT_SECS: u64 = 8;
 const REPO_PUBLISH_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn root_query_window(timeout_secs: u64) -> (Duration, Duration) {
+    if let Ok(raw) = std::env::var("HTREE_ROOT_QUERY_WINDOW_MS") {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            if ms > 0 {
+                let window = Duration::from_millis(ms);
+                return (window, window.min(Duration::from_millis(50)));
+            }
+        }
+    }
+    (
+        Duration::from_secs(timeout_secs.saturating_sub(2).max(3)),
+        Duration::from_millis(300),
+    )
+}
+
 fn local_daemon_query_timeout(request_timeout_secs: u64, local_daemon_only: bool) -> Duration {
     let timeout_secs = if local_daemon_only {
         request_timeout_secs.max(LOCAL_DAEMON_QUERY_TIMEOUT_SECS)
@@ -223,7 +238,12 @@ async fn fetch_events_via_raw_relay_query(
                 };
 
                 match RelayMessage::from_json(text.as_str()) {
-                    Ok(RelayMessage::Event { event, .. }) => relay_events.push(event.into_owned()),
+                    Ok(RelayMessage::Event { event, .. }) => {
+                        let event = event.into_owned();
+                        if event.verify().is_ok() {
+                            relay_events.push(event);
+                        }
+                    }
                     Ok(RelayMessage::EndOfStoredEvents(_)) => {
                         reached_eose = true;
                         break;
@@ -270,6 +290,41 @@ async fn fetch_events_via_raw_relay_query(
         events: events_by_id.into_values().collect(),
         completed,
     }
+}
+
+fn is_safe_git_ref_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.starts_with('-')
+        && !segment.contains("..")
+        && !segment.ends_with(".lock")
+        && !segment.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(ch, '/' | '\\' | '~' | '^' | ':' | '?' | '*' | '[')
+        })
+}
+
+fn is_valid_git_ref_name(name: &str) -> bool {
+    name.starts_with("refs/") && name.split('/').skip(1).all(is_safe_git_ref_segment)
+}
+
+fn is_valid_git_sha1(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_git_ref_target(value: &str) -> bool {
+    if is_valid_git_sha1(value) {
+        return true;
+    }
+    value
+        .strip_prefix("ref: ")
+        .is_some_and(is_valid_git_ref_name)
+}
+
+fn is_valid_git_head_value(value: &str) -> bool {
+    is_valid_git_ref_target(value)
 }
 
 async fn connected_relay_count(client: &Client) -> (usize, usize) {
@@ -1093,7 +1148,7 @@ impl NostrClient {
         let filter = build_repo_event_filter(author, repo_name);
         // Preserve the caller's observation window past EOSE. The blob resolver's
         // shorter resolve_window is unrelated to how long signed roots may arrive.
-        let query_window = Duration::from_secs(timeout_secs.saturating_sub(2).max(3));
+        let (query_window, retry_delay) = root_query_window(timeout_secs);
         let mut root_data = None;
         let mut daemon_fallback = None;
         let mut query_error = None;
@@ -1132,7 +1187,7 @@ impl NostrClient {
                 }
             }
             if attempt == 0 && !self.relays.is_empty() {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                tokio::time::sleep(retry_delay).await;
             }
         }
         if root_data.is_none() {
@@ -1408,7 +1463,11 @@ impl NostrClient {
             } else {
                 String::from_utf8_lossy(&head_data).trim().to_string()
             };
-            refs.insert("HEAD".to_string(), head_content);
+            if is_valid_git_head_value(&head_content) {
+                refs.insert("HEAD".to_string(), head_content);
+            } else {
+                anyhow::bail!("Invalid remote Git HEAD value");
+            }
         }
 
         // Walk refs/ level-by-level (BFS), batch-downloading every level's
@@ -1453,6 +1512,9 @@ impl NostrClient {
 
                 for link in dir_node.links {
                     let Some(name) = link.name else { continue };
+                    if !is_safe_git_ref_segment(&name) {
+                        anyhow::bail!("Invalid Git ref path segment: {:?}", name);
+                    }
                     let ref_path = format!("{prefix}/{name}");
                     if link.link_type == LinkType::Dir {
                         next_dirs.push((ref_path, link.hash, link.key));
@@ -1498,6 +1560,9 @@ impl NostrClient {
                 };
                 if sha.is_empty() {
                     anyhow::bail!("Empty Git ref {}", ref_path);
+                }
+                if !is_valid_git_ref_target(&sha) {
+                    anyhow::bail!("Invalid Git ref target for {}", ref_path);
                 }
                 debug!("Found ref {} -> {}", ref_path, sha);
                 refs.insert(ref_path, sha);

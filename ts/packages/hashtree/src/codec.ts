@@ -108,6 +108,15 @@ export function encodeTreeNode(node: TreeNode): Uint8Array {
   return encode(msgpack, { useBigInt64: true });
 }
 
+const MSGPACK_DECODE_OPTIONS = {
+  useBigInt64: true,
+  maxArrayLength: 100_000,
+  maxMapLength: 100_000,
+  maxStrLength: 16 * 1024 * 1024,
+  maxBinLength: 64 * 1024 * 1024,
+  maxExtLength: 0,
+} as const;
+
 /**
  * Try to decode MessagePack data as a tree node
  * Returns null for non-tree blobs and throws for unsupported tree-shaped data.
@@ -115,7 +124,7 @@ export function encodeTreeNode(node: TreeNode): Uint8Array {
 export function tryDecodeTreeNode(data: Uint8Array): TreeNode | null {
   let msgpack: unknown;
   try {
-    msgpack = decodedIntegers(decode(data, { useBigInt64: true }));
+    msgpack = decodedIntegers(decode(data, MSGPACK_DECODE_OPTIONS));
   } catch {
     return null;
   }
@@ -137,6 +146,9 @@ export function tryDecodeTreeNode(data: Uint8Array): TreeNode | null {
       if (!isRecord(linkValue)) {
         throw new Error('Invalid link');
       }
+      if (!(linkValue.h instanceof Uint8Array) || linkValue.h.length !== 32) {
+        throw new Error('Invalid link hash');
+      }
       const linkType = linkValue.t ?? LinkType.Blob;
       if (!isKnownLinkType(linkType)) {
         throw new Error(`Invalid link type: ${String(linkType)}`);
@@ -144,17 +156,32 @@ export function tryDecodeTreeNode(data: Uint8Array): TreeNode | null {
       if (typeof linkValue.s === 'bigint') {
         throw new Error('Link size exceeds the supported exact integer range');
       }
+      if (
+        linkValue.s !== undefined &&
+        (typeof linkValue.s !== 'number' || !Number.isSafeInteger(linkValue.s) || linkValue.s < 0)
+      ) {
+        throw new Error('Invalid link size');
+      }
+      if (linkValue.n !== undefined && typeof linkValue.n !== 'string') {
+        throw new Error('Invalid link name');
+      }
+      if (linkValue.m !== undefined && !isRecord(linkValue.m)) {
+        throw new Error('Invalid link metadata');
+      }
       const link: Link = {
-        hash: linkValue.h as Uint8Array,
-        size: (linkValue.s as number | undefined) ?? 0,
+        hash: linkValue.h,
+        size: linkValue.s ?? 0,
         type: linkType,
       };
-      if (linkValue.n !== undefined) link.name = linkValue.n as string;
+      if (linkValue.n !== undefined) link.name = linkValue.n;
       if (linkValue.k !== undefined) {
-        encryptionMode(linkValue.k as Uint8Array);
-        link.key = linkValue.k as Uint8Array;
+        if (!(linkValue.k instanceof Uint8Array)) {
+          throw new Error('Invalid link key');
+        }
+        encryptionMode(linkValue.k);
+        link.key = linkValue.k;
       }
-      if (linkValue.m !== undefined) link.meta = linkValue.m as Record<string, unknown>;
+      if (linkValue.m !== undefined) link.meta = linkValue.m;
       return link;
     }),
   };

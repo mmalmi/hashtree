@@ -5,6 +5,7 @@ import {
   readTreeEventSnapshot as readStoredTreeEventSnapshot,
 } from '@hashtree/nostr';
 import { nip19 } from 'nostr-tools';
+import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SignedEvent } from '../src/relay/protocol';
 import { clearMemoryCache, getCachedRootInfo, initTreeRootCache } from '../src/relay/treeRootCache';
@@ -222,20 +223,20 @@ describe('handleTreeRootEvent', () => {
     setNotifyCallback(notify);
 
     const treeName = 'sites/enshittifier';
-    const pubkey = 'c'.repeat(64);
+    const secretKey = generateSecretKey();
+    const pubkey = getPublicKey(secretKey);
     const npub = nip19.npubEncode(pubkey);
     const hash = '5'.repeat(64);
-    const event = buildEvent({
-      id: '6'.repeat(64),
-      pubkey,
+    const event = finalizeEvent({
+      kind: HASHTREE_ROOT_KIND,
+      content: '',
       created_at: 400,
-      sig: '7'.repeat(128),
       tags: [
         ['d', treeName],
         ['l', 'hashtree'],
         ['hash', hash],
       ],
-    });
+    }, secretKey);
 
     await handleTreeRootEvent(event);
 

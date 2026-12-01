@@ -178,12 +178,25 @@ pub fn register_virtual_tree_host(host: &str, internal_root: &str) {
 }
 
 pub fn resolve_virtual_tree_host(host: &str) -> Option<String> {
+    resolve_virtual_tree_host_for_request(host, true)
+}
+
+pub(super) fn resolve_virtual_tree_host_for_request(
+    host: &str,
+    is_localhost: bool,
+) -> Option<String> {
     let normalized_host = normalize_virtual_tree_host(host)?;
     let configured = virtual_tree_hosts()
         .read()
         .ok()
         .and_then(|hosts| hosts.get(&normalized_host).cloned());
-    configured.or_else(|| resolve_iris_localhost_tree_root(&normalized_host))
+    configured.or_else(|| {
+        if is_localhost {
+            resolve_iris_localhost_tree_root(&normalized_host)
+        } else {
+            None
+        }
+    })
 }
 
 fn resolve_iris_localhost_tree_root(host: &str) -> Option<String> {

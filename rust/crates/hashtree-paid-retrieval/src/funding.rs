@@ -99,9 +99,10 @@ impl Inner {
         }
 
         // Tokens of unknown fate may still be redeemed by the provider, so
-        // they count as money it holds.
+        // they count as money it holds. Negative reported balances must never
+        // expand the allowed prepaid ceiling above `max_prepaid_msat`.
         let room_msat = i128::from(self.policy.max_prepaid_msat)
-            - i128::from(balance_msat)
+            - i128::from(balance_msat.max(0))
             - i128::from(unresolved_msat);
         let max_sat = sat_ceil(u64::try_from(room_msat.max(0)).unwrap_or(u64::MAX));
         let min_sat = sat_ceil(need_msat).max(terms.min_topup_sat);

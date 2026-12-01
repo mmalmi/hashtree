@@ -803,14 +803,18 @@ impl PoolStore {
                 "pool rejected bytes that do not match their hash".into(),
             ));
         }
+        self.put_hash_checked_input(hash, data)
+    }
 
+    // Both the single entry point and the batch preflight verify the supplied
+    // bytes. Always verify the stored copy independently before acknowledging it.
+    fn put_hash_checked_input(&self, hash: Hash, data: &[u8]) -> Result<bool, StoreError> {
         if let Some(location) = self.read_location(&hash)? {
             match self.read_verified_location(&hash, location) {
-                Ok(Some(found)) => {
+                Ok(Some(_)) => {
                     if matches!(location, LocationRecord::Pending { .. }) {
                         self.finalize_pending(hash, location)?;
                     }
-                    debug_assert_eq!(sha256(&found), hash);
                     return Ok(false);
                 }
                 Ok(None) | Err(_) => return self.repair_location(hash, data, location),
@@ -825,11 +829,10 @@ impl PoolStore {
         let location = self.reserve_if_absent(hash, pending)?;
         if location != pending {
             match self.read_verified_location(&hash, location) {
-                Ok(Some(found)) => {
+                Ok(Some(_)) => {
                     if matches!(location, LocationRecord::Pending { .. }) {
                         self.finalize_pending(hash, location)?;
                     }
-                    debug_assert_eq!(sha256(&found), hash);
                     return Ok(false);
                 }
                 Ok(None) | Err(_) => return self.repair_location(hash, data, location),
@@ -905,42 +908,43 @@ impl PoolStore {
         if unique.len() >= 128 {
             let workers = (unique.len() / 32).clamp(2, 8);
             let chunk_len = unique.len().div_ceil(workers);
-            let chunk_results: Vec<Result<(Vec<(Hash, &Vec<u8>)>, Vec<(Hash, &Vec<u8>)>), StoreError>> =
-                std::thread::scope(|scope| {
-                    let handles = unique
-                        .chunks(chunk_len)
-                        .map(|chunk| {
-                            scope.spawn(move || {
-                                let rtxn = self.env.read_txn().map_err(map_heed)?;
-                                let mut chunk_existing = Vec::new();
-                                let mut chunk_missing = Vec::new();
-                                for &(hash, data) in chunk {
-                                    if let Some(encoded) =
-                                        self.locations.get(&rtxn, &hash).map_err(map_heed)?
+            let chunk_results: Vec<
+                Result<(Vec<(Hash, &Vec<u8>)>, Vec<(Hash, &Vec<u8>)>), StoreError>,
+            > = std::thread::scope(|scope| {
+                let handles = unique
+                    .chunks(chunk_len)
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            let rtxn = self.env.read_txn().map_err(map_heed)?;
+                            let mut chunk_existing = Vec::new();
+                            let mut chunk_missing = Vec::new();
+                            for &(hash, data) in chunk {
+                                if let Some(encoded) =
+                                    self.locations.get(&rtxn, &hash).map_err(map_heed)?
+                                {
+                                    let location = LocationRecord::decode(encoded)?;
+                                    if verify_existing
+                                        || matches!(location, LocationRecord::Pending { .. })
                                     {
-                                        let location = LocationRecord::decode(encoded)?;
-                                        if verify_existing
-                                            || matches!(location, LocationRecord::Pending { .. })
-                                        {
-                                            chunk_existing.push((hash, data));
-                                        }
-                                    } else {
-                                        chunk_missing.push((hash, data));
+                                        chunk_existing.push((hash, data));
                                     }
+                                } else {
+                                    chunk_missing.push((hash, data));
                                 }
-                                Ok((chunk_existing, chunk_missing))
-                            })
+                            }
+                            Ok((chunk_existing, chunk_missing))
                         })
-                        .collect::<Vec<_>>();
-                    handles
-                        .into_iter()
-                        .map(|handle| {
-                            handle
-                                .join()
-                                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                        })
-                        .collect()
-                });
+                    })
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect()
+            });
             for result in chunk_results {
                 let (chunk_existing, chunk_missing) = result?;
                 existing_to_check.extend(chunk_existing);
@@ -960,7 +964,7 @@ impl PoolStore {
             }
         }
         for (hash, data) in existing_to_check {
-            if self.put_sync(hash, data)? {
+            if self.put_hash_checked_input(hash, data)? {
                 inserted.insert(hash);
             }
         }
@@ -1048,7 +1052,7 @@ impl PoolStore {
         wtxn.commit().map_err(map_heed)?;
 
         for (hash, data) in raced {
-            if self.put_sync(hash, data)? {
+            if self.put_hash_checked_input(hash, data)? {
                 inserted.insert(hash);
             }
         }
@@ -1093,7 +1097,7 @@ impl PoolStore {
                 Err(_) => {
                     drop(permit);
                     for (hash, data) in batch {
-                        if self.put_sync(hash, data)? {
+                        if self.put_hash_checked_input(hash, data)? {
                             inserted.insert(hash);
                         }
                     }

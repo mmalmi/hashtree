@@ -215,7 +215,14 @@ impl<L: Store + 'static> S3Store<L> {
                     .collect()
                     .await
                     .map_err(|e| S3StoreError::S3(format!("Failed to read body: {}", e)))?;
-                Ok(Some(data.into_bytes().to_vec()))
+                let bytes = data.into_bytes().to_vec();
+                if hashtree_core::sha256(&bytes) != *hash {
+                    return Err(S3StoreError::S3(format!(
+                        "S3 content hash mismatch for {}",
+                        to_hex(hash)
+                    )));
+                }
+                Ok(Some(bytes))
             }
             Err(e) => {
                 // Check if it's a "not found" error

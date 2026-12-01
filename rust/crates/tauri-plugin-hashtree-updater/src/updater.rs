@@ -155,6 +155,13 @@ impl UpdaterContext {
         let updater = self.build_updater().await?;
         let options = self.check_options()?;
         let check = updater.check(options).await?;
+        if !check.update_available {
+            return Err(Error::Config(format!(
+                "refusing to install non-newer version {} over {}",
+                check.manifest.effective_version(),
+                self.current_version
+            )));
+        }
         let mut asset: UpdateAsset = check
             .asset
             .clone()

@@ -1,9 +1,10 @@
 //! Hashtree glue for the selling side: blobs from a source `BlobRoute`.
 
+use std::collections::HashSet;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use hashtree_core::{BlobReply, BlobRequest, BlobRoute, BLOB_MAX_BYTES};
+use hashtree_core::{sha256, BlobReply, BlobRequest, BlobRoute, BLOB_MAX_BYTES};
 
 use crate::ledger::AccountBalance;
 use crate::message::{AccountId, ContentHash, Credit, ErrorCode, Payment, Quote, Reply, Request};
@@ -17,6 +18,9 @@ use crate::store::LedgerStore;
 pub struct PaidBlobProvider {
     source: Arc<dyn BlobRoute>,
     seller: PaidSeller,
+    /// Accounts bound to transport-authenticated peers; unauthenticated
+    /// requests may never reference them by explicit bearer id.
+    peer_accounts: Arc<Mutex<HashSet<AccountId>>>,
 }
 
 impl PaidBlobProvider {
@@ -29,6 +33,7 @@ impl PaidBlobProvider {
         Self {
             source,
             seller: PaidSeller::new(receiver, config),
+            peer_accounts: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -43,6 +48,7 @@ impl PaidBlobProvider {
         Ok(Self {
             source,
             seller: PaidSeller::open(receiver, config, store)?,
+            peer_accounts: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -78,16 +84,56 @@ impl PaidBlobProvider {
                 max_msat,
                 htl,
                 payment,
-            }) => match resolve(account, peer) {
-                Some(account) => self.get(peer, hash, account, max_msat, htl, payment).await,
-                None => no_account(),
+            }) => match self.resolve_account(account, peer) {
+                Ok(account) => self.get(peer, hash, account, max_msat, htl, payment).await,
+                Err(reply) => reply,
             },
-            Ok(Request::Pay { account, payment }) => match resolve(account, peer) {
-                Some(account) => self.seller.pay(account, payment).await,
-                None => no_account(),
+            Ok(Request::Pay { account, payment }) => match self.resolve_account(account, peer) {
+                Ok(account) => self.seller.pay(account, payment).await,
+                Err(reply) => reply,
             },
         };
         reply.encode()
+    }
+
+    fn resolve_account(
+        &self,
+        account: Option<AccountId>,
+        peer: Option<&str>,
+    ) -> Result<AccountId, Reply> {
+        if let Some(peer) = peer {
+            let derived = match account {
+                None => account_for_peer(peer),
+                Some(explicit) => {
+                    let default_id = account_for_peer(peer);
+                    if explicit == default_id {
+                        default_id
+                    } else {
+                        account_for_peer_subaccount(peer, explicit)
+                    }
+                }
+            };
+            self.peer_accounts
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .insert(derived);
+            return Ok(derived);
+        }
+        let Some(explicit) = account else {
+            return Err(no_account());
+        };
+        if self
+            .peer_accounts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains(&explicit)
+        {
+            return Err(Reply::error(
+                ErrorCode::Bad,
+                "account belongs to an authenticated peer",
+            ));
+        }
+        Ok(explicit)
     }
 
     async fn get(
@@ -146,10 +192,14 @@ impl PaidBlobProvider {
     }
 }
 
-/// The account a request is charged to: the one it names, or else the
-/// identity its carrier authenticated.
-fn resolve(account: Option<AccountId>, peer: Option<&str>) -> Option<AccountId> {
-    account.or_else(|| peer.map(account_for_peer))
+fn account_for_peer_subaccount(peer: &str, explicit: AccountId) -> AccountId {
+    const DOMAIN: &[u8] = b"hashtree-paid-retrieval-peer-subaccount-v1\0";
+    let mut input = Vec::with_capacity(DOMAIN.len() + peer.len() + 1 + explicit.len());
+    input.extend_from_slice(DOMAIN);
+    input.extend_from_slice(peer.as_bytes());
+    input.push(0);
+    input.extend_from_slice(&explicit);
+    sha256(&input)
 }
 
 fn no_account() -> Reply {

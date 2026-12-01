@@ -512,9 +512,14 @@ impl GitStorage {
             .get(&key)
             .ok_or_else(|| Error::ObjectNotFound(key.clone()))?;
 
-        let mut decoder = ZlibDecoder::new(compressed.as_slice());
+        let mut decoder = ZlibDecoder::new(compressed.as_slice()).take(512 * 1024 * 1024 + 1);
         let mut data = Vec::new();
         decoder.read_to_end(&mut data)?;
+        if data.len() > 512 * 1024 * 1024 {
+            return Err(Error::InvalidObjectFormat(
+                "decompressed git object exceeds size limit".to_string(),
+            ));
+        }
 
         GitObject::from_loose_format(&data)
     }
@@ -595,9 +600,14 @@ impl GitStorage {
     pub fn import_compressed_object(&self, oid: &str, compressed_data: Vec<u8>) -> Result<()> {
         let expected_oid = ObjectId::from_hex(oid)
             .ok_or_else(|| Error::InvalidObjectFormat(format!("invalid object id: {}", oid)))?;
-        let mut decoder = ZlibDecoder::new(compressed_data.as_slice());
+        let mut decoder = ZlibDecoder::new(compressed_data.as_slice()).take(512 * 1024 * 1024 + 1);
         let mut loose = Vec::new();
         decoder.read_to_end(&mut loose)?;
+        if loose.len() > 512 * 1024 * 1024 {
+            return Err(Error::InvalidObjectFormat(
+                "decompressed git object exceeds size limit".to_string(),
+            ));
+        }
         let object = GitObject::from_loose_format(&loose)?;
         let actual_oid = object.id();
         if actual_oid != expected_oid {
@@ -749,9 +759,12 @@ impl GitStorage {
         let compressed = objects.get(commit_oid)?;
 
         // Decompress the object
-        let mut decoder = ZlibDecoder::new(&compressed[..]);
+        let mut decoder = ZlibDecoder::new(&compressed[..]).take(16 * 1024 * 1024 + 1);
         let mut decompressed = Vec::new();
         decoder.read_to_end(&mut decompressed).ok()?;
+        if decompressed.len() > 16 * 1024 * 1024 {
+            return None;
+        }
 
         // Parse git object format: "type size\0content"
         let null_pos = decompressed.iter().position(|&b| b == 0)?;
@@ -799,9 +812,12 @@ impl GitStorage {
     }
 
     fn parse_compressed_object(compressed: &[u8]) -> Option<(ObjectType, Vec<u8>)> {
-        let mut decoder = ZlibDecoder::new(compressed);
+        let mut decoder = ZlibDecoder::new(compressed).take(512 * 1024 * 1024 + 1);
         let mut decompressed = Vec::new();
         decoder.read_to_end(&mut decompressed).ok()?;
+        if decompressed.len() > 512 * 1024 * 1024 {
+            return None;
+        }
 
         // Parse git object format: "type size\0content"
         let null_pos = decompressed.iter().position(|&b| b == 0)?;

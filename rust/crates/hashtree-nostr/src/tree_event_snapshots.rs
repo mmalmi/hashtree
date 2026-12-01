@@ -318,6 +318,17 @@ pub fn parse_tree_event_snapshot_permalink(input: &str) -> Option<TreeEventSnaps
     }
     parts.remove(0);
 
+    if parts.iter().any(|segment| {
+        segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.contains('/')
+            || segment.contains('\\')
+            || segment.contains('\0')
+    }) {
+        return None;
+    }
+
     if query_param(query_part, "snapshot") != Some("1") {
         return None;
     }

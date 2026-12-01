@@ -1,4 +1,4 @@
-use super::resolve_virtual_tree_host;
+use super::resolve_virtual_tree_host_for_request;
 use axum::http::{header, HeaderMap};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,11 +21,11 @@ pub(super) struct ParsedTreeRequestPath {
     pub path: Option<String>,
 }
 
-pub(super) fn request_virtual_tree_root(headers: &HeaderMap) -> Option<String> {
+pub(super) fn request_virtual_tree_root(headers: &HeaderMap, is_localhost: bool) -> Option<String> {
     headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
-        .and_then(resolve_virtual_tree_host)
+        .and_then(|host| resolve_virtual_tree_host_for_request(host, is_localhost))
 }
 
 pub(super) fn parse_virtual_tree_root(root: &str) -> Option<VirtualTreeRoot> {
