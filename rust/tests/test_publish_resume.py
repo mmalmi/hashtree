@@ -51,6 +51,9 @@ class PublishResumeTests(unittest.TestCase):
         self.yanked = set()
         self.uploads = []
         self.invalid_download = False
+        self.index_lag = {}
+        self.rate_limits = {}
+        self.sleeps = []
 
     def read_registry(self, request, **kwargs):
         url = request if isinstance(request, str) else request.full_url
@@ -59,6 +62,9 @@ class PublishResumeTests(unittest.TestCase):
             name = address.path.rsplit("/", 1)[-1]
             if name not in self.published:
                 raise HTTPError(url, 404, "unknown crate", {}, None)
+            if self.index_lag.get(name, 0) > 0:
+                self.index_lag[name] -= 1
+                raise HTTPError(url, 404, "index propagating", {}, None)
             entry = {"name": name, "vers": "1.0.0", "yanked": name in self.yanked,
                      "cksum": hashlib.sha256(self.published[name]).hexdigest()}
             return io.BytesIO(json.dumps(entry).encode() + b"\n")
@@ -78,6 +84,9 @@ class PublishResumeTests(unittest.TestCase):
         self.assertEqual(argv[:2], ["cargo", "publish"])
         name = argv[argv.index("-p") + 1]
         self.uploads.append(name)
+        if self.rate_limits.get(name):
+            error = self.rate_limits[name].pop(0)
+            return subprocess.CompletedProcess(argv, 1, error)
         if name in self.races:
             self.published[name] = self.races[name]
         if name in self.published:
@@ -85,7 +94,7 @@ class PublishResumeTests(unittest.TestCase):
         self.published[name] = self.local[name]
         return subprocess.CompletedProcess(argv, 0, "published\n")
 
-    def run_publisher(self):
+    def run_publisher(self, now=1796112900.0):
         packages = [
             {"name": "leaf", "version": "1.0.0", "publish": None, "dependencies": []},
             {"name": "hashtree-cli", "version": "1.0.0", "publish": None,
@@ -93,7 +102,9 @@ class PublishResumeTests(unittest.TestCase):
         ]
         meta = json.dumps({"packages": packages, "target_directory": str(self.target)})
         with patch.object(sys, "argv", [str(script)]), patch("subprocess.check_output", return_value=meta), \
-             patch("subprocess.run", side_effect=self.cargo), patch("urllib.request.urlopen", side_effect=self.read_registry):
+             patch("subprocess.run", side_effect=self.cargo), patch("urllib.request.urlopen", side_effect=self.read_registry), \
+             patch.object(publisher.time, "sleep", side_effect=self.sleeps.append), \
+             patch.object(publisher.time, "time", return_value=now):
             publisher.main()
 
     def test_identical_and_unchanged_carried_forward_do_not_upload(self):
@@ -135,6 +146,26 @@ class PublishResumeTests(unittest.TestCase):
         self.races["leaf"] = self.local["leaf"]
         self.run_publisher()
         self.assertEqual(self.plan, self.uploads)
+
+    def test_waits_for_index_visibility_before_publishing_dependent(self):
+        self.index_lag["leaf"] = 2
+        self.run_publisher()
+        self.assertEqual(self.plan, self.uploads)
+        self.assertEqual(0, self.index_lag["leaf"])
+        self.assertEqual([publisher.INDEX_POLL_INTERVAL_SECONDS] * 2, self.sleeps)
+
+    def test_retries_after_crates_io_rate_limit(self):
+        self.rate_limits["leaf"] = [
+            "error: failed to publish to registry\n"
+            "Caused by:\n"
+            "  the remote server responded with an error (status 429 Too Many Requests): "
+            "You have published too many versions of existing crates in a short amount of time. "
+            "Please try again after Tue, 01 Dec 2026 08:15:32 GMT\n"
+        ]
+        # 2026-12-01T08:15:00Z = 1796112900 -> retry at +32s + 2s buffer = 34s
+        self.run_publisher(now=1796112900.0)
+        self.assertEqual(["leaf", "leaf", "hashtree-cli"], self.uploads)
+        self.assertEqual([34.0], self.sleeps)
 
 
 if __name__ == "__main__":

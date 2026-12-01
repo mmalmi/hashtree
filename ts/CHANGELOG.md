@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## TypeScript runtime 0.5.55 - 2026-12-01
+
+- Core 0.4.3 verifies SHA-256 digests and enforces a 128-level recursion cap in
+  `verifyTree`, bounds Blossom single and batch response sizes, validates
+  32-byte hashes and 64-hex keys, checks decoded MessagePack nesting and tree
+  node fields, and bounds BEP52 Merkle proof geometry.
+- Index 0.1.16 caps acronym search expansion word length at 256 characters to
+  prevent ReDoS on pathological queries.
+- Git 0.1.11 rejects unsafe characters and traversal segments in `htree://`
+  URIs and validates root encryption key hex lengths.
+- Nostr 0.2.8 verifies Nostr event IDs and Schnorr signatures via `nostr-tools`
+  across root resolvers and signed event snapshots, validates MessagePack text
+  fields, and rejects unsafe permalink path segments.
+- Worker 0.4.35 verifies relay root events before accepting or caching roots,
+  validates Blossom hash hex and HTTP/loopback runtime server URLs, hardens
+  `nostr-wasm` key/entropy/hex validation, and sanitizes downloaded media
+  filenames.
+
 ## TypeScript runtime 0.5.54 - 2026-11-28
 
 - FIPS transport 0.5.5 requires the corrected FIPS runtime 0.0.67 core and

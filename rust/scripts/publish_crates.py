@@ -1,17 +1,31 @@
 """Publish workspace crates in dependency order, resuming an interrupted release."""
 import argparse
+from email.utils import parsedate_to_datetime
 from graphlib import TopologicalSorter
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from urllib.error import HTTPError
 import urllib.request
+
+
+RATE_LIMIT_RE = re.compile(r"status 429\b|429 Too Many Requests")
+RETRY_AFTER_RE = re.compile(
+    r"Please try again after ([A-Za-z]{3},\s+\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+GMT)"
+)
+DEFAULT_RATE_LIMIT_WAIT_SECONDS = 65.0
+MAX_RATE_LIMIT_WAIT_SECONDS = 900.0
+MAX_RATE_LIMIT_RETRIES = 5
+INDEX_VISIBILITY_TIMEOUT_SECONDS = 120.0
+INDEX_POLL_INTERVAL_SECONDS = 2.0
 
 
 def registry_read(url):
@@ -97,13 +111,52 @@ def verified_existing(name, version, package_dir):
     return True
 
 
-def publish_release(plan, crates, flags):
+def rate_limit_delay(output, now=None):
+    if not RATE_LIMIT_RE.search(output):
+        return None
+    match = RETRY_AFTER_RE.search(output)
+    if match:
+        current_time = time.time if now is None else now
+        retry_at = parsedate_to_datetime(match.group(1)).timestamp()
+        delay = retry_at - current_time() + 2.0
+        return max(5.0, min(delay, MAX_RATE_LIMIT_WAIT_SECONDS))
+    return DEFAULT_RATE_LIMIT_WAIT_SECONDS
+
+
+def wait_for_registry(name, version, timeout=INDEX_VISIBILITY_TIMEOUT_SECONDS,
+                      interval=INDEX_POLL_INTERVAL_SECONDS,
+                      sleep=None, monotonic=None):
+    sleep_fn = time.sleep if sleep is None else sleep
+    monotonic_fn = time.monotonic if monotonic is None else monotonic
+    deadline = monotonic_fn() + timeout
+    while True:
+        if registry_checksum(name, version) is not None:
+            return
+        remaining = deadline - monotonic_fn()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"{name}@{version} did not appear on crates.io index within {int(timeout)}s"
+            )
+        sleep_fn(min(interval, remaining))
+
+
+def publish_env():
+    env = os.environ.copy()
+    env.setdefault("CARGO_INCREMENTAL", "0")
+    env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
+    return env
+
+
+def publish_release(plan, crates, flags, graph=None, sleep=None,
+                    now=None, monotonic=None):
     # Stage all packages together so Cargo can resolve dependencies which have
     # yet to be published. A stale target/package archive must never be evidence.
+    sleep_fn = time.sleep if sleep is None else sleep
+    env = publish_env()
     with tempfile.TemporaryDirectory(prefix="hashtree-publish-") as target:
         subprocess.run(["cargo", "package", "--locked", "--no-verify", "--registry", "crates-io",
                         "--target-dir", target] + [arg for name in plan for arg in ("-p", name)],
-                       check=True)
+                       check=True, env=env)
         package_dir = Path(target) / "package"
         pending = []
         for name in plan:
@@ -111,17 +164,37 @@ def publish_release(plan, crates, flags):
             if not verified_existing(name, version, package_dir):
                 pending.append((name, version))
 
-        for name, version in pending:
+        for index, (name, version) in enumerate(pending):
             spec = f"{name}@{version}"
-            print(f"Publishing {spec}", flush=True)
-            result = subprocess.run(flags + ["-p", name], stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, text=True)
-            if result.returncode:
-                duplicate = rf"^error: crate {re.escape(spec)} already exists on crates\.io index$"
+            duplicate = rf"^error: crate {re.escape(spec)} already exists on crates\.io index$"
+            attempts = 0
+            published_now = False
+            while True:
+                print(f"Publishing {spec}", flush=True)
+                result = subprocess.run(flags + ["-p", name], stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True, env=env)
+                if result.returncode == 0:
+                    print(result.stdout, end="")
+                    published_now = True
+                    break
                 if re.search(duplicate, result.stdout, re.MULTILINE) and verified_existing(name, version, package_dir):
+                    break
+                delay = rate_limit_delay(result.stdout, now=now)
+                if delay is not None and attempts < MAX_RATE_LIMIT_RETRIES:
+                    attempts += 1
+                    print(f"Rate limited publishing {spec}; waiting {delay:.0f}s before retry {attempts}/{MAX_RATE_LIMIT_RETRIES}",
+                          flush=True)
+                    sleep_fn(delay)
                     continue
                 sys.exit(result.stdout)
-            print(result.stdout, end="")
+
+            needs_index_wait = (
+                name == "hashtree-cli"
+                or (graph is None and index < len(pending) - 1)
+                or (graph is not None and any(name in graph.get(other, ()) for other, _ in pending[index + 1:]))
+            )
+            if published_now and needs_index_wait:
+                wait_for_registry(name, version, sleep=sleep_fn, monotonic=monotonic)
 
 
 def main():
@@ -153,12 +226,12 @@ def main():
     if args.dry_run:
         # Cargo stages the unpublished dependencies together for verification.
         subprocess.run(flags + ["--dry-run", "--allow-dirty"] +
-                       [arg for name in plan for arg in ("-p", name)], check=True)
+                       [arg for name in plan for arg in ("-p", name)], check=True, env=publish_env())
         return
 
     try:
-        publish_release(plan, crates, flags)
-    except (OSError, ValueError, KeyError, tarfile.TarError) as error:
+        publish_release(plan, crates, flags, graph=graph)
+    except (OSError, ValueError, KeyError, tarfile.TarError, TimeoutError) as error:
         sys.exit(f"Cannot verify registry release: {error}")
 
 
