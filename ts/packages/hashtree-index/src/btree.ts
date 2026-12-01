@@ -1129,13 +1129,38 @@ export function unescapeKey(name: string): string {
 }
 
 function compareKeys(left: string, right: string): number {
-  if (left < right) return -1;
-  if (left > right) return 1;
-  return 0;
+  if (left === right) return 0;
+  const leftLen = left.length;
+  const rightLen = right.length;
+  for (let i = 0; i < leftLen && i < rightLen; i += 1) {
+    const a = left.charCodeAt(i);
+    const b = right.charCodeAt(i);
+    if (a !== b) {
+      // UTF-8 byte order matches Unicode scalar value order. UTF-16 code units
+      // agree below 0xD800, while surrogate pairs (U+10000+) sort after BMP
+      // code points 0xE000..0xFFFF in UTF-8 even though their high surrogates
+      // are 0xD800..0xDBFF.
+      if (a < 0xd800 && b < 0xd800) {
+        return a < b ? -1 : 1;
+      }
+      const cpA = left.codePointAt(i)!;
+      const cpB = right.codePointAt(i)!;
+      return cpA < cpB ? -1 : 1;
+    }
+  }
+  return leftLen < rightLen ? -1 : 1;
 }
 
-function incrementPrefix(str: string): string {
+function incrementPrefix(str: string): string | undefined {
   if (str.length === 0) return str;
-  const lastChar = str.charCodeAt(str.length - 1);
-  return str.slice(0, -1) + String.fromCharCode(lastChar + 1);
+  const chars = Array.from(str);
+  const last = chars.pop()!;
+  let nextCodePoint = last.codePointAt(0)! + 1;
+  if (nextCodePoint === 0xd800) {
+    nextCodePoint = 0xe000;
+  }
+  if (nextCodePoint > 0x10ffff) {
+    return undefined;
+  }
+  return chars.join('') + String.fromCodePoint(nextCodePoint);
 }

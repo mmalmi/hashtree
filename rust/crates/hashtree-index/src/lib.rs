@@ -801,8 +801,10 @@ impl<S: Store> BTree<S> {
         }
 
         let final_entries = final_entries.into_iter().collect::<Vec<_>>();
-        let mut nodes = Vec::with_capacity(final_entries.len().div_ceil(self.max_keys));
-        for chunk in final_entries.chunks(self.max_keys) {
+        let ranges = balanced_chunk_ranges(final_entries.len(), self.max_keys);
+        let mut nodes = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let chunk = &final_entries[range];
             let cid = self.create_leaf(chunk).await?;
             nodes.push(BuiltNode {
                 first_key: chunk[0].0.clone(),
@@ -1154,8 +1156,10 @@ impl<S: Store> BTree<S> {
             }
         }
 
-        let mut nodes = Vec::with_capacity(final_entries.len().div_ceil(self.max_keys));
-        for chunk in final_entries.chunks(self.max_keys) {
+        let ranges = balanced_chunk_ranges(final_entries.len(), self.max_keys);
+        let mut nodes = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let chunk = &final_entries[range];
             let cid = self.create_leaf_with_links(chunk).await?;
             nodes.push(BuiltNode {
                 first_key: chunk[0].0.clone(),
@@ -1170,8 +1174,10 @@ impl<S: Store> BTree<S> {
         &self,
         children: Vec<BuiltNode>,
     ) -> Result<Vec<BuiltNode>, BTreeError> {
-        let mut nodes = Vec::with_capacity(children.len().div_ceil(self.max_keys));
-        for chunk in children.chunks(self.max_keys) {
+        let ranges = balanced_chunk_ranges(children.len(), self.max_keys);
+        let mut nodes = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let chunk = &children[range];
             let cid = self.create_internal_node(chunk).await?;
             nodes.push(BuiltNode {
                 first_key: chunk[0].first_key.clone(),
@@ -2051,6 +2057,23 @@ fn increment_prefix(value: &str) -> Option<String> {
     let next = char::from_u32(last as u32 + 1)?;
     chars.push(next);
     Some(chars.into_iter().collect())
+}
+
+fn balanced_chunk_ranges(len: usize, max_chunk: usize) -> Vec<std::ops::Range<usize>> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let chunk_count = len.div_ceil(max_chunk);
+    let base = len / chunk_count;
+    let extra = len % chunk_count;
+    let mut ranges = Vec::with_capacity(chunk_count);
+    let mut start = 0;
+    for index in 0..chunk_count {
+        let size = base + usize::from(index < extra);
+        ranges.push(start..start + size);
+        start += size;
+    }
+    ranges
 }
 
 fn cid_equals(left: &Cid, right: &Cid) -> bool {

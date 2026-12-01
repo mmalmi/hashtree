@@ -937,6 +937,62 @@ describe('BTree', () => {
       expect(names).toContain('日本語');
       expect(names).toContain('émoji🎉');
     });
+
+    it('should sort and route supplementary unicode keys in UTF-8 code-point order matching Rust', async () => {
+      const smallTree = new BTree(store, { order: 4 });
+      const cidA: CID = { hash: fromHex('11'.repeat(32)) };
+      const cidB: CID = { hash: fromHex('22'.repeat(32)) };
+      const cidC: CID = { hash: fromHex('33'.repeat(32)) };
+      const cidD: CID = { hash: fromHex('44'.repeat(32)) };
+      const cidE: CID = { hash: fromHex('55'.repeat(32)) };
+
+      // Fullwidth 'ｎ' is U+FF4E (UTF-8: EF BD 8E, UTF-16: 0xFF4E).
+      // Mathematical bold '𝐁' is U+1D401 (UTF-8: F0 9D 90 81, UTF-16: 0xD835 0xDC01).
+      // In UTF-8 / Rust str::cmp, U+FF4E < U+1D401, whereas UTF-16 puts 0xD835 < 0xFF4E.
+      const keys: Array<[string, CID]> = [
+        ['t:alpha', cidA],
+        ['t:ｎｏｓｔｒ', cidB],
+        ['t:𝐁𝐥𝐨𝐜𝐤𝐩𝐚𝐫𝐭𝐲', cidC],
+        ['tag:fips:01', cidD],
+        ['tag:fips:02', cidE],
+      ];
+
+      const root = await smallTree.buildLinks(keys);
+      expect(root).not.toBeNull();
+
+      // Verify exact UTF-8 traversal order
+      const traversed: string[] = [];
+      for await (const [k] of smallTree.linksEntries(root)) {
+        traversed.push(k);
+      }
+      expect(traversed).toEqual([
+        't:alpha',
+        't:ｎｏｓｔｒ',
+        't:𝐁𝐥𝐨𝐜𝐤𝐩𝐚𝐫𝐭𝐲',
+        'tag:fips:01',
+        'tag:fips:02',
+      ]);
+
+      // Verify point lookups across the U+FF4E / U+1D401 split boundary
+      for (const [k, expected] of keys) {
+        const found = await smallTree.getLink(root, k);
+        expect(found).not.toBeNull();
+        expect(toHex(found!.hash)).toBe(toHex(expected.hash));
+      }
+
+      // Verify prefix lookup ending in supplementary code point
+      const boldPrefix: string[] = [];
+      for await (const [k] of smallTree.prefixLinks(root!, 't:𝐁')) {
+        boldPrefix.push(k);
+      }
+      expect(boldPrefix).toEqual(['t:𝐁𝐥𝐨𝐜𝐤𝐩𝐚𝐫𝐭𝐲']);
+
+      const fipsPrefix: string[] = [];
+      for await (const [k] of smallTree.prefixLinks(root!, 'tag:fips:')) {
+        fipsPrefix.push(k);
+      }
+      expect(fipsPrefix).toEqual(['tag:fips:01', 'tag:fips:02']);
+    });
   });
 });
 

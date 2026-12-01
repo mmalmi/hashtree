@@ -1172,3 +1172,54 @@ fn bulk_string_build_matches_incremental_entries() {
 fn escaping_matches_typescript() {
     assert_eq!(escape_key("a/b%c\0"), "a%2Fb%25c%00");
 }
+
+#[test]
+fn repeated_reverse_order_link_updates_stay_balanced() {
+    block_on(async {
+        let store = Arc::new(MemoryStore::new());
+        let tree = HashTree::new(HashTreeConfig::new(Arc::clone(&store)).public());
+        let btree = BTree::new(Arc::clone(&store), BTreeOptions { order: Some(32) });
+
+        // Simulate 400 sequential commits each prepending a smaller (reverse-timestamp) key.
+        // Previously, chunks(31) split 32 -> (31, 1) on every commit, causing leftmost depth
+        // to grow linearly (~14+ levels instead of <= 3).
+        let mut root = None;
+        for step in (0..400usize).rev() {
+            let key = format!("{step:08x}:event");
+            root = btree
+                .update_links(root.as_ref(), [(key, Some(cid_from_seed(step)))])
+                .await
+                .unwrap();
+        }
+        let root = root.expect("non-empty root");
+
+        let mut depth = 0usize;
+        let mut current = root.clone();
+        loop {
+            depth += 1;
+            let entries = tree.list_directory(&current).await.unwrap();
+            assert!(!entries.is_empty());
+            if entries.iter().any(|entry| entry.link_type != LinkType::Dir) {
+                break;
+            }
+            let first = entries
+                .into_iter()
+                .min_by(|a, b| {
+                    hashtree_index::unescape_key(&a.name)
+                        .cmp(&hashtree_index::unescape_key(&b.name))
+                })
+                .unwrap();
+            current = Cid {
+                hash: first.hash,
+                key: first.key,
+            };
+        }
+
+        assert!(
+            depth <= 3,
+            "expected balanced depth <= 3 for 400 prepends, got {depth}"
+        );
+        let validation = btree.validate_link_tree(Some(&root)).await.unwrap();
+        assert_eq!(validation.links, 400);
+    });
+}
