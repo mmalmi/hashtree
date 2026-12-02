@@ -932,7 +932,9 @@ async fn flush_pending_batch(
     *pending_tokens = 0;
 
     // Parallel document enrichment (stemming + topic classification) across all CPU cores!
-    let docs: Vec<SearchDocument> = batch_events
+    let mut docs: Vec<SearchDocument> = Vec::with_capacity(batch_events.len());
+    let mut kept_events: Vec<StoredNostrEvent> = Vec::with_capacity(batch_events.len());
+    let enriched: Vec<SearchDocument> = batch_events
         .par_iter()
         .map(|ev| {
             let pk = ev.pubkey.to_lowercase();
@@ -940,6 +942,37 @@ async fn flush_pending_batch(
             create_enriched_post_search_document(ev, names)
         })
         .collect();
+    for (ev, doc) in batch_events.into_iter().zip(enriched) {
+        let too_large = doc.value.as_ref().is_some_and(|v| {
+            serde_json::to_string(v).map_or(true, |escaped| {
+                escaped.len() + 1_024 > hashtree_index::routed::PACKED_PAGE_MAX_VALUE_BYTES
+            })
+        });
+        if too_large {
+            println!(
+                "{}",
+                json!({
+                    "event": "skipped-oversized-doc",
+                    "id": ev.id,
+                    "kind": ev.kind,
+                    "contentBytes": ev.content.len(),
+                })
+            );
+            continue;
+        }
+        kept_events.push(ev);
+        docs.push(doc);
+    }
+    let batch_events = kept_events;
+    if batch_events.is_empty() {
+        pending_seen_ids.clear();
+        pending_author_adds.clear();
+        pending_author_other_adds.clear();
+        if let Some(c) = cursor {
+            db.save_kind_cursor(c)?;
+        }
+        return Ok(());
+    }
 
     let build_opts = RoutedBaseRunBuildOptions {
         max_documents: batch_size,

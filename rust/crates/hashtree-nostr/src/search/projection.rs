@@ -2,10 +2,15 @@
 
 use std::sync::OnceLock;
 
+use hashtree_index::routed::PACKED_PAGE_MAX_VALUE_BYTES;
 use nostr::Event as NostrEvent;
 use regex::Regex;
 
 use crate::StoredNostrEvent;
+
+/// Conservative margin for `StoredDocument { lengths, value }` envelope overhead around the
+/// double-JSON-escaped `PostSearchDocumentValue` payload.
+const MAX_STORED_DOCUMENT_INNER_VALUE_MARGIN: usize = 1_024;
 
 /// Non-post Nostr protocol noise kinds skipped at the B-tree key level.
 pub const PROTOCOL_NOISE_KINDS: &[u32] = &[0, 3, 5, 6, 7, 16, 9_735, 10_000, 10_002, 30_000];
@@ -55,6 +60,30 @@ fn has_searchable_word_regex() -> &'static Regex {
 pub fn is_useful_search_event(event: &StoredNostrEvent) -> bool {
     if event.kind == 5 {
         return false;
+    }
+    // Reject events too large to fit inside a single 256 KiB packed page entry value
+    // once double-JSON-encoded inside `StoredDocument { lengths, value }`.
+    let raw_bytes: usize = event.content.len()
+        + event
+            .tags
+            .iter()
+            .map(|t| t.iter().map(String::len).sum::<usize>() + t.len() * 4)
+            .sum::<usize>();
+    if raw_bytes > PACKED_PAGE_MAX_VALUE_BYTES.saturating_sub(16_384) {
+        return false;
+    }
+    if raw_bytes > 96_000 {
+        let Ok(inner) = serde_json::to_string(event) else {
+            return false;
+        };
+        let Ok(double_escaped) = serde_json::to_string(&inner) else {
+            return false;
+        };
+        if double_escaped.len() + MAX_STORED_DOCUMENT_INNER_VALUE_MARGIN
+            > PACKED_PAGE_MAX_VALUE_BYTES
+        {
+            return false;
+        }
     }
     let trimmed = event.content.trim();
     if trimmed.starts_with('{') && trimmed.ends_with('}') {

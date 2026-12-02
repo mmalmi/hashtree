@@ -157,3 +157,19 @@ async fn routed_catalog_build_compact_and_open_roundtrip() {
         std::fs::write(dir.join("root.txt"), nhash_encode(&catalog.root).unwrap()).unwrap();
     }
 }
+
+#[test]
+fn oversized_event_rejected_before_packed_page_limit() {
+    let keys = Keys::generate();
+    let huge = sign_stored(
+        &keys,
+        30023,
+        &"\"quote\" ".repeat(25_000),
+        vec![],
+        1_700_000_000,
+    );
+    assert!(
+        !is_useful_search_event(&huge),
+        "oversized event whose double-escaped StoredDocument exceeds 256 KiB must be rejected"
+    );
+}
