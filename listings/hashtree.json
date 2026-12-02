@@ -1,0 +1,9 @@
+{
+  "schema": "haps.listing.v1",
+  "channel": "haps",
+  "publisher": "336f319763657d6b0e65a5b5876719e8c8dcdcf9396852be71ee26b73368b29b",
+  "id": "hashtree",
+  "name": "Hashtree",
+  "summary": "Share files by hash and publish Git repositories from the terminal.",
+  "description": "Use htree add to give a file or folder a content hash. Share the hash when you want someone to get that exact version, or publish a signed name on Nostr so readers can follow your updates.\n\nThe included git-remote-htree helper lets you clone, fetch and push htree:// repositories with ordinary Git commands. Repositories can be public or shared through an encrypted link. The htree-cashu helper adds wallet commands such as htree cashu balance."
+}

@@ -459,3 +459,10 @@ checksums and package layout before upload, then requires Nostr acknowledgement.
 A Haps failure fails the final release; byte-identical retries reuse the signed
 package versions. Iris Git, native updaters and Haps consume the same release
 artifacts; Android/iOS and native installer channels retain their existing gates.
+
+The [Hashtree listing](../listings/hashtree.json) supplies the store copy for
+all five desktop targets. After a copy change or a new package release, run
+Haps' `catalog-web/scripts/prepare-listing.mjs` with this file as `--source`
+and the current signed `hashtree` head as `--head`. Follow the listing update
+procedure in Haps' `PUBLISHING.md` to review and publish the draft. This updates
+the listing without rebuilding the tools or changing any release IDs.
