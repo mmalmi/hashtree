@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## TypeScript runtime 0.5.57 - 2026-12-02
+
+- Nostr pubsub 0.1.13 adds a public runtime that automatically reads the default
+  Hashtree event index alongside relays and follows signed root updates.
+  Explicit relay scopes and cache-only reads keep their existing behavior.
+
 ## TypeScript runtime 0.5.56 - 2026-12-02
 
 - Index 0.1.17 orders and routes B-tree keys in UTF-8 code-point order matching

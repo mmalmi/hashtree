@@ -36,3 +36,6 @@ export {
 
 export { HashtreeRuntimeEventStore } from './runtimeStore.js';
 export type { HashtreeRuntimeState, HashtreeRuntimeStateStorage } from './runtimeStore.js';
+
+export { createNostrRuntime, type PublicNostrRuntimeOptions } from './publicRuntime.js';
+export type { NostrRuntime } from 'nostr-pubsub';

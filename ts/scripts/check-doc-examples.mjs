@@ -25,7 +25,7 @@ const documents = [
   ['packages/hashtree-git/README.md', ['htree://self/myrepo#private\nmyrepo\nprivate']],
   ['packages/hashtree-merge/README.md', ['updated\nedits\n2']],
   ['packages/hashtree-nostr/README.md', [null, 'Hello from Nostr\nHello from Nostr']],
-  ['packages/hashtree-nostr-pubsub/README.md', ['Indexed note']],
+  ['packages/hashtree-nostr-pubsub/README.md', [null, 'Indexed note']],
 ];
 
 try {
