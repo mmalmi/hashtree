@@ -148,21 +148,52 @@ def publish_env():
 
 
 def publish_release(plan, crates, flags, graph=None, sleep=None,
-                    now=None, monotonic=None):
-    # Stage all packages together so Cargo can resolve dependencies which have
-    # yet to be published. A stale target/package archive must never be evidence.
+                    now=None, monotonic=None, allow_dirty=False):
+    # Stage unpublished packages together so Cargo can resolve dependencies
+    # which have yet to be published. Verify already-published crates whose
+    # workspace dependencies are also on crates.io in isolation so Cargo keeps
+    # the registry checksums in their generated Cargo.lock rather than
+    # substituting a freshly packaged local sibling with a new VCS sha1.
     sleep_fn = time.sleep if sleep is None else sleep
     env = publish_env()
+    package_flags = ["cargo", "package", "--locked", "--no-verify", "--registry", "crates-io"]
+    if allow_dirty:
+        package_flags.append("--allow-dirty")
+
+    existing = {name: registry_checksum(name, crates[name]["version"]) for name in plan}
+    isolated_existing = set()
+    for name in plan:
+        deps = () if graph is None else graph.get(name, ())
+        if existing[name] is not None and all(dep in isolated_existing for dep in deps):
+            isolated_existing.add(name)
+
     with tempfile.TemporaryDirectory(prefix="hashtree-publish-") as target:
-        subprocess.run(["cargo", "package", "--locked", "--no-verify", "--registry", "crates-io",
-                        "--target-dir", target] + [arg for name in plan for arg in ("-p", name)],
-                       check=True, env=env)
-        package_dir = Path(target) / "package"
-        pending = []
-        for name in plan:
+        target_path = Path(target)
+        for index, name in enumerate(plan):
+            if name not in isolated_existing:
+                continue
             version = crates[name]["version"]
-            if not verified_existing(name, version, package_dir):
-                pending.append((name, version))
+            crate_target = target_path / f"existing-{index}"
+            subprocess.run(
+                package_flags + ["--target-dir", str(crate_target), "-p", name],
+                check=True, env=env,
+            )
+            if not verified_existing(name, version, crate_target / "package"):
+                raise ValueError(f"{name}@{version} disappeared from crates.io index during verification")
+
+        remaining = [name for name in plan if name not in isolated_existing]
+        pending = []
+        package_dir = target_path / "package"
+        if remaining:
+            subprocess.run(
+                package_flags + ["--target-dir", target]
+                + [arg for name in remaining for arg in ("-p", name)],
+                check=True, env=env,
+            )
+            for name in remaining:
+                version = crates[name]["version"]
+                if not verified_existing(name, version, package_dir):
+                    pending.append((name, version))
 
         for index, (name, version) in enumerate(pending):
             spec = f"{name}@{version}"

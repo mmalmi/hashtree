@@ -54,6 +54,7 @@ class PublishResumeTests(unittest.TestCase):
         self.index_lag = {}
         self.rate_limits = {}
         self.sleeps = []
+        self.package_batches = []
 
     def read_registry(self, request, **kwargs):
         url = request if isinstance(request, str) else request.full_url
@@ -76,10 +77,16 @@ class PublishResumeTests(unittest.TestCase):
         if argv[1] == "package":
             self.assertIn("--locked", argv)
             self.assertIn("--no-verify", argv)
+            selected = [argv[i + 1] for i, token in enumerate(argv) if token == "-p"]
+            self.package_batches.append(selected)
             directory = Path(argv[argv.index("--target-dir") + 1]) / "package"
             directory.mkdir(parents=True, exist_ok=True)
-            for name in self.plan:
-                (directory / f"{name}-1.0.0.crate").write_bytes(self.local[name])
+            for name in selected:
+                data = self.local[name]
+                # Simulate Cargo substituting a newly packaged sibling's VCS-changed checksum into Cargo.lock.
+                if len(selected) > 1 and name == "hashtree-cli" and "leaf" in selected and "leaf" in self.published:
+                    data = crate(name, changed={"Cargo.lock": b"local sibling checksum"})
+                (directory / f"{name}-1.0.0.crate").write_bytes(data)
             return subprocess.CompletedProcess(argv, 0, "")
         self.assertEqual(argv[:2], ["cargo", "publish"])
         name = argv[argv.index("-p") + 1]
@@ -112,6 +119,7 @@ class PublishResumeTests(unittest.TestCase):
         self.published["hashtree-cli"] = crate("hashtree-cli", revision="b" * 40)
         self.run_publisher()
         self.assertEqual([], self.uploads)
+        self.assertEqual([["leaf"], ["hashtree-cli"]], self.package_batches)
 
     def test_late_conflict_blocks_every_upload(self):
         for change in ["src/lib.rs", "Cargo.toml", "Cargo.toml.orig", "Cargo.lock", "new-file"]:

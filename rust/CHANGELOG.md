@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.5.4 - 2026-12-02
+
+- **B-tree & search performance (`hashtree-index 0.3.2`):** Optimize Rust B-tree node encoding/decoding, point lookups, prefix/range iteration, diffing, mutations, and full-text search hot paths; fix unbalanced B-tree node splitting on overflow.
+- **Reverse-proxy keep-alive & Blossom hedging (`hashtree-cli 0.5.4`, `hashtree-blossom 0.3.2`, `hashtree-client 0.2.2`, `hashtree-config 0.2.85`):** Extend loopback HTTP/1.1 keep-alive/header timeout to 300 s (keeping 30 s for non-loopback peers) to eliminate reverse-proxy TCP RST races; suppress redundant Blossom/client download hedges while a primary `200 OK` response is actively streaming body chunks (still hedging on 150 ms header stalls, 3 s body stalls, or misses/errors) and preserve `read_servers` priority order so CDN tiers precede write origins.
+- **Archive ingestion (`hashtree-cli 0.5.4`):** Validate public Hashtree and Haps subtypes in forward Nostr archive imports.
+- **Release & CI hardening:** Harden crates.io publication with isolated verification of unchanged crates, sparse-index visibility polling, and HTTP 429 retry/backoff; consolidate integration test binaries and optimize CI/release builds across `hashtree-cli`, `git-remote-htree`, `hashtree-lmdb`, and `hashtree-nostr`.
+
 ## 0.5.3 - 2026-11-30
 
 - A default `cargo install hashtree-cli` includes the Git remote helper.
