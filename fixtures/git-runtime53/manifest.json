@@ -1,10 +1,10 @@
 {
-  "source": "a6855f16ee80d25c8bec5ba42f055f1c047003e1",
-  "tree": "cfa5701dfdb23af2aef10fde0187fd15899f8cbc",
-  "epoch": 1795826347,
-  "archiveSha256": "707d5691300fced110eefa0ff21bda331e2e0c541f5f134eb3582a64e1c89aa8",
-  "packageSha256": "27b3d743c9eff91d3752e47fa41024f8c55207be134f6cc26dc36d9b47022af8",
-  "lockSha256": "186fd8fddda11417dd7c825cfa21c98974bacd0a54b3c39d80dbc5e5b798f8bf",
+  "source": "71451a77583c687eebd81953c5f747f4093aaff7",
+  "tree": "230f5ce2f7b11c7b1f26433e3c6d9c67e94c764d",
+  "epoch": 1796209615,
+  "archiveSha256": "7bd2adf8c241778ce982ac2767008519a476bf9a89b76e01277f7092a85f3501",
+  "packageSha256": "569babb36e7e53589d7ca84ffb2a609747e63afee6a93f420edbcae1131d1ad4",
+  "lockSha256": "8dbe9ff1101992e1d18ed10e96398b3b9150ff5fc6d222befc8771afcbb8562d",
   "pnpm": {
     "url": "https://registry.npmjs.org/pnpm/-/pnpm-10.23.0.tgz",
     "sha256": "a1cdd7b468386a9d78a081da05d6049d7e598db62a299db92df21a7062a4b183"
@@ -21,7 +21,7 @@
   },
   "image": "mcr.microsoft.com/playwright@sha256:83192064c7510f7ee73dd63dc5f22a5e01a92c81a2e6a9c715d9e3fe55471fd9",
   "baseline": {
-    "source": "a767c5b6d0532646d49bd9a47f058576ee9355a7",
-    "sha256": "3c9edf56c13298ec18fb4424e47cbb7f14d01e2ae8c3d159aeafa865dead1d84"
+    "source": "fcabeff277db8a32f8876f4746ea656d887a8f37",
+    "sha256": "e33d113cb3136c07c0e90ffc6ba43207da2f2fefa2cda78dda35da718996de67"
   }
 }

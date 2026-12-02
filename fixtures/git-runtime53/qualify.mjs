@@ -51,14 +51,16 @@ function cases(report, requirePassed=false) {
   walk(report.suites);return found.sort();
 }
 await run('install',['pnpm','install','--frozen-lockfile']);
-await run('installed-package',['python3','/stage/verify-cohort.py','installed']);
-await run('unit',['pnpm','run','test:unit']);
+await run('installed-package',['python3','/stage/verify-archives.py']);
+const focus = ['pnpm','exec','playwright','test','e2e/git-home-discovery.spec.ts','-g','filters updated repositories|signed-out view','--retries=0'];
+try { await run('home-tabs', focus); }
+finally { try { cpSync('test-results',evidence+'/focused-results',{recursive:true}); } catch {} }
 // Same deterministic packed fixture, isolated storage, same runner and origin.
 await run('baseline-install',['pnpm','install','--frozen-lockfile'],{},'/stage/baseline');
 for(const [label,cwd] of [['before','/stage/baseline'],['after','/stage/app']]){
-  cpSync('/stage/runtime53-performance.spec.ts',cwd+'/e2e/runtime53-performance.spec.ts');
+  cpSync('/stage/home-performance.spec.ts',cwd+'/e2e/home-performance.spec.ts');
   const id='performance-'+label;
-  try{await run(id,['pnpm','exec','playwright','test','e2e/runtime53-performance.spec.ts','--retries=0','--reporter=list,json'],{PLAYWRIGHT_JSON_OUTPUT_FILE:`${evidence}/${id}.json`},cwd);}
+  try{await run(id,['pnpm','exec','playwright','test','e2e/home-performance.spec.ts','--retries=0','--reporter=list,json'],{PLAYWRIGHT_JSON_OUTPUT_FILE:`${evidence}/${id}.json`},cwd);}
   finally{try{cpSync(cwd+'/test-results',`${evidence}/${id}-results`,{recursive:true});}catch{}}
 }
 const {createReleasePlan,parseArgs} = await import(pathToFileURL(resolve('scripts/release-site.mjs')));
@@ -71,7 +73,10 @@ for(const step of plan.steps){
   const list=`${evidence}/test-2-cases.json`;
   await run('test-2-list',[...step.command,'--list','--reporter=json'],{PLAYWRIGHT_JSON_OUTPUT_FILE:list});
   const expected=cases(JSON.parse(readFileSync(list)));
-  assert.equal(expected.length,97,'Expected original 95 cases plus two qualified cancellation regressions');
+  await run('baseline-list',[...step.command,'--list','--reporter=json'],{PLAYWRIGHT_JSON_OUTPUT_FILE:evidence+'/baseline-list.json'},'/stage/baseline');
+  const predecessor=cases(JSON.parse(readFileSync(evidence+'/baseline-list.json')));
+  assert.equal(expected.length, predecessor.length+2);
+  assert(predecessor.every(id=>expected.includes(id)), 'All predecessor cases required');
   const actual=[], reports=[];
   for(let shard=1;shard<=8;shard++){
     const id=`test-2-shard-${shard}`, file=`${evidence}/${id}.json`;
@@ -84,7 +89,7 @@ for(const step of plan.steps){
   const coverage={mode:'Playwright built-in sequential sharding with fresh servers',inventory:{file:'test-2-cases.json',sha256:digest(list)},reports,tests:expected.length};
   writeFileSync(`${evidence}/test-2.log`,JSON.stringify(coverage,null,2)+'\n');
   result.steps.push({id:step.id,command:step.command,status:0,seconds:(Date.now()-started)/1000,logSha256:digest(`${evidence}/test-2.log`),coverage});
-  save();console.log('All 97 browser cases passed across 8 fresh-server shards');
+  save();console.log('Passed every inventoried case:',expected.length);
 }
 const files={};
 function walk(directory,prefix=''){

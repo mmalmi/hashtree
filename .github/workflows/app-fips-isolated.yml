@@ -1,4 +1,4 @@
-name: Iris Git runtime53 qualification
+name: Iris Git home tabs qualification
 on:
   workflow_dispatch:
 permissions:
