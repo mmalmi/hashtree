@@ -18,3 +18,4 @@ export type {
   RankedSearchSegmentManifest,
   RankedTermStats,
 } from './ranked-types.js';
+export * from './routed/index.js';

@@ -1,0 +1,12 @@
+export const POST_SEARCH_V5_RUN_FORMAT = 'iris-social/packed-post-search-run@1';
+export const POST_SEARCH_V5_RUN_DEFAULT_MAX_DOCUMENTS = 5_000;
+export const POST_SEARCH_V5_RUN_MAX_DOCUMENTS = 5_000;
+export const POST_SEARCH_V5_RUN_MAX_TOKEN_OCCURRENCES = 1_000_000;
+export const POST_SEARCH_V5_RUN_MAX_MANIFEST_BYTES = 65_536;
+export const POST_SEARCH_V5_RUN_MAX_RAW_DOCUMENT_BYTES = 1_048_576;
+export const POST_SEARCH_V5_MAX_FIELDS = 32;
+export const POST_SEARCH_V5_MAX_TOKENS_PER_FIELD = 4_096;
+export const POST_SEARCH_V5_NORMALIZATION = 'NFKC-lowercase@1';
+export const POST_SEARCH_V5_POSTING_PART_SEPARATOR = '\0';
+export const POST_SEARCH_V5_PAGE_NAME = /^\d{6}$/;
+//# sourceMappingURL=postSearchV5RunTypes.js.map

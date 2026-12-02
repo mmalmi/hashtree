@@ -1,0 +1,21 @@
+import { type CID, type Link, type Store } from '@hashtree/core';
+export declare function isPostSearchV5RoutedRecord(value: unknown): value is Record<string, unknown>;
+export declare function postSearchV5RoutedObject(value: unknown, label: string): Record<string, unknown>;
+export declare function postSearchV5RoutedNonEmptyString(value: unknown, label: string): string;
+export declare function postSearchV5RoutedNonNegativeInteger(value: unknown, label: string): number;
+export declare function postSearchV5RoutedPositiveInteger(value: unknown, label: string): number;
+export declare function postSearchV5RoutedPositiveNumber(value: unknown, label: string): number;
+export declare function postSearchV5RoutedBoundedNumber(value: unknown, minimum: number, maximum: number, label: string): number;
+export declare function addPostSearchV5Routed(left: number, right: number, label: string): number;
+export declare function samePostSearchV5RoutedStrings(left: readonly string[], right: readonly string[]): boolean;
+export declare function samePostSearchV5RoutedNumbers(left: readonly number[], right: readonly number[]): boolean;
+export declare function comparePostSearchV5RoutedText(left: string, right: string): number;
+export declare function equalPostSearchV5RoutedBytes(left: Uint8Array, right: Uint8Array): boolean;
+export declare function assertPostSearchV5RoutedExactKeys(value: Record<string, unknown>, expected: readonly string[], label: string): void;
+export declare function postSearchV5RoutedPublicCid(value: unknown, label: string): CID;
+export declare function readPostSearchV5RoutedPublicBlock(store: Store, root: CID, maximum: number, label: string): Promise<Uint8Array>;
+export declare function assertPostSearchV5RoutedCanonicalLink(link: Link): void;
+export declare function assertPostSearchV5RoutedExactLinkNames(links: readonly Link[], expected: readonly string[]): void;
+export declare function assertPostSearchV5RoutedCanonicalRaw(raw: string, canonical: string, label: string): void;
+export declare function parsePostSearchV5RoutedJsonObject(bytes: Uint8Array, label: string): Record<string, unknown>;
+//# sourceMappingURL=postSearchV5RoutedRunValidation.d.ts.map

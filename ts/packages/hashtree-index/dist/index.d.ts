@@ -5,4 +5,5 @@ export type { BTreeOptions, Hash, Store, CID } from './types.js';
 export type { BTreeLinkEntriesOptions, BTreeOperationOptions, BTreeSampleOptions } from './btree.js';
 export type { SearchIndexOptions, SearchOptions, SearchResult, SearchLinkResult } from './search.js';
 export type { RankedSearchBuildOptions, RankedSearchCorpusStatistics, RankedSearchDocument, RankedSearchFieldManifest, RankedSearchFieldOptions, RankedSearchFieldValue, RankedSearchIndexOptions, RankedSearchOptions, RankedSearchResult, RankedSearchScoringContext, RankedSearchSegmentManifest, RankedTermStats, } from './ranked-types.js';
+export * from './routed/index.js';
 //# sourceMappingURL=index.d.ts.map

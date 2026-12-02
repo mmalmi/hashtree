@@ -122,3 +122,6 @@ export {
   type ReplaceablePublishRequest,
   type ReplaceablePublishOutcome,
 } from './replaceablePublish.js';
+
+// Routed full-text Nostr event search catalog, projection, overlay, and query engine
+export * from './search/index.js';
