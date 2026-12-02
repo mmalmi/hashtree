@@ -4,7 +4,7 @@
 
 ## TypeScript runtime 0.5.58 - 2026-12-02
 
-- Nostr pubsub 0.1.14 stops waiting for index root announcements 500 ms after
+- Nostr pubsub 0.1.14 stops waiting for index root announcements 300 ms after
   all relays but one have answered, so one relay that never sends EOSE no longer
   delays public index reads to the 5 s deadline. Later roots apply to the next
   read.

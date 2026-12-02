@@ -11,7 +11,7 @@ const ARCHIVE_AUTHOR = '2431b9cfad1ed9d0e5fb6204931784fab5eb7e77110e29c07a243e77
 const SOURCE = 'hashtree-index';
 const DEFAULT_PARTITION = `${ARCHIVE_AUTHOR}/${INDEX_NAME}`;
 const ROOT_DEADLINE_MS = 5000;
-const ROOT_SETTLE_GRACE_MS = 500;
+const ROOT_SETTLE_GRACE_MS = 300;
 
 export interface PublicNostrRuntimeOptions extends NostrRuntimeOptions {
   /** Optional shared block cache or transport for public index blocks. */
