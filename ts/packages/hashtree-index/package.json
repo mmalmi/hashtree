@@ -1,6 +1,6 @@
 {
   "name": "@hashtree/index",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "description": "B-Tree and index structures for hashtree",
   "type": "module",
   "main": "dist/index.js",
