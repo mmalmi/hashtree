@@ -55,7 +55,7 @@ const OPTIMISTIC_UPLOAD_MIN_QUEUE_CHARGE_BYTES: usize = 256 * 1024;
 const MAX_BATCH_UPLOAD_BLOBS: usize = 1024;
 pub const MAX_BATCH_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_BATCH_UPLOAD_JSON_BODY_BYTES: usize = 96 * 1024 * 1024;
-const BINARY_BATCH_UPLOAD_MAGIC: &[u8; 8] = b"HTBBV1\0\0";
+pub(super) const BINARY_BATCH_UPLOAD_MAGIC: &[u8; 8] = b"HTBBV1\0\0";
 const MAX_BINARY_BATCH_CONTENT_TYPE_BYTES: usize = 1024;
 pub const MAX_BATCH_UPLOAD_BINARY_BODY_BYTES: usize = MAX_BATCH_UPLOAD_BYTES
     + BINARY_BATCH_UPLOAD_MAGIC.len()
@@ -578,10 +578,10 @@ pub struct BatchUploadResponse {
 }
 
 #[derive(Debug)]
-struct DecodedBatchUploadBlob {
-    sha256: String,
-    content_type: Option<String>,
-    data: Vec<u8>,
+pub(super) struct DecodedBatchUploadBlob {
+    pub(super) sha256: String,
+    pub(super) content_type: Option<String>,
+    pub(super) data: Vec<u8>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1956,7 +1956,7 @@ fn read_binary_batch_u64(body: &[u8], cursor: &mut usize) -> Result<u64, (Status
     ]))
 }
 
-fn parse_binary_batch_upload(
+pub(super) fn parse_binary_batch_upload(
     body: &[u8],
 ) -> Result<Vec<DecodedBatchUploadBlob>, (StatusCode, String)> {
     let mut cursor = 0usize;

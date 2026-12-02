@@ -1453,6 +1453,7 @@ impl HashtreeStore {
     ) -> std::result::Result<TreeIndexPlan, PinTreeError> {
         let mut hashes = HashSet::new();
         let mut visited = HashSet::new();
+        let mut leaf_hashes = Vec::new();
         let mut total_size = 0u64;
         let mut stored_size = 0u64;
         // (cid, count logical bytes, decode/follow tree nodes, require a tree node)
@@ -1557,7 +1558,14 @@ impl HashtreeStore {
                                     max_bytes: limits.max_bytes,
                                 })?;
                         }
-                        stack.push((link.to_cid(), false, false, false));
+                        if visited.insert((link.hash, link.key, false)) {
+                            if visited.len() > limits.max_nodes {
+                                return Err(PinTreeError::NodeLimitExceeded {
+                                    max_nodes: limits.max_nodes,
+                                });
+                            }
+                            leaf_hashes.push(link.hash);
+                        }
                     }
                     LinkType::File => {
                         if count_bytes {
@@ -1574,6 +1582,41 @@ impl HashtreeStore {
                         stack.push((link.to_cid(), count_bytes, true, true));
                     }
                 }
+            }
+        }
+
+        // Verify leaf blobs in sorted 32-byte key order so LMDB/pool lookups
+        // traverse B-tree pages monotonically instead of randomly seeking.
+        leaf_hashes.sort_unstable();
+        leaf_hashes.dedup();
+        for hash in leaf_hashes {
+            if !hashes.insert(hash) {
+                continue;
+            }
+            let missing = || PinTreeError::MissingDescendant {
+                hash: to_hex(&hash),
+            };
+            let size = self
+                .router
+                .blob_size_sync(&hash)
+                .map_err(|error| PinTreeError::Storage(error.to_string()))?
+                .ok_or_else(missing)?;
+            stored_size = stored_size
+                .checked_add(size)
+                .filter(|size| *size <= limits.max_bytes)
+                .ok_or(PinTreeError::ByteLimitExceeded {
+                    max_bytes: limits.max_bytes,
+                })?;
+            let data = tree
+                .get_blob(&hash)
+                .await
+                .map_err(|error| PinTreeError::Storage(error.to_string()))?
+                .ok_or_else(missing)?;
+            if data.len() as u64 != size || sha256(&data) != hash {
+                return Err(PinTreeError::InvalidDag {
+                    hash: to_hex(&hash),
+                    message: "stored payload does not match its size or content hash".to_string(),
+                });
             }
         }
 

@@ -276,6 +276,89 @@ pub async fn iris_store_put(
     }
 }
 
+pub async fn iris_store_put_batch(State(state): State<AppState>, body: Bytes) -> impl IntoResponse {
+    let blobs = match super::blossom::parse_binary_batch_upload(&body) {
+        Ok(blobs) => blobs,
+        Err((status, reason)) => {
+            return Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "text/plain")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .body(Body::from(reason))
+                .unwrap();
+        }
+    };
+
+    let mut items = Vec::with_capacity(blobs.len());
+    let mut cache_entries = Vec::with_capacity(blobs.len());
+    for blob in blobs {
+        let expected_hash = match from_hex(&blob.sha256) {
+            Ok(hash) => hash,
+            Err(_) => {
+                return Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .body(Body::from("invalid sha256 hash"))
+                    .unwrap();
+            }
+        };
+        let actual_hash = sha256(&blob.data);
+        if actual_hash != expected_hash {
+            return Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .header(header::CONTENT_TYPE, "text/plain")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .body(Body::from("content hash mismatch"))
+                .unwrap();
+        }
+        cache_entries.push(blob.sha256);
+        items.push((actual_hash, blob.data));
+    }
+
+    let count = items.len();
+    let store = state.store.clone();
+    let blob_cache = state.blob_cache.clone();
+    match tokio::task::spawn_blocking(move || {
+        let report = store
+            .put_cached_blobs_report(&items)
+            .map_err(|e| e.to_string())?;
+        for (hash_hex, (_, data)) in cache_entries.into_iter().zip(&items) {
+            blob_cache.put_size(hash_hex.clone(), Some(data.len() as u64));
+            blob_cache.put_body(hash_hex, data);
+        }
+        Ok::<_, String>(report)
+    })
+    .await
+    {
+        Ok(Ok(report)) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .body(Body::from(
+                json!({
+                    "stored": count,
+                    "inserted": report.inserted,
+                    "bytes": report.inserted_bytes,
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        Ok(Err(error)) => Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .header(header::CONTENT_TYPE, "text/plain")
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .body(Body::from(error))
+            .unwrap(),
+        Err(error) => Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .header(header::CONTENT_TYPE, "text/plain")
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .body(Body::from(format!("store batch task failed: {error}")))
+            .unwrap(),
+    }
+}
+
 pub async fn iris_store_delete(
     State(state): State<AppState>,
     Path(hash_hex): Path<String>,

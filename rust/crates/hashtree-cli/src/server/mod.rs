@@ -62,6 +62,7 @@ static VIRTUAL_TREE_HOSTS: OnceLock<RwLock<HashMap<String, String>>> = OnceLock:
 const DEFAULT_OPTIMISTIC_UPLOAD_QUEUE_BYTES: usize = 256 * 1024 * 1024;
 const DEFAULT_BLOSSOM_UPLOAD_REPLICA_QUEUE_BYTES: usize = 256 * 1024 * 1024;
 const INTERNAL_JSON_BODY_LIMIT_BYTES: usize = 64 * 1024;
+const INTERNAL_CHECK_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 const POOL_AUDIT_READ_ONLY_HTTP_ERROR: &str = "PoolStore is in audit-serving read-only mode";
 const POOL_AUDIT_READ_ONLY_REASON: &str = "pool-audit-read-only";
 const POOL_AUDIT_READ_ONLY_REASON_HEADER: &str = "x-hashtree-maintenance-reason";
@@ -641,6 +642,17 @@ impl HashtreeServer {
         // routes stay closed even when optional API auth is disabled.
         let internal_routes = Router::new()
             .route(
+                "/__iris/store/batch",
+                post(handlers::iris_store_put_batch).layer(DefaultBodyLimit::max(
+                    blossom::MAX_BATCH_UPLOAD_BINARY_BODY_BYTES,
+                )),
+            )
+            .route(
+                "/__iris/store/check",
+                post(blossom::upload_check)
+                    .layer(DefaultBodyLimit::max(INTERNAL_CHECK_BODY_LIMIT_BYTES)),
+            )
+            .route(
                 "/__iris/store/:hash",
                 put(handlers::iris_store_put)
                     .delete(handlers::iris_store_delete)
@@ -962,6 +974,7 @@ mod tests {
             (Method::PUT, "/upload"),
             (Method::POST, "/upload/batch"),
             (Method::POST, "/upload/batch-binary"),
+            (Method::POST, "/__iris/store/batch"),
             (Method::POST, "/api/pin/hash"),
             (Method::POST, "/api/nostr/events"),
             (Method::DELETE, "/hash"),
@@ -1490,6 +1503,127 @@ mod tests {
 
         assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
         assert!(store.get_blob(&hash)?.is_none());
+        handle.abort();
+        Ok(())
+    }
+
+    fn encode_test_binary_batch(items: &[([u8; 32], &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(blossom::BINARY_BATCH_UPLOAD_MAGIC);
+        body.extend_from_slice(&(items.len() as u32).to_be_bytes());
+        for (hash, data) in items {
+            body.extend_from_slice(hash);
+            body.extend_from_slice(&0u16.to_be_bytes());
+            body.extend_from_slice(&(data.len() as u64).to_be_bytes());
+            body.extend_from_slice(data);
+        }
+        body
+    }
+
+    #[tokio::test]
+    async fn native_store_batch_and_check_require_auth_and_round_trip() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let store = Arc::new(HashtreeStore::new(temp_dir.path().join("db"))?);
+        let first = b"native batch blob one";
+        let second = b"native batch blob two";
+        let first_hash = sha256(first);
+        let second_hash = sha256(second);
+        let missing_hash = sha256(b"never uploaded");
+        let valid_batch = encode_test_binary_batch(&[(first_hash, first), (second_hash, second)]);
+        let client = reqwest::Client::new();
+
+        // Auth disabled -> internal endpoints stay closed with 403
+        let (port, handle) = spawn_test_server(Arc::clone(&store)).await?;
+        let unauth_batch = client
+            .post(format!("http://127.0.0.1:{port}/__iris/store/batch"))
+            .body(valid_batch.clone())
+            .send()
+            .await?;
+        assert_eq!(unauth_batch.status(), reqwest::StatusCode::FORBIDDEN);
+        let unauth_check = client
+            .post(format!("http://127.0.0.1:{port}/__iris/store/check"))
+            .json(&json!({"hashes": [to_hex(&first_hash)]}))
+            .send()
+            .await?;
+        assert_eq!(unauth_check.status(), reqwest::StatusCode::FORBIDDEN);
+        assert!(store.get_blob(&first_hash)?.is_none());
+        handle.abort();
+
+        // Auth enabled -> unauthenticated rejected with 401
+        let (port, handle) = spawn_test_server_with_auth(Arc::clone(&store)).await?;
+        let missing_auth = client
+            .post(format!("http://127.0.0.1:{port}/__iris/store/batch"))
+            .body(valid_batch.clone())
+            .send()
+            .await?;
+        assert_eq!(missing_auth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Hash mismatch rejects entire batch atomically
+        let bad_batch = encode_test_binary_batch(&[(first_hash, first), (second_hash, b"corrupt")]);
+        let rejected = client
+            .post(format!("http://127.0.0.1:{port}/__iris/store/batch"))
+            .basic_auth("test-user", Some("test-password"))
+            .body(bad_batch)
+            .send()
+            .await?;
+        assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert!(store.get_blob(&first_hash)?.is_none());
+
+        // Valid batch inserts both blobs in one storage commit
+        let uploaded = client
+            .post(format!("http://127.0.0.1:{port}/__iris/store/batch"))
+            .basic_auth("test-user", Some("test-password"))
+            .body(valid_batch.clone())
+            .send()
+            .await?;
+        assert_eq!(uploaded.status(), reqwest::StatusCode::OK);
+        let payload: serde_json::Value = uploaded.json().await?;
+        assert_eq!(payload["stored"], 2);
+        assert_eq!(payload["inserted"], 2);
+        assert_eq!(payload["bytes"], (first.len() + second.len()) as u64);
+
+        // Repeat batch is idempotent (inserted == 0)
+        let repeat = client
+            .post(format!("http://127.0.0.1:{port}/__iris/store/batch"))
+            .basic_auth("test-user", Some("test-password"))
+            .body(valid_batch)
+            .send()
+            .await?;
+        assert_eq!(repeat.status(), reqwest::StatusCode::OK);
+        let repeat_payload: serde_json::Value = repeat.json().await?;
+        assert_eq!(repeat_payload["stored"], 2);
+        assert_eq!(repeat_payload["inserted"], 0);
+
+        // Batch check returns presence bitset [true, false, true] => 0b101 = 5
+        let checked = client
+            .post(format!("http://127.0.0.1:{port}/__iris/store/check"))
+            .basic_auth("test-user", Some("test-password"))
+            .json(&json!({
+                "hashes": [to_hex(&first_hash), to_hex(&missing_hash), to_hex(&second_hash)]
+            }))
+            .send()
+            .await?;
+        assert_eq!(checked.status(), reqwest::StatusCode::OK);
+        let check_payload: serde_json::Value = checked.json().await?;
+        assert_eq!(check_payload["count"], 3);
+        let bitset = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(check_payload["present"].as_str().unwrap())?
+        };
+        assert_eq!(bitset, vec![0b0000_0101]);
+
+        // Public GET round-trips both blobs
+        let fetched = client
+            .get(format!(
+                "http://127.0.0.1:{port}/__iris/store/{}",
+                to_hex(&second_hash)
+            ))
+            .send()
+            .await?;
+        assert_eq!(fetched.status(), reqwest::StatusCode::OK);
+        assert_eq!(fetched.bytes().await?.as_ref(), second);
+
         handle.abort();
         Ok(())
     }
