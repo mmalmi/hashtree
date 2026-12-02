@@ -15,6 +15,7 @@ use super::{coverage, read_cache};
 pub(super) mod bridge;
 mod input;
 mod journal;
+mod public_subtypes;
 mod receipt;
 
 #[derive(clap::Args, Debug)]

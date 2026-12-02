@@ -126,10 +126,7 @@ fn durable_public(event: &StoredNostrEvent) -> bool {
                 | 10013
                 | 17375
                 | 30024
-                | 30064
-                | 30078
                 | 31234
-                | 37368
         )
         && !event.tags.iter().any(|tag| {
             matches!(
@@ -174,6 +171,7 @@ fn durable_public(event: &StoredNostrEvent) -> bool {
                     | 30030
                     | 30063
             ))
+        && super::public_subtypes::allows_public_subtype(event)
 }
 
 pub(super) fn verify_graph_authors(

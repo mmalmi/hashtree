@@ -182,6 +182,123 @@ fn graph_batch(events: &[StoredNostrEvent], authors: &[u8]) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn graph_batch_indexes_public_subtypes_and_rejects_private_variants() {
+    let key = Keys::generate();
+    let hash = "a".repeat(64);
+    let root = [
+        vec!["d", "nostr-event-index/default"],
+        vec!["l", "hashtree"],
+        vec!["hash", &hash],
+    ];
+    let release = [vec![
+        "d",
+        "haps/release/editor/1.0.0/x86_64-unknown-linux-gnu",
+    ]];
+    let content = serde_json::json!({"schema":"haps.release.v1","manifest":hash,
+        "package":{"name":"editor","version":"1.0.0","target":"x86_64-unknown-linux-gnu"}})
+    .to_string();
+    let claim = [
+        vec!["d", &hash],
+        vec!["i", &hash, "subject"],
+        vec!["type", "haps_release_attestation"],
+        vec!["schema", "1"],
+        vec!["approved", "true"],
+        vec!["note", "Reviewed"],
+    ];
+    let sign = |kind, content: &str, tags: &[Vec<&str>]| {
+        stored_event_from_nostr_sdk_event(
+            &EventBuilder::new(Kind::from(kind), content)
+                .tags(
+                    tags.iter()
+                        .map(|tag| nostr::Tag::parse(tag.iter().copied()).unwrap()),
+                )
+                .custom_created_at(Timestamp::from_secs(20))
+                .sign_with_keys(&key)
+                .unwrap(),
+        )
+    };
+    let authors = format!("{}\t1\n", key.public_key().to_hex());
+    let events = [
+        sign(
+            30064u16,
+            "",
+            &[root.as_slice(), &[vec!["key", &hash]]].concat(),
+        ),
+        sign(30078, &content, &release),
+        sign(37368, "", &claim),
+    ];
+    let bytes = graph_batch(&events, authors.as_bytes());
+    let validated = input::validate(&bytes, &coverage::sha(&bytes), &"c".repeat(64), 10).unwrap();
+    input::verify_graph_authors(
+        &validated,
+        authors.as_bytes(),
+        &coverage::sha(authors.as_bytes()),
+    )
+    .unwrap();
+    assert_eq!(validated.events, events);
+    let mut fixture = Fixture::new(validated.events).await;
+    fixture.args.batch_sha256 = coverage::sha(&bytes);
+    fixture.bytes = bytes;
+    let receipt: receipt::Receipt =
+        serde_json::from_slice(&fixture.append().await.unwrap()).unwrap();
+    let root_after = parse_root_text(&receipt.after.root).unwrap();
+    let reader = NostrEventStore::new(fixture.store.store_arc());
+    for event in &events {
+        let indexed = reader
+            .get_verified_by_id(Some(&root_after), &event.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(indexed.as_stored(), event);
+    }
+
+    for event in [
+        sign(
+            30064,
+            "",
+            &[root.as_slice(), &[vec!["encryptedKey", &hash]]].concat(),
+        ),
+        sign(
+            30064,
+            "",
+            &[root.as_slice(), &[vec!["selfEncryptedKey", "ciphertext"]]].concat(),
+        ),
+        sign(
+            30078,
+            "ciphertext",
+            &[vec!["d", "memory"], vec!["t", "nostr-social-memory/v1"]],
+        ),
+        sign(
+            30078,
+            &content,
+            &[release.as_slice(), &[vec!["l", "double-ratchet/invites"]]].concat(),
+        ),
+        sign(
+            37368,
+            "",
+            &[
+                vec!["d", &hash],
+                vec!["type", "group_roster"],
+                vec!["member", "fixture"],
+            ],
+        ),
+        sign(
+            37368,
+            "",
+            &[claim.as_slice(), &[vec!["member", "fixture"]]].concat(),
+        ),
+        sign(
+            37368,
+            "",
+            &[claim.as_slice(), &[vec!["type", "group_roster"]]].concat(),
+        ),
+    ] {
+        let bytes = graph_batch(&[event], authors.as_bytes());
+        assert!(input::validate(&bytes, &coverage::sha(&bytes), &"c".repeat(64), 10).is_err());
+    }
+}
+
+#[tokio::test]
 async fn graph_batch_validates_authors_and_indexes_regular_notes_and_replaceables() {
     let note = event(1, 20, 2);
     let authors = format!("{}\t1\n", note.pubkey);
