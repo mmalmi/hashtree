@@ -11,15 +11,15 @@
   "apps": [
     {
       "id": "social",
-      "commit": "0dc106542f03f21d26be453984371dcd33b33d85",
+      "commit": "a005c95dedab9fe00fdb8ea14bd284d45ac4b579",
       "archive": "archives/social-source.tar.gz",
-      "archiveSha256": "8592b06e76802b9e60ad6d48443513e608a743175a1c794676efd8f6b3e23c75",
+      "archiveSha256": "4a09ea4c775de7361474ec4a81a0d24f7a91f8502e5ea25123af85be19c78406",
       "lockSha256": "122a74713fa907fa468624b53c1b5b2b17bc5120dbd0f8f231b53122213018ca",
       "packageManager": "pnpm@10.28.2",
       "configSha256": "2a52cb36d2d75ee9c22a27148f5a73726f9769b31f8dcc8b22d97bdb22be10e8",
       "testFiles": {
-        "tests/desktop-columns.spec.ts": "12feaaf286ee6d5b7d867f86725875bb87dc2ecce3967995fc72f012dc505731",
-        "tests/initial-paint.spec.ts": "82a78e73f4998dd641c07af3356856a87606708d653ef2d9ea2dba85edbc3323",
+        "tests/desktop-columns.spec.ts": "b6968508479cf9342ef0803231a2cea09506940e2d7153065c63fd4b419abed6",
+        "tests/initial-paint.spec.ts": "83695de49d3771a5aeddf5ca23e9f876911ae9786bc6f5d6a269dd20754596d4",
         "scripts/release-site.mjs": "f7c4cd85c44a885883bc1dc119b2b0ceb362898eac4535b6080a5973baae032a",
         "scripts/runtime-cohort.json": "574ef8f5fbaafe0e08dd92b300ce9aed3835144afb03f8043b18a46d4279a411"
       },
