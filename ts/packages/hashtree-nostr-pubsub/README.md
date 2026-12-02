@@ -2,7 +2,9 @@
 
 Query public Nostr events across relays and the default Hashtree event archive.
 The runtime discovers the archive from its signed announcements, follows root
-updates, verifies events and merges duplicates by event ID.
+updates, verifies events and merges duplicates by event ID. Root discovery
+continues 500 ms after all relays but one have answered, for 5 s at most. Roots
+that arrive later apply to the next read.
 
 ## Install
 

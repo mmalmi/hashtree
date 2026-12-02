@@ -10,6 +10,8 @@ const INDEX_NAME = 'nostr-event-index';
 const ARCHIVE_AUTHOR = '2431b9cfad1ed9d0e5fb6204931784fab5eb7e77110e29c07a243e772cd34041';
 const SOURCE = 'hashtree-index';
 const DEFAULT_PARTITION = `${ARCHIVE_AUTHOR}/${INDEX_NAME}`;
+const ROOT_DEADLINE_MS = 5000;
+const ROOT_SETTLE_GRACE_MS = 500;
 
 export interface PublicNostrRuntimeOptions extends NostrRuntimeOptions {
   /** Optional shared block cache or transport for public index blocks. */
@@ -69,15 +71,17 @@ class PublicIndexRoots {
   }
 
   async snapshot(runtime: NostrRuntime): Promise<HashtreeNostrRootEntry[]> {
-    // All callers share one live subscription. Each reader still owns its own deadline.
+    // All callers share one live subscription, so later roots still reach the next read.
+    // Some relays never send EOSE: settle once all relays but one answered, plus a grace.
     this.ready ??= new Promise<void>(resolve => {
+      const settle = { sources: Math.max(1, runtime.getRelayStats().length - 1), graceMs: ROOT_SETTLE_GRACE_MS };
       runtime.subscribe(this.filters, {
         onEvent: event => {
           this.update(event);
           if (this.filters.length === 1 && this.latest.get(DEFAULT_PARTITION)?.entry) resolve();
         },
         onEose: () => resolve(),
-      }, { sources: [], isolated: true, localEcho: false, deadline: Date.now() + 5000 });
+      }, { sources: [], isolated: true, localEcho: false, deadline: Date.now() + ROOT_DEADLINE_MS, settle });
     }).catch(error => {
       this.ready = undefined;
       throw error;

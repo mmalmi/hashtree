@@ -11,7 +11,7 @@ const key = generateSecretKey();
 const close: Array<() => Promise<void>> = [];
 afterEach(async () => { while (close.length) await close.pop()!(); });
 
-async function relay(events: Event[]) {
+async function relay(events: Event[], { silent = false } = {}) {
   const requests: Filter[] = [];
   const subscriptions = new Map<WebSocket, Map<string, Filter[]>>();
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
@@ -28,6 +28,7 @@ async function relay(events: Event[]) {
       if (type !== 'REQ') return;
       active.set(id, filters);
       requests.push(...filters);
+      if (silent) return;
       for (const event of events) {
         if (matchFilters(filters, event)) socket.send(JSON.stringify(['EVENT', id, event]));
       }
@@ -48,8 +49,18 @@ async function relay(events: Event[]) {
   return { url: `ws://127.0.0.1:${address.port}/`, requests, announce };
 }
 
-function note(content: string) {
-  return finalizeEvent({ kind: 1, created_at: 1700000000, tags: [], content }, key);
+function note(content: string, secret = key) {
+  return finalizeEvent({ kind: 1, created_at: 1700000000, tags: [], content }, secret);
+}
+
+async function indexRoot(store: MemoryStore, events: Event[], secret = key, createdAt = 1700000000) {
+  const root = await new NostrEventStore(store).build(null, events);
+  if (!root) throw new Error('Expected an index root');
+  return finalizeEvent({
+    kind: 30064, created_at: createdAt, content: '',
+    tags: [['d', 'nostr-event-index/catalog'], ['l', 'hashtree'], ['l', 'nostr-event-index'],
+      ['hash', toHex(root.hash)], ...(root.key ? [['key', toHex(root.key)]] : [])],
+  }, secret);
 }
 
 describe('ordinary public reads', () => {
@@ -110,5 +121,31 @@ describe('ordinary public reads', () => {
     expect(ordinary.events).toHaveLength(1);
     expect(ordinary.sources).toContainEqual(expect.objectContaining({ id: 'hashtree-index', complete: false }));
     expect(network.requests).toContainEqual({ kinds: [30064], authors: [archive], '#d': ['nostr-event-index'] });
+  });
+
+  it('reads the index after most relays answer and a silent relay later adds a partition', async () => {
+    const store = new MemoryStore();
+    const indexed = note('indexed');
+    const network = await relay([await indexRoot(store, [indexed])]);
+    const silent = await relay([], { silent: true });
+    const otherKey = generateSecretKey();
+    const runtime = createNostrRuntime({
+      relays: [network.url, silent.url], indexStore: store,
+      additionalIndexAuthors: [indexed.pubkey, note('other', otherKey).pubkey],
+    });
+    close.push(() => runtime.close());
+    const indexOnly = { relays: [], sources: ['hashtree-index'], cache: 'network-only' } as const;
+    const started = Date.now();
+    const first = await runtime.query([{ kinds: [1] }], indexOnly);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(first.events.map(event => event.id)).toEqual([indexed.id]);
+    await vi.waitFor(() => expect(silent.requests).toContainEqual(expect.objectContaining({ '#l': ['nostr-event-index'] })));
+
+    const late = note('late', otherKey);
+    silent.announce(await indexRoot(store, [late], otherKey));
+    await vi.waitFor(async () => {
+      const { events } = await runtime.query([{ kinds: [1] }], indexOnly);
+      expect(events.map(event => event.id).sort()).toEqual([indexed.id, late.id].sort());
+    });
   });
 });
