@@ -16,5 +16,6 @@ nostr-pubsub.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 
 [dev-dependencies]
+hashtree-index.workspace = true
 nostr-sdk.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

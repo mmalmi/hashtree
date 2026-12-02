@@ -4,7 +4,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hashtree_core::{Cid, Store};
+use hashtree_core::{Cid, Hash, Store};
+use hashtree_nostr::search::query_routed_catalog_with_filter;
 use hashtree_nostr::{
     retain_unique_latest_events, stored_event_from_nostr_sdk_event, NostrEventStore,
     StoredNostrEvent, VerifiedStoredNostrEvent,
@@ -35,6 +36,7 @@ pub trait EventIndexCheckpoint: Send + Sync {
 pub struct HashtreeNostrIndexEventBus<S> {
     store: Arc<S>,
     root: Option<Cid>,
+    search_catalog_root: Option<Hash>,
     source: EventSource,
     priority: i32,
 }
@@ -44,6 +46,7 @@ impl<S> HashtreeNostrIndexEventBus<S> {
         Self {
             store,
             root,
+            search_catalog_root: None,
             source,
             priority: 0,
         }
@@ -59,8 +62,19 @@ impl<S> HashtreeNostrIndexEventBus<S> {
         self
     }
 
+    /// Attach a content-addressed routed BM25 search catalog so standard NIP-50
+    /// `Filter::search` queries are answered directly from the search index.
+    pub fn with_search_catalog(mut self, search_catalog_root: Option<Hash>) -> Self {
+        self.search_catalog_root = search_catalog_root;
+        self
+    }
+
     pub fn root(&self) -> Option<&Cid> {
         self.root.as_ref()
+    }
+
+    pub fn search_catalog_root(&self) -> Option<&Hash> {
+        self.search_catalog_root.as_ref()
     }
 
     pub fn source(&self) -> &EventSource {
@@ -94,6 +108,7 @@ where
         query_index(
             Arc::clone(&self.store),
             self.root.clone(),
+            self.search_catalog_root,
             self.source.clone(),
             self.priority,
             filters,
@@ -205,7 +220,16 @@ where
         let priority = self.priority;
         let checkpoint = self.checkpoint.clone();
         tokio::spawn(async move {
-            let result = query_index(store, root.clone(), source, priority, filters, options).await;
+            let result = query_index(
+                store,
+                root.clone(),
+                None,
+                source,
+                priority,
+                filters,
+                options,
+            )
+            .await;
             drop(checkpoint);
             drop(root);
             result
@@ -307,6 +331,7 @@ where
 async fn query_index<S>(
     store: Arc<S>,
     root: Option<Cid>,
+    search_catalog_root: Option<Hash>,
     source: EventSource,
     priority: i32,
     filters: Vec<nostr_pubsub::Filter>,
@@ -333,8 +358,14 @@ where
         if remaining == 0 {
             break;
         }
-        let stored_events =
-            query_index_filter(Arc::clone(&store), root.clone(), filter, remaining).await?;
+        let stored_events = query_index_filter(
+            Arc::clone(&store),
+            root.clone(),
+            search_catalog_root,
+            filter,
+            remaining,
+        )
+        .await?;
         for stored in stored_events {
             if !seen.insert(stored.id.clone()) {
                 continue;
@@ -367,12 +398,19 @@ where
 async fn query_index_filter<S>(
     store: Arc<S>,
     root: Option<Cid>,
+    search_catalog_root: Option<Hash>,
     filter: nostr_pubsub::Filter,
     limit: usize,
 ) -> Result<Vec<StoredNostrEvent>>
 where
     S: Store + 'static,
 {
+    let use_search_catalog = search_catalog_root.is_some()
+        && filter
+            .search
+            .as_deref()
+            .is_some_and(|query| !query.trim().is_empty());
+
     // Dropping a JoinHandle does not stop a blocking worker. Keep this sender
     // in the caller future so cancellation also drops the worker's async read.
     let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
@@ -386,12 +424,26 @@ where
         runtime.block_on(async move {
             tokio::select! {
                 result = async {
-                    NostrEventStore::new(store)
-                        .query_events(root.as_ref(), &filter, limit)
-                        .await
-                } => result.map_err(|error| {
-                    PubsubError::Storage(format!("query hashtree nostr index: {error}"))
-                }),
+                    if use_search_catalog {
+                        let catalog_root = search_catalog_root.expect("checked is_some");
+                        query_routed_catalog_with_filter(store, &catalog_root, &filter, limit)
+                            .await
+                            .map_err(|error| {
+                                PubsubError::Storage(format!(
+                                    "query hashtree nostr search catalog: {error}"
+                                ))
+                            })
+                    } else {
+                        NostrEventStore::new(store)
+                            .query_events(root.as_ref(), &filter, limit)
+                            .await
+                            .map_err(|error| {
+                                PubsubError::Storage(format!(
+                                    "query hashtree nostr index: {error}"
+                                ))
+                            })
+                    }
+                } => result,
                 _ = cancelled => Err(PubsubError::Storage("hashtree index query cancelled".into())),
             }
         })
@@ -669,5 +721,133 @@ mod tests {
 
         assert_eq!(query.events.len(), 1);
         assert_eq!(query.events[0].event.as_event().id, low.id);
+    }
+
+    #[tokio::test]
+    async fn nip50_search_filter_queries_attached_routed_catalog() {
+        use hashtree_core::nhash_encode;
+        use hashtree_index::routed::{build_routed_base_run, RoutedBaseRunBuildOptions};
+        use hashtree_nostr::search::{
+            create_enriched_post_search_document, enriched_search_fields, write_routed_catalog,
+            RoutedCatalogRunInput, WriteRoutedCatalogInput,
+        };
+        use nostr_sdk::Tag;
+
+        let store = Arc::new(MemoryStore::new());
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+
+        let note1 = EventBuilder::new(
+            Kind::TextNote,
+            "Bitcoin lightning channels make payments instant #btc",
+        )
+        .tags([Tag::parse(["t", "btc"]).expect("tag")])
+        .custom_created_at(Timestamp::from(1_700_000_100))
+        .sign_with_keys(&alice)
+        .expect("sign note1");
+        let note2 = EventBuilder::new(
+            Kind::TextNote,
+            "Content addressed hashtree indexing in Rust",
+        )
+        .custom_created_at(Timestamp::from(1_700_000_200))
+        .sign_with_keys(&bob)
+        .expect("sign note2");
+        let article = EventBuilder::new(
+            Kind::Custom(30023),
+            "Bitcoin lightning protocol specification deep dive",
+        )
+        .tags([
+            Tag::parse(["d", "ln-spec"]).expect("d tag"),
+            Tag::parse(["title", "Lightning Guide"]).expect("title tag"),
+        ])
+        .custom_created_at(Timestamp::from(1_700_000_300))
+        .sign_with_keys(&alice)
+        .expect("sign article");
+
+        let stored = vec![
+            stored_event_from_nostr_sdk_event(&note1),
+            stored_event_from_nostr_sdk_event(&note2),
+            stored_event_from_nostr_sdk_event(&article),
+        ];
+        let docs = stored
+            .iter()
+            .map(|ev| create_enriched_post_search_document(ev, &["alice".to_string()]))
+            .collect();
+        let build_opts = RoutedBaseRunBuildOptions {
+            max_documents: 100,
+            fields: enriched_search_fields(),
+            ..Default::default()
+        };
+        let run = build_routed_base_run(Arc::clone(&store), docs, &build_opts)
+            .await
+            .expect("build routed run");
+        let source_root = nhash_encode(&[0x11u8; 32]).expect("source nhash");
+        let catalog = write_routed_catalog(
+            Arc::clone(&store),
+            WriteRoutedCatalogInput {
+                publisher_id: alice.public_key().to_hex(),
+                generated_at: 1_700_000_400,
+                batch_size: 100,
+                source_event_root: source_root,
+                runs: vec![RoutedCatalogRunInput {
+                    root: run.root,
+                    level: 0,
+                    oldest_batch: 0,
+                    newest_batch_exclusive: 1,
+                    kinds: vec![1, 30023],
+                    since: 1_700_000_100,
+                    until: 1_700_000_300,
+                }],
+                max_reachable_node_count: None,
+            },
+        )
+        .await
+        .expect("write catalog");
+
+        let bus = HashtreeNostrIndexEventBus::new(
+            Arc::clone(&store),
+            None,
+            EventSource::local_index("routed-search"),
+        )
+        .with_search_catalog(Some(catalog.root));
+
+        // 1. Standard NIP-50 search with kind filter
+        let notes = bus
+            .query(
+                vec![Filter::new()
+                    .search("bitcoin lightning")
+                    .kind(Kind::TextNote)
+                    .limit(10)],
+                QueryOptions::default(),
+            )
+            .await
+            .expect("nip50 kind query");
+        assert_eq!(notes.events.len(), 1);
+        assert_eq!(notes.events[0].event.as_event().id, note1.id);
+
+        // 2. Standard NIP-50 search across all kinds + author + hashtag filter
+        let tagged = bus
+            .query(
+                vec![Filter::new()
+                    .search("lightning")
+                    .author(alice.public_key())
+                    .hashtag("btc")],
+                QueryOptions::default(),
+            )
+            .await
+            .expect("nip50 hashtag query");
+        assert_eq!(tagged.events.len(), 1);
+        assert_eq!(tagged.events[0].event.as_event().id, note1.id);
+
+        // 3. Stemmed NIP-50 query ("indexes" matches "indexing")
+        let stemmed = bus
+            .query(
+                vec![Filter::new().search("hashtree indexes").limit(5)],
+                QueryOptions::default(),
+            )
+            .await
+            .expect("nip50 stemmed query");
+        assert_eq!(stemmed.events.len(), 1);
+        assert_eq!(stemmed.events[0].event.as_event().id, note2.id);
     }
 }

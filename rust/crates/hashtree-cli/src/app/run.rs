@@ -1889,6 +1889,9 @@ fn run_command(
             SocialGraphCommands::RebuildEventIndex => {
                 run_socialgraph_rebuild_event_index(data_dir).await?;
             }
+            SocialGraphCommands::SyncPostSearch { options } => {
+                super::post_search_sync::run_post_search_sync(*options).await?;
+            }
             SocialGraphCommands::Index { options } => {
                 let SocialGraphIndexArgs {
                     warm_secs,

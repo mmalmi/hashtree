@@ -7,6 +7,7 @@ pub use append_progress::{NostrAppendObserver, NostrAppendPhase, NostrAppendProg
 
 pub mod catchup;
 pub mod crawl;
+pub mod search;
 pub mod tree_event_snapshots;
 pub use crawl::{
     CrawlConfig, CrawlError, CrawlReport, EventSelectionPolicy, KindPriorityPolicy, NostrBridge,
@@ -3405,7 +3406,10 @@ fn filter_query_candidates(
     events
 }
 
-fn stored_event_matches_filter(filter: &NostrFilter, event: &StoredNostrEvent) -> bool {
+pub(crate) fn stored_event_matches_filter_without_search(
+    filter: &NostrFilter,
+    event: &StoredNostrEvent,
+) -> bool {
     filter_ids_match(filter, event)
         && filter_authors_match(filter, event)
         && filter_kinds_match(filter, event)
@@ -3416,6 +3420,10 @@ fn stored_event_matches_filter(filter: &NostrFilter, event: &StoredNostrEvent) -
             .until
             .is_none_or(|until| event.created_at <= until.as_secs())
         && filter_tags_match(filter, event)
+}
+
+fn stored_event_matches_filter(filter: &NostrFilter, event: &StoredNostrEvent) -> bool {
+    stored_event_matches_filter_without_search(filter, event)
         && filter_search_matches(filter, event)
 }
 

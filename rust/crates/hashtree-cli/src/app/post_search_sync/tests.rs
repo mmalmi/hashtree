@@ -1,0 +1,348 @@
+use std::fs;
+use std::sync::{Arc, Mutex};
+
+use anyhow::Result;
+use async_trait::async_trait;
+use hashtree_cli::server::HashtreeServer;
+use hashtree_cli::storage::HashtreeStore;
+use hashtree_core::{nhash_decode, nhash_encode, nhash_encode_full, NHashData};
+use hashtree_index::routed::{plan_publication, LeveledRunState};
+use hashtree_nostr::search::open_routed_catalog;
+use hashtree_nostr::{NostrEventStore, StoredNostrEvent};
+use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp, ToBech32};
+use nostr_pubsub::{
+    EventBus, EventSource, Filter, PublishReport, PubsubProvider, PubsubProviderMode, QueryOptions,
+    QueryReport, VerifiedEvent,
+};
+use serde_json::json;
+use tempfile::TempDir;
+
+use super::{run_post_search_sync, PostSearchSyncArgs};
+
+struct RecordingProvider {
+    published: Mutex<Vec<VerifiedEvent>>,
+}
+
+impl RecordingProvider {
+    fn new() -> Self {
+        Self {
+            published: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.published.lock().unwrap().len()
+    }
+}
+
+#[async_trait]
+impl EventBus for RecordingProvider {
+    async fn publish(
+        &self,
+        event: VerifiedEvent,
+        _source: EventSource,
+    ) -> nostr_pubsub::Result<PublishReport> {
+        self.published.lock().unwrap().push(event);
+        Ok(PublishReport {
+            accepted: true,
+            priority: 0,
+            reason: None,
+        })
+    }
+
+    async fn query(
+        &self,
+        _filters: Vec<Filter>,
+        _options: QueryOptions,
+    ) -> nostr_pubsub::Result<QueryReport> {
+        Ok(QueryReport { events: Vec::new() })
+    }
+}
+
+impl PubsubProvider for RecordingProvider {
+    fn mode(&self) -> PubsubProviderMode {
+        PubsubProviderMode::LocalOnly
+    }
+}
+
+fn sign_stored(
+    keys: &Keys,
+    kind: u16,
+    created_at: u64,
+    content: &str,
+    tags: Vec<Tag>,
+) -> StoredNostrEvent {
+    let ev = EventBuilder::new(Kind::from(kind), content)
+        .tags(tags)
+        .custom_created_at(Timestamp::from(created_at))
+        .sign_with_keys(keys)
+        .unwrap();
+    StoredNostrEvent {
+        id: ev.id.to_hex(),
+        pubkey: ev.pubkey.to_hex(),
+        created_at: ev.created_at.as_secs(),
+        kind: u32::from(ev.kind.as_u16()),
+        tags: ev.tags.iter().map(|t| t.as_slice().to_vec()).collect(),
+        content: ev.content,
+        sig: ev.sig.to_string(),
+    }
+}
+
+#[test]
+fn leveled_runs_deserializes_live_ts_state() {
+    let sample = r#"{
+        "format": "iris-social/post-search-v5-leveled-runs@1",
+        "batchSize": 2500,
+        "nextBatch": 3,
+        "runs": [
+            {
+                "id": "run:1:0:2",
+                "level": 1,
+                "oldestBatch": 0,
+                "newestBatchExclusive": 2,
+                "root": "nhash1qqsfkgyh8am777cxxjldnqln0sqpugvnjy22vp6vc90lxn6y4t03e9cyqv7hy",
+                "documentCount": 5000,
+                "compactedFromRoots": [
+                    "nhash1qqsw85m2datepuvj68a6jzj7h7uas9syp842s35h5tpe6ycyj0j72zs8lztf8",
+                    "nhash1qqsyns3qrjmw8h3drpx7tn4tjk34c4pprgsp5ajanscjyvxupk4amfs3g8j7w"
+                ]
+            },
+            {
+                "id": "run:0:2:3",
+                "level": 0,
+                "oldestBatch": 2,
+                "newestBatchExclusive": 3,
+                "root": "nhash1qqstzfgswfhhdf6vteaxk80lc868l89dzdedq3dk2lwdcq7h25sf0es90w5jf",
+                "documentCount": 2500,
+                "compactedFromRoots": null
+            }
+        ],
+        "tasks": []
+    }"#;
+    let state: LeveledRunState = serde_json::from_str(sample).expect("deserialize live TS state");
+    assert_eq!(state.batch_size, 2500);
+    assert_eq!(state.next_batch, 3);
+    assert_eq!(state.runs.len(), 2);
+    assert!(state.runs[0].compacted_from_roots.is_some());
+    assert!(state.runs[1].compacted_from_roots.is_none());
+    let plan = plan_publication(&state);
+    assert!(plan.publishable);
+    assert!(plan.runnable_tasks.is_empty());
+}
+
+#[tokio::test]
+async fn end_to_end_sync_publishes_pins_and_resumes_cleanly() -> Result<()> {
+    let temp = TempDir::new()?;
+    let daemon_dir = temp.path().join("daemon-db");
+    let store = Arc::new(HashtreeStore::new(&daemon_dir)?);
+    let provider = Arc::new(RecordingProvider::new());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let server = HashtreeServer::new(Arc::clone(&store), "127.0.0.1:0".to_owned())
+        .with_auth("test-user".to_owned(), "test-password".to_owned())
+        .with_nostr_provider(provider.clone());
+    let server_handle = tokio::spawn(async move { server.run_with_listener(listener).await });
+
+    let alice = Keys::generate();
+    let bob = Keys::generate();
+    let publisher = Keys::generate();
+
+    let deleted_note = sign_stored(
+        &alice,
+        1,
+        1_790_000_050,
+        "this note will be deleted by kind 5 event",
+        vec![],
+    );
+    let deletion_event = sign_stored(
+        &alice,
+        5,
+        1_790_000_090,
+        "deleting old note",
+        vec![Tag::parse(["e", &deleted_note.id])?],
+    );
+    let initial_events = vec![
+        sign_stored(
+            &alice,
+            1,
+            1_790_000_010,
+            "Bitcoin lightning channels and decentralized storage on #hashtree",
+            vec![Tag::parse(["t", "hashtree"])?],
+        ),
+        sign_stored(
+            &alice,
+            1,
+            1_790_000_020,
+            "Rust BM25 full-text search engine running natively at warp speed",
+            vec![],
+        ),
+        sign_stored(
+            &bob,
+            1,
+            1_790_000_030,
+            "Nostr content addressed catalogs make browser search instant",
+            vec![],
+        ),
+        sign_stored(
+            &bob,
+            1,
+            1_790_000_040,
+            "Leveled binary carry compaction keeps run count tiny",
+            vec![],
+        ),
+        sign_stored(
+            &alice,
+            30023,
+            1_790_000_060,
+            "Deep dive article on content-addressed inverted indexes over Nostr archives",
+            vec![
+                Tag::parse(["d", "search-architecture"])?,
+                Tag::parse(["title", "Content-Addressed Search Architecture"])?,
+            ],
+        ),
+        // Protocol noise kind 7 -> must be excluded
+        sign_stored(&bob, 7, 1_790_000_070, "+", vec![]),
+        deleted_note,
+        deletion_event,
+    ];
+
+    let nostr_store = NostrEventStore::new(store.store_arc());
+    let root1 = nostr_store
+        .build(None, initial_events)
+        .await?
+        .expect("archive root 1");
+    let root1_nhash = match root1.key {
+        Some(key) => nhash_encode_full(&NHashData {
+            hash: root1.hash,
+            decrypt_key: Some(key),
+        })?,
+        None => nhash_encode(&root1.hash)?,
+    };
+
+    let work_dir = temp.path().join("work");
+    let auth_file = temp.path().join("auth.cookie");
+    fs::write(&auth_file, "test-user:test-password\n")?;
+    let key_file = temp.path().join("keys");
+    fs::write(
+        &key_file,
+        format!("{}\n", publisher.secret_key().to_bech32()?),
+    )?;
+    let checkpoint_file = temp.path().join("current.json");
+    fs::write(
+        &checkpoint_file,
+        serde_json::to_vec(&json!({ "candidate": { "state": { "root": root1_nhash } } }))?,
+    )?;
+    let profiles_file = temp.path().join("profiles.json");
+    fs::write(
+        &profiles_file,
+        serde_json::to_vec(&json!([
+            [alice.public_key().to_hex(), "alice", "Alice Example", ""],
+            [bob.public_key().to_hex(), "bob", "Bob Builder", ""],
+        ]))?,
+    )?;
+    let graph_file = temp.path().join("forward-authors.tsv");
+    fs::write(
+        &graph_file,
+        format!(
+            "{}\t0\n{}\t1\n",
+            alice.public_key().to_hex(),
+            bob.public_key().to_hex()
+        ),
+    )?;
+
+    let args = PostSearchSyncArgs {
+        work_dir: work_dir.clone(),
+        daemon_url: format!("http://127.0.0.1:{port}"),
+        daemon_auth_file: auth_file,
+        checkpoint_file: checkpoint_file.clone(),
+        identity_key_file: key_file,
+        tree_name: "nostr-post-search".to_owned(),
+        profiles_file: Some(profiles_file),
+        graph_authors_file: Some(graph_file),
+        relays: Some(String::new()),
+        batch_size: 2,
+        max_backfill: 100,
+        max_runtime_secs: 60,
+        read_concurrency: 8,
+        upload_concurrency: 1,
+        publish_every_docs: 10,
+        publish_interval_secs: 1800,
+        idle_sleep_secs: 1,
+        continuous: false,
+        skip_publish: false,
+    };
+
+    // Run 1: initial sync, compaction, batched upload, pin-tree, and daemon publish.
+    run_post_search_sync(args.clone()).await?;
+
+    let status1: serde_json::Value =
+        serde_json::from_slice(&fs::read(work_dir.join("status.json"))?)?;
+    assert_eq!(status1["engine"], "rust-native");
+    assert_eq!(status1["totalDocuments"], 5);
+    assert_eq!(status1["newDocuments"], 5);
+    assert_eq!(status1["activeRuns"], 2); // 5 docs / batch_size 2 = 3 batches -> L1(0..2) + L0(2..3)
+    assert_eq!(status1["kinds"], json!([1, 30023]));
+    assert_eq!(status1["pin"]["alreadyPinned"], false);
+    assert!(status1["eventId"].as_str().is_some());
+    assert_eq!(provider.count(), 1);
+
+    let handoff: serde_json::Value =
+        serde_json::from_slice(&fs::read(work_dir.join("handoff.json"))?)?;
+    assert_eq!(
+        handoff["format"],
+        "iris-social/post-search-pointer-handoff@1"
+    );
+    assert_eq!(handoff["signedEvent"]["kind"], 30064);
+
+    // Verify uploaded & pinned catalog directly from the daemon's HashtreeStore.
+    let cat1_root = nhash_decode(status1["catalogRoot"].as_str().unwrap())?.hash;
+    let opened1 = open_routed_catalog(store.store_arc().as_ref(), &cat1_root).await?;
+    assert_eq!(opened1.runs.len(), 2);
+    let total_opened_docs: u64 = opened1.runs.iter().map(|r| r.document_count).sum();
+    assert_eq!(total_opened_docs, 5);
+
+    // Run 2: same snapshot -> zero new docs, zero duplicate publishes.
+    run_post_search_sync(args.clone()).await?;
+    assert_eq!(provider.count(), 1);
+
+    // Run 3: add 1 new note -> incremental append + compaction from 2 runs -> 1 level-2 run!
+    let extra = sign_stored(
+        &bob,
+        1,
+        1_790_000_200,
+        "Incremental sixth note triggers level-2 carry compaction cleanly",
+        vec![],
+    );
+    let root2 = nostr_store
+        .build(Some(&root1), vec![extra])
+        .await?
+        .expect("archive root 2");
+    let root2_nhash = match root2.key {
+        Some(key) => nhash_encode_full(&NHashData {
+            hash: root2.hash,
+            decrypt_key: Some(key),
+        })?,
+        None => nhash_encode(&root2.hash)?,
+    };
+    fs::write(
+        &checkpoint_file,
+        serde_json::to_vec(&json!({ "candidate": { "state": { "root": root2_nhash } } }))?,
+    )?;
+
+    run_post_search_sync(args).await?;
+    assert_eq!(provider.count(), 2);
+
+    let status3: serde_json::Value =
+        serde_json::from_slice(&fs::read(work_dir.join("status.json"))?)?;
+    assert_eq!(status3["totalDocuments"], 6);
+    assert_eq!(status3["newDocuments"], 1);
+    assert_eq!(status3["activeRuns"], 1); // 4 batches -> compacted to single L2 run!
+    let cat3_root = nhash_decode(status3["catalogRoot"].as_str().unwrap())?.hash;
+    let opened3 = open_routed_catalog(store.store_arc().as_ref(), &cat3_root).await?;
+    assert_eq!(opened3.runs.len(), 1);
+    assert_eq!(opened3.runs[0].document_count, 6);
+
+    server_handle.abort();
+    Ok(())
+}

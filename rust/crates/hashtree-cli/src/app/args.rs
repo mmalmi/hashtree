@@ -1218,6 +1218,11 @@ pub(crate) enum SocialGraphCommands {
         #[command(flatten)]
         options: Box<SocialGraphIndexArgs>,
     },
+    /// Continuously or one-shot build, compact, upload, pin, and publish a routed post-search catalog
+    SyncPostSearch {
+        #[command(flatten)]
+        options: Box<super::post_search_sync::PostSearchSyncArgs>,
+    },
 }
 
 #[derive(clap::Args)]

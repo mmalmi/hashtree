@@ -28,6 +28,7 @@ pub(crate) mod pool_migration_protocol;
 pub(crate) mod pool_migration_receipt;
 pub(crate) mod pool_migration_teardown;
 pub(crate) mod pool_migration_terminal_publication;
+pub(crate) mod post_search_sync;
 pub(crate) mod pr;
 pub(crate) mod pwa;
 pub(crate) mod release;

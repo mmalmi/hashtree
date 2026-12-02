@@ -3785,9 +3785,11 @@ dependencies = [
  "nvpn-fips-core",
  "page_size",
  "rand 0.8.6",
+ "rayon",
  "rcgen",
  "reqwest 0.12.28",
  "rmp-serde",
+ "rusqlite",
  "rustls",
  "secp256k1 0.29.1",
  "serde",
@@ -4025,9 +4027,11 @@ dependencies = [
  "futures",
  "hashtree-core",
  "hex",
+ "regex",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -4090,12 +4094,14 @@ dependencies = [
  "nostr-relay-pool",
  "nostr-sdk",
  "nostr-social-graph",
+ "regex",
  "rmp-serde",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
  "tokio-tungstenite 0.24.0",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -4104,6 +4110,7 @@ version = "0.4.2"
 dependencies = [
  "async-trait",
  "hashtree-core",
+ "hashtree-index",
  "hashtree-nostr",
  "nostr-pubsub",
  "nostr-sdk",

@@ -1,0 +1,1308 @@
+//! Native Rust continuous/oneshot Nostr post-search catalog syncer (`htree socialgraph sync-post-search`).
+//!
+//! Drop-in compatible with `iris-social/scripts/sync-social-post-search.ts`:
+//! resumes directly from the same `state.sqlite` + `blocks/` directory and produces
+//! canonical `iris-social/routed-post-search-catalog@6` catalogs readable by `@hashtree/nostr`.
+
+pub mod http_store;
+pub mod snapshot_stream;
+pub mod state_db;
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, Context, Result};
+use hashtree_core::{nhash_decode, nhash_encode, sha256, to_hex, Cid, Hash};
+use hashtree_index::routed::{
+    append_batch_run, build_routed_base_run, compact_routed_runs, complete_compaction,
+    create_leveled_run_state, plan_publication, LeveledRunState, RoutedBaseRunBuildOptions,
+    RoutedCompactionOptions, SearchDocument,
+};
+use hashtree_nostr::search::{
+    author_cap_for_distance, can_admit_author_event, create_enriched_post_search_document,
+    enriched_search_fields, estimate_event_tokens, extract_valid_deletion_keys,
+    is_useful_search_event, non_kind1_cap_for_distance, verify_stored_event, write_routed_catalog,
+    RoutedCatalogRunInput, WriteRoutedCatalogInput, POST_SEARCH_ROUTED_CATALOG_PIN_PLANNING_LIMIT,
+};
+use hashtree_nostr::{NostrEventManifest, StoredNostrEvent, HASHTREE_LABEL, HASHTREE_ROOT_KIND};
+use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
+use rayon::prelude::*;
+use serde_json::json;
+
+use self::http_store::{
+    broadcast_event_to_relays, DaemonCredentials, HttpDaemonStore, BATCH_MAX_BYTES,
+    BATCH_MAX_ITEMS, CHECK_CHUNK_SIZE,
+};
+use self::snapshot_stream::SnapshotReader;
+use self::state_db::{
+    load_graph_distances, load_profiles, ordered_graph_authors, read_snapshot_root,
+    write_json_atomic, AuthorBackfillRecord, ExclusiveWorkLock, ShardedFsStore, StateDb,
+};
+
+const ALL_TIME_CURSOR_KIND: i64 = -1;
+const MAX_BATCH_TOKEN_ESTIMATE: usize = 650_000;
+const DOC_TARGET_PAGE_BYTES: usize = 65_536;
+const POSTING_TARGET_PAGE_BYTES: usize = 131_072;
+const TERM_TARGET_PAGE_BYTES: usize = 65_536;
+const EMPTY_AUTHOR_RECHECK_SECS: u64 = 21_600;
+const POST_SEARCH_POINTER_CONTENT_FORMAT: &str = "iris-social/post-search-pointer@1";
+
+const DEFAULT_RELAYS: &[&str] = &[
+    "wss://temp.iris.to",
+    "wss://vault.iris.to",
+    "wss://relay.primal.net",
+    "wss://relay.nostr.net",
+    "wss://relay.ditto.pub",
+];
+
+#[derive(Debug, Clone, clap::Args)]
+pub(crate) struct PostSearchSyncArgs {
+    /// Working directory storing state.sqlite, blocks/, and status.json
+    #[arg(long)]
+    pub(crate) work_dir: PathBuf,
+    /// Loopback Hashtree daemon URL
+    #[arg(long, default_value = "http://127.0.0.1:8080")]
+    pub(crate) daemon_url: String,
+    /// Path to daemon Basic auth cookie file (user:pass)
+    #[arg(long)]
+    pub(crate) daemon_auth_file: PathBuf,
+    /// Path to archive checkpoint JSON containing candidate.state.root or root
+    #[arg(long)]
+    pub(crate) checkpoint_file: PathBuf,
+    /// Path to publisher Nostr secret key file (nsec or 64-hex)
+    #[arg(long)]
+    pub(crate) identity_key_file: PathBuf,
+    /// Published Hashtree tree name
+    #[arg(long, default_value = "nostr-post-search")]
+    pub(crate) tree_name: String,
+    /// Optional profiles-snapshot.json file for author name enrichment
+    #[arg(long)]
+    pub(crate) profiles_file: Option<PathBuf>,
+    /// Optional forward-authors.tsv file (pubkey\tdistance) for WoT-ordered backfill
+    #[arg(long)]
+    pub(crate) graph_authors_file: Option<PathBuf>,
+    /// Comma-separated Nostr relay URLs for pointer publication
+    #[arg(long)]
+    pub(crate) relays: Option<String>,
+    /// Max documents per level-0 batch (1..=5000)
+    #[arg(long, default_value_t = 2500)]
+    pub(crate) batch_size: usize,
+    /// Max backfill events in oneshot mode
+    #[arg(long, default_value_t = 30000)]
+    pub(crate) max_backfill: usize,
+    /// Max runtime in seconds in oneshot mode
+    #[arg(long, default_value_t = 480)]
+    pub(crate) max_runtime_secs: u64,
+    /// Concurrent archive block reads against the local daemon
+    #[arg(long, default_value_t = 32)]
+    pub(crate) read_concurrency: usize,
+    /// Upload concurrency (kept for CLI parity with sync-social-post-search.ts)
+    #[arg(long, default_value_t = 2)]
+    pub(crate) upload_concurrency: usize,
+    /// Publish catalog checkpoint every N newly indexed documents
+    #[arg(long, default_value_t = 25000)]
+    pub(crate) publish_every_docs: u64,
+    /// Publish catalog checkpoint at least every N seconds when new docs exist
+    #[arg(long, default_value_t = 1800)]
+    pub(crate) publish_interval_secs: u64,
+    /// Sleep seconds between completed passes in --continuous mode
+    #[arg(long, default_value_t = 30)]
+    pub(crate) idle_sleep_secs: u64,
+    /// Run continuously until SIGINT/SIGTERM
+    #[arg(long, default_value_t = false)]
+    pub(crate) continuous: bool,
+    /// Build and upload without pinning or publishing Nostr pointer
+    #[arg(long, default_value_t = false)]
+    pub(crate) skip_publish: bool,
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn file_mtime_secs(path: Option<&Path>) -> u64 {
+    path.and_then(|p| fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
+}
+
+fn parse_publisher_keys(identity_key_file: &Path) -> Result<Keys> {
+    let raw = fs::read_to_string(identity_key_file)
+        .with_context(|| format!("read identity key file {}", identity_key_file.display()))?;
+    let token = raw
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| anyhow!("identity key file is empty"))?;
+    Keys::parse(token).map_err(|e| anyhow!("invalid publisher secret key: {e}"))
+}
+
+fn parse_relays(relays_opt: Option<&str>) -> Vec<String> {
+    match relays_opt {
+        Some(raw) => raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect(),
+        None => DEFAULT_RELAYS.iter().map(|s| (*s).to_owned()).collect(),
+    }
+}
+
+pub(crate) async fn run_post_search_sync(args: PostSearchSyncArgs) -> Result<()> {
+    fs::create_dir_all(&args.work_dir)?;
+    let blocks_dir = args.work_dir.join("blocks");
+    let local_store = Arc::new(ShardedFsStore::new(blocks_dir)?);
+    let db_path = args.work_dir.join("state.sqlite");
+    let _lock = ExclusiveWorkLock::acquire(&db_path)?;
+    let mut db = StateDb::open(&db_path)?;
+
+    let auth_raw = fs::read_to_string(&args.daemon_auth_file)
+        .with_context(|| format!("read daemon auth file {}", args.daemon_auth_file.display()))?;
+    let creds = DaemonCredentials::parse(&auth_raw)?;
+    let remote_store = Arc::new(HttpDaemonStore::new(
+        args.daemon_url.clone(),
+        &creds,
+        32_768,
+    )?);
+    let snapshot_reader = SnapshotReader::new(Arc::clone(&remote_store), args.read_concurrency);
+
+    let publisher_keys = parse_publisher_keys(&args.identity_key_file)?;
+    let publisher_id = publisher_keys.public_key().to_hex();
+    let relays = parse_relays(args.relays.as_deref());
+    let batch_size = args.batch_size.clamp(1, 5_000);
+
+    let mut profiles_mtime = file_mtime_secs(args.profiles_file.as_deref());
+    let mut profiles = load_profiles(args.profiles_file.as_deref());
+    let mut graph_mtime = file_mtime_secs(args.graph_authors_file.as_deref());
+    let mut graph_distances = load_graph_distances(args.graph_authors_file.as_deref());
+    let mut sorted_authors = ordered_graph_authors(&graph_distances);
+    let mut last_meta_refresh = Instant::now();
+
+    let stopping = Arc::new(AtomicBool::new(false));
+    {
+        let stop_flag = Arc::clone(&stopping);
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            stop_flag.store(true, Ordering::SeqCst);
+        });
+        #[cfg(unix)]
+        {
+            let stop_flag = Arc::clone(&stopping);
+            tokio::spawn(async move {
+                if let Ok(mut sigterm) =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                {
+                    sigterm.recv().await;
+                    stop_flag.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+    }
+
+    let mut run_state: LeveledRunState = db
+        .get_meta_json("leveled_runs")?
+        .unwrap_or_else(|| create_leveled_run_state(batch_size as u64));
+    let mut author_backfill_map = db.load_author_backfill_map()?;
+    let mut author_cursor_idx = 0usize;
+    let mut pending_backfill_saves: Vec<(String, AuthorBackfillRecord)> = Vec::new();
+
+    let initial_catalog_docs: u64 = run_state.runs.iter().map(|r| r.document_count).sum();
+    let last_published_docs: u64 = db.get_meta_json("last_published_docs")?.unwrap_or(0);
+    let mut unpublished_docs = initial_catalog_docs.saturating_sub(last_published_docs);
+    let mut unpublished_runs = 0u64;
+    let mut del_added_since_publish = 0usize;
+    let mut last_published_at = Instant::now();
+    let mut last_batch_at = Instant::now();
+    let mut last_snapshot_root_str = String::new();
+    let mut snapshot_manifest: Option<NostrEventManifest> = None;
+    let mut public_source_event_root = String::new();
+
+    let mut pending_batch: Vec<StoredNostrEvent> = Vec::new();
+    let mut pending_tokens = 0usize;
+    let mut pending_seen_ids: HashSet<String> = HashSet::new();
+    let mut pending_author_adds: HashMap<String, u64> = HashMap::new();
+    let mut pending_author_other_adds: HashMap<String, u64> = HashMap::new();
+
+    loop {
+        let cycle_started = Instant::now();
+        let deadline = if args.continuous {
+            None
+        } else {
+            Some(cycle_started + Duration::from_secs(args.max_runtime_secs))
+        };
+
+        if last_meta_refresh.elapsed() >= Duration::from_secs(1_800) {
+            last_meta_refresh = Instant::now();
+            let next_pm = file_mtime_secs(args.profiles_file.as_deref());
+            if next_pm > profiles_mtime {
+                profiles = load_profiles(args.profiles_file.as_deref());
+                profiles_mtime = next_pm;
+            }
+            let next_gm = file_mtime_secs(args.graph_authors_file.as_deref());
+            if next_gm > graph_mtime {
+                graph_distances = load_graph_distances(args.graph_authors_file.as_deref());
+                sorted_authors = ordered_graph_authors(&graph_distances);
+                graph_mtime = next_gm;
+            }
+        }
+
+        let next_snapshot_str = read_snapshot_root(&args.checkpoint_file)?;
+        let snapshot_changed = next_snapshot_str != last_snapshot_root_str;
+        if snapshot_changed {
+            let decoded = nhash_decode(&next_snapshot_str)?;
+            let cid = Cid {
+                hash: decoded.hash,
+                key: decoded.decrypt_key,
+            };
+            public_source_event_root = nhash_encode(&decoded.hash)?;
+            let manifest = snapshot_reader.load_manifest(&cid).await?;
+            snapshot_manifest = Some(manifest);
+            last_snapshot_root_str = next_snapshot_str.clone();
+            println!(
+                "{}",
+                json!({
+                    "event": "sync-start",
+                    "engine": "rust-native",
+                    "mode": if args.continuous { "continuous" } else { "oneshot" },
+                    "snapshotRoot": next_snapshot_str,
+                    "publisherId": publisher_id,
+                    "profilesLoaded": profiles.len(),
+                    "graphAuthorsLoaded": graph_distances.len(),
+                    "batchSize": batch_size,
+                    "readConcurrency": args.read_concurrency,
+                    "publishEveryDocs": args.publish_every_docs,
+                    "publishIntervalSecs": args.publish_interval_secs,
+                })
+            );
+
+            // Sweep recent kind-5 deletions.
+            let mut del_cursor = db.get_kind_cursor(5)?;
+            let stop_del = del_cursor
+                .newest_created_at
+                .zip(del_cursor.newest_event_id.as_deref());
+            let max_sweep = if stop_del.is_some() { 3_000 } else { 2_000 };
+            let (del_events, first_del) = snapshot_reader
+                .fetch_recent_by_kind(snapshot_manifest.as_ref().unwrap(), 5, max_sweep, stop_del)
+                .await?;
+            let valid_del_keys: Vec<String> = del_events
+                .par_iter()
+                .filter(|ev| verify_stored_event(ev))
+                .flat_map(|ev| extract_valid_deletion_keys(ev))
+                .collect();
+            del_added_since_publish += db.insert_deletion_keys(&valid_del_keys)?;
+            if let Some((ts, id)) = first_del {
+                del_cursor.newest_created_at = Some(ts);
+                del_cursor.newest_event_id = Some(id);
+                db.save_kind_cursor(&del_cursor)?;
+            }
+
+            // Forward pass over newest events via `by-time`.
+            let mut time_cursor = db.get_kind_cursor(ALL_TIME_CURSOR_KIND)?;
+            let stop_at = time_cursor
+                .newest_created_at
+                .zip(time_cursor.newest_event_id.as_deref());
+            let max_forward = if stop_at.is_some() { 20_000 } else { 2_000 };
+            let (cand_events, forward_scanned, first_seen) = snapshot_reader
+                .fetch_recent_by_time(
+                    snapshot_manifest.as_ref().unwrap(),
+                    max_forward,
+                    stop_at,
+                    |id| pending_seen_ids.contains(id) || db.is_seen(id).unwrap_or(false),
+                )
+                .await?;
+
+            // Parallel pre-filter + libsecp256k1 signature verification across all CPU cores!
+            let verified_events = verify_and_filter_events(cand_events, &db, &pending_seen_ids)?;
+            let mut forward_added = 0usize;
+            for ev in verified_events {
+                if admit_verified_event(
+                    ev,
+                    &mut db,
+                    &local_store,
+                    &profiles,
+                    &graph_distances,
+                    &mut run_state,
+                    &mut pending_batch,
+                    &mut pending_tokens,
+                    &mut pending_seen_ids,
+                    &mut pending_author_adds,
+                    &mut pending_author_other_adds,
+                    &mut unpublished_docs,
+                    &mut unpublished_runs,
+                    &mut last_batch_at,
+                    batch_size,
+                    None,
+                )
+                .await?
+                {
+                    forward_added += 1;
+                }
+            }
+            if let Some((ts, id)) = first_seen {
+                time_cursor.newest_created_at = Some(ts);
+                time_cursor.newest_event_id = Some(id);
+                flush_pending_batch(
+                    &mut db,
+                    &local_store,
+                    &profiles,
+                    &mut run_state,
+                    &mut pending_batch,
+                    &mut pending_tokens,
+                    &mut pending_seen_ids,
+                    &mut pending_author_adds,
+                    &mut pending_author_other_adds,
+                    &mut unpublished_docs,
+                    &mut unpublished_runs,
+                    &mut last_batch_at,
+                    batch_size,
+                    Some(&time_cursor),
+                )
+                .await?;
+                println!(
+                    "{}",
+                    json!({
+                        "event": "forward-pass-done",
+                        "scanned": forward_scanned,
+                        "added": forward_added,
+                    })
+                );
+            }
+        }
+
+        let manifest = snapshot_manifest
+            .as_ref()
+            .ok_or_else(|| anyhow!("missing loaded snapshot manifest"))?;
+
+        // Publish immediately if we already have >= publish_every_docs unpublished from restart/forward pass.
+        if should_publish(
+            unpublished_docs,
+            last_published_at,
+            args.publish_every_docs,
+            args.publish_interval_secs,
+        ) {
+            flush_pending_batch(
+                &mut db,
+                &local_store,
+                &profiles,
+                &mut run_state,
+                &mut pending_batch,
+                &mut pending_tokens,
+                &mut pending_seen_ids,
+                &mut pending_author_adds,
+                &mut pending_author_other_adds,
+                &mut unpublished_docs,
+                &mut unpublished_runs,
+                &mut last_batch_at,
+                batch_size,
+                None,
+            )
+            .await?;
+            publish_updated_catalog(
+                &args,
+                &mut db,
+                &local_store,
+                &remote_store,
+                &run_state,
+                &publisher_keys,
+                &publisher_id,
+                &relays,
+                &last_snapshot_root_str,
+                &public_source_event_root,
+                unpublished_docs,
+                unpublished_runs,
+                del_added_since_publish,
+            )
+            .await?;
+            unpublished_docs = 0;
+            unpublished_runs = 0;
+            del_added_since_publish = 0;
+            last_published_at = Instant::now();
+        }
+
+        // WoT-ordered author backfill via `by-author-kind-time`.
+        let mut backfill_added = 0usize;
+        let mut authors_visited = 0usize;
+        let mut author_pass_done = true;
+        let now_sec = unix_now_secs();
+
+        while author_cursor_idx < sorted_authors.len()
+            && !stopping.load(Ordering::SeqCst)
+            && deadline.is_none_or(|d| Instant::now() < d)
+        {
+            let (pubkey, distance) = sorted_authors[author_cursor_idx].clone();
+            if let Some(prev) = author_backfill_map.get(&pubkey) {
+                if prev.hit_cap
+                    || prev.events_found > 0
+                    || now_sec.saturating_sub(prev.scanned_at) < EMPTY_AUTHOR_RECHECK_SECS
+                {
+                    author_cursor_idx += 1;
+                    continue;
+                }
+            }
+
+            let total_cap = author_cap_for_distance(Some(distance));
+            let non_kind1_cap = non_kind1_cap_for_distance(Some(distance));
+            let kind1_primary = if total_cap == u64::MAX {
+                u64::MAX
+            } else {
+                total_cap.saturating_sub(non_kind1_cap)
+            };
+
+            let (db_total, db_other) = db.author_counts(&pubkey)?;
+            let mut cur_total = db_total + pending_author_adds.get(&pubkey).copied().unwrap_or(0);
+            let mut cur_other =
+                db_other + pending_author_other_adds.get(&pubkey).copied().unwrap_or(0);
+
+            let mut author_events_found = 0u64;
+            let mut phase_a_cursor: Option<(u64, String)> = None;
+            let mut kind1_exhausted = true;
+            let mut interrupted = false;
+
+            // Phase A: Priority kind-1 notes up to kind1_primary.
+            if cur_total < kind1_primary {
+                let scan_cap = if kind1_primary == u64::MAX {
+                    100_000usize
+                } else {
+                    (kind1_primary.saturating_mul(3)).min(100_000) as usize
+                };
+                let (cands, scanned, last_c) = snapshot_reader
+                    .fetch_author_kind(manifest, &pubkey, 1, None, scan_cap, |id| {
+                        pending_seen_ids.contains(id) || db.is_seen(id).unwrap_or(false)
+                    })
+                    .await?;
+                author_events_found += scanned as u64;
+                phase_a_cursor = last_c;
+                if scanned >= scan_cap {
+                    kind1_exhausted = false;
+                }
+                let verified = verify_and_filter_events(cands, &db, &pending_seen_ids)?;
+                for ev in verified {
+                    if cur_total >= kind1_primary {
+                        kind1_exhausted = false;
+                        break;
+                    }
+                    if admit_verified_event(
+                        ev,
+                        &mut db,
+                        &local_store,
+                        &profiles,
+                        &graph_distances,
+                        &mut run_state,
+                        &mut pending_batch,
+                        &mut pending_tokens,
+                        &mut pending_seen_ids,
+                        &mut pending_author_adds,
+                        &mut pending_author_other_adds,
+                        &mut unpublished_docs,
+                        &mut unpublished_runs,
+                        &mut last_batch_at,
+                        batch_size,
+                        None,
+                    )
+                    .await?
+                    {
+                        backfill_added += 1;
+                        cur_total += 1;
+                    }
+                    if stopping.load(Ordering::SeqCst)
+                        || (args.continuous
+                            && should_publish(
+                                unpublished_docs,
+                                last_published_at,
+                                args.publish_every_docs,
+                                args.publish_interval_secs,
+                            ))
+                        || (!args.continuous
+                            && (backfill_added >= args.max_backfill
+                                || deadline.is_some_and(|d| Instant::now() >= d)))
+                    {
+                        interrupted = true;
+                        break;
+                    }
+                }
+            }
+
+            // Phase B: All other non-noise kinds up to non_kind1_cap (O(log N) jump over noise kinds!).
+            if !interrupted && cur_other < non_kind1_cap && cur_total < total_cap {
+                let scan_cap = if non_kind1_cap == u64::MAX {
+                    100_000usize
+                } else {
+                    (non_kind1_cap.saturating_mul(4)).min(100_000) as usize
+                };
+                let (cands, scanned) = snapshot_reader
+                    .fetch_author_other_kinds(manifest, &pubkey, scan_cap, |id| {
+                        pending_seen_ids.contains(id) || db.is_seen(id).unwrap_or(false)
+                    })
+                    .await?;
+                author_events_found += scanned as u64;
+                let verified = verify_and_filter_events(cands, &db, &pending_seen_ids)?;
+                for ev in verified {
+                    if cur_other >= non_kind1_cap || cur_total >= total_cap {
+                        break;
+                    }
+                    if admit_verified_event(
+                        ev,
+                        &mut db,
+                        &local_store,
+                        &profiles,
+                        &graph_distances,
+                        &mut run_state,
+                        &mut pending_batch,
+                        &mut pending_tokens,
+                        &mut pending_seen_ids,
+                        &mut pending_author_adds,
+                        &mut pending_author_other_adds,
+                        &mut unpublished_docs,
+                        &mut unpublished_runs,
+                        &mut last_batch_at,
+                        batch_size,
+                        None,
+                    )
+                    .await?
+                    {
+                        backfill_added += 1;
+                        cur_total += 1;
+                        cur_other += 1;
+                    }
+                    if stopping.load(Ordering::SeqCst)
+                        || (args.continuous
+                            && should_publish(
+                                unpublished_docs,
+                                last_published_at,
+                                args.publish_every_docs,
+                                args.publish_interval_secs,
+                            ))
+                        || (!args.continuous
+                            && (backfill_added >= args.max_backfill
+                                || deadline.is_some_and(|d| Instant::now() >= d)))
+                    {
+                        interrupted = true;
+                        break;
+                    }
+                }
+            }
+
+            // Phase C: Fill unused non-kind-1 budget with additional kind-1 notes up to total_cap.
+            if !interrupted && !kind1_exhausted && cur_total < total_cap {
+                let remaining = total_cap.saturating_sub(cur_total);
+                let scan_cap = (remaining.saturating_mul(3)).min(100_000) as usize;
+                let (cands, scanned, _) = snapshot_reader
+                    .fetch_author_kind(
+                        manifest,
+                        &pubkey,
+                        1,
+                        phase_a_cursor.as_ref().map(|(ts, id)| (*ts, id.as_str())),
+                        scan_cap,
+                        |id| pending_seen_ids.contains(id) || db.is_seen(id).unwrap_or(false),
+                    )
+                    .await?;
+                author_events_found += scanned as u64;
+                let verified = verify_and_filter_events(cands, &db, &pending_seen_ids)?;
+                for ev in verified {
+                    if cur_total >= total_cap {
+                        break;
+                    }
+                    if admit_verified_event(
+                        ev,
+                        &mut db,
+                        &local_store,
+                        &profiles,
+                        &graph_distances,
+                        &mut run_state,
+                        &mut pending_batch,
+                        &mut pending_tokens,
+                        &mut pending_seen_ids,
+                        &mut pending_author_adds,
+                        &mut pending_author_other_adds,
+                        &mut unpublished_docs,
+                        &mut unpublished_runs,
+                        &mut last_batch_at,
+                        batch_size,
+                        None,
+                    )
+                    .await?
+                    {
+                        backfill_added += 1;
+                        cur_total += 1;
+                    }
+                    if stopping.load(Ordering::SeqCst)
+                        || (args.continuous
+                            && should_publish(
+                                unpublished_docs,
+                                last_published_at,
+                                args.publish_every_docs,
+                                args.publish_interval_secs,
+                            ))
+                        || (!args.continuous
+                            && (backfill_added >= args.max_backfill
+                                || deadline.is_some_and(|d| Instant::now() >= d)))
+                    {
+                        interrupted = true;
+                        break;
+                    }
+                }
+            }
+
+            if interrupted {
+                db.save_author_backfill_batch(&pending_backfill_saves)?;
+                pending_backfill_saves.clear();
+                flush_pending_batch(
+                    &mut db,
+                    &local_store,
+                    &profiles,
+                    &mut run_state,
+                    &mut pending_batch,
+                    &mut pending_tokens,
+                    &mut pending_seen_ids,
+                    &mut pending_author_adds,
+                    &mut pending_author_other_adds,
+                    &mut unpublished_docs,
+                    &mut unpublished_runs,
+                    &mut last_batch_at,
+                    batch_size,
+                    None,
+                )
+                .await?;
+                if args.continuous
+                    && should_publish(
+                        unpublished_docs,
+                        last_published_at,
+                        args.publish_every_docs,
+                        args.publish_interval_secs,
+                    )
+                {
+                    publish_updated_catalog(
+                        &args,
+                        &mut db,
+                        &local_store,
+                        &remote_store,
+                        &run_state,
+                        &publisher_keys,
+                        &publisher_id,
+                        &relays,
+                        &last_snapshot_root_str,
+                        &public_source_event_root,
+                        unpublished_docs,
+                        unpublished_runs,
+                        del_added_since_publish,
+                    )
+                    .await?;
+                    unpublished_docs = 0;
+                    unpublished_runs = 0;
+                    del_added_since_publish = 0;
+                    last_published_at = Instant::now();
+                }
+                author_pass_done = false;
+                break;
+            }
+
+            let rec = AuthorBackfillRecord {
+                scanned_at: unix_now_secs(),
+                events_found: author_events_found,
+                hit_cap: cur_total >= total_cap,
+            };
+            pending_backfill_saves.push((pubkey.clone(), rec));
+            if pending_backfill_saves.len() >= 250 {
+                db.save_author_backfill_batch(&pending_backfill_saves)?;
+                pending_backfill_saves.clear();
+            }
+            author_backfill_map.insert(pubkey, rec);
+            author_cursor_idx += 1;
+            authors_visited += 1;
+        }
+
+        if author_pass_done && author_cursor_idx >= sorted_authors.len() {
+            author_cursor_idx = 0;
+        }
+        db.save_author_backfill_batch(&pending_backfill_saves)?;
+        pending_backfill_saves.clear();
+        flush_pending_batch(
+            &mut db,
+            &local_store,
+            &profiles,
+            &mut run_state,
+            &mut pending_batch,
+            &mut pending_tokens,
+            &mut pending_seen_ids,
+            &mut pending_author_adds,
+            &mut pending_author_other_adds,
+            &mut unpublished_docs,
+            &mut unpublished_runs,
+            &mut last_batch_at,
+            batch_size,
+            None,
+        )
+        .await?;
+        println!(
+            "{}",
+            json!({
+                "event": "author-backfill-pass-done",
+                "authorsVisited": authors_visited,
+                "authorCursorIdx": author_cursor_idx,
+                "totalAuthors": sorted_authors.len(),
+                "added": backfill_added,
+                "passComplete": author_pass_done,
+            })
+        );
+
+        if !args.continuous || (author_pass_done && unpublished_docs > 0) {
+            publish_updated_catalog(
+                &args,
+                &mut db,
+                &local_store,
+                &remote_store,
+                &run_state,
+                &publisher_keys,
+                &publisher_id,
+                &relays,
+                &last_snapshot_root_str,
+                &public_source_event_root,
+                unpublished_docs,
+                unpublished_runs,
+                del_added_since_publish,
+            )
+            .await?;
+            unpublished_docs = 0;
+            unpublished_runs = 0;
+            del_added_since_publish = 0;
+            last_published_at = Instant::now();
+        }
+
+        if !args.continuous || stopping.load(Ordering::SeqCst) {
+            break;
+        }
+        if author_pass_done {
+            let sleep_until = Instant::now() + Duration::from_secs(args.idle_sleep_secs);
+            while !stopping.load(Ordering::SeqCst) && Instant::now() < sleep_until {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn should_publish(
+    unpublished_docs: u64,
+    last_published_at: Instant,
+    publish_every_docs: u64,
+    publish_interval_secs: u64,
+) -> bool {
+    unpublished_docs >= publish_every_docs
+        || (unpublished_docs > 0
+            && last_published_at.elapsed() >= Duration::from_secs(publish_interval_secs))
+}
+
+fn verify_and_filter_events(
+    events: Vec<StoredNostrEvent>,
+    db: &StateDb,
+    pending_seen: &HashSet<String>,
+) -> Result<Vec<StoredNostrEvent>> {
+    // 1. Cheap SQLite + content usefulness pre-filter before cryptographic verification.
+    let mut candidates = Vec::with_capacity(events.len());
+    for ev in events {
+        let id = ev.id.to_lowercase();
+        let pk = ev.pubkey.to_lowercase();
+        if pending_seen.contains(&id) || db.is_seen(&id)? {
+            continue;
+        }
+        if db.is_deleted(&format!("{id}:{pk}"))? {
+            continue;
+        }
+        if !is_useful_search_event(&ev) {
+            continue;
+        }
+        candidates.push(ev);
+    }
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    // 2. Parallel C libsecp256k1 Schnorr signature verification across all CPU cores!
+    Ok(candidates
+        .into_par_iter()
+        .filter(verify_stored_event)
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn admit_verified_event(
+    ev: StoredNostrEvent,
+    db: &mut StateDb,
+    local_store: &Arc<ShardedFsStore>,
+    profiles: &HashMap<String, Vec<String>>,
+    graph_distances: &HashMap<String, u32>,
+    run_state: &mut LeveledRunState,
+    pending_batch: &mut Vec<StoredNostrEvent>,
+    pending_tokens: &mut usize,
+    pending_seen_ids: &mut HashSet<String>,
+    pending_author_adds: &mut HashMap<String, u64>,
+    pending_author_other_adds: &mut HashMap<String, u64>,
+    unpublished_docs: &mut u64,
+    unpublished_runs: &mut u64,
+    last_batch_at: &mut Instant,
+    batch_size: usize,
+    cursor: Option<&state_db::KindCursorRow>,
+) -> Result<bool> {
+    let id = ev.id.to_lowercase();
+    let pk = ev.pubkey.to_lowercase();
+    if pending_seen_ids.contains(&id) || db.is_seen(&id)? {
+        return Ok(false);
+    }
+    let (db_total, db_other) = db.author_counts(&pk)?;
+    let total_author = db_total + pending_author_adds.get(&pk).copied().unwrap_or(0);
+    let other_author = if ev.kind == 1 {
+        0
+    } else {
+        db_other + pending_author_other_adds.get(&pk).copied().unwrap_or(0)
+    };
+    if !can_admit_author_event(
+        ev.kind,
+        total_author,
+        other_author,
+        graph_distances.get(&pk).copied(),
+    ) {
+        return Ok(false);
+    }
+
+    let est = estimate_event_tokens(&ev);
+    if !pending_batch.is_empty()
+        && (pending_batch.len() >= batch_size || *pending_tokens + est > MAX_BATCH_TOKEN_ESTIMATE)
+    {
+        flush_pending_batch(
+            db,
+            local_store,
+            profiles,
+            run_state,
+            pending_batch,
+            pending_tokens,
+            pending_seen_ids,
+            pending_author_adds,
+            pending_author_other_adds,
+            unpublished_docs,
+            unpublished_runs,
+            last_batch_at,
+            batch_size,
+            cursor,
+        )
+        .await?;
+    }
+
+    pending_seen_ids.insert(id);
+    *pending_author_adds.entry(pk.clone()).or_insert(0) += 1;
+    if ev.kind != 1 {
+        *pending_author_other_adds.entry(pk).or_insert(0) += 1;
+    }
+    pending_batch.push(ev);
+    *pending_tokens += est;
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_pending_batch(
+    db: &mut StateDb,
+    local_store: &Arc<ShardedFsStore>,
+    profiles: &HashMap<String, Vec<String>>,
+    run_state: &mut LeveledRunState,
+    pending_batch: &mut Vec<StoredNostrEvent>,
+    pending_tokens: &mut usize,
+    pending_seen_ids: &mut HashSet<String>,
+    pending_author_adds: &mut HashMap<String, u64>,
+    pending_author_other_adds: &mut HashMap<String, u64>,
+    unpublished_docs: &mut u64,
+    unpublished_runs: &mut u64,
+    last_batch_at: &mut Instant,
+    batch_size: usize,
+    cursor: Option<&state_db::KindCursorRow>,
+) -> Result<()> {
+    if pending_batch.is_empty() {
+        if let Some(c) = cursor {
+            db.save_kind_cursor(c)?;
+        }
+        return Ok(());
+    }
+    let batch_events = std::mem::take(pending_batch);
+    *pending_tokens = 0;
+
+    // Parallel document enrichment (stemming + topic classification) across all CPU cores!
+    let docs: Vec<SearchDocument> = batch_events
+        .par_iter()
+        .map(|ev| {
+            let pk = ev.pubkey.to_lowercase();
+            let names = profiles.get(&pk).map(Vec::as_slice).unwrap_or(&[]);
+            create_enriched_post_search_document(ev, names)
+        })
+        .collect();
+
+    let build_opts = RoutedBaseRunBuildOptions {
+        max_documents: batch_size,
+        fields: enriched_search_fields(),
+        document_target_page_bytes: DOC_TARGET_PAGE_BYTES,
+        posting_target_page_bytes: POSTING_TARGET_PAGE_BYTES,
+        term_target_page_bytes: TERM_TARGET_PAGE_BYTES,
+        ..Default::default()
+    };
+    let built = build_routed_base_run(Arc::clone(local_store), docs, &build_opts)
+        .await
+        .map_err(|e| anyhow!("build routed base run failed: {e}"))?;
+
+    let mut kinds_set: BTreeSet<u32> = BTreeSet::new();
+    let mut min_ts = u64::MAX;
+    let mut max_ts = 0u64;
+    for ev in &batch_events {
+        kinds_set.insert(ev.kind);
+        min_ts = min_ts.min(ev.created_at);
+        max_ts = max_ts.max(ev.created_at);
+    }
+    let kinds: Vec<u32> = kinds_set.into_iter().collect();
+    let batch_index = run_state.next_batch;
+    let root_nhash = nhash_encode(&built.root)?;
+    *run_state = append_batch_run(
+        run_state,
+        batch_index,
+        &root_nhash,
+        built.manifest.document_count,
+    )
+    .map_err(|e| anyhow!("append_batch_run failed: {e}"))?;
+
+    let compact_opts = RoutedCompactionOptions {
+        max_output_reachable_node_count: Some(POST_SEARCH_ROUTED_CATALOG_PIN_PLANNING_LIMIT),
+        document_target_page_bytes: DOC_TARGET_PAGE_BYTES,
+        posting_target_page_bytes: POSTING_TARGET_PAGE_BYTES,
+        term_target_page_bytes: TERM_TARGET_PAGE_BYTES,
+    };
+    loop {
+        let plan = plan_publication(run_state);
+        let Some(task) = plan.runnable_tasks.first().cloned() else {
+            break;
+        };
+        let left_hash = nhash_decode(&task.input_roots[0])?.hash;
+        let right_hash = nhash_decode(&task.input_roots[1])?.hash;
+        let merged = compact_routed_runs(
+            Arc::clone(local_store),
+            left_hash,
+            right_hash,
+            &compact_opts,
+        )
+        .await
+        .map_err(|e| anyhow!("compact_routed_runs failed: {e}"))?;
+        let merged_nhash = nhash_encode(&merged.root)?;
+        *run_state = complete_compaction(run_state, &task, &merged_nhash)
+            .map_err(|e| anyhow!("complete_compaction failed: {e}"))?
+            .state;
+    }
+
+    db.commit_batch(
+        &batch_events,
+        batch_index,
+        &kinds,
+        min_ts,
+        max_ts,
+        run_state,
+        cursor,
+    )?;
+
+    *unpublished_docs += batch_events.len() as u64;
+    *unpublished_runs += 1;
+    pending_seen_ids.clear();
+    pending_author_adds.clear();
+    pending_author_other_adds.clear();
+
+    let elapsed = last_batch_at.elapsed().as_secs_f64().max(0.05);
+    *last_batch_at = Instant::now();
+    let docs_per_sec = ((batch_events.len() as f64 / elapsed) * 10.0).round() / 10.0;
+    let total_catalog_docs: u64 = run_state.runs.iter().map(|r| r.document_count).sum();
+    println!(
+        "{}",
+        json!({
+            "event": "batch-committed",
+            "batchIndex": batch_index,
+            "batchDocs": batch_events.len(),
+            "kinds": kinds,
+            "docsPerSec": docs_per_sec,
+            "unpublishedDocs": *unpublished_docs,
+            "activeRuns": run_state.runs.len(),
+            "totalCatalogDocs": total_catalog_docs,
+        })
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_updated_catalog(
+    args: &PostSearchSyncArgs,
+    db: &mut StateDb,
+    local_store: &Arc<ShardedFsStore>,
+    remote_store: &Arc<HttpDaemonStore>,
+    run_state: &LeveledRunState,
+    publisher_keys: &Keys,
+    publisher_id: &str,
+    relays: &[String],
+    snapshot_root_str: &str,
+    public_source_event_root: &str,
+    total_new_docs: u64,
+    total_new_runs: u64,
+    del_added: usize,
+) -> Result<()> {
+    let publish_started = Instant::now();
+    let last_published_docs: u64 = db.get_meta_json("last_published_docs")?.unwrap_or(0);
+    let current_total_docs: u64 = run_state.runs.iter().map(|r| r.document_count).sum();
+    if run_state.runs.is_empty() {
+        return Ok(());
+    }
+    if total_new_docs == 0 && last_published_docs == current_total_docs {
+        return Ok(());
+    }
+    if !plan_publication(run_state).publishable {
+        return Err(anyhow!(
+            "unexpected non-publishable leveled run state before publish"
+        ));
+    }
+
+    let mut runs_sorted = run_state.runs.clone();
+    runs_sorted.sort_by_key(|r| r.oldest_batch);
+    let mut run_inputs = Vec::with_capacity(runs_sorted.len());
+    for run in &runs_sorted {
+        let rows = db.batch_meta_range(run.oldest_batch, run.newest_batch_exclusive)?;
+        let mut kinds_set: BTreeSet<u32> = BTreeSet::new();
+        let mut min_since = u64::MAX;
+        let mut max_until = 0u64;
+        for row in &rows {
+            for &k in &row.kinds {
+                kinds_set.insert(k);
+            }
+            min_since = min_since.min(row.since);
+            max_until = max_until.max(row.until);
+        }
+        if min_since == u64::MAX {
+            min_since = 0;
+        }
+        let decoded = nhash_decode(&run.root)?;
+        run_inputs.push(RoutedCatalogRunInput {
+            root: decoded.hash,
+            level: run.level,
+            oldest_batch: run.oldest_batch,
+            newest_batch_exclusive: run.newest_batch_exclusive,
+            kinds: kinds_set.into_iter().collect(),
+            since: min_since,
+            until: max_until,
+        });
+    }
+
+    let generated_at = unix_now_secs();
+    let catalog = write_routed_catalog(
+        Arc::clone(local_store),
+        WriteRoutedCatalogInput {
+            publisher_id: publisher_id.to_owned(),
+            generated_at,
+            batch_size: run_state.batch_size,
+            source_event_root: public_source_event_root.to_owned(),
+            runs: run_inputs,
+            max_reachable_node_count: Some(POST_SEARCH_ROUTED_CATALOG_PIN_PLANNING_LIMIT),
+        },
+    )
+    .await
+    .map_err(|e| anyhow!("write_routed_catalog failed: {e}"))?;
+    let catalog_root_nhash = nhash_encode(&catalog.root)?;
+
+    let reachable = db.collect_reachable_hashes(local_store, catalog.root)?;
+    let (uploaded, uploaded_bytes) =
+        upload_missing_blocks(db, local_store, remote_store, &reachable).await?;
+    println!(
+        "{}",
+        json!({
+            "event": "blocks-uploaded",
+            "catalogRoot": catalog_root_nhash,
+            "total": reachable.len(),
+            "uploaded": uploaded,
+            "bytes": uploaded_bytes,
+        })
+    );
+
+    let mut pin_result = None;
+    let mut event_id: Option<String> = None;
+    let mut confirmed_relays: Vec<String> = Vec::new();
+    if !args.skip_publish {
+        let pin = remote_store.pin_tree(&catalog_root_nhash).await?;
+        let content = serde_json::to_string(&json!({
+            "format": POST_SEARCH_POINTER_CONTENT_FORMAT,
+            "catalogRoot": catalog_root_nhash,
+            "sourceEventRoot": public_source_event_root,
+        }))?;
+        let tags = vec![
+            Tag::parse(["d", args.tree_name.as_str()])?,
+            Tag::parse(["hash", &to_hex(&catalog.root)])?,
+            Tag::parse(["l", HASHTREE_LABEL])?,
+            Tag::parse(["l", "iris-social-post-search"])?,
+            Tag::parse(["source", public_source_event_root])?,
+        ];
+        let signed = EventBuilder::new(Kind::from(HASHTREE_ROOT_KIND as u16), content.clone())
+            .tags(tags)
+            .custom_created_at(Timestamp::from(generated_at))
+            .sign_with_keys(publisher_keys)?;
+        let handoff = json!({
+            "format": "iris-social/post-search-pointer-handoff@1",
+            "status": "signed-handoff",
+            "publisherId": publisher_id,
+            "treeName": args.tree_name,
+            "catalogRoot": catalog_root_nhash,
+            "sourceEventRoot": public_source_event_root,
+            "generatedAt": generated_at,
+            "unsignedEvent": {
+                "kind": HASHTREE_ROOT_KIND,
+                "created_at": generated_at,
+                "tags": [
+                    ["d", args.tree_name],
+                    ["hash", to_hex(&catalog.root)],
+                    ["l", HASHTREE_LABEL],
+                    ["l", "iris-social-post-search"],
+                    ["source", public_source_event_root],
+                ],
+                "content": content,
+            },
+            "signedEvent": signed,
+        });
+        write_json_atomic(&args.work_dir.join("handoff.json"), &handoff)?;
+        remote_store.publish_nostr_event(&signed).await?;
+        confirmed_relays = broadcast_event_to_relays(&signed, relays).await;
+        event_id = Some(signed.id.to_hex());
+        pin_result = Some(pin);
+    }
+
+    let pruned = local_store.prune_unreachable(&reachable);
+    db.set_meta_json("last_published_docs", &current_total_docs)?;
+    db.set_meta_json("last_catalog_root", &catalog_root_nhash)?;
+    db.set_meta_json("last_published_at", &generated_at)?;
+
+    let status = json!({
+        "event": "sync-complete",
+        "engine": "rust-native",
+        "catalogRoot": catalog_root_nhash,
+        "sourceRoot": snapshot_root_str,
+        "publisherId": publisher_id,
+        "treeName": args.tree_name,
+        "eventId": event_id,
+        "totalDocuments": current_total_docs,
+        "newDocuments": total_new_docs,
+        "newBatches": total_new_runs,
+        "activeRuns": run_state.runs.len(),
+        "kinds": catalog.manifest.source.coverage.kinds,
+        "deletionsAdded": del_added,
+        "upload": { "total": reachable.len(), "uploaded": uploaded, "bytes": uploaded_bytes },
+        "prunedLocalBlocks": pruned,
+        "pin": pin_result.map(|p| json!({
+            "indexedHashes": p.indexed_hashes,
+            "totalSize": p.total_size,
+            "alreadyPinned": p.already_pinned,
+        })),
+        "confirmedRelays": confirmed_relays,
+        "elapsedSec": publish_started.elapsed().as_secs(),
+    });
+    write_json_atomic(&args.work_dir.join("status.json"), &status)?;
+    println!("{status}");
+    Ok(())
+}
+
+async fn upload_missing_blocks(
+    db: &mut StateDb,
+    local_store: &ShardedFsStore,
+    remote_store: &HttpDaemonStore,
+    reachable: &[Hash],
+) -> Result<(usize, usize)> {
+    let pending = db.filter_unuploaded(reachable)?;
+    if pending.is_empty() {
+        return Ok((0, 0));
+    }
+
+    let mut present_flags = Vec::with_capacity(pending.len());
+    for chunk in pending.chunks(CHECK_CHUNK_SIZE) {
+        present_flags.extend(remote_store.check_many(chunk).await?);
+    }
+
+    let mut already_present = Vec::new();
+    let mut to_upload = Vec::new();
+    for (&hash, present) in pending.iter().zip(present_flags) {
+        if present {
+            already_present.push(hash);
+        } else {
+            to_upload.push(hash);
+        }
+    }
+    let skipped = already_present.len();
+    db.mark_uploaded(&already_present)?;
+
+    let mut uploaded = 0usize;
+    let mut bytes = 0usize;
+    let mut done = skipped;
+    let mut batch: Vec<(Hash, Vec<u8>)> = Vec::new();
+    let mut batch_bytes = 0usize;
+
+    for hash in to_upload {
+        let data = local_store
+            .get_sync(&hash)?
+            .ok_or_else(|| anyhow!("missing local block {}", to_hex(&hash)))?;
+        if sha256(&data) != hash {
+            return Err(anyhow!("local block integrity mismatch {}", to_hex(&hash)));
+        }
+        let len = data.len();
+        if !batch.is_empty()
+            && (batch.len() >= BATCH_MAX_ITEMS || batch_bytes + len > BATCH_MAX_BYTES)
+        {
+            let sent_hashes: Vec<Hash> = batch.iter().map(|(h, _)| *h).collect();
+            let sent_bytes: usize = batch.iter().map(|(_, d)| d.len()).sum();
+            let (u, _s) = remote_store.put_batch(&batch).await?;
+            db.mark_uploaded(&sent_hashes)?;
+            uploaded += u;
+            bytes += sent_bytes;
+            done += sent_hashes.len();
+            println!(
+                "{}",
+                json!({
+                    "event": "upload-progress",
+                    "done": done,
+                    "pending": pending.len(),
+                    "uploaded": uploaded,
+                    "skipped": skipped,
+                    "mode": "batch",
+                })
+            );
+            batch.clear();
+            batch_bytes = 0;
+        }
+        batch.push((hash, data));
+        batch_bytes += len;
+    }
+
+    if !batch.is_empty() {
+        let sent_hashes: Vec<Hash> = batch.iter().map(|(h, _)| *h).collect();
+        let sent_bytes: usize = batch.iter().map(|(_, d)| d.len()).sum();
+        let (u, _s) = remote_store.put_batch(&batch).await?;
+        db.mark_uploaded(&sent_hashes)?;
+        uploaded += u;
+        bytes += sent_bytes;
+        done += sent_hashes.len();
+        println!(
+            "{}",
+            json!({
+                "event": "upload-progress",
+                "done": done,
+                "pending": pending.len(),
+                "uploaded": uploaded,
+                "skipped": skipped,
+                "mode": "batch",
+            })
+        );
+    }
+
+    Ok((uploaded, bytes))
+}
+
+#[cfg(test)]
+mod tests;

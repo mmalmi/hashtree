@@ -3,6 +3,7 @@
 mod link_diff;
 mod link_lookup;
 mod link_update;
+pub mod routed;
 mod search;
 pub use link_diff::{LinkComparisonLimits, LinkComparisonReport, LinkTreeVerifier};
 

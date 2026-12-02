@@ -48,6 +48,8 @@ aws-config = { workspace = true, optional = true }
 
 # Storage (heed needed for metadata databases)
 heed.workspace = true
+rusqlite = { version = "0.31", features = ["bundled"] }
+rayon = "1"
 tempfile.workspace = true
 
 # HTTP/Web
