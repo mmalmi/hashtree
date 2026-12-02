@@ -2,25 +2,28 @@ import { BlossomStore, type Store } from '@hashtree/core';
 import { DEFAULT_RELAYS, HASHTREE_ROOT_KIND, parseHashtreeRootEvent } from '@hashtree/nostr';
 import { createNostrRuntime as createRuntime, type NostrRuntime, type NostrRuntimeOptions, type RuntimeSource } from 'nostr-pubsub';
 import type { Event, Filter } from 'nostr-tools';
-import { validateHashtreeNostrFilters } from './filterQuery.js';
+import { isSearchFilter, validateHashtreeNostrFilters } from './filterQuery.js';
 import { HashtreeNostrEventReader } from './reader.js';
 import type { HashtreeNostrRootEntry } from './types.js';
 
 const INDEX_NAME = 'nostr-event-index';
+const SEARCH_INDEX_NAME = 'nostr-post-search';
+const SEARCH_INDEX_LABEL = 'iris-social-post-search';
 const ARCHIVE_AUTHOR = '2431b9cfad1ed9d0e5fb6204931784fab5eb7e77110e29c07a243e772cd34041';
 const SOURCE = 'hashtree-index';
 const DEFAULT_PARTITION = `${ARCHIVE_AUTHOR}/${INDEX_NAME}`;
+const DEFAULT_SEARCH_PARTITION = `${ARCHIVE_AUTHOR}/${SEARCH_INDEX_NAME}`;
 const ROOT_DEADLINE_MS = 5000;
 const ROOT_SETTLE_GRACE_MS = 300;
 
 export interface PublicNostrRuntimeOptions extends NostrRuntimeOptions {
   /** Optional shared block cache or transport for public index blocks. */
   indexStore?: Store;
-  /** Include these publishers' labelled event index partitions alongside the default archive. */
+  /** Include these publishers' labelled event/search index partitions alongside the default archive. */
   additionalIndexAuthors?: readonly string[];
 }
 
-/** Normal public reads combine the live relays and the default signed Hashtree event index. */
+/** Normal public reads combine the live relays and the default signed Hashtree event + NIP-50 search indexes. */
 export function createNostrRuntime({
   indexStore, additionalIndexAuthors = [], relays = DEFAULT_RELAYS, ...options
 }: PublicNostrRuntimeOptions = {}): NostrRuntime {
@@ -29,9 +32,12 @@ export function createNostrRuntime({
     throw new TypeError('Expected a hex index author');
   }
 
-  const roots = new PublicIndexRoots(additionalIndexAuthors);
+  const eventRoots = new PublicIndexRoots(INDEX_NAME, INDEX_NAME, additionalIndexAuthors);
+  const searchRoots = new PublicIndexRoots(SEARCH_INDEX_NAME, SEARCH_INDEX_LABEL, additionalIndexAuthors);
   const reader = new HashtreeNostrEventReader({
-    sourceId: SOURCE, roots: { snapshot: () => roots.snapshot(runtime) },
+    sourceId: SOURCE,
+    roots: { snapshot: () => eventRoots.snapshot(runtime) },
+    searchRoots: { snapshot: () => searchRoots.snapshot(runtime) },
     store: indexStore ?? new BlossomStore({ servers: ['https://cdn.iris.to', 'https://blossom.primal.net'] }),
   });
   const source: RuntimeSource = {
@@ -40,9 +46,13 @@ export function createNostrRuntime({
       return filters.some(supportsIndexFilter);
     },
     async query(filters, options) {
-      const report = await reader.query(filters.filter(supportsIndexFilter), options);
-      const foundDefault = report.partitions.some(partition => partition.partitionId === DEFAULT_PARTITION);
-      return { events: report.events, complete: report.complete && foundDefault };
+      const supported = filters.filter(supportsIndexFilter);
+      const report = await reader.query(supported, options);
+      const needsEventDefault = supported.length === 0 || supported.some(filter => !isSearchFilter(filter));
+      const needsSearchDefault = supported.some(isSearchFilter);
+      const foundEvent = !needsEventDefault || report.partitions.some(partition => partition.partitionId === DEFAULT_PARTITION);
+      const foundSearch = !needsSearchDefault || report.partitions.some(partition => partition.partitionId === DEFAULT_SEARCH_PARTITION);
+      return { events: report.events, complete: report.complete && foundEvent && foundSearch };
     },
   };
   const runtime = createRuntime({ ...options, relays, sources: [...(options.sources ?? []), source] });
@@ -51,7 +61,7 @@ export function createNostrRuntime({
 
 function supportsIndexFilter(filter: Filter): boolean {
   try {
-    validateHashtreeNostrFilters([filter]);
+    validateHashtreeNostrFilters([filter], { allowSearch: true });
     return true;
   } catch {
     return false;
@@ -60,13 +70,19 @@ function supportsIndexFilter(filter: Filter): boolean {
 
 class PublicIndexRoots {
   private readonly filters: Filter[];
+  private readonly defaultPartition: string;
   private readonly latest = new Map<string, { id: string; created_at: number; entry?: HashtreeNostrRootEntry }>();
   private ready?: Promise<void>;
 
-  constructor(authors: readonly string[]) {
-    this.filters = [{ kinds: [HASHTREE_ROOT_KIND], authors: [ARCHIVE_AUTHOR], '#d': [INDEX_NAME] }];
+  constructor(
+    private readonly indexName: string,
+    label: string,
+    authors: readonly string[],
+  ) {
+    this.defaultPartition = `${ARCHIVE_AUTHOR}/${indexName}`;
+    this.filters = [{ kinds: [HASHTREE_ROOT_KIND], authors: [ARCHIVE_AUTHOR], '#d': [indexName] }];
     if (authors.length) {
-      this.filters.push({ kinds: [HASHTREE_ROOT_KIND], authors: [...new Set(authors)], '#l': [INDEX_NAME] });
+      this.filters.push({ kinds: [HASHTREE_ROOT_KIND], authors: [...new Set(authors)], '#l': [label] });
     }
   }
 
@@ -78,7 +94,7 @@ class PublicIndexRoots {
       runtime.subscribe(this.filters, {
         onEvent: event => {
           this.update(event);
-          if (this.filters.length === 1 && this.latest.get(DEFAULT_PARTITION)?.entry) resolve();
+          if (this.filters.length === 1 && this.latest.get(this.defaultPartition)?.entry) resolve();
         },
         onEose: () => resolve(),
       }, { sources: [], isolated: true, localEcho: false, deadline: Date.now() + ROOT_DEADLINE_MS, settle });
@@ -88,13 +104,13 @@ class PublicIndexRoots {
     });
     await this.ready;
     const entries = Array.from(this.latest.values()).flatMap(({ entry }) => entry ? [entry] : []);
-    if (!entries.length) throw new Error('Public event index root unavailable');
+    if (!entries.length) throw new Error(`Public ${this.indexName} root unavailable`);
     return entries;
   }
 
   private update(event: Event): void {
     const name = event.tags.find(tag => tag[0] === 'd')?.[1];
-    if (name !== INDEX_NAME && !name?.startsWith(`${INDEX_NAME}/`)) return;
+    if (name !== this.indexName && !name?.startsWith(`${this.indexName}/`)) return;
     const partitionId = `${event.pubkey}/${name}`;
     const old = this.latest.get(partitionId);
     if (old && (old.created_at > event.created_at || (old.created_at === event.created_at && old.id <= event.id))) return;

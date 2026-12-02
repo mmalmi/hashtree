@@ -12,6 +12,7 @@ import {
 } from './nostrTypes.js';
 import { QueryCancellation, isCancellationError } from './cancellation.js';
 import {
+  isSearchFilter,
   normalizeGlobalLimit,
   planFilterQuery,
   validateHashtreeNostrFilters,
@@ -22,6 +23,7 @@ import {
   snapshotRoots,
   type RootReplicaSnapshot,
 } from './roots.js';
+import { queryRoutedSearchCatalog } from './searchQuery.js';
 import {
   HashtreeNostrReplicaCorruptError,
   HashtreeNostrReplicaUnavailableError,
@@ -32,12 +34,23 @@ import {
   type HashtreeNostrQueryOptions,
   type HashtreeNostrQueryReport,
   type HashtreeNostrReplicaAttempt,
+  type HashtreeNostrRootProvider,
 } from './types.js';
 
 interface PartitionResult {
   events: NostrVerifiedEvent[];
+  scores?: Map<string, number>;
+  preferRelevance?: boolean;
   report: HashtreeNostrPartitionReport;
 }
+
+interface ReplicaQueryOutput {
+  events: StoredNostrEvent[];
+  scores?: Map<string, number>;
+  preferRelevance?: boolean;
+}
+
+type QueryLane = 'index' | 'search';
 
 interface VerifierCancellation {
   signal?: AbortSignal;
@@ -51,6 +64,7 @@ const MAX_CONCURRENT_PARTITIONS = 64;
 export class HashtreeNostrEventReader implements NostrEventReaderContract {
   private readonly store;
   private readonly rootProvider;
+  private readonly searchRootProvider?: HashtreeNostrRootProvider;
   private readonly source;
   private readonly priority;
   private readonly maxConcurrentPartitions;
@@ -59,6 +73,9 @@ export class HashtreeNostrEventReader implements NostrEventReaderContract {
   constructor(options: HashtreeNostrEventReaderOptions) {
     this.store = options.store;
     this.rootProvider = normalizeRootProvider(options.roots);
+    this.searchRootProvider = options.searchRoots !== undefined
+      ? normalizeRootProvider(options.searchRoots)
+      : undefined;
     this.source = options.source ?? {
       id: options.sourceId ?? 'hashtree-nostr',
       kind: 'local-index' as const,
@@ -74,35 +91,49 @@ export class HashtreeNostrEventReader implements NostrEventReaderContract {
     filters: NostrFilter[],
     options: HashtreeNostrQueryOptions = {},
   ): Promise<HashtreeNostrQueryReport> {
-    validateHashtreeNostrFilters(filters);
+    validateHashtreeNostrFilters(filters, {
+      allowSearch: this.searchRootProvider !== undefined,
+    });
     const limit = normalizeGlobalLimit(options.limit);
     const cancellation = new QueryCancellation(options);
-    const roots = await snapshotRoots(
-      this.rootProvider,
-      this.store,
-      filters,
-      cancellation,
-    );
-    const partitions = groupPartitions(roots);
-    const reports = new Array<HashtreeNostrPartitionReport>(partitions.length);
-    let merged: NostrVerifiedEvent[] = [];
-    let nextPartition = 0;
-    const workerCount = Math.min(this.maxConcurrentPartitions, partitions.length);
-    await Promise.all(Array.from({ length: workerCount }, async () => {
-      while (nextPartition < partitions.length) {
-        const partitionIndex = nextPartition;
-        nextPartition += 1;
-        const result = await this.queryPartition(
-          partitions[partitionIndex]!,
-          filters,
-          limit,
-          cancellation,
-        );
-        reports[partitionIndex] = result.report;
-        merged = mergeVerifiedEvents(merged, result.events, limit);
-      }
-    }));
+
+    const searchFilters = filters.filter(isSearchFilter);
+    const indexFilters = filters.filter((filter) => !isSearchFilter(filter));
+    const runIndex = filters.length === 0 || indexFilters.length > 0;
+    const runSearch = searchFilters.length > 0 && this.searchRootProvider !== undefined;
+
+    const laneResults = await Promise.all([
+      runIndex
+        ? this.queryLane(this.rootProvider, indexFilters, 'index', limit, cancellation)
+        : null,
+      runSearch && this.searchRootProvider
+        ? this.queryLane(this.searchRootProvider, searchFilters, 'search', limit, cancellation)
+        : null,
+    ]);
     cancellation.throwIfCancelled();
+
+    const reports: HashtreeNostrPartitionReport[] = [];
+    let merged: NostrVerifiedEvent[] = [];
+    const mergedScores = new Map<string, number>();
+    let preferRelevance = runSearch && !runIndex;
+
+    for (const lane of laneResults) {
+      if (!lane) continue;
+      reports.push(...lane.reports);
+      if (lane.scores) {
+        for (const [id, score] of lane.scores) {
+          const prev = mergedScores.get(id);
+          if (prev === undefined || score > prev) mergedScores.set(id, score);
+        }
+      }
+      if (!lane.preferRelevance) preferRelevance = false;
+      merged = mergeVerifiedEvents(
+        merged,
+        lane.events,
+        limit,
+        preferRelevance ? mergedScores : undefined,
+      );
+    }
 
     const events: NostrReaderQueryEvent[] = merged.map((event) => ({
       event,
@@ -117,9 +148,60 @@ export class HashtreeNostrEventReader implements NostrEventReaderContract {
     };
   }
 
+  private async queryLane(
+    provider: HashtreeNostrRootProvider,
+    filters: NostrFilter[],
+    lane: QueryLane,
+    limit: number | undefined,
+    cancellation: QueryCancellation,
+  ): Promise<{
+    events: NostrVerifiedEvent[];
+    reports: HashtreeNostrPartitionReport[];
+    scores?: Map<string, number>;
+    preferRelevance: boolean;
+  }> {
+    const roots = await snapshotRoots(provider, this.store, filters, cancellation);
+    const partitions = groupPartitions(roots);
+    const reports = new Array<HashtreeNostrPartitionReport>(partitions.length);
+    let merged: NostrVerifiedEvent[] = [];
+    const mergedScores = lane === 'search' ? new Map<string, number>() : undefined;
+    let preferRelevance = lane === 'search';
+    let nextPartition = 0;
+    const workerCount = Math.min(this.maxConcurrentPartitions, partitions.length);
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (nextPartition < partitions.length) {
+        const partitionIndex = nextPartition;
+        nextPartition += 1;
+        const result = await this.queryPartition(
+          partitions[partitionIndex]!,
+          filters,
+          lane,
+          limit,
+          cancellation,
+        );
+        reports[partitionIndex] = result.report;
+        if (mergedScores && result.scores) {
+          for (const [id, score] of result.scores) {
+            const prev = mergedScores.get(id);
+            if (prev === undefined || score > prev) mergedScores.set(id, score);
+          }
+        }
+        if (result.preferRelevance === false) preferRelevance = false;
+        merged = mergeVerifiedEvents(
+          merged,
+          result.events,
+          limit,
+          preferRelevance ? mergedScores : undefined,
+        );
+      }
+    }));
+    return { events: merged, reports, scores: mergedScores, preferRelevance };
+  }
+
   private async queryPartition(
     replicas: RootReplicaSnapshot[],
     filters: NostrFilter[],
+    lane: QueryLane,
     limit: number | undefined,
     cancellation: QueryCancellation,
   ): Promise<PartitionResult> {
@@ -129,21 +211,23 @@ export class HashtreeNostrEventReader implements NostrEventReaderContract {
     for (const replica of replicas) {
       cancellation.throwIfCancelled();
       try {
-        const events = await this.queryReplica(replica, filters, limit, cancellation);
-        const status = events.length === 0 ? 'empty' : 'complete';
+        const replicaResult = await this.queryReplica(replica, filters, lane, limit, cancellation);
+        const status = replicaResult.events.length === 0 ? 'empty' : 'complete';
         attempts.push({
           partitionId,
           replicaId: replica.replicaId,
           status,
-          eventCount: events.length,
+          eventCount: replicaResult.events.length,
         });
         return {
-          events,
+          events: replicaResult.events,
+          scores: replicaResult.scores,
+          preferRelevance: replicaResult.preferRelevance,
           report: {
             partitionId,
             status,
             selectedReplicaId: replica.replicaId,
-            eventCount: events.length,
+            eventCount: replicaResult.events.length,
             attempts,
           },
         };
@@ -177,23 +261,49 @@ export class HashtreeNostrEventReader implements NostrEventReaderContract {
   private async queryReplica(
     replica: RootReplicaSnapshot,
     filters: NostrFilter[],
+    lane: QueryLane,
     limit: number | undefined,
     cancellation: QueryCancellation,
-  ): Promise<NostrVerifiedEvent[]> {
-    if (replica.root === null || limit === 0) return [];
+  ): Promise<{ events: NostrVerifiedEvent[]; scores?: Map<string, number>; preferRelevance?: boolean }> {
+    if (replica.root === null || limit === 0) return { events: [] };
 
     const guardedStore = new GuardedReplicaStore(replica.store, cancellation);
-    const eventStore = new NostrEventStore(guardedStore);
     const effectiveFilters = filters.length === 0 ? [{}] : filters;
 
-    let storedEvents: StoredNostrEvent[];
+    let queryOutput: ReplicaQueryOutput;
     try {
-      const groups = await Promise.all(effectiveFilters.map(async (filter) => {
-        const plan = planFilterQuery(filter, limit);
-        if (plan.impossible) return [];
-        return await eventStore.query(replica.root, plan.query, plan.options);
-      }));
-      storedEvents = dedupeStoredEvents(groups.flat());
+      if (lane === 'search') {
+        const scores = new Map<string, number>();
+        let preferRelevance = true;
+        const groups = await Promise.all(effectiveFilters.map(async (filter) => {
+          const result = await queryRoutedSearchCatalog(
+            guardedStore,
+            replica.root!,
+            filter,
+            limit,
+            cancellation.signal,
+          );
+          if (result.sort === 'latest') preferRelevance = false;
+          for (const [id, score] of result.scores) {
+            const prev = scores.get(id);
+            if (prev === undefined || score > prev) scores.set(id, score);
+          }
+          return result.events;
+        }));
+        queryOutput = {
+          events: dedupeStoredEvents(groups.flat()),
+          scores,
+          preferRelevance,
+        };
+      } else {
+        const eventStore = new NostrEventStore(guardedStore);
+        const groups = await Promise.all(effectiveFilters.map(async (filter) => {
+          const plan = planFilterQuery(filter, limit);
+          if (plan.impossible) return [];
+          return await eventStore.query(replica.root, plan.query, plan.options);
+        }));
+        queryOutput = { events: dedupeStoredEvents(groups.flat()) };
+      }
     } catch (error) {
       if (isCancellationError(error) || cancellation.signal?.aborted) throw error;
       if (error instanceof HashtreeNostrReplicaUnavailableError) throw error;
@@ -203,6 +313,7 @@ export class HashtreeNostrEventReader implements NostrEventReaderContract {
       );
     }
 
+    const storedEvents = queryOutput.events;
     cancellation.throwIfCancelled();
     let candidates: NostrEvent[];
     let verificationBatch: readonly NostrEvent[];
@@ -237,9 +348,13 @@ export class HashtreeNostrEventReader implements NostrEventReaderContract {
 
     try {
       assertValidVerificationResult(validity, candidates.length);
-      return candidates
-        .map((event) => markNostrEventVerifiedAndFreeze(event))
-        .filter((event) => filtersMatchNostrEvents(filters, event));
+      return {
+        events: candidates
+          .map((event) => markNostrEventVerifiedAndFreeze(event))
+          .filter((event) => filtersMatchNostrEvents(filters, event)),
+        scores: queryOutput.scores,
+        preferRelevance: queryOutput.preferRelevance,
+      };
     } catch (error) {
       throw invalidReplicaEvent(error);
     }
@@ -368,6 +483,7 @@ function mergeVerifiedEvents(
   retained: NostrVerifiedEvent[],
   incoming: NostrVerifiedEvent[],
   limit: number | undefined,
+  scores?: Map<string, number>,
 ): NostrVerifiedEvent[] {
   const byId = new Map<string, NostrVerifiedEvent>();
   for (const event of retained) {
@@ -377,7 +493,12 @@ function mergeVerifiedEvents(
     const current = byId.get(event.id);
     if (!current || compareEventPayload(event, current) < 0) byId.set(event.id, event);
   }
-  const ordered = [...byId.values()].sort(compareNewestFirst);
+  const ordered = [...byId.values()].sort(scores
+    ? (left, right) => {
+        const diff = (scores.get(right.id) ?? 0) - (scores.get(left.id) ?? 0);
+        return diff !== 0 ? diff : compareNewestFirst(left, right);
+      }
+    : compareNewestFirst);
   return limit === undefined ? ordered : ordered.slice(0, limit);
 }
 

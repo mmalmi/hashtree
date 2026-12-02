@@ -13,10 +13,26 @@ export interface PlannedFilterQuery {
   impossible: boolean;
 }
 
-export function validateHashtreeNostrFilters(filters: readonly NostrFilter[]): void {
+export interface ValidateHashtreeNostrFiltersOptions {
+  allowSearch?: boolean;
+}
+
+export function isSearchFilter(filter: NostrFilter): boolean {
+  return typeof filter.search === 'string' && filter.search.trim().length > 0;
+}
+
+export function validateHashtreeNostrFilters(
+  filters: readonly NostrFilter[],
+  options: ValidateHashtreeNostrFiltersOptions = {},
+): void {
   for (const filter of filters) {
     if (Object.prototype.hasOwnProperty.call(filter, 'search') && filter.search !== undefined) {
-      throw new HashtreeNostrUnsupportedSearchError();
+      if (!options.allowSearch) {
+        throw new HashtreeNostrUnsupportedSearchError();
+      }
+      if (typeof filter.search !== 'string') {
+        throw new HashtreeNostrFilterError('search filter must be a string');
+      }
     }
     validateHexValues(filter.ids, 'event id');
     validateHexValues(filter.authors, 'author');
@@ -96,7 +112,7 @@ function validateInteger(value: number | undefined, label: string): void {
   }
 }
 
-function minimumDefined(left: number | undefined, right: number | undefined): number | undefined {
+export function minimumDefined(left: number | undefined, right: number | undefined): number | undefined {
   if (left === undefined) return right;
   if (right === undefined) return left;
   return Math.min(left, right);

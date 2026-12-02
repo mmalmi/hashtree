@@ -1,6 +1,6 @@
 {
   "name": "@hashtree/nostr-pubsub",
-  "version": "0.1.14",
+  "version": "0.1.15",
   "description": "Public Nostr queries over relays and the Hashtree event index",
   "type": "module",
   "main": "dist/index.js",
@@ -43,13 +43,14 @@
   },
   "dependencies": {
     "@hashtree/core": "https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.55/hashtree-core-0.4.3.tgz",
-    "@hashtree/nostr": "https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.55/hashtree-nostr-0.2.8.tgz",
+    "@hashtree/nostr": "https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.59/hashtree-nostr-0.2.9.tgz",
     "nostr-pubsub": "https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.42/nostr-pubsub-0.5.42.tgz"
   },
   "peerDependencies": {
     "nostr-tools": ">=2.18.2 <3"
   },
   "devDependencies": {
+    "@hashtree/index": "https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.59/hashtree-index-0.1.18.tgz",
     "eslint": "^10.7.0",
     "nostr-tools": "^2.18.2",
     "typescript": "^5.3.0",

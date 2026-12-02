@@ -53,6 +53,11 @@ export type HashtreeNostrEventBatchVerifier = (
 export interface HashtreeNostrEventReaderOptions {
   store: Store;
   roots: HashtreeNostrRoots;
+  /**
+   * Optional content-addressed routed BM25 search catalog roots so standard NIP-50
+   * `filter.search` queries are answered directly from the search index.
+   */
+  searchRoots?: HashtreeNostrRoots;
   source?: NostrEventSource;
   sourceId?: string;
   priority?: number;

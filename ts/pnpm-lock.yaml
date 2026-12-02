@@ -262,6 +262,9 @@ importers:
         specifier: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.42/nostr-pubsub-0.5.42.tgz
         version: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.42/nostr-pubsub-0.5.42.tgz(nostr-tools@2.23.3(typescript@5.9.3))
     devDependencies:
+      '@hashtree/index':
+        specifier: link:../hashtree-index
+        version: link:../hashtree-index
       eslint:
         specifier: ^10.7.0
         version: 10.7.0(jiti@2.7.0)

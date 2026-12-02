@@ -1,4 +1,10 @@
 export { HashtreeNostrEventReader } from './reader.js';
+export {
+  parseNip50SearchQuery,
+  queryRoutedSearchCatalog,
+  type ParsedNip50Search,
+  type RoutedSearchFilterResult,
+} from './searchQuery.js';
 
 export type {
   NostrEventReaderContract,

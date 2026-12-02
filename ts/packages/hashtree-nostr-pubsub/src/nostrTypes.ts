@@ -57,11 +57,18 @@ export function cloneNostrFilter(filter: NostrFilter): NostrFilter {
   return cloned;
 }
 
+export function stripSearchFromFilter(filter: NostrFilter): NostrFilter {
+  if (!Object.prototype.hasOwnProperty.call(filter, 'search')) return filter;
+  const copy: NostrFilter = { ...filter };
+  delete copy.search;
+  return copy;
+}
+
 export function filtersMatchNostrEvents(
   filters: readonly NostrFilter[],
   event: Event,
 ): boolean {
-  return filters.length === 0 || matchFilters([...filters], event);
+  return filters.length === 0 || matchFilters(filters.map(stripSearchFromFilter), event);
 }
 
 export function cloneNostrEvent(event: Event): NostrEvent {
