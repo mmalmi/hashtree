@@ -98,9 +98,6 @@ def prepare():
     assert not STAGE.exists(),'Use one empty task stage'
     STAGE.mkdir(mode=0o700);EVIDENCE.mkdir();(STAGE/'home/social').mkdir(parents=True);(STAGE/'tools/bin').mkdir(parents=True)
     shutil.copytree(HERE,STAGE/'procedure',ignore=shutil.ignore_patterns('archives'))
-    negative=M['scrollNegative'];negative_archive=HERE/negative['archive'];assert sha(negative_archive)==negative['sha256']
-    shutil.copyfile(negative_archive,STAGE/'scroll-negative.tar.gz')
-    n=M['retainedScrollNegative'];archive=HERE/n['archive'];assert sha(archive)==n['sha256'];extract(archive,STAGE/'apps/retained-scroll-negative')
     fetch(M['pnpm'],STAGE/'pnpm.tgz');extract(STAGE/'pnpm.tgz',STAGE/'tools/pnpm')
     (STAGE/'tools/bin/pnpm').write_text('#!/bin/sh\nexec node /stage/tools/pnpm/package/bin/pnpm.cjs "$@"\n');(STAGE/'tools/bin/pnpm').chmod(0o755)
     run(['docker','pull',IMAGE],'image-pull.log',300)
@@ -115,9 +112,6 @@ def prepare():
         assert sha(target/'playwright.config.ts')==app['configSha256']
         docker('iris-fips-install-'+app['id'],['pnpm','install','--frozen-lockfile','--ignore-scripts','--store-dir','/stage/pnpm-store'],network='bridge',cwd='/stage/apps/'+app['id'],seconds=300)
         docker('iris-verify-installed-'+app['id'],['python3','/stage/procedure/verify-installed.py'],network='bridge',cwd='/stage/apps/'+app['id'],seconds=300)
-    baseline=M['baseline'];baseline_archive=HERE/baseline['archive'];assert sha(baseline_archive)==baseline['archiveSha256']
-    baseline_target=STAGE/'apps/baseline';extract(baseline_archive,baseline_target);assert sha(baseline_target/'pnpm-lock.yaml')==baseline['lockSha256']
-    docker('iris-baseline-install-social',['pnpm','install','--frozen-lockfile','--ignore-scripts','--store-dir','/stage/pnpm-store'],network='bridge',cwd='/stage/apps/baseline',seconds=300)
     (EVIDENCE/'prepared.json').write_text(json.dumps({'manifestSha256':sha(HERE/'manifest.json'),'image':IMAGE,'apps':SELECTED,'sourceInputsVerified':True,'distInputsVerified':False,'scope':'exact full product qualification, native/source-cold/live acceptance still pending'},indent=2)+'\n')
 
 def test():

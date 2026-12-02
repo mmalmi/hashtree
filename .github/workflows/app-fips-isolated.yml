@@ -1,4 +1,4 @@
-name: Social runtime54 full qualification
+name: Iris Social desktop layout qualification
 on:
   workflow_dispatch:
 permissions:

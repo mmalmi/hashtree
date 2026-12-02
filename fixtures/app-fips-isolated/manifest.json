@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "purpose": "Qualify first-frame text stability and readable theme-aware expansion overlay in light/dark, desktop/mobile; preserve full gates and deployed baseline.",
+  "purpose": "Iris Social desktop shell verification",
   "image": "mcr.microsoft.com/playwright@sha256:eac9b0a5312cdab40ee8c2429df5bf19bffdccf8f3bf3c42268e173f97541645",
   "imageTagForProvenance": "v1.59.1-noble",
   "imageIndexSha256": "b0ab6f3cb99aa7803adbc14d9027ec1785fc6e433b97e134e0f8fe61683b6b53",
@@ -11,92 +11,29 @@
   "apps": [
     {
       "id": "social",
-      "commit": "6875bbcff52c27b64ba182a54f352684dac298f7",
+      "commit": "0dc106542f03f21d26be453984371dcd33b33d85",
       "archive": "archives/social-source.tar.gz",
-      "archiveSha256": "28ec4558182fd07d1f0560c8d3a2092fe1b7d9fcace7dc2a2dd585e6b00164cd",
-      "lockSha256": "63191e4be55d3b02d627e9ca84ac15d370430749273ab6cfaf014c6ca121e93a",
+      "archiveSha256": "8592b06e76802b9e60ad6d48443513e608a743175a1c794676efd8f6b3e23c75",
+      "lockSha256": "122a74713fa907fa468624b53c1b5b2b17bc5120dbd0f8f231b53122213018ca",
       "packageManager": "pnpm@10.28.2",
-      "configSha256": "5cc874b3351e5f62d5aad018f4b50f20a07717a50b242004f725186de9183dcf",
-      "specs": [
-        "tests/post-search-semantic.spec.ts",
-        "tests/app-route-loader-profile-likes.spec.ts",
-        "tests/profile-cache.spec.ts",
-        "tests/app-thread-loader.spec.ts",
-        "tests/app-profile-hydrators.spec.ts",
-        "tests/search-pagination.spec.ts",
-        "tests/app-shell-cache-policy.spec.ts",
-        "tests/submitted-post-search.spec.ts",
-        "tests/viewer-list-relay.spec.ts",
-        "tests/profile-records.spec.ts",
-        "tests/app-viewer-search-hydrator.spec.ts"
-      ],
+      "configSha256": "2a52cb36d2d75ee9c22a27148f5a73726f9769b31f8dcc8b22d97bdb22be10e8",
       "testFiles": {
-        "tests/post-search-semantic.spec.ts": "9298ea3b9de718f05d2e5b2d96861ec59c2d89a59b920f597770d1fc6426766b",
-        "tests/app-route-loader-profile-likes.spec.ts": "1038e16b179f99aed7beb45fd2dd8adbbb0cbae0c9b4f8dc68bfbe41f6046db5",
-        "tests/profile-cache.spec.ts": "1d61c15622b5e294501b2b5fe648a84c07c6fa331681748d3798d73ed6320213",
-        "tests/app-thread-loader.spec.ts": "69615f1f78852fe15e864da2e767d451a8b5171215fe49dca8003341547a5a4b",
-        "tests/app-profile-hydrators.spec.ts": "660ec61caf180416aa26441780ea51fbd36468f2952a8748d7bd5723109301f0",
-        "tests/search-pagination.spec.ts": "1b939ff75a2991a977747960665d0b0e3ecd112e27da57d0317909d819d587ff",
-        "tests/app-shell-cache-policy.spec.ts": "881355def80154820cab8f7b310453dbcf6f049f28ee83151ac19847ee929fd5",
-        "tests/submitted-post-search.spec.ts": "7be6edc9895ac1add4f4be69e482925d7b597afc9cbc40251be9180246f61d01",
-        "tests/viewer-list-relay.spec.ts": "9096a02eccd7f0baf2f2a55a51190b815bc9fc5f088270bffbc3af385a69ee0d",
-        "tests/profile-records.spec.ts": "4e8b4037acee68b7c996842f9c02b0340a4213ebe63c94138588f02624c8d902",
-        "tests/app-viewer-search-hydrator.spec.ts": "5006c0245787975b4e848714ede86013ddae9e633f12200da3f68b8f70923def",
-        "tests/account-signer.spec.ts": "34a5cff5ed9d3c1802fe6904278075091a3e9291be464e9129f06759220b3c5d",
-        "tests/app-history-navigation.spec.ts": "26f00cb09182d944131964f4fcb16b6633f6bac95462f8c4c885db08e0e4956e",
-        "tests/navigation-performance.spec.ts": "a12c917ef105d800f8a3a87b70e5b0c1e6af7da3676af96f5383f01cf6aa5a88",
-        "tests/note-mentions-ui.spec.ts": "1acb5082c8c7c04eab0f059acc7f48cb56b060f4c4f33790aaf203e2edd04a86",
-        "tests/profile-content.spec.ts": "a4cbbc9553eb58d478a1eca4934437f2ea034c878bb78edcf79ea5fb5fb872be",
-        "tests/navigation-shell.spec.ts": "70895ab09aa9b05d846e1b045bb3135e17a774dc731acf84eb39a4355fdb0220",
-        "tests/page-scroll-shell.spec.ts": "7808dace0c1eee21f5ea9bbf8340ffb03bf50eb9e20913e7d2bd859f3c415693",
-        "tests/app-route-state.spec.ts": "e50933400186da5cc5af0b836748e185548a8acbde5ade4f3b2d29b7d4b7efa0",
-        "tests/home-feed-stability-ui.spec.ts": "9c5d6e8fed85a02e05a1ee8ee744d9d5bfd6961ff70941c238a4f0d0111c4cbf",
-        "tests/social-data-plane-projection.spec.ts": "f999a4806b9563a641df4560d2fc18b8eba1016abdb65bebefd28bca4e9929c2",
-        "tests/reactive-state.spec.ts": "96cc9037ca0a6354014dc4a44173bee99b6528076be3734c5dd941ca727d160e",
-        "tests/note-text-ui.spec.ts": "98ddc702283f14bc8aeeb7d0b9042d77a6c6bf60948e4de399b7fb6d95ab63a7",
-        "playwright.browser-tests.ts": "3e759edd1c5415dfc2cf1a6abcf9c04bb75768a5e002d8eed1f7bdbef8854c93"
+        "tests/desktop-columns.spec.ts": "12feaaf286ee6d5b7d867f86725875bb87dc2ecce3967995fc72f012dc505731",
+        "tests/initial-paint.spec.ts": "82a78e73f4998dd641c07af3356856a87606708d653ef2d9ea2dba85edbc3323",
+        "scripts/release-site.mjs": "f7c4cd85c44a885883bc1dc119b2b0ceb362898eac4535b6080a5973baae032a",
+        "scripts/runtime-cohort.json": "574ef8f5fbaafe0e08dd92b300ce9aed3835144afb03f8043b18a46d4279a411"
       },
-      "expectedProjects": [
-        "chromium",
-        "source-runtime"
-      ],
       "env": {
-        "PLAYWRIGHT_PORT": "4180",
-        "PLAYWRIGHT_RUNTIME_PORT": "4181",
+        "PLAYWRIGHT_PORT": "4181",
+        "PLAYWRIGHT_RUNTIME_PORT": "4182",
         "PLAYWRIGHT_USE_PREVIEW": "1",
         "VITE_FIPS_PEERS": "",
         "VITE_NOSTR_EVENT_INDEX": "npub1yscmnnadrmvape0mvgzfx9uyl267klnhzy8znsr6ysl8wtxngpqsnx6dm0/nostr-event-index",
         "VITE_PROFILE_INDEX": "npub1yscmnnadrmvape0mvgzfx9uyl267klnhzy8znsr6ysl8wtxngpqsnx6dm0/profiles-by-pubkey",
         "VITE_PROFILE_SEARCH_INDEX": "npub1yscmnnadrmvape0mvgzfx9uyl267klnhzy8znsr6ysl8wtxngpqsnx6dm0/profile-search",
-        "IRIS_ALLOW_UNCONFIGURED_POST_SEARCH": "1"
+        "VITE_POST_SEARCH_INDEX": "npub1yscmnnadrmvape0mvgzfx9uyl267klnhzy8znsr6ysl8wtxngpqsnx6dm0/nostr-post-search"
       },
-      "baseline": "7940c664a4637e9d4a370b59c4ec17c03c019e4e",
-      "retainedFullEvidenceRun": 46089680516
+      "baseline": "d09bd729a8d113cf694b831905fb50f2371d56a2"
     }
-  ],
-  "baseline": {
-    "commit": "7940c664a4637e9d4a370b59c4ec17c03c019e4e",
-    "archive": "archives/social-baseline.tar.gz",
-    "archiveSha256": "a9e47718fedc2c8d5fc69092dafdea8597197e3c1a26c84655f7af0c1914d9ba",
-    "lockSha256": "63191e4be55d3b02d627e9ca84ac15d370430749273ab6cfaf014c6ca121e93a"
-  },
-  "cohortMapSHA256": "55375833a85330d5ad332c67261ddd58861cbdbc4b1f19fe8ebcc0206d67ccc9",
-  "scrollNegative": {
-    "source": "067562ce56c5e4d9abe493fe27812935a8d998c7",
-    "archive": "archives/scroll-negative.tar.gz",
-    "sha256": "8fee9d935f40a0336829033402180a4a2fb806e52080459f60a451d52c5d24ef"
-  },
-  "retainedScrollNegative": {
-    "source": "9fea576f62a0e45af9ed1aab62523b1fb35f528d",
-    "archive": "archives/retained-scroll-negative.tar.gz",
-    "sha256": "2ea6a1ff49969786b83a9aa73d5ea3da9cfed7eb651365bf68781c253d41df61",
-    "testFile": "tests/home-feed-stability-ui.spec.ts",
-    "testSHA256": "9c5d6e8fed85a02e05a1ee8ee744d9d5bfd6961ff70941c238a4f0d0111c4cbf"
-  },
-  "noteTextNegative": {
-    "source": "7940c664a4637e9d4a370b59c4ec17c03c019e4e",
-    "testFile": "tests/note-text-ui.spec.ts",
-    "testSHA256": "98ddc702283f14bc8aeeb7d0b9042d77a6c6bf60948e4de399b7fb6d95ab63a7",
-    "expectedFailures": 4
-  }
+  ]
 }
