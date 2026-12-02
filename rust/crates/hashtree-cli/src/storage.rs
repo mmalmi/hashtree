@@ -12,7 +12,7 @@ use hashtree_lmdb::{
     open_configured_lmdb_blob_store, open_shared_lmdb_blob_store,
     open_shared_lmdb_blob_store_with_space_guard, pool_audit_read_only_enabled,
     ConfiguredLmdbBlobStore, ExternalBlobOptions, LmdbBlobReader, LmdbBlobStore,
-    PhysicalSpaceGuard, PoolStore, ReadOnlyPoolStore, POOL_AUDIT_READ_ONLY_ERROR,
+    PhysicalSpaceGuard, PoolStore, ReadOnlyPoolStore, VerifiedBlob, POOL_AUDIT_READ_ONLY_ERROR,
     SHARED_BLOB_POOL_DIR_NAME,
 };
 use heed::types::*;
@@ -62,6 +62,14 @@ pub use retention::{
     RootRetentionReport, StorageByPriority, StorageStats, TreeIndexLimits, TreeMeta,
     PROFILE_REPAIR_RETENTION_LEASE_FORMAT, PROFILE_REPAIR_RETENTION_LEASE_RELATIVE_PATH,
 };
+
+/// Backend-agnostic result of verifying a blob payload against size metadata and SHA-256.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifiedLocalBlob {
+    Missing,
+    Verified(u64),
+    Corrupt,
+}
 
 /// Priority levels for tree eviction
 pub const PRIORITY_OTHER: u8 = 64;
@@ -428,6 +436,111 @@ impl PoolStoreWithFallbacks {
 
     fn exists(&self, hash: &Hash) -> Result<bool, StoreError> {
         self.get_sync(hash).map(|data| data.is_some())
+    }
+
+    fn verify_blobs_sync(&self, hashes: &[Hash]) -> Result<Vec<VerifiedLocalBlob>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let has_fallbacks = !self.fallbacks.is_empty() || self.pool_read_fallback.is_some();
+        match self.primary.verify_blobs_sync(hashes) {
+            Ok(primary_sizes) => {
+                let mut results: Vec<VerifiedLocalBlob> = primary_sizes
+                    .into_iter()
+                    .map(|size| match size {
+                        Some(size) => VerifiedLocalBlob::Verified(size),
+                        None => VerifiedLocalBlob::Missing,
+                    })
+                    .collect();
+                if !has_fallbacks {
+                    return Ok(results);
+                }
+
+                let mut first_error: Option<StoreError> = None;
+                for fallback in &self.fallbacks {
+                    let missing: Vec<(usize, Hash)> = results
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, status)| {
+                            matches!(status, VerifiedLocalBlob::Missing)
+                                .then_some((idx, hashes[idx]))
+                        })
+                        .collect();
+                    if missing.is_empty() {
+                        break;
+                    }
+                    let missing_hashes: Vec<Hash> = missing.iter().map(|(_, hash)| *hash).collect();
+                    match fallback.verify_blobs_sync(&missing_hashes) {
+                        Ok(statuses) => {
+                            for ((idx, hash), status) in missing.into_iter().zip(statuses) {
+                                match status {
+                                    VerifiedBlob::Verified(size) => {
+                                        results[idx] = VerifiedLocalBlob::Verified(size);
+                                    }
+                                    VerifiedBlob::Corrupt => {
+                                        first_error.get_or_insert_with(|| {
+                                            StoreError::Other(format!(
+                                                "legacy fallback returned corrupt blob {}",
+                                                to_hex(&hash)
+                                            ))
+                                        });
+                                    }
+                                    VerifiedBlob::Missing => {}
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            first_error.get_or_insert(error);
+                        }
+                    }
+                }
+                if let Some(fallback) = &self.pool_read_fallback {
+                    for (idx, status) in results.iter_mut().enumerate() {
+                        if !matches!(status, VerifiedLocalBlob::Missing) {
+                            continue;
+                        }
+                        match fallback.store.get_sync(&hashes[idx]) {
+                            Ok(Some(data)) => {
+                                *status = VerifiedLocalBlob::Verified(data.len() as u64);
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                first_error.get_or_insert(error);
+                            }
+                        }
+                    }
+                }
+                if let Some(error) = first_error {
+                    if results
+                        .iter()
+                        .any(|status| matches!(status, VerifiedLocalBlob::Missing))
+                    {
+                        return Err(error);
+                    }
+                }
+                Ok(results)
+            }
+            Err(error) if !has_fallbacks => Err(error),
+            Err(_) => {
+                let mut results = Vec::with_capacity(hashes.len());
+                for hash in hashes {
+                    let Some(size) = self.blob_size_sync(hash)? else {
+                        results.push(VerifiedLocalBlob::Missing);
+                        continue;
+                    };
+                    let Some(data) = self.get_sync(hash)? else {
+                        results.push(VerifiedLocalBlob::Missing);
+                        continue;
+                    };
+                    if data.len() as u64 != size || sha256(&data) != *hash {
+                        results.push(VerifiedLocalBlob::Corrupt);
+                    } else {
+                        results.push(VerifiedLocalBlob::Verified(size));
+                    }
+                }
+                Ok(results)
+            }
+        }
     }
 
     fn delete_sync(&self, hash: &Hash) -> Result<bool, StoreError> {
@@ -1123,6 +1236,62 @@ impl LocalStore {
             LocalStore::Pool(store) => store.blob_size_sync(hash),
             #[cfg(feature = "lmdb")]
             LocalStore::ReadOnlyPool(store) => store.blob_size_sync(hash),
+        }
+    }
+
+    pub fn verify_blobs_sync(&self, hashes: &[Hash]) -> Result<Vec<VerifiedLocalBlob>, StoreError> {
+        match self {
+            #[cfg(feature = "lmdb")]
+            LocalStore::Lmdb(store) => Ok(store
+                .verify_blobs_sync(hashes)?
+                .into_iter()
+                .map(|status| match status {
+                    VerifiedBlob::Missing => VerifiedLocalBlob::Missing,
+                    VerifiedBlob::Verified(size) => VerifiedLocalBlob::Verified(size),
+                    VerifiedBlob::Corrupt => VerifiedLocalBlob::Corrupt,
+                })
+                .collect()),
+            #[cfg(feature = "lmdb")]
+            LocalStore::Pool(store) => store.verify_blobs_sync(hashes),
+            LocalStore::Fs(_) => {
+                let mut results = Vec::with_capacity(hashes.len());
+                for hash in hashes {
+                    let Some(size) = self.blob_size_sync(hash)? else {
+                        results.push(VerifiedLocalBlob::Missing);
+                        continue;
+                    };
+                    let Some(data) = self.get_sync(hash)? else {
+                        results.push(VerifiedLocalBlob::Missing);
+                        continue;
+                    };
+                    if data.len() as u64 != size || sha256(&data) != *hash {
+                        results.push(VerifiedLocalBlob::Corrupt);
+                    } else {
+                        results.push(VerifiedLocalBlob::Verified(size));
+                    }
+                }
+                Ok(results)
+            }
+            #[cfg(feature = "lmdb")]
+            LocalStore::ReadOnlyPool(_) => {
+                let mut results = Vec::with_capacity(hashes.len());
+                for hash in hashes {
+                    let Some(size) = self.blob_size_sync(hash)? else {
+                        results.push(VerifiedLocalBlob::Missing);
+                        continue;
+                    };
+                    let Some(data) = self.get_sync(hash)? else {
+                        results.push(VerifiedLocalBlob::Missing);
+                        continue;
+                    };
+                    if data.len() as u64 != size || sha256(&data) != *hash {
+                        results.push(VerifiedLocalBlob::Corrupt);
+                    } else {
+                        results.push(VerifiedLocalBlob::Verified(size));
+                    }
+                }
+                Ok(results)
+            }
         }
     }
 
@@ -1997,6 +2166,22 @@ impl StorageRouter {
 
     pub fn blob_size_sync(&self, hash: &Hash) -> Result<Option<u64>, StoreError> {
         self.local.blob_size_sync(hash)
+    }
+
+    pub fn verify_blobs_sync(&self, hashes: &[Hash]) -> Result<Vec<VerifiedLocalBlob>, StoreError> {
+        #[allow(unused_mut)]
+        let mut results = self.local.verify_blobs_sync(hashes)?;
+        #[cfg(feature = "s3")]
+        if self.s3_client.is_some() && self.s3_bucket.is_some() {
+            for (idx, status) in results.iter_mut().enumerate() {
+                if matches!(status, VerifiedLocalBlob::Missing) {
+                    if let Some(data) = self.get_sync(&hashes[idx])? {
+                        *status = VerifiedLocalBlob::Verified(data.len() as u64);
+                    }
+                }
+            }
+        }
+        Ok(results)
     }
 
     #[cfg(feature = "lmdb")]

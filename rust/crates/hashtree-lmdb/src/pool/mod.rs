@@ -45,7 +45,9 @@ pub use self::reader::{
 };
 use self::temperature::{AccessRecord, TemperatureRuntime};
 use self::temperature_worker::TemperatureWorker;
-use crate::{managed_env::ManagedEnv, pinned_lmdb_data_len, LmdbBlobStore, VerifyBatchOutcome};
+use crate::{
+    managed_env::ManagedEnv, pinned_lmdb_data_len, LmdbBlobStore, VerifiedBlob, VerifyBatchOutcome,
+};
 use async_trait::async_trait;
 use hashtree_core::store::{slice_blob_range, PutManyReport, Store, StoreError, StoreStats};
 use hashtree_core::{sha256, to_hex, types::Hash};
@@ -1190,6 +1192,228 @@ impl PoolStore {
 
     pub fn blob_size_sync(&self, hash: &Hash) -> Result<Option<u64>, StoreError> {
         Ok(self.read_location(hash)?.map(LocationRecord::size))
+    }
+
+    /// Verify every hash in `hashes` against its catalog size and physical
+    /// member payload using one catalog transaction and coalesced member reads.
+    ///
+    /// Returns `Ok(Some(size))` for verified blobs, `Ok(None)` when a hash is
+    /// absent from the catalog or missing from its member(s), and `Err(...)` on
+    /// member I/O errors or corrupt/size-mismatched payloads.
+    pub fn verify_blobs_sync(&self, hashes: &[Hash]) -> Result<Vec<Option<u64>>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let locations = {
+            let rtxn = self.env.read_txn().map_err(map_heed)?;
+            hashes
+                .iter()
+                .map(|hash| {
+                    self.locations
+                        .get(&rtxn, hash)
+                        .map_err(map_heed)?
+                        .map(LocationRecord::decode)
+                        .transpose()
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut verified_sizes: Vec<Option<u64>> = vec![None; hashes.len()];
+        let mut errors: Vec<Option<StoreError>> = (0..hashes.len()).map(|_| None).collect();
+        let mut pending_to_finalize: Vec<(Hash, LocationRecord)> = Vec::new();
+
+        for candidate_idx in 0..2 {
+            let mut by_member: BTreeMap<PoolMemberId, Vec<(usize, Hash, LocationRecord)>> =
+                BTreeMap::new();
+            for (idx, (&hash, location)) in hashes.iter().zip(&locations).enumerate() {
+                if verified_sizes[idx].is_some() {
+                    continue;
+                }
+                let Some(location) = *location else {
+                    continue;
+                };
+                let candidate = match (location, candidate_idx) {
+                    (
+                        LocationRecord::Pending { member, .. }
+                        | LocationRecord::Stored { member, .. },
+                        0,
+                    ) => Some(member),
+                    (LocationRecord::Moving { target, .. }, 0) => Some(target),
+                    (LocationRecord::Moving { source, .. }, 1) => Some(source),
+                    _ => None,
+                };
+                if let Some(member_id) = candidate {
+                    by_member
+                        .entry(member_id)
+                        .or_default()
+                        .push((idx, hash, location));
+                }
+            }
+            if by_member.is_empty() {
+                break;
+            }
+
+            let verify_member = |member_id: PoolMemberId,
+                                 items: Vec<(usize, Hash, LocationRecord)>|
+             -> Vec<(
+                usize,
+                Hash,
+                LocationRecord,
+                Result<Option<u64>, StoreError>,
+            )> {
+                let (store, gate) = match self.get_member_and_gate(member_id, false) {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        let msg = error.to_string();
+                        return items
+                            .into_iter()
+                            .map(|(idx, hash, loc)| {
+                                (idx, hash, loc, Err(StoreError::Other(msg.clone())))
+                            })
+                            .collect();
+                    }
+                };
+                let _permit = match gate.acquire() {
+                    Ok(permit) => permit,
+                    Err(error) => {
+                        let msg = error.to_string();
+                        return items
+                            .into_iter()
+                            .map(|(idx, hash, loc)| {
+                                (idx, hash, loc, Err(StoreError::Other(msg.clone())))
+                            })
+                            .collect();
+                    }
+                };
+                let started = Instant::now();
+                let member_hashes: Vec<Hash> = items.iter().map(|(_, hash, _)| *hash).collect();
+                match store.verify_blobs_sync(&member_hashes) {
+                    Ok(statuses) => {
+                        let mut all_ok = true;
+                        let out = items
+                            .into_iter()
+                            .zip(statuses)
+                            .map(|((idx, hash, loc), status)| {
+                                let res = match status {
+                                    VerifiedBlob::Verified(size) if size == loc.size() => {
+                                        Ok(Some(size))
+                                    }
+                                    VerifiedBlob::Verified(_) => {
+                                        all_ok = false;
+                                        Err(StoreError::Other(format!(
+                                            "pool member {member_id} returned size-mismatched bytes"
+                                        )))
+                                    }
+                                    VerifiedBlob::Corrupt => {
+                                        all_ok = false;
+                                        Err(StoreError::Other(format!(
+                                            "pool member {member_id} returned corrupt bytes"
+                                        )))
+                                    }
+                                    VerifiedBlob::Missing => Ok(None),
+                                };
+                                (idx, hash, loc, res)
+                            })
+                            .collect();
+                        self.record_read(member_id, started.elapsed(), all_ok);
+                        out
+                    }
+                    Err(error) => {
+                        let has_moving = items
+                            .iter()
+                            .any(|(_, _, loc)| matches!(loc, LocationRecord::Moving { .. }));
+                        if !has_moving {
+                            self.record_read(member_id, started.elapsed(), false);
+                            let mut err_opt = Some(error);
+                            return items
+                                .into_iter()
+                                .map(|(idx, hash, loc)| {
+                                    let err = err_opt.take().unwrap_or_else(|| {
+                                        StoreError::Other(format!(
+                                            "pool member {member_id} verification failed"
+                                        ))
+                                    });
+                                    (idx, hash, loc, Err(err))
+                                })
+                                .collect();
+                        }
+                        // Isolate per-item errors so Moving blobs can still try candidate 1.
+                        items
+                            .into_iter()
+                            .map(|(idx, hash, loc)| {
+                                let res = match store.get_sync(&hash) {
+                                    Ok(Some(data))
+                                        if sha256(&data) == hash
+                                            && data.len() as u64 == loc.size() =>
+                                    {
+                                        Ok(Some(loc.size()))
+                                    }
+                                    Ok(Some(_)) => Err(StoreError::Other(format!(
+                                        "pool member {member_id} returned corrupt bytes"
+                                    ))),
+                                    Ok(None) => Ok(None),
+                                    Err(err) => Err(err),
+                                };
+                                (idx, hash, loc, res)
+                            })
+                            .collect()
+                    }
+                }
+            };
+
+            let member_batches: Vec<(PoolMemberId, Vec<(usize, Hash, LocationRecord)>)> =
+                by_member.into_iter().collect();
+            let member_results = if member_batches.len() == 1 {
+                let (member_id, items) = member_batches.into_iter().next().unwrap();
+                vec![verify_member(member_id, items)]
+            } else {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = member_batches
+                        .into_iter()
+                        .map(|(member_id, items)| {
+                            scope.spawn(move || verify_member(member_id, items))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| handle.join().expect("pool verify worker panicked"))
+                        .collect()
+                })
+            };
+
+            for batch_outcomes in member_results {
+                for (idx, hash, loc, outcome) in batch_outcomes {
+                    match outcome {
+                        Ok(Some(size)) => {
+                            verified_sizes[idx] = Some(size);
+                            errors[idx] = None;
+                            if matches!(loc, LocationRecord::Pending { .. }) {
+                                pending_to_finalize.push((hash, loc));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            errors[idx].get_or_insert(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (idx, error) in errors.into_iter().enumerate() {
+            if verified_sizes[idx].is_none() {
+                if let Some(error) = error {
+                    return Err(error);
+                }
+            }
+        }
+
+        for (hash, location) in pending_to_finalize {
+            self.finalize_pending(hash, location)?;
+        }
+
+        Ok(verified_sizes)
     }
 
     pub fn exists(&self, hash: &Hash) -> Result<bool, StoreError> {

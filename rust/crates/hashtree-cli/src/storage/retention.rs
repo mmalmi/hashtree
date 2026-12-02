@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::quota::{CacheQuotaAdmission, CacheWritePermit};
-use super::{BlobMetadata, HashtreeStore, PRIORITY_FOLLOWED, PRIORITY_OWN};
+use super::{BlobMetadata, HashtreeStore, VerifiedLocalBlob, PRIORITY_FOLLOWED, PRIORITY_OWN};
 
 const MAX_PINNED_TREE_NODES: usize = 10_000_000;
 const MAX_UNBOUNDED_PINNED_TREE_BYTES: u64 = 1 << 50;
@@ -1585,38 +1585,44 @@ impl HashtreeStore {
             }
         }
 
-        // Verify leaf blobs in sorted 32-byte key order so LMDB/pool lookups
-        // traverse B-tree pages monotonically instead of randomly seeking.
+        // Verify leaf blobs in one coalesced backend pass (single LMDB/catalog
+        // transaction, physical-offset sequential pack reads, and bounded
+        // parallel loose external-file reads) instead of random single-blob I/O.
         leaf_hashes.sort_unstable();
         leaf_hashes.dedup();
-        for hash in leaf_hashes {
-            if !hashes.insert(hash) {
-                continue;
-            }
-            let missing = || PinTreeError::MissingDescendant {
-                hash: to_hex(&hash),
-            };
-            let size = self
+        let pending_leaves: Vec<Hash> = leaf_hashes
+            .into_iter()
+            .filter(|hash| !hashes.contains(hash))
+            .collect();
+        if !pending_leaves.is_empty() {
+            let verified = self
                 .router
-                .blob_size_sync(&hash)
-                .map_err(|error| PinTreeError::Storage(error.to_string()))?
-                .ok_or_else(missing)?;
-            stored_size = stored_size
-                .checked_add(size)
-                .filter(|size| *size <= limits.max_bytes)
-                .ok_or(PinTreeError::ByteLimitExceeded {
-                    max_bytes: limits.max_bytes,
-                })?;
-            let data = tree
-                .get_blob(&hash)
-                .await
-                .map_err(|error| PinTreeError::Storage(error.to_string()))?
-                .ok_or_else(missing)?;
-            if data.len() as u64 != size || sha256(&data) != hash {
-                return Err(PinTreeError::InvalidDag {
-                    hash: to_hex(&hash),
-                    message: "stored payload does not match its size or content hash".to_string(),
-                });
+                .verify_blobs_sync(&pending_leaves)
+                .map_err(|error| PinTreeError::Storage(error.to_string()))?;
+            for (hash, status) in pending_leaves.into_iter().zip(verified) {
+                match status {
+                    VerifiedLocalBlob::Verified(size) => {
+                        hashes.insert(hash);
+                        stored_size = stored_size
+                            .checked_add(size)
+                            .filter(|size| *size <= limits.max_bytes)
+                            .ok_or(PinTreeError::ByteLimitExceeded {
+                                max_bytes: limits.max_bytes,
+                            })?;
+                    }
+                    VerifiedLocalBlob::Missing => {
+                        return Err(PinTreeError::MissingDescendant {
+                            hash: to_hex(&hash),
+                        });
+                    }
+                    VerifiedLocalBlob::Corrupt => {
+                        return Err(PinTreeError::InvalidDag {
+                            hash: to_hex(&hash),
+                            message: "stored payload does not match its size or content hash"
+                                .to_string(),
+                        });
+                    }
+                }
             }
         }
 

@@ -42,6 +42,17 @@ pub use pool::{
     ReadOnlyPoolStore, POOL_DELETE_PROTECTED,
 };
 
+/// Result of verifying a single blob payload against its metadata and SHA-256 key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifiedBlob {
+    /// The hash is not present in this store.
+    Missing,
+    /// The payload exists, matches its declared size, and hashes to its key.
+    Verified(u64),
+    /// An entry exists, but its payload size or SHA-256 digest does not match.
+    Corrupt,
+}
+
 pub(crate) enum VerifyBatchOutcome {
     Verified,
     Missing,
@@ -1008,6 +1019,10 @@ impl LmdbBlobReader {
 
     pub fn blob_size_sync(&self, hash: &Hash) -> Result<Option<u64>, StoreError> {
         self.store.blob_size_sync(hash)
+    }
+
+    pub fn verify_blobs_sync(&self, hashes: &[Hash]) -> Result<Vec<VerifiedBlob>, StoreError> {
+        self.store.verify_blobs_sync(hashes)
     }
 
     pub fn scan_hashes_after(
@@ -2982,6 +2997,310 @@ impl LmdbBlobStore {
             }
         }
         Ok(VerifyBatchOutcome::Verified)
+    }
+
+    /// Verify every hash in `hashes` against its stored metadata and SHA-256
+    /// digest using one LMDB read transaction, physical-offset sequential pack
+    /// reads, and bounded parallel reads for loose external files.
+    pub fn verify_blobs_sync(&self, hashes: &[Hash]) -> Result<Vec<VerifiedBlob>, StoreError> {
+        const PACK_VERIFY_CONCURRENCY: usize = 2;
+        const LOOSE_EXTERNAL_VERIFY_CONCURRENCY: usize = 16;
+
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut results = vec![VerifiedBlob::Missing; hashes.len()];
+        let mut loose_external: Vec<(PathBuf, u64, Hash, usize)> = Vec::new();
+        let mut pack_groups: std::collections::BTreeMap<
+            String,
+            Vec<(u64, u64, Option<u64>, Hash, usize)>,
+        > = std::collections::BTreeMap::new();
+
+        {
+            let rtxn = self
+                .env
+                .read_txn()
+                .map_err(|e| StoreError::Other(e.to_string()))?;
+            for (index, hash) in hashes.iter().enumerate() {
+                let Some(blob) = self
+                    .blobs
+                    .get(&rtxn, hash)
+                    .map_err(|e| StoreError::Other(e.to_string()))?
+                else {
+                    continue;
+                };
+                let expected_size = self.blob_size_in_txn(&rtxn, hash)?;
+                if self.is_external_blob_ref(hash, blob) {
+                    if self.external_blobs.is_none() {
+                        return Err(StoreError::Other(
+                            "external LMDB blob marker found but external blobs are disabled"
+                                .into(),
+                        ));
+                    }
+                    let expected_size = expected_size.ok_or_else(|| {
+                        StoreError::Other("external LMDB blob is missing size metadata".into())
+                    })?;
+                    loose_external.push((
+                        ExternalBlobConfig::relative_blob_path(hash),
+                        expected_size,
+                        *hash,
+                        index,
+                    ));
+                } else if let Some(pack_ref) = Self::decode_external_pack_ref(blob)? {
+                    if self.external_blobs.is_none() {
+                        return Err(StoreError::Other(
+                            "external LMDB pack marker found but external blobs are disabled"
+                                .into(),
+                        ));
+                    }
+                    pack_groups.entry(pack_ref.name).or_default().push((
+                        pack_ref.offset,
+                        pack_ref.len,
+                        expected_size,
+                        *hash,
+                        index,
+                    ));
+                } else {
+                    let size = blob.len() as u64;
+                    if expected_size.is_some_and(|exp| exp != size)
+                        || hashtree_core::sha256(blob) != *hash
+                    {
+                        results[index] = VerifiedBlob::Corrupt;
+                    } else {
+                        results[index] = VerifiedBlob::Verified(size);
+                    }
+                }
+            }
+        }
+
+        if !pack_groups.is_empty() {
+            let config = self.external_blobs.as_ref().ok_or_else(|| {
+                StoreError::Other(
+                    "external LMDB pack marker found but external blobs are disabled".into(),
+                )
+            })?;
+            let mut groups: Vec<(String, Vec<(u64, u64, Option<u64>, Hash, usize)>)> =
+                pack_groups.into_iter().collect();
+            for (_, entries) in &mut groups {
+                entries.sort_unstable_by_key(|(offset, _, _, _, index)| (*offset, *index));
+            }
+            let verify_pack = |pack_name: &str,
+                               entries: &[(u64, u64, Option<u64>, Hash, usize)],
+                               buf: &mut Vec<u8>,
+                               cancelled: Option<&AtomicBool>|
+             -> Result<Vec<(usize, VerifiedBlob)>, StoreError> {
+                let mut file =
+                    config.open_relative(&ExternalBlobConfig::relative_pack_path(pack_name))?;
+                let file_len = file
+                    .metadata()
+                    .map_err(|e| StoreError::Other(format!("stat external pack failed: {e}")))?
+                    .len();
+                let mut cursor = 0u64;
+                let mut outcomes = Vec::with_capacity(entries.len());
+                for &(offset, len, expected_size, hash, index) in entries {
+                    if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                        break;
+                    }
+                    let end = offset.checked_add(len).ok_or_else(|| {
+                        StoreError::Other("external pack range overflow".to_string())
+                    })?;
+                    if end > file_len {
+                        return Err(StoreError::Other(
+                            "external pack blob exceeds pack file length".to_string(),
+                        ));
+                    }
+                    let read_len = usize::try_from(len).map_err(|_| {
+                        StoreError::Other("external pack blob is too large to read".to_string())
+                    })?;
+                    if read_len > 0 {
+                        if cursor != offset {
+                            file.seek(SeekFrom::Start(offset))?;
+                        }
+                        buf.resize(read_len, 0);
+                        file.read_exact(buf)?;
+                        cursor = end;
+                    } else {
+                        buf.clear();
+                    }
+                    let status = if expected_size.is_some_and(|exp| exp != len)
+                        || hashtree_core::sha256(buf) != hash
+                    {
+                        VerifiedBlob::Corrupt
+                    } else {
+                        VerifiedBlob::Verified(len)
+                    };
+                    outcomes.push((index, status));
+                }
+                Ok(outcomes)
+            };
+
+            if groups.len() == 1 {
+                let mut buf = Vec::new();
+                for (index, status) in verify_pack(&groups[0].0, &groups[0].1, &mut buf, None)? {
+                    results[index] = status;
+                }
+            } else {
+                let worker_count = PACK_VERIFY_CONCURRENCY.min(groups.len());
+                let next = AtomicUsize::new(0);
+                let cancelled = AtomicBool::new(false);
+                let (sender, receiver) = mpsc::channel();
+                thread::scope(|scope| {
+                    for _ in 0..worker_count {
+                        let sender = sender.clone();
+                        let next = &next;
+                        let cancelled = &cancelled;
+                        let groups = &groups;
+                        scope.spawn(move || {
+                            let mut buf = Vec::new();
+                            loop {
+                                if cancelled.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let idx = next.fetch_add(1, Ordering::Relaxed);
+                                let Some((pack_name, entries)) = groups.get(idx) else {
+                                    break;
+                                };
+                                let res =
+                                    verify_pack(pack_name, entries, &mut buf, Some(cancelled));
+                                let failed = res.is_err();
+                                if failed {
+                                    cancelled.store(true, Ordering::Release);
+                                }
+                                if sender.send(res).is_err() || failed {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    drop(sender);
+                    let mut first_error = None;
+                    for res in receiver {
+                        match res {
+                            Ok(outcomes) => {
+                                for (index, status) in outcomes {
+                                    results[index] = status;
+                                }
+                            }
+                            Err(err) => {
+                                cancelled.store(true, Ordering::Release);
+                                first_error.get_or_insert(err);
+                            }
+                        }
+                    }
+                    if let Some(err) = first_error {
+                        return Err(err);
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+
+        if !loose_external.is_empty() {
+            let config = self.external_blobs.as_ref().ok_or_else(|| {
+                StoreError::Other(
+                    "external LMDB blob marker found but external blobs are disabled".into(),
+                )
+            })?;
+            loose_external.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.3.cmp(&b.3)));
+            let verify_loose = |relative_path: &Path,
+                                expected_size: u64,
+                                hash: Hash,
+                                buf: &mut Vec<u8>|
+             -> Result<VerifiedBlob, StoreError> {
+                let file = config.open_relative(relative_path)?;
+                let actual_size = file.metadata().map_err(StoreError::Io)?.len();
+                if actual_size != expected_size {
+                    return Err(StoreError::Other(
+                        "external LMDB blob length differs from committed metadata".into(),
+                    ));
+                }
+                let capacity = usize::try_from(expected_size).map_err(|_| {
+                    StoreError::Other("external LMDB blob size exceeds usize".into())
+                })?;
+                if capacity > 0 {
+                    buf.resize(capacity, 0);
+                    if let Err(error) = read_exact_at_offset(&file, buf, 0) {
+                        if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                            return Err(StoreError::Other(
+                                "external LMDB blob length differs from committed metadata".into(),
+                            ));
+                        }
+                        return Err(StoreError::Io(error));
+                    }
+                } else {
+                    buf.clear();
+                }
+                if hashtree_core::sha256(buf) != hash {
+                    Ok(VerifiedBlob::Corrupt)
+                } else {
+                    Ok(VerifiedBlob::Verified(expected_size))
+                }
+            };
+
+            let worker_count = LOOSE_EXTERNAL_VERIFY_CONCURRENCY.min(loose_external.len());
+            if worker_count == 1 {
+                let mut buf = Vec::new();
+                for (relative_path, expected_size, hash, index) in &loose_external {
+                    results[*index] = verify_loose(relative_path, *expected_size, *hash, &mut buf)?;
+                }
+            } else {
+                let next = AtomicUsize::new(0);
+                let cancelled = AtomicBool::new(false);
+                let (sender, receiver) = mpsc::channel();
+                thread::scope(|scope| {
+                    for _ in 0..worker_count {
+                        let sender = sender.clone();
+                        let next = &next;
+                        let cancelled = &cancelled;
+                        let loose_external = &loose_external;
+                        scope.spawn(move || {
+                            let mut buf = Vec::new();
+                            loop {
+                                if cancelled.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let idx = next.fetch_add(1, Ordering::Relaxed);
+                                let Some((relative_path, expected_size, hash, result_index)) =
+                                    loose_external.get(idx)
+                                else {
+                                    break;
+                                };
+                                let res =
+                                    verify_loose(relative_path, *expected_size, *hash, &mut buf)
+                                        .map(|status| (*result_index, status));
+                                let failed = res.is_err();
+                                if failed {
+                                    cancelled.store(true, Ordering::Release);
+                                }
+                                if sender.send(res).is_err() || failed {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    drop(sender);
+                    let mut first_error = None;
+                    for res in receiver {
+                        match res {
+                            Ok((index, status)) => {
+                                results[index] = status;
+                            }
+                            Err(err) => {
+                                cancelled.store(true, Ordering::Release);
+                                first_error.get_or_insert(err);
+                            }
+                        }
+                    }
+                    if let Some(err) = first_error {
+                        return Err(err);
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+
+        Ok(results)
     }
 
     pub fn get_range_sync(

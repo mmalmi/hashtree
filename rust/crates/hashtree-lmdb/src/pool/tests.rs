@@ -2310,3 +2310,129 @@ fn put_many_optimistic_large_packed_batch_verifies_and_detects_pack_corruption()
         crate::VerifyBatchOutcome::Corrupt
     ));
 }
+
+#[test]
+fn verify_blobs_sync_covers_inline_packs_loose_and_pool_members() {
+    let dir = TempDir::new().unwrap();
+    let pool = PoolStore::open(dir.path().join("pool"), PoolStoreConfig::default()).unwrap();
+
+    // Member 1: inline (< 64B) + small multi-pack external blobs (pack_target = 1024B).
+    let files_packed = dir.path().join("files-packed");
+    let packed_id = pool
+        .add_member(
+            PoolMemberConfig::new(dir.path().join("member-packed"), 64 * 1024 * 1024)
+                .with_external_blobs(files_packed.clone(), 64, false, Some(1024)),
+        )
+        .unwrap();
+
+    // Member 2: loose external blobs (no pack target).
+    let files_loose = dir.path().join("files-loose");
+    let loose_id = pool
+        .add_member(
+            PoolMemberConfig::new(dir.path().join("member-loose"), 64 * 1024 * 1024)
+                .with_external_blobs(files_loose.clone(), 64, false, None),
+        )
+        .unwrap();
+
+    // Seed inline + multi-pack + loose blobs directly into the pool.
+    let mut items = Vec::new();
+    for idx in 0..40u32 {
+        let len = if idx < 5 { 32 } else { 512 };
+        let mut data = vec![0u8; len];
+        for (offset, byte) in data.iter_mut().enumerate() {
+            *byte = ((idx as usize).wrapping_mul(31) ^ offset) as u8;
+        }
+        items.push((sha256(&data), data));
+    }
+    pool.put_many_sync(&items).unwrap();
+
+    let missing_hash = sha256(b"definitely absent blob");
+    let mut query: Vec<Hash> = items.iter().map(|(h, _)| *h).collect();
+    query.push(missing_hash);
+
+    let verified = pool.verify_blobs_sync(&query).expect("pool verify all");
+    assert_eq!(verified.len(), query.len());
+    for ((_, data), status) in items.iter().zip(&verified) {
+        assert_eq!(*status, Some(data.len() as u64));
+    }
+    assert_eq!(*verified.last().unwrap(), None);
+
+    // Also verify LmdbBlobStore directly on packed and loose members.
+    let packed_member = pool.get_member(packed_id).unwrap();
+    let loose_member = pool.get_member(loose_id).unwrap();
+    let packed_statuses = packed_member
+        .verify_blobs_sync(&query)
+        .expect("packed member verify");
+    let loose_statuses = loose_member
+        .verify_blobs_sync(&query)
+        .expect("loose member verify");
+    for (idx, (_, data)) in items.iter().enumerate() {
+        let count_verified =
+            usize::from(packed_statuses[idx] == crate::VerifiedBlob::Verified(data.len() as u64))
+                + usize::from(
+                    loose_statuses[idx] == crate::VerifiedBlob::Verified(data.len() as u64),
+                );
+        assert_eq!(
+            count_verified, 1,
+            "item {idx} verified on exactly one member"
+        );
+    }
+    assert_eq!(
+        *packed_statuses.last().unwrap(),
+        crate::VerifiedBlob::Missing
+    );
+    assert_eq!(
+        *loose_statuses.last().unwrap(),
+        crate::VerifiedBlob::Missing
+    );
+
+    // Delete one entry from its member while leaving the pool catalog row:
+    // PoolStore::verify_blobs_sync must return Ok(None) (MissingDescendant).
+    let orphan_hash = items[0].0;
+    let deleted = packed_member.delete_sync(&orphan_hash).unwrap()
+        || loose_member.delete_sync(&orphan_hash).unwrap();
+    assert!(deleted);
+    let after_orphan = pool
+        .verify_blobs_sync(&[orphan_hash, items[1].0])
+        .expect("missing member entry returns Ok(None)");
+    assert_eq!(after_orphan, vec![None, Some(items[1].1.len() as u64)]);
+
+    // Corrupt a pack file byte: member reports VerifiedBlob::Corrupt, pool returns Err.
+    let mut pack_path = None;
+    if let Ok(shards) = fs::read_dir(files_packed.join("packs")) {
+        for shard in shards.flatten() {
+            if shard.path().is_dir() {
+                for entry in fs::read_dir(shard.path()).unwrap().flatten() {
+                    if entry.path().extension().and_then(|e| e.to_str()) == Some("pack") {
+                        pack_path = Some(entry.path());
+                        break;
+                    }
+                }
+            }
+            if pack_path.is_some() {
+                break;
+            }
+        }
+    }
+    let pack_path = pack_path.expect("expected pack file in packed member");
+    let mut raw = fs::read(&pack_path).unwrap();
+    raw[0] ^= 0xff;
+    fs::write(&pack_path, raw).unwrap();
+
+    let packed_after_corrupt = packed_member
+        .verify_blobs_sync(&query)
+        .expect("member verify returns Corrupt variant");
+    assert!(
+        packed_after_corrupt
+            .iter()
+            .any(|status| matches!(status, crate::VerifiedBlob::Corrupt)),
+        "corrupted pack byte must yield VerifiedBlob::Corrupt"
+    );
+    let pool_err = pool
+        .verify_blobs_sync(&query)
+        .expect_err("pool verify must reject corrupted pack payload");
+    assert!(
+        pool_err.to_string().contains("corrupt"),
+        "unexpected error: {pool_err}"
+    );
+}
