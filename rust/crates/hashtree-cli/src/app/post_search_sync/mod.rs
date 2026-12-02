@@ -170,7 +170,7 @@ pub(crate) async fn run_post_search_sync(args: PostSearchSyncArgs) -> Result<()>
     let remote_store = Arc::new(HttpDaemonStore::new(
         args.daemon_url.clone(),
         &creds,
-        32_768,
+        65_536,
     )?);
     let snapshot_reader = SnapshotReader::new(Arc::clone(&remote_store), args.read_concurrency);
 
@@ -427,11 +427,14 @@ pub(crate) async fn run_post_search_sync(args: PostSearchSyncArgs) -> Result<()>
             last_published_at = Instant::now();
         }
 
-        // WoT-ordered author backfill via `by-author-kind-time`.
+        // WoT-ordered author backfill via `by-author-kind-time` with concurrent author prefetching
+        // and bounded 512-key page streaming (no wasted HDD reads!).
         let mut backfill_added = 0usize;
         let mut authors_visited = 0usize;
         let mut author_pass_done = true;
         let now_sec = unix_now_secs();
+        let author_prefetch_window = args.read_concurrency.clamp(8, 24);
+        let mut prefetched_until_idx = author_cursor_idx;
 
         while author_cursor_idx < sorted_authors.len()
             && !stopping.load(Ordering::SeqCst)
@@ -445,6 +448,34 @@ pub(crate) async fn run_post_search_sync(args: PostSearchSyncArgs) -> Result<()>
                 {
                     author_cursor_idx += 1;
                     continue;
+                }
+            }
+
+            if author_cursor_idx >= prefetched_until_idx {
+                let mut window_pks = Vec::with_capacity(author_prefetch_window);
+                let mut scan_idx = author_cursor_idx;
+                while scan_idx < sorted_authors.len() && window_pks.len() < author_prefetch_window {
+                    let pk = &sorted_authors[scan_idx].0;
+                    let skip = author_backfill_map.get(pk).is_some_and(|prev| {
+                        prev.hit_cap
+                            || prev.events_found > 0
+                            || now_sec.saturating_sub(prev.scanned_at) < EMPTY_AUTHOR_RECHECK_SECS
+                    });
+                    if !skip {
+                        window_pks.push(pk.clone());
+                    }
+                    scan_idx += 1;
+                }
+                prefetched_until_idx = scan_idx;
+                if window_pks.len() > 1 {
+                    snapshot_reader
+                        .prefetch_author_window(
+                            manifest,
+                            &window_pks,
+                            db.seen_set(),
+                            author_prefetch_window,
+                        )
+                        .await;
                 }
             }
 
@@ -466,125 +497,165 @@ pub(crate) async fn run_post_search_sync(args: PostSearchSyncArgs) -> Result<()>
             let mut kind1_exhausted = true;
             let mut interrupted = false;
 
-            // Phase A: Priority kind-1 notes up to kind1_primary.
+            // Phase A: Priority kind-1 notes streamed in 512-key pages up to kind1_primary.
             if cur_total < kind1_primary {
-                let scan_cap = if kind1_primary == u64::MAX {
+                let total_scan_cap = if kind1_primary == u64::MAX {
                     100_000usize
                 } else {
                     (kind1_primary.saturating_mul(3)).min(100_000) as usize
                 };
-                let (cands, scanned, last_c) = snapshot_reader
-                    .fetch_author_kind(manifest, &pubkey, 1, None, scan_cap, |id| {
-                        pending_seen_ids.contains(id) || db.is_seen(id).unwrap_or(false)
-                    })
-                    .await?;
-                author_events_found += scanned as u64;
-                phase_a_cursor = last_c;
-                if scanned >= scan_cap {
-                    kind1_exhausted = false;
-                }
-                let verified = verify_and_filter_events(cands, &db, &pending_seen_ids)?;
-                for ev in verified {
-                    if cur_total >= kind1_primary {
-                        kind1_exhausted = false;
+                let mut phase_scanned = 0usize;
+                while cur_total < kind1_primary && phase_scanned < total_scan_cap && !interrupted {
+                    let want_more = kind1_primary.saturating_sub(cur_total);
+                    let page_cap = (want_more.saturating_mul(2).clamp(64, 512) as usize)
+                        .min(total_scan_cap - phase_scanned);
+                    let (cands, scanned, last_c) = snapshot_reader
+                        .fetch_author_kind(
+                            manifest,
+                            &pubkey,
+                            1,
+                            phase_a_cursor.as_ref().map(|(ts, id)| (*ts, id.as_str())),
+                            page_cap,
+                            |id| pending_seen_ids.contains(id) || db.is_seen(id).unwrap_or(false),
+                        )
+                        .await?;
+                    author_events_found += scanned as u64;
+                    phase_scanned += scanned;
+                    if let Some(c) = last_c {
+                        phase_a_cursor = Some(c);
+                    }
+                    let verified = verify_and_filter_events(cands, &db, &pending_seen_ids)?;
+                    for ev in verified {
+                        if cur_total >= kind1_primary {
+                            kind1_exhausted = false;
+                            break;
+                        }
+                        if admit_verified_event(
+                            ev,
+                            &mut db,
+                            &local_store,
+                            &profiles,
+                            &graph_distances,
+                            &mut run_state,
+                            &mut pending_batch,
+                            &mut pending_tokens,
+                            &mut pending_seen_ids,
+                            &mut pending_author_adds,
+                            &mut pending_author_other_adds,
+                            &mut unpublished_docs,
+                            &mut unpublished_runs,
+                            &mut last_batch_at,
+                            batch_size,
+                            None,
+                        )
+                        .await?
+                        {
+                            backfill_added += 1;
+                            cur_total += 1;
+                        }
+                        if stopping.load(Ordering::SeqCst)
+                            || (args.continuous
+                                && should_publish(
+                                    unpublished_docs,
+                                    last_published_at,
+                                    args.publish_every_docs,
+                                    args.publish_interval_secs,
+                                ))
+                            || (!args.continuous
+                                && (backfill_added >= args.max_backfill
+                                    || deadline.is_some_and(|d| Instant::now() >= d)))
+                        {
+                            interrupted = true;
+                            break;
+                        }
+                    }
+                    if scanned < page_cap {
                         break;
                     }
-                    if admit_verified_event(
-                        ev,
-                        &mut db,
-                        &local_store,
-                        &profiles,
-                        &graph_distances,
-                        &mut run_state,
-                        &mut pending_batch,
-                        &mut pending_tokens,
-                        &mut pending_seen_ids,
-                        &mut pending_author_adds,
-                        &mut pending_author_other_adds,
-                        &mut unpublished_docs,
-                        &mut unpublished_runs,
-                        &mut last_batch_at,
-                        batch_size,
-                        None,
-                    )
-                    .await?
-                    {
-                        backfill_added += 1;
-                        cur_total += 1;
-                    }
-                    if stopping.load(Ordering::SeqCst)
-                        || (args.continuous
-                            && should_publish(
-                                unpublished_docs,
-                                last_published_at,
-                                args.publish_every_docs,
-                                args.publish_interval_secs,
-                            ))
-                        || (!args.continuous
-                            && (backfill_added >= args.max_backfill
-                                || deadline.is_some_and(|d| Instant::now() >= d)))
-                    {
-                        interrupted = true;
+                    if cur_total >= kind1_primary || phase_scanned >= total_scan_cap {
+                        kind1_exhausted = false;
                         break;
                     }
                 }
             }
 
-            // Phase B: All other non-noise kinds up to non_kind1_cap (O(log N) jump over noise kinds!).
+            // Phase B: All other non-noise kinds streamed in 512-key pages up to non_kind1_cap.
             if !interrupted && cur_other < non_kind1_cap && cur_total < total_cap {
-                let scan_cap = if non_kind1_cap == u64::MAX {
+                let total_scan_cap = if non_kind1_cap == u64::MAX {
                     100_000usize
                 } else {
                     (non_kind1_cap.saturating_mul(4)).min(100_000) as usize
                 };
-                let (cands, scanned) = snapshot_reader
-                    .fetch_author_other_kinds(manifest, &pubkey, scan_cap, |id| {
-                        pending_seen_ids.contains(id) || db.is_seen(id).unwrap_or(false)
-                    })
-                    .await?;
-                author_events_found += scanned as u64;
-                let verified = verify_and_filter_events(cands, &db, &pending_seen_ids)?;
-                for ev in verified {
-                    if cur_other >= non_kind1_cap || cur_total >= total_cap {
-                        break;
+                let mut phase_scanned = 0usize;
+                let mut other_cursor: Option<String> = None;
+                while cur_other < non_kind1_cap
+                    && cur_total < total_cap
+                    && phase_scanned < total_scan_cap
+                    && !interrupted
+                {
+                    let want_more = non_kind1_cap
+                        .saturating_sub(cur_other)
+                        .min(total_cap.saturating_sub(cur_total));
+                    let page_cap = (want_more.saturating_mul(2).clamp(64, 512) as usize)
+                        .min(total_scan_cap - phase_scanned);
+                    let (cands, scanned, next_c, exhausted) = snapshot_reader
+                        .fetch_author_other_kinds_page(
+                            manifest,
+                            &pubkey,
+                            other_cursor.as_deref(),
+                            page_cap,
+                            |id| pending_seen_ids.contains(id) || db.is_seen(id).unwrap_or(false),
+                        )
+                        .await?;
+                    author_events_found += scanned as u64;
+                    phase_scanned += scanned;
+                    other_cursor = next_c;
+                    let verified = verify_and_filter_events(cands, &db, &pending_seen_ids)?;
+                    for ev in verified {
+                        if cur_other >= non_kind1_cap || cur_total >= total_cap {
+                            break;
+                        }
+                        if admit_verified_event(
+                            ev,
+                            &mut db,
+                            &local_store,
+                            &profiles,
+                            &graph_distances,
+                            &mut run_state,
+                            &mut pending_batch,
+                            &mut pending_tokens,
+                            &mut pending_seen_ids,
+                            &mut pending_author_adds,
+                            &mut pending_author_other_adds,
+                            &mut unpublished_docs,
+                            &mut unpublished_runs,
+                            &mut last_batch_at,
+                            batch_size,
+                            None,
+                        )
+                        .await?
+                        {
+                            backfill_added += 1;
+                            cur_total += 1;
+                            cur_other += 1;
+                        }
+                        if stopping.load(Ordering::SeqCst)
+                            || (args.continuous
+                                && should_publish(
+                                    unpublished_docs,
+                                    last_published_at,
+                                    args.publish_every_docs,
+                                    args.publish_interval_secs,
+                                ))
+                            || (!args.continuous
+                                && (backfill_added >= args.max_backfill
+                                    || deadline.is_some_and(|d| Instant::now() >= d)))
+                        {
+                            interrupted = true;
+                            break;
+                        }
                     }
-                    if admit_verified_event(
-                        ev,
-                        &mut db,
-                        &local_store,
-                        &profiles,
-                        &graph_distances,
-                        &mut run_state,
-                        &mut pending_batch,
-                        &mut pending_tokens,
-                        &mut pending_seen_ids,
-                        &mut pending_author_adds,
-                        &mut pending_author_other_adds,
-                        &mut unpublished_docs,
-                        &mut unpublished_runs,
-                        &mut last_batch_at,
-                        batch_size,
-                        None,
-                    )
-                    .await?
-                    {
-                        backfill_added += 1;
-                        cur_total += 1;
-                        cur_other += 1;
-                    }
-                    if stopping.load(Ordering::SeqCst)
-                        || (args.continuous
-                            && should_publish(
-                                unpublished_docs,
-                                last_published_at,
-                                args.publish_every_docs,
-                                args.publish_interval_secs,
-                            ))
-                        || (!args.continuous
-                            && (backfill_added >= args.max_backfill
-                                || deadline.is_some_and(|d| Instant::now() >= d)))
-                    {
-                        interrupted = true;
+                    if exhausted || other_cursor.is_none() {
                         break;
                     }
                 }
@@ -593,59 +664,73 @@ pub(crate) async fn run_post_search_sync(args: PostSearchSyncArgs) -> Result<()>
             // Phase C: Fill unused non-kind-1 budget with additional kind-1 notes up to total_cap.
             if !interrupted && !kind1_exhausted && cur_total < total_cap {
                 let remaining = total_cap.saturating_sub(cur_total);
-                let scan_cap = (remaining.saturating_mul(3)).min(100_000) as usize;
-                let (cands, scanned, _) = snapshot_reader
-                    .fetch_author_kind(
-                        manifest,
-                        &pubkey,
-                        1,
-                        phase_a_cursor.as_ref().map(|(ts, id)| (*ts, id.as_str())),
-                        scan_cap,
-                        |id| pending_seen_ids.contains(id) || db.is_seen(id).unwrap_or(false),
-                    )
-                    .await?;
-                author_events_found += scanned as u64;
-                let verified = verify_and_filter_events(cands, &db, &pending_seen_ids)?;
-                for ev in verified {
-                    if cur_total >= total_cap {
-                        break;
+                let total_scan_cap = (remaining.saturating_mul(3)).min(100_000) as usize;
+                let mut phase_scanned = 0usize;
+                let mut phase_c_cursor = phase_a_cursor;
+                while cur_total < total_cap && phase_scanned < total_scan_cap && !interrupted {
+                    let want_more = total_cap.saturating_sub(cur_total);
+                    let page_cap = (want_more.saturating_mul(2).clamp(64, 512) as usize)
+                        .min(total_scan_cap - phase_scanned);
+                    let (cands, scanned, last_c) = snapshot_reader
+                        .fetch_author_kind(
+                            manifest,
+                            &pubkey,
+                            1,
+                            phase_c_cursor.as_ref().map(|(ts, id)| (*ts, id.as_str())),
+                            page_cap,
+                            |id| pending_seen_ids.contains(id) || db.is_seen(id).unwrap_or(false),
+                        )
+                        .await?;
+                    author_events_found += scanned as u64;
+                    phase_scanned += scanned;
+                    if let Some(c) = last_c {
+                        phase_c_cursor = Some(c);
                     }
-                    if admit_verified_event(
-                        ev,
-                        &mut db,
-                        &local_store,
-                        &profiles,
-                        &graph_distances,
-                        &mut run_state,
-                        &mut pending_batch,
-                        &mut pending_tokens,
-                        &mut pending_seen_ids,
-                        &mut pending_author_adds,
-                        &mut pending_author_other_adds,
-                        &mut unpublished_docs,
-                        &mut unpublished_runs,
-                        &mut last_batch_at,
-                        batch_size,
-                        None,
-                    )
-                    .await?
-                    {
-                        backfill_added += 1;
-                        cur_total += 1;
+                    let verified = verify_and_filter_events(cands, &db, &pending_seen_ids)?;
+                    for ev in verified {
+                        if cur_total >= total_cap {
+                            break;
+                        }
+                        if admit_verified_event(
+                            ev,
+                            &mut db,
+                            &local_store,
+                            &profiles,
+                            &graph_distances,
+                            &mut run_state,
+                            &mut pending_batch,
+                            &mut pending_tokens,
+                            &mut pending_seen_ids,
+                            &mut pending_author_adds,
+                            &mut pending_author_other_adds,
+                            &mut unpublished_docs,
+                            &mut unpublished_runs,
+                            &mut last_batch_at,
+                            batch_size,
+                            None,
+                        )
+                        .await?
+                        {
+                            backfill_added += 1;
+                            cur_total += 1;
+                        }
+                        if stopping.load(Ordering::SeqCst)
+                            || (args.continuous
+                                && should_publish(
+                                    unpublished_docs,
+                                    last_published_at,
+                                    args.publish_every_docs,
+                                    args.publish_interval_secs,
+                                ))
+                            || (!args.continuous
+                                && (backfill_added >= args.max_backfill
+                                    || deadline.is_some_and(|d| Instant::now() >= d)))
+                        {
+                            interrupted = true;
+                            break;
+                        }
                     }
-                    if stopping.load(Ordering::SeqCst)
-                        || (args.continuous
-                            && should_publish(
-                                unpublished_docs,
-                                last_published_at,
-                                args.publish_every_docs,
-                                args.publish_interval_secs,
-                            ))
-                        || (!args.continuous
-                            && (backfill_added >= args.max_backfill
-                                || deadline.is_some_and(|d| Instant::now() >= d)))
-                    {
-                        interrupted = true;
+                    if scanned < page_cap {
                         break;
                     }
                 }

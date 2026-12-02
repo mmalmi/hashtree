@@ -179,6 +179,8 @@ impl ExclusiveWorkLock {
 
 pub struct StateDb {
     conn: Connection,
+    seen_set: HashSet<Hash>,
+    deleted_set: HashSet<String>,
 }
 
 impl StateDb {
@@ -222,7 +224,35 @@ impl StateDb {
             );
             "#,
         )?;
-        Ok(Self { conn })
+        let mut seen_set = HashSet::new();
+        {
+            let mut stmt = conn.prepare("SELECT id FROM seen_events")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let id: String = r.get(0)?;
+                if let Ok(h) = from_hex(&id) {
+                    seen_set.insert(h);
+                }
+            }
+        }
+        let mut deleted_set = HashSet::new();
+        {
+            let mut stmt = conn.prepare("SELECT key FROM deleted_events")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let key: String = r.get(0)?;
+                deleted_set.insert(key);
+            }
+        }
+        Ok(Self {
+            conn,
+            seen_set,
+            deleted_set,
+        })
+    }
+
+    pub fn seen_set(&self) -> &HashSet<Hash> {
+        &self.seen_set
     }
 
     pub fn get_meta_json<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
@@ -289,23 +319,11 @@ impl StateDb {
     }
 
     pub fn is_seen(&self, id: &str) -> Result<bool> {
-        let found: Option<i64> = self
-            .conn
-            .query_row("SELECT 1 FROM seen_events WHERE id = ?1", [id], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        Ok(found.is_some())
+        Ok(from_hex(id).is_ok_and(|h| self.seen_set.contains(&h)))
     }
 
     pub fn is_deleted(&self, key: &str) -> Result<bool> {
-        let found: Option<i64> = self
-            .conn
-            .query_row("SELECT 1 FROM deleted_events WHERE key = ?1", [key], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        Ok(found.is_some())
+        Ok(self.deleted_set.contains(key))
     }
 
     pub fn author_counts(&self, pubkey: &str) -> Result<(u64, u64)> {
@@ -392,6 +410,9 @@ impl StateDb {
             }
         }
         tx.commit()?;
+        for k in keys {
+            self.deleted_set.insert(k.clone());
+        }
         Ok(added)
     }
 
@@ -450,6 +471,11 @@ impl StateDb {
             }
         }
         tx.commit()?;
+        for ev in events {
+            if let Ok(h) = from_hex(&ev.id) {
+                self.seen_set.insert(h);
+            }
+        }
         Ok(())
     }
 

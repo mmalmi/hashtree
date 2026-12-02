@@ -94,9 +94,10 @@ impl HttpDaemonStore {
         })
     }
 
-    /// Batch-fetch up to `256` blobs per request via `POST /blob/batch` and populate the local LRU cache.
+    /// Batch-fetch up to `256` blobs per request (up to 4 concurrent batch requests)
+    /// via `POST /blob/batch` and populate the local LRU cache.
     pub async fn prefetch_many(&self, hashes: &[Hash]) {
-        if hashes.len() < 4 {
+        if hashes.len() < 2 {
             return;
         }
         let missing: Vec<Hash> = {
@@ -116,29 +117,36 @@ impl HttpDaemonStore {
         struct BatchGetReq {
             hashes: Vec<String>,
         }
-        for chunk in missing.chunks(256) {
-            let req = BatchGetReq {
-                hashes: chunk.iter().map(to_hex).collect(),
-            };
-            let Ok(resp) = self
-                .client
-                .post(format!("{}/blob/batch", self.base_url))
-                .json(&req)
-                .send()
-                .await
-            else {
-                continue;
-            };
-            if !resp.status().is_success() {
-                continue;
-            }
-            let Ok(bytes) = resp.bytes().await else {
-                continue;
-            };
-            let Ok(items) = hashtree_blossom::decode_binary_batch_download(&bytes) else {
-                continue;
-            };
-            if let Ok(mut guard) = self.cache.lock() {
+        let chunks: Vec<Vec<String>> = missing
+            .chunks(256)
+            .map(|c| c.iter().map(to_hex).collect())
+            .collect();
+        let results: Vec<Vec<(Hash, Vec<u8>)>> = futures::stream::iter(chunks)
+            .map(|chunk| async move {
+                let req = BatchGetReq { hashes: chunk };
+                let Ok(resp) = self
+                    .client
+                    .post(format!("{}/blob/batch", self.base_url))
+                    .json(&req)
+                    .send()
+                    .await
+                else {
+                    return Vec::new();
+                };
+                if !resp.status().is_success() {
+                    return Vec::new();
+                }
+                let Ok(bytes) = resp.bytes().await else {
+                    return Vec::new();
+                };
+                hashtree_blossom::decode_binary_batch_download(&bytes).unwrap_or_default()
+            })
+            .buffer_unordered(4)
+            .collect()
+            .await;
+
+        if let Ok(mut guard) = self.cache.lock() {
+            for items in results {
                 for (hash, data) in items {
                     if data.len() <= MAX_CACHEABLE_BLOCK_BYTES && sha256(&data) == hash {
                         guard.put(hash, data);

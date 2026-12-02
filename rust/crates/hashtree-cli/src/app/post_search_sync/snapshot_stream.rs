@@ -1,11 +1,12 @@
 //! Fast concurrent archive snapshot reader over `by-time`, `by-kind-time`, and
 //! `by-author-kind-time` B-trees with key-level seen/noise skipping.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use futures::{stream, StreamExt};
-use hashtree_core::{Cid, Hash, HashTree, HashTreeConfig};
+use hashtree_core::{from_hex, Cid, Hash, HashTree, HashTreeConfig};
 use hashtree_index::{BTree, BTreeOptions};
 use hashtree_nostr::search::is_protocol_noise_kind;
 use hashtree_nostr::{
@@ -235,27 +236,32 @@ impl SnapshotReader {
         Ok((events, scanned, last_cursor))
     }
 
-    /// Fetch candidate non-kind-1, non-protocol-noise events for one author via `by-author-kind-time`,
-    /// jumping directly over excluded kind ranges (`0, 1, 3, 5, 6, 7, 16, 9735, 10000, 10002, 30000`)
-    /// in O(log N) B-tree seeks!
-    pub async fn fetch_author_other_kinds<F>(
+    /// Fetch one page (up to `max_scan` keys) of non-kind-1, non-protocol-noise events for one author
+    /// via `by-author-kind-time`, jumping directly over excluded kind ranges in O(log N) B-tree seeks!
+    /// Returns `(events, scanned, next_after_key, exhausted)`.
+    pub async fn fetch_author_other_kinds_page<F>(
         &self,
         manifest: &NostrEventManifest,
         pubkey: &str,
+        after_key: Option<&str>,
         max_scan: usize,
         mut should_skip: F,
-    ) -> Result<(Vec<StoredNostrEvent>, usize)>
+    ) -> Result<(Vec<StoredNostrEvent>, usize, Option<String>, bool)>
     where
         F: FnMut(&str) -> bool,
     {
         let Some(by_akt) = manifest.by_author_kind_time.as_ref() else {
-            return Ok((Vec::new(), 0));
+            return Ok((Vec::new(), 0, None, true));
         };
         let prefix = format!("{pubkey}:");
         let end = increment_prefix(&prefix);
         let mut scanned = 0usize;
-        let mut cursor_start: Option<String> = Some(prefix);
-        let mut use_after = false;
+        let mut cursor_start: Option<String> = match after_key {
+            Some(k) => Some(k.to_owned()),
+            None => Some(prefix),
+        };
+        let mut use_after = after_key.is_some();
+        let mut exhausted = false;
         let mut to_fetch: Vec<Cid> = Vec::new();
 
         'outer: while scanned < max_scan {
@@ -276,6 +282,7 @@ impl SnapshotReader {
             }
             .map_err(|e| anyhow!("by-author-kind-time other-kinds scan failed: {e}"))?;
             if links.is_empty() {
+                exhausted = true;
                 break;
             }
             let mut jumped = false;
@@ -303,12 +310,90 @@ impl SnapshotReader {
                 }
             }
             if !jumped && links.len() < want {
+                exhausted = true;
                 break;
             }
         }
 
         let events = self.fetch_event_blobs(to_fetch).await?;
-        Ok((events, scanned))
+        let next_cursor = if use_after { cursor_start } else { None };
+        Ok((events, scanned, next_cursor, exhausted))
+    }
+
+    /// Concurrently warm the local LRU cache with the first `by-author-kind-time` B-tree pages
+    /// and unseen event blobs for a window of upcoming authors (raising daemon/disk queue depth
+    /// from 1 to `concurrency` while keeping admission strictly deterministic in WoT order).
+    pub async fn prefetch_author_window(
+        &self,
+        manifest: &NostrEventManifest,
+        pubkeys: &[String],
+        seen_set: &HashSet<Hash>,
+        concurrency: usize,
+    ) {
+        let Some(by_akt) = manifest.by_author_kind_time.as_ref() else {
+            return;
+        };
+        if pubkeys.is_empty() {
+            return;
+        }
+        let blob_batches: Vec<Vec<Hash>> = stream::iter(pubkeys.iter().cloned())
+            .map(|pubkey| {
+                let by_akt = by_akt.clone();
+                async move {
+                    let k1_prefix = format!("{pubkey}:{:08x}:", 1u32);
+                    let k1_end = increment_prefix(&k1_prefix);
+                    let other_prefix = format!("{pubkey}:");
+                    let other_end = increment_prefix(&other_prefix);
+
+                    let (k1_res, other_res) = tokio::join!(
+                        self.btree.range_links_limited(
+                            &by_akt,
+                            Some(k1_prefix.as_str()),
+                            k1_end.as_deref(),
+                            256,
+                        ),
+                        self.btree.range_links_limited(
+                            &by_akt,
+                            Some(other_prefix.as_str()),
+                            other_end.as_deref(),
+                            64,
+                        ),
+                    );
+                    let mut hashes = Vec::new();
+                    if let Ok(links) = k1_res {
+                        for (key, cid) in links {
+                            if let Some((_, id)) = parse_time_key(&key) {
+                                if from_hex(id).is_ok_and(|h| !seen_set.contains(&h)) {
+                                    hashes.push(cid.hash);
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(links) = other_res {
+                        for (key, cid) in links {
+                            if let Some(kind) = parse_author_kind_from_key(&key) {
+                                if kind == 1 || is_protocol_noise_kind(kind) {
+                                    continue;
+                                }
+                            }
+                            if let Some((_, id)) = parse_time_key(&key) {
+                                if from_hex(id).is_ok_and(|h| !seen_set.contains(&h)) {
+                                    hashes.push(cid.hash);
+                                }
+                            }
+                        }
+                    }
+                    hashes
+                }
+            })
+            .buffer_unordered(concurrency.clamp(1, 32))
+            .collect()
+            .await;
+
+        let all_hashes: Vec<Hash> = blob_batches.into_iter().flatten().collect();
+        if !all_hashes.is_empty() {
+            self.store.prefetch_many(&all_hashes).await;
+        }
     }
 
     async fn fetch_event_blobs(&self, cids: Vec<Cid>) -> Result<Vec<StoredNostrEvent>> {
