@@ -18,6 +18,7 @@ import {
   createPostSearchExecution,
   createPostSearchV5VisibilityOverlay,
   openPostSearchV5RoutedCatalog,
+  readPostSearchV5RoutedCatalog,
   updatePostSearchV5VisibilityOverlay,
   writePostSearchV5RoutedCatalog,
   writePostSearchV5VisibilityOverlay,
@@ -235,5 +236,118 @@ describe('Nostr routed event search in @hashtree/nostr', () => {
     ])).resolves.toEqual({ stored: 2, inserted: 2, bytes: first.length + second.length });
     await expect(store.checkMany([firstHash, missingHash, secondHash]))
       .resolves.toEqual([true, false, true]);
+  });
+
+  it('ranks sort:latest by posting createdAt rather than BM25 score and honors since/until without scanning old docs', async () => {
+    const store = new MemoryStore();
+    const sk = new Uint8Array(32).fill(9);
+    const pubkey = getPublicKey(sk);
+
+    // 30 older high-BM25 notes (exceeds PRE_RANK_CANDIDATE_THRESHOLD=12) + 3 newest single-mention notes
+    // inside one compacted run spanning 2025 -> Dec 2026.
+    const oldNotes = Array.from({ length: 30 }, (_, index) =>
+      finalizeEvent({
+        kind: 1,
+        created_at: 1_750_000_000 + index * 100,
+        tags: [['t', 'trump']],
+        content: `Trump trump trump trump deep analysis #${index}`,
+      }, sk));
+    const newest1 = finalizeEvent({
+      kind: 1, created_at: 1_796_240_000, tags: [], content: 'Short note mentioning trump today',
+    }, sk);
+    const newest2 = finalizeEvent({
+      kind: 1, created_at: 1_796_230_000, tags: [], content: 'Fresh trump commentary',
+    }, sk);
+    const newest3 = finalizeEvent({
+      kind: 1, created_at: 1_796_220_000, tags: [], content: 'Brief trump update',
+    }, sk);
+
+    const run0 = await buildPostSearchV5RoutedBaseRun(
+      store,
+      [...oldNotes, newest1, newest2, newest3].map((ev) => createEnrichedPostSearchDocument(ev, [])),
+      { fields: POST_SEARCH_ENRICHED_BUILD_OPTIONS.fields },
+    );
+
+    // Newer batch index from author-backfill, but with older `until`.
+    const backfillOld = finalizeEvent({
+      kind: 1, created_at: 1_760_000_000, tags: [['t', 'trump']], content: 'Trump trump trump backfilled',
+    }, sk);
+    const run1 = await buildPostSearchV5RoutedBaseRun(
+      store,
+      [createEnrichedPostSearchDocument(backfillOld, [])],
+      { fields: POST_SEARCH_ENRICHED_BUILD_OPTIONS.fields },
+    );
+
+    const runDescriptorFrom = (
+      built: typeof run0,
+      meta: { level: number; oldestBatch: number; newestBatchExclusive: number; since: number; until: number },
+    ) => ({
+      root: built.root,
+      level: meta.level,
+      oldestBatch: meta.oldestBatch,
+      newestBatchExclusive: meta.newestBatchExclusive,
+      documentCount: built.manifest.documentCount,
+      postingCount: built.manifest.postingCount,
+      postingPartCount: built.manifest.postingPartCount,
+      termCount: built.manifest.termCount,
+      storedValueCount: built.manifest.storedValueCount,
+      tokenOccurrenceCount: built.manifest.tokenOccurrenceCount,
+      pageCount: built.manifest.branches.documents.pageCount
+        + (built.manifest.branches.postings?.pageCount ?? 0)
+        + (built.manifest.branches.terms?.pageCount ?? 0),
+      reachableNodeCount: built.manifest.reachableNodeCount,
+      kinds: [1],
+      since: meta.since,
+      until: meta.until,
+    });
+
+    const catalog = await writePostSearchV5RoutedCatalog(store, {
+      publisherId: pubkey,
+      generatedAt: 1_796_240_100,
+      batchSize: 2_500,
+      source: {
+        eventRoot: nhashEncode({ hash: await sha256(new TextEncoder().encode('fake-source')) }),
+        projection: POST_SEARCH_VISIBLE_PROJECTION,
+        coverage: {
+          eventCount: run0.manifest.documentCount + run1.manifest.documentCount,
+          kinds: [1],
+          since: 1_750_000_000,
+          until: 1_796_240_000,
+        },
+      },
+      runs: [
+        runDescriptorFrom(run0, {
+          level: 1,
+          oldestBatch: 0,
+          newestBatchExclusive: 2,
+          since: 1_750_000_000,
+          until: 1_796_240_000,
+        }),
+        runDescriptorFrom(run1, {
+          level: 0,
+          oldestBatch: 2,
+          newestBatchExclusive: 3,
+          since: 1_760_000_000,
+          until: 1_760_000_000,
+        }),
+      ],
+    });
+
+    const opened = await readPostSearchV5RoutedCatalog(store, catalog.root);
+    const searcher = new PostSearchV5RoutedSearch(store, {
+      verifyEvents: async (events) => events.map(() => true),
+    });
+
+    const latest = await searcher.search(opened, 'trump', { limit: 3, sort: 'latest' });
+    expect(latest.results.map((r) => r.event.id)).toEqual([newest1.id, newest2.id, newest3.id]);
+
+    // Time window filtering (`since`) rejects older postings before candidate pre-ranking.
+    const recentOnly = await searcher.search(opened, 'trump', {
+      limit: 10,
+      sort: 'latest',
+      since: 1_796_225_000,
+    });
+    expect(recentOnly.results.map((r) => r.event.id)).toEqual([newest1.id, newest2.id]);
+    expect(recentOnly.scannedCandidates).toBe(2);
   });
 });

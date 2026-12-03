@@ -174,7 +174,7 @@ export class PostSearchV5RoutedSearch {
     const overlay = await this.overlay(catalog, normalized.signal);
     const byEvent = new Map<string, PostSearchV5RoutedSearchResult>();
 
-    // Pre-rank candidates by posting BM25F score (or run recency for Latest)
+    // Pre-rank candidates by posting BM25F score (or posting createdAt / run recency for Latest)
     // before reading packed document blocks over HTTP.
     const preferLatest = normalized.sort === 'latest';
     const comparator = preferLatest ? compareLatestResults : compareResults;
@@ -182,10 +182,13 @@ export class PostSearchV5RoutedSearch {
     const orderedCandidates = usePreRank
       ? preRankRoutedCandidates(collected.candidates, query, frequencies, scoring, normalized.operator, preferLatest)
       : collected.candidates.values();
+    const legacyLatest = preferLatest && !allCandidatesHaveTimestamps(collected.candidates);
     const targetVerified = usePreRank
-      ? (hasSearchFilters(normalized)
-        ? Math.max(normalized.limit * 2, 24)
-        : Math.min(Math.max(normalized.limit + 4, 16), normalized.limit * 2))
+      ? (legacyLatest
+        ? Math.max(normalized.limit * 4, 64)
+        : hasSearchFilters(normalized)
+          ? Math.max(normalized.limit * 2, 24)
+          : Math.min(Math.max(normalized.limit + 4, 16), normalized.limit * 2))
       : Number.POSITIVE_INFINITY;
     const minInspected = usePreRank ? targetVerified : Number.POSITIVE_INFINITY;
     let inspectedCandidates = 0;
@@ -390,8 +393,10 @@ async function collectCandidates(
   const candidates = new Map<string, Candidate>();
   let scannedPostings = 0;
   let exhaustive = true;
-  const newestFirst = [...selected].sort((left, right) =>
-    right.descriptor.newestBatchExclusive - left.descriptor.newestBatchExclusive);
+  const newestFirst = [...selected].sort((left, right) => (
+    right.descriptor.until - left.descriptor.until
+    || right.descriptor.newestBatchExclusive - left.descriptor.newestBatchExclusive
+  ));
 
   // Scan rarest clauses first so AND queries intersect small posting lists
   // without blowing maxCandidates on high-frequency terms.
@@ -421,17 +426,45 @@ async function collectCandidates(
       throwIfPostSearchAborted(options.signal);
       const postings: PostSearchV5Posting[] = [];
       const streamCap = Math.min(options.maxScannedPostings, options.maxCandidates) + 1;
+      let skipped = 0;
+      let rawScanned = 0;
+      let streamTruncated = false;
       for await (const posting of run.run.streamPostings(term)) {
         throwIfPostSearchAborted(options.signal);
+        rawScanned += 1;
+        if (posting.createdAt !== undefined
+          && ((options.since !== null && posting.createdAt < options.since)
+            || (options.until !== null && posting.createdAt > options.until))) {
+          skipped += 1;
+          if (rawScanned >= options.maxScannedPostings) {
+            streamTruncated = true;
+            break;
+          }
+          continue;
+        }
         postings.push(posting);
-        if (postings.length >= streamCap) {
+        if (postings.length >= streamCap || rawScanned >= options.maxScannedPostings) {
+          if (rawScanned >= options.maxScannedPostings && postings.length < streamCap) {
+            streamTruncated = true;
+          }
           break;
         }
       }
-      return { term, run, postings };
+      return { term, run, postings, skipped, streamTruncated };
     });
 
-    for (const { term, run, postings } of fetched) {
+    for (const { term, run, postings, skipped, streamTruncated } of fetched) {
+      if (skipped > 0) {
+        if (scannedPostings + skipped > options.maxScannedPostings) {
+          scannedPostings = options.maxScannedPostings;
+          exhaustive = false;
+          break scan;
+        }
+        scannedPostings += skipped;
+      }
+      if (streamTruncated) {
+        exhaustive = false;
+      }
       for (const posting of postings) {
         throwIfPostSearchAborted(options.signal);
         const outcome = await execution.run(options.signal, () => {
@@ -494,6 +527,21 @@ function scorePreparedCandidate(
     matchedTerms: [...prepared.matchedTerms].sort(compareText),
     matchedPhrases: prepared.matchedPhrases,
   };
+}
+
+function allCandidatesHaveTimestamps(candidates: ReadonlyMap<string, Candidate>): boolean {
+  if (candidates.size === 0) {return true;}
+  for (const candidate of candidates.values()) {
+    let found = false;
+    for (const posting of candidate.postings.values()) {
+      if (posting.createdAt !== undefined) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {return false;}
+  }
+  return true;
 }
 
 function runMatchesFilters(

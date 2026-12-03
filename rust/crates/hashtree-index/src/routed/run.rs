@@ -128,9 +128,12 @@ pub struct PostingField {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Posting {
     pub id: String,
     pub fields: BTreeMap<String, PostingField>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +155,7 @@ pub struct TermStats {
 pub struct SearchDocument {
     pub id: String,
     pub fields: BTreeMap<String, Vec<String>>,
+    pub created_at: Option<u64>,
     pub value: Option<String>,
 }
 
@@ -521,6 +525,7 @@ pub async fn build_routed_base_run<S: Store>(
             postings_by_term.entry(term_key).or_default().push(Posting {
                 id: doc.id.clone(),
                 fields: pfields,
+                created_at: doc.created_at,
             });
         }
     }
@@ -958,6 +963,107 @@ pub async fn compact_routed_runs<S: Store>(
             options.max_output_reachable_node_count,
         )
         .await
+}
+
+/// Upgrade a legacy routed run whose postings lack `created_at` by extracting per-document
+/// timestamps via `extract_timestamp` and rewriting the run canonically.
+///
+/// Returns `Ok(None)` immediately when the run has no postings or its postings already carry
+/// `created_at`.
+pub async fn backfill_routed_run_timestamps<S, F>(
+    store: Arc<S>,
+    run_root: Hash,
+    options: &RoutedCompactionOptions,
+    extract_timestamp: F,
+) -> Result<Option<RoutedRunBuild>>
+where
+    S: Store,
+    F: Fn(&StoredDocument) -> Option<u64>,
+{
+    let run = open_routed_run(Arc::clone(&store), run_root).await?;
+    let mut postings_cursor = PostingCursor::open(run.postings).await?;
+    let Some((_, first_posting)) = postings_cursor.current.as_ref() else {
+        return Ok(None);
+    };
+    if first_posting.created_at.is_some() {
+        return Ok(None);
+    }
+
+    let mut writer = RoutedRunWriter::new(
+        Arc::clone(&store),
+        options.document_target_page_bytes,
+        options.posting_target_page_bytes,
+        options.term_target_page_bytes,
+    )?;
+
+    let field_names: Vec<String> = run.manifest.fields.iter().map(|f| f.name.clone()).collect();
+    let mut field_totals: BTreeMap<String, u64> =
+        field_names.iter().map(|n| (n.clone(), 0)).collect();
+    let mut field_populated: BTreeMap<String, u64> =
+        field_names.iter().map(|n| (n.clone(), 0)).collect();
+    let mut ts_by_id: std::collections::HashMap<String, u64> =
+        std::collections::HashMap::with_capacity(run.manifest.document_count as usize);
+
+    // 1. Stream documents once: record per-document timestamps and re-emit canonically.
+    let mut docs_cursor = BranchEntryCursor::open(run.documents).await?;
+    while let Some((id, raw)) = docs_cursor.current.take() {
+        docs_cursor.advance().await?;
+        let doc: StoredDocument = serde_json::from_str(&raw)?;
+        if let Some(ts) = extract_timestamp(&doc) {
+            ts_by_id.insert(id.clone(), ts);
+        }
+        for (name, &len) in &doc.lengths {
+            if let Some(t) = field_totals.get_mut(name) {
+                *t += len;
+            }
+            if len > 0 {
+                if let Some(p) = field_populated.get_mut(name) {
+                    *p += 1;
+                }
+            }
+        }
+        writer.append_document(id, &doc).await?;
+    }
+
+    // 2. Stream terms + postings, attaching `created_at` to each posting.
+    let mut terms_cursor = match run.terms {
+        Some(r) => Some(BranchEntryCursor::open(r).await?),
+        None => None,
+    };
+    while let Some((term, _)) = terms_cursor.as_mut().and_then(|c| c.current.take()) {
+        terms_cursor.as_mut().unwrap().advance().await?;
+        let mut postings = postings_cursor.drain_term(&term).await?;
+        for posting in &mut postings {
+            if posting.created_at.is_none() {
+                posting.created_at = ts_by_id.get(&posting.id).copied();
+            }
+        }
+        let stats = write_term_postings(&mut writer, &term, postings.into_iter()).await?;
+        writer.append_term(term, &stats).await?;
+    }
+
+    let merged_fields = run
+        .manifest
+        .fields
+        .iter()
+        .map(|f| FieldManifest {
+            name: f.name.clone(),
+            boost: f.boost,
+            length_normalization: f.length_normalization,
+            total_length: *field_totals.get(&f.name).unwrap_or(&0),
+            populated_document_count: *field_populated.get(&f.name).unwrap_or(&0),
+        })
+        .collect();
+
+    let built = writer
+        .finish(
+            run.manifest.k1,
+            run.manifest.max_tokens_per_field,
+            merged_fields,
+            options.max_output_reachable_node_count,
+        )
+        .await?;
+    Ok(Some(built))
 }
 
 fn merge_posting_lists(left: Vec<Posting>, right: Vec<Posting>) -> Result<Vec<Posting>> {

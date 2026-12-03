@@ -106,7 +106,9 @@ export async function buildPostSearchV5RoutedBaseRun(
       }
       for (const occurrence of tokenized.occurrences) {
         const posting = documentPostings.get(occurrence.term)
-          ?? { id: document.id, fields: Object.create(null) as MutablePosting['fields'] };
+          ?? (document.createdAt === undefined
+            ? { id: document.id, fields: Object.create(null) as MutablePosting['fields'] }
+            : { id: document.id, fields: Object.create(null) as MutablePosting['fields'], createdAt: document.createdAt });
         const postingField = posting.fields[name] ?? { frequency: 0, positions: [] };
         postingField.frequency += 1;
         postingField.positions.push(occurrence.position);
@@ -199,6 +201,7 @@ function collectDocuments(
 function assertRawDocument(document: RankedSearchDocument): void {
   if (!document || typeof document.id !== 'string' || document.id.length === 0
     || !document.fields || typeof document.fields !== 'object' || Array.isArray(document.fields)
+    || (document.createdAt !== undefined && (!Number.isSafeInteger(document.createdAt) || document.createdAt < 0))
     || (document.value !== undefined && typeof document.value !== 'string')) {
     throw new Error('Invalid post-search v5 routed source document');
   }

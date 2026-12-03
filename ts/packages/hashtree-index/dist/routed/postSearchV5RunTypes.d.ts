@@ -45,6 +45,7 @@ export interface PostSearchV5Posting {
         frequency: number;
         positions: number[];
     }>;
+    createdAt?: number;
 }
 export interface PostSearchV5TermStats extends RankedTermStats {
     postingParts: number;

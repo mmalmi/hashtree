@@ -51,6 +51,7 @@ export function createEnrichedPostSearchDocument(
   return {
     id: event.id,
     fields: { author, content, hashtags, stems, title, topics },
+    createdAt: event.created_at,
     value: JSON.stringify({ format: POST_SEARCH_DOCUMENT_FORMAT, event }),
   };
 }

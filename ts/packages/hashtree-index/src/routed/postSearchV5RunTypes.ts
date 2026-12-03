@@ -42,6 +42,7 @@ export interface PostSearchV5StoredDocument {
 export interface PostSearchV5Posting {
   id: string;
   fields: Record<string, { frequency: number; positions: number[] }>;
+  createdAt?: number;
 }
 
 export interface PostSearchV5TermStats extends RankedTermStats {

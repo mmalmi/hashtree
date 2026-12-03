@@ -3,6 +3,8 @@ export type RankedSearchFieldValue = string | readonly string[];
 export interface RankedSearchDocument {
   id: string;
   fields: Readonly<Record<string, RankedSearchFieldValue | undefined>>;
+  /** Optional unix timestamp in seconds, propagated to postings for recency pre-ranking. */
+  createdAt?: number;
   /** Opaque caller-owned value returned for ranked hits. */
   value?: string;
 }

@@ -3,10 +3,10 @@ use std::sync::Arc;
 
 use hashtree_core::{nhash_encode, MemoryStore};
 use hashtree_index::routed::{
-    append_batch_run, build_routed_base_run, compact_routed_runs, compare_utf16,
-    complete_compaction, create_leveled_run_state, decode_packed_page, encode_packed_page,
-    open_routed_run, plan_publication, tokenize_field, PackedPageKind, RoutedBaseRunBuildOptions,
-    RoutedCompactionOptions, SearchDocument,
+    append_batch_run, backfill_routed_run_timestamps, build_routed_base_run, compact_routed_runs,
+    compare_utf16, complete_compaction, create_leveled_run_state, decode_packed_page,
+    encode_packed_page, open_routed_run, plan_publication, tokenize_field, PackedPageKind,
+    RoutedBaseRunBuildOptions, RoutedCompactionOptions, SearchDocument,
 };
 
 #[test]
@@ -67,6 +67,7 @@ fn routed_base_run_and_streaming_compaction_match_direct_union() {
             SearchDocument {
                 id: id.to_owned(),
                 fields,
+                created_at: None,
                 value: Some(format!("{{\"id\":\"{id}\"}}")),
             }
         };
@@ -148,5 +149,82 @@ fn routed_base_run_and_streaming_compaction_match_direct_union() {
         assert!(!transitioned.replayed);
         assert_eq!(transitioned.state.runs.len(), 1);
         assert_eq!(transitioned.state.runs[0].level, 1);
+    });
+}
+
+#[test]
+fn backfill_routed_run_timestamps_matches_direct_timestamped_build() {
+    futures::executor::block_on(async {
+        let store = Arc::new(MemoryStore::new());
+        let make_doc = |id: &str, text: &str, ts: Option<u64>, stored_ts: u64| {
+            let mut fields = BTreeMap::new();
+            fields.insert("author".to_owned(), vec!["alice".to_owned()]);
+            fields.insert("content".to_owned(), vec![text.to_owned()]);
+            fields.insert("hashtags".to_owned(), vec![]);
+            fields.insert("title".to_owned(), vec![]);
+            SearchDocument {
+                id: id.to_owned(),
+                fields,
+                created_at: ts,
+                value: Some(format!("{{\"created_at\":{stored_ts}}}")),
+            }
+        };
+
+        let legacy_docs = vec![
+            make_doc("doc-01", "trump tariffs debate", None, 1_700_000_100),
+            make_doc("doc-02", "trump election rally", None, 1_700_000_900),
+        ];
+        let stamped_docs = vec![
+            make_doc("doc-01", "trump tariffs debate", Some(1_700_000_100), 1_700_000_100),
+            make_doc("doc-02", "trump election rally", Some(1_700_000_900), 1_700_000_900),
+        ];
+
+        let opts = RoutedBaseRunBuildOptions {
+            document_target_page_bytes: 256,
+            posting_target_page_bytes: 256,
+            term_target_page_bytes: 256,
+            ..Default::default()
+        };
+        let legacy = build_routed_base_run(Arc::clone(&store), legacy_docs, &opts)
+            .await
+            .unwrap();
+        let direct = build_routed_base_run(Arc::clone(&store), stamped_docs, &opts)
+            .await
+            .unwrap();
+        assert_ne!(legacy.root, direct.root);
+
+        let compact_opts = RoutedCompactionOptions {
+            document_target_page_bytes: 256,
+            posting_target_page_bytes: 256,
+            term_target_page_bytes: 256,
+            ..Default::default()
+        };
+        let extract = |doc: &hashtree_index::routed::StoredDocument| {
+            let v: serde_json::Value = serde_json::from_str(doc.value.as_deref()?).ok()?;
+            v.get("created_at")?.as_u64()
+        };
+        let upgraded = backfill_routed_run_timestamps(
+            Arc::clone(&store),
+            legacy.root,
+            &compact_opts,
+            extract,
+        )
+        .await
+        .unwrap()
+        .expect("legacy run should be upgraded");
+
+        assert_eq!(upgraded.root, direct.root);
+        assert_eq!(upgraded.manifest, direct.manifest);
+
+        // Calling backfill again on an already-upgraded run is a no-op.
+        let second = backfill_routed_run_timestamps(
+            Arc::clone(&store),
+            upgraded.root,
+            &compact_opts,
+            extract,
+        )
+        .await
+        .unwrap();
+        assert!(second.is_none());
     });
 }

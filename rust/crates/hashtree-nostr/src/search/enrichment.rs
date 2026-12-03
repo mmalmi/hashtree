@@ -1722,6 +1722,7 @@ pub fn create_enriched_post_search_document(
     SearchDocument {
         id: event.id,
         fields,
+        created_at: Some(event.created_at),
         value: Some(value),
     }
 }

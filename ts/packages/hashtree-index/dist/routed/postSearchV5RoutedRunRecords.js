@@ -76,6 +76,10 @@ export function normalizePostSearchV5RoutedPosting(input, label) {
     if (fieldCount === 0 || fieldCount > POST_SEARCH_V5_MAX_FIELDS) {
         throw new Error(`Post-search v5 routed posting requires 1-${POST_SEARCH_V5_MAX_FIELDS} fields: ${label}`);
     }
+    if (input.createdAt !== undefined) {
+        const createdAt = postSearchV5RoutedNonNegativeInteger(input.createdAt, `${label} createdAt`);
+        return { posting: { id, fields, createdAt } };
+    }
     return { posting: { id, fields } };
 }
 export function normalizePostSearchV5RoutedTermStats(input) {

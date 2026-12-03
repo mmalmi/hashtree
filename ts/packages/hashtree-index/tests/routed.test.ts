@@ -128,4 +128,29 @@ describe('routed leveled full-text search index', () => {
     await expect(compactPostSearchV5RoutedRuns(store, a.root, c.root, { maxDocumentCount: 1 }))
       .rejects.toThrow(/document count exceeds capacity/i);
   });
+
+  it('propagates optional createdAt on postings through base runs, compaction, and mixed legacy runs', async () => {
+    const store = new MemoryStore();
+    const legacyDoc = doc('doc-legacy', 'trump debate analysis');
+    const stampedDoc: RankedSearchDocument = {
+      ...doc('doc-stamped', 'trump latest news'),
+      createdAt: 1_796_240_000,
+    };
+
+    const legacyRun = await buildPostSearchV5RoutedBaseRun(store, [legacyDoc]);
+    const stampedRun = await buildPostSearchV5RoutedBaseRun(store, [stampedDoc]);
+    const direct = await buildPostSearchV5RoutedBaseRun(store, [legacyDoc, stampedDoc]);
+    const merged = await compactPostSearchV5RoutedRuns(store, legacyRun.root, stampedRun.root);
+
+    expect(nhashEncode(merged.root)).toBe(nhashEncode(direct.root));
+    const verified = await readPostSearchV5RoutedRun(store, merged.root);
+    const postings = [];
+    for await (const posting of verified.streamPostings('trump')) {
+      postings.push(posting);
+    }
+    expect(postings.map((p) => ({ id: p.id, createdAt: p.createdAt }))).toEqual([
+      { id: 'doc-legacy', createdAt: undefined },
+      { id: 'doc-stamped', createdAt: 1_796_240_000 },
+    ]);
+  });
 });

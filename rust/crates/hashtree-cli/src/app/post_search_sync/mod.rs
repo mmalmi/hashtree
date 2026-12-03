@@ -18,9 +18,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, Context, Result};
 use hashtree_core::{nhash_decode, nhash_encode, sha256, to_hex, Cid, Hash};
 use hashtree_index::routed::{
-    append_batch_run, build_routed_base_run, compact_routed_runs, complete_compaction,
-    create_leveled_run_state, plan_publication, LeveledRunState, RoutedBaseRunBuildOptions,
-    RoutedCompactionOptions, SearchDocument,
+    append_batch_run, backfill_routed_run_timestamps, build_routed_base_run, compact_routed_runs,
+    complete_compaction, create_leveled_run_state, plan_publication, LeveledRunState,
+    RoutedBaseRunBuildOptions, RoutedCompactionOptions, SearchDocument, StoredDocument,
 };
 use hashtree_nostr::search::{
     author_cap_for_distance, can_admit_author_event, create_enriched_post_search_document,
@@ -210,6 +210,7 @@ pub(crate) async fn run_post_search_sync(args: PostSearchSyncArgs) -> Result<()>
     let mut run_state: LeveledRunState = db
         .get_meta_json("leveled_runs")?
         .unwrap_or_else(|| create_leveled_run_state(batch_size as u64));
+    let mut force_publish = upgrade_legacy_run_timestamps(&mut db, &local_store, &mut run_state).await?;
     let mut author_backfill_map = db.load_author_backfill_map()?;
     let mut author_cursor_idx = 0usize;
     let mut pending_backfill_saves: Vec<(String, AuthorBackfillRecord)> = Vec::new();
@@ -381,13 +382,15 @@ pub(crate) async fn run_post_search_sync(args: PostSearchSyncArgs) -> Result<()>
             .as_ref()
             .ok_or_else(|| anyhow!("missing loaded snapshot manifest"))?;
 
-        // Publish immediately if we already have >= publish_every_docs unpublished from restart/forward pass.
-        if should_publish(
-            unpublished_docs,
-            last_published_at,
-            args.publish_every_docs,
-            args.publish_interval_secs,
-        ) {
+        // Publish immediately if we upgraded legacy runs or already have >= publish_every_docs unpublished.
+        if force_publish
+            || should_publish(
+                unpublished_docs,
+                last_published_at,
+                args.publish_every_docs,
+                args.publish_interval_secs,
+            )
+        {
             flush_pending_batch(
                 &mut db,
                 &local_store,
@@ -419,8 +422,10 @@ pub(crate) async fn run_post_search_sync(args: PostSearchSyncArgs) -> Result<()>
                 unpublished_docs,
                 unpublished_runs,
                 del_added_since_publish,
+                force_publish,
             )
             .await?;
+            force_publish = false;
             unpublished_docs = 0;
             unpublished_runs = 0;
             del_added_since_publish = 0;
@@ -778,6 +783,7 @@ pub(crate) async fn run_post_search_sync(args: PostSearchSyncArgs) -> Result<()>
                         unpublished_docs,
                         unpublished_runs,
                         del_added_since_publish,
+                        false,
                     )
                     .await?;
                     unpublished_docs = 0;
@@ -838,7 +844,7 @@ pub(crate) async fn run_post_search_sync(args: PostSearchSyncArgs) -> Result<()>
             })
         );
 
-        if !args.continuous || (author_pass_done && unpublished_docs > 0) {
+        if !args.continuous || force_publish || (author_pass_done && unpublished_docs > 0) {
             publish_updated_catalog(
                 &args,
                 &mut db,
@@ -853,8 +859,10 @@ pub(crate) async fn run_post_search_sync(args: PostSearchSyncArgs) -> Result<()>
                 unpublished_docs,
                 unpublished_runs,
                 del_added_since_publish,
+                force_publish,
             )
             .await?;
+            force_publish = false;
             unpublished_docs = 0;
             unpublished_runs = 0;
             del_added_since_publish = 0;
@@ -1153,6 +1161,71 @@ async fn flush_pending_batch(
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct StoredEventTimestampEnvelope {
+    event: StoredEventTimestampOnly,
+}
+
+#[derive(serde::Deserialize)]
+struct StoredEventTimestampOnly {
+    created_at: u64,
+}
+
+fn extract_stored_event_created_at(doc: &StoredDocument) -> Option<u64> {
+    let raw = doc.value.as_deref()?;
+    serde_json::from_str::<StoredEventTimestampEnvelope>(raw)
+        .ok()
+        .map(|env| env.event.created_at)
+}
+
+async fn upgrade_legacy_run_timestamps(
+    db: &mut StateDb,
+    local_store: &Arc<ShardedFsStore>,
+    run_state: &mut LeveledRunState,
+) -> Result<bool> {
+    if run_state.runs.is_empty() {
+        return Ok(false);
+    }
+    let opts = RoutedCompactionOptions {
+        max_output_reachable_node_count: Some(POST_SEARCH_ROUTED_CATALOG_PIN_PLANNING_LIMIT),
+        document_target_page_bytes: DOC_TARGET_PAGE_BYTES,
+        posting_target_page_bytes: POSTING_TARGET_PAGE_BYTES,
+        term_target_page_bytes: TERM_TARGET_PAGE_BYTES,
+    };
+    let mut upgraded_any = false;
+    for idx in 0..run_state.runs.len() {
+        let run_id = run_state.runs[idx].id.clone();
+        let run_docs = run_state.runs[idx].document_count;
+        let run_hash = nhash_decode(&run_state.runs[idx].root)?.hash;
+        let started = Instant::now();
+        if let Some(rebuilt) = backfill_routed_run_timestamps(
+            Arc::clone(local_store),
+            run_hash,
+            &opts,
+            extract_stored_event_created_at,
+        )
+        .await
+        .map_err(|e| anyhow!("backfill_routed_run_timestamps failed for {run_id}: {e}"))?
+        {
+            let new_root = nhash_encode(&rebuilt.root)?;
+            run_state.runs[idx].root = new_root.clone();
+            db.set_meta_json("leveled_runs", run_state)?;
+            upgraded_any = true;
+            println!(
+                "{}",
+                json!({
+                    "event": "run-timestamps-backfilled",
+                    "runId": run_id,
+                    "documentCount": run_docs,
+                    "newRoot": new_root,
+                    "elapsedSec": started.elapsed().as_secs(),
+                })
+            );
+        }
+    }
+    Ok(upgraded_any)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn publish_updated_catalog(
     args: &PostSearchSyncArgs,
@@ -1168,6 +1241,7 @@ async fn publish_updated_catalog(
     total_new_docs: u64,
     total_new_runs: u64,
     del_added: usize,
+    force_publish: bool,
 ) -> Result<()> {
     let publish_started = Instant::now();
     let last_published_docs: u64 = db.get_meta_json("last_published_docs")?.unwrap_or(0);
@@ -1175,7 +1249,7 @@ async fn publish_updated_catalog(
     if run_state.runs.is_empty() {
         return Ok(());
     }
-    if total_new_docs == 0 && last_published_docs == current_total_docs {
+    if !force_publish && total_new_docs == 0 && last_published_docs == current_total_docs {
         return Ok(());
     }
     if !plan_publication(run_state).publishable {

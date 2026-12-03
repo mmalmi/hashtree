@@ -46,6 +46,15 @@ export function countMatchedRoutedPhrases(
   }, 0);
 }
 
+export function routedCandidateTimestamp(candidate: PreRankCandidateLike): number {
+  for (const posting of candidate.postings.values()) {
+    if (posting.createdAt !== undefined) {
+      return posting.createdAt;
+    }
+  }
+  return candidate.run.descriptor.until;
+}
+
 export function preRankRoutedCandidates<T extends PreRankCandidateLike>(
   candidates: ReadonlyMap<string, T>,
   query: RoutedQuery,
@@ -54,7 +63,7 @@ export function preRankRoutedCandidates<T extends PreRankCandidateLike>(
   operator: 'or' | 'and',
   preferLatest = false,
 ): T[] {
-  const scored: Array<{ candidate: T; score: number }> = [];
+  const scored: Array<{ candidate: T; score: number; timestamp: number }> = [];
   for (const candidate of candidates.values()) {
     if (operator === 'and' && query.clauses.some((clause) =>
       !candidate.postings.has(clause.exact) && (!clause.stem || !candidate.postings.has(clause.stem)))) {
@@ -83,14 +92,14 @@ export function preRankRoutedCandidates<T extends PreRankCandidateLike>(
       score += idf * ((scoring.k1 + 1) * weightedFrequency)
         / (scoring.k1 + weightedFrequency);
     }
-    scored.push({ candidate, score });
+    scored.push({ candidate, score, timestamp: routedCandidateTimestamp(candidate) });
   }
   scored.sort((left, right) => (
     preferLatest
-      ? (right.candidate.run.descriptor.until - left.candidate.run.descriptor.until
+      ? (right.timestamp - left.timestamp
         || right.score - left.score)
       : (right.score - left.score
-        || right.candidate.run.descriptor.until - left.candidate.run.descriptor.until)
+        || right.timestamp - left.timestamp)
   ) || (left.candidate.id < right.candidate.id ? -1 : left.candidate.id > right.candidate.id ? 1 : 0));
   return scored.map((item) => item.candidate);
 }

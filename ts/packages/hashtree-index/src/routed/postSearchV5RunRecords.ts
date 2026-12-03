@@ -99,11 +99,19 @@ export function parsePostSearchV5Posting(
   documents?: ReadonlyMap<string, PostSearchV5StoredDocument>,
 ): PostSearchV5Posting {
   const value = postSearchV5Object(raw, label);
-  assertPostSearchV5ExactKeys(value, ['fields', 'id'], label);
+  const hasCreatedAt = value.createdAt !== undefined;
+  assertPostSearchV5ExactKeys(
+    value,
+    hasCreatedAt ? ['createdAt', 'fields', 'id'] : ['fields', 'id'],
+    label,
+  );
   if (typeof value.id !== 'string' || value.id.length === 0
     || (documents && !documents.has(value.id))) {
     throw new Error(`Invalid post-search v5 posting document: ${label}`);
   }
+  const createdAt = hasCreatedAt
+    ? postSearchV5Integer(value.createdAt, `${label} createdAt`)
+    : undefined;
   const rawFields = postSearchV5Object(value.fields, `${label} fields`);
   const fields: PostSearchV5Posting['fields'] = Object.create(null) as PostSearchV5Posting['fields'];
   const knownFields = new Set(manifest.fields.map((field) => field.name));
@@ -133,7 +141,7 @@ export function parsePostSearchV5Posting(
   if (Object.keys(fields).length === 0) {
     throw new Error(`Empty post-search v5 posting fields: ${label}`);
   }
-  return { id: value.id, fields };
+  return createdAt === undefined ? { id: value.id, fields } : { id: value.id, fields, createdAt };
 }
 
 export function parsePostSearchV5TermStats(

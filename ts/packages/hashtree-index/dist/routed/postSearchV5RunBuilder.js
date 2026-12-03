@@ -34,7 +34,9 @@ export async function buildPostSearchV5Run(store, input, options) {
             }
             for (const occurrence of tokenized.occurrences) {
                 const posting = documentPostings.get(occurrence.term)
-                    ?? { id: document.id, fields: Object.create(null) };
+                    ?? (document.createdAt === undefined
+                        ? { id: document.id, fields: Object.create(null) }
+                        : { id: document.id, fields: Object.create(null), createdAt: document.createdAt });
                 const postingField = posting.fields[field.name] ?? { frequency: 0, positions: [] };
                 postingField.frequency += 1;
                 postingField.positions.push(occurrence.position);

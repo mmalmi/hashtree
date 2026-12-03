@@ -39,6 +39,7 @@ export function createPostSearchDocument(
   return {
     id: event.id,
     fields: { author, content: event.content, hashtags, title },
+    createdAt: event.created_at,
     value: JSON.stringify(value),
   };
 }

@@ -32,6 +32,7 @@ pub struct RoutedSearchQueryOptions {
     pub authors: Option<Vec<String>>,
     pub since: Option<u64>,
     pub until: Option<u64>,
+    pub sort_latest: bool,
 }
 
 #[derive(Deserialize)]
@@ -89,26 +90,40 @@ pub async fn search_routed_catalog<S: Store>(
         .filter(|a| !a.is_empty())
         .map(|a| a.iter().map(|s| s.to_ascii_lowercase()).collect());
 
-    // Prune runs whose kind or time coverage cannot overlap the query bounds.
-    let mut active_runs = Vec::new();
-    for run_desc in &manifest.runs {
-        if let Some(ref kinds) = kind_filter {
-            if !run_desc.kinds.iter().any(|k| kinds.contains(k)) {
-                continue;
+    // Prune runs whose kind or time coverage cannot overlap the query bounds,
+    // and order newest `until` first so recency queries prioritize recent runs.
+    let mut matching_runs: Vec<_> = manifest
+        .runs
+        .iter()
+        .filter(|run_desc| {
+            if let Some(ref kinds) = kind_filter {
+                if !run_desc.kinds.iter().any(|k| kinds.contains(k)) {
+                    return false;
+                }
             }
-        }
-        if let Some(since) = options.since {
-            if run_desc.until < since {
-                continue;
+            if let Some(since) = options.since {
+                if run_desc.until < since {
+                    return false;
+                }
             }
-        }
-        if let Some(until) = options.until {
-            if run_desc.since > until {
-                continue;
+            if let Some(until) = options.until {
+                if run_desc.since > until {
+                    return false;
+                }
             }
-        }
+            true
+        })
+        .collect();
+    matching_runs.sort_by(|a, b| {
+        b.until
+            .cmp(&a.until)
+            .then_with(|| b.newest_batch_exclusive.cmp(&a.newest_batch_exclusive))
+    });
+
+    let mut active_runs = Vec::with_capacity(matching_runs.len());
+    for run_desc in matching_runs {
         let run_hash = nhash_decode(&run_desc.root)?.hash;
-        active_runs.push(open_routed_run(Arc::clone(&store), run_hash).await?);
+        active_runs.push((run_desc.until, open_routed_run(Arc::clone(&store), run_hash).await?));
     }
     if active_runs.is_empty() {
         return Ok(Vec::new());
@@ -129,7 +144,7 @@ pub async fn search_routed_catalog<S: Store>(
     // Gather corpus-wide document frequency per query term across active runs.
     let mut run_term_stats: Vec<Vec<(String, TermStats)>> = Vec::with_capacity(active_runs.len());
     let mut corpus_df: HashMap<String, u64> = HashMap::new();
-    for run in &active_runs {
+    for (_, run) in &active_runs {
         let mut stats_for_run = Vec::new();
         if let Some(ref terms_reader) = run.terms {
             for term in &terms {
@@ -152,7 +167,7 @@ pub async fn search_routed_catalog<S: Store>(
     let mut scored_hits: Vec<RoutedSearchHit> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
 
-    for (run, stats_list) in active_runs.iter().zip(run_term_stats) {
+    for ((run_until, run), stats_list) in active_runs.iter().zip(run_term_stats) {
         if stats_list.is_empty() {
             continue;
         }
@@ -160,8 +175,8 @@ pub async fn search_routed_catalog<S: Store>(
             continue;
         };
 
-        // Accumulate per-doc term-field frequencies for this run.
-        let mut doc_postings: HashMap<String, Vec<(String, BTreeMap<String, u64>)>> =
+        // Accumulate per-doc term-field frequencies and optional posting timestamp for this run.
+        let mut doc_postings: HashMap<String, (Option<u64>, Vec<(String, BTreeMap<String, u64>)>)> =
             HashMap::new();
         for (term, stats) in &stats_list {
             for part_idx in 0..stats.posting_parts {
@@ -171,47 +186,67 @@ pub async fn search_routed_catalog<S: Store>(
                 };
                 let postings: Vec<Posting> = serde_json::from_str(&raw)?;
                 for posting in postings {
+                    if let Some(ts) = posting.created_at {
+                        if options.since.is_some_and(|s| ts < s)
+                            || options.until.is_some_and(|u| ts > u)
+                        {
+                            continue;
+                        }
+                    }
                     let freqs: BTreeMap<String, u64> = posting
                         .fields
                         .into_iter()
                         .map(|(fname, pf)| (fname, pf.frequency))
                         .collect();
-                    doc_postings
+                    let entry = doc_postings
                         .entry(posting.id)
-                        .or_default()
-                        .push((term.clone(), freqs));
+                        .or_insert_with(|| (posting.created_at, Vec::new()));
+                    if entry.0.is_none() {
+                        entry.0 = posting.created_at;
+                    }
+                    entry.1.push((term.clone(), freqs));
                 }
             }
         }
 
-        // Pre-rank candidates by rough unweighted BM25 bound before fetching stored document metadata.
-        let mut candidates: Vec<(String, f64, Vec<(String, BTreeMap<String, u64>)>)> = doc_postings
-            .into_iter()
-            .map(|(doc_id, matched)| {
-                let mut rough = 0.0f64;
-                for (term, freqs) in &matched {
-                    let df = *corpus_df.get(term).unwrap_or(&1) as f64;
-                    let idf = ((total_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.0);
-                    let tf: f64 = freqs
-                        .iter()
-                        .map(|(fname, &f)| {
-                            let boost = field_params.get(fname.as_str()).map_or(1.0, |p| p.0);
-                            (f as f64) * boost
-                        })
-                        .sum();
-                    rough += idf * ((tf * (k1 + 1.0)) / (tf + k1));
-                }
-                (doc_id, rough, matched)
-            })
-            .collect();
+        // Pre-rank candidates by posting timestamp (for `sort_latest`) or rough unweighted BM25
+        // bound before fetching stored document blocks.
+        let mut candidates: Vec<(String, u64, f64, Vec<(String, BTreeMap<String, u64>)>)> =
+            doc_postings
+                .into_iter()
+                .map(|(doc_id, (posting_ts, matched))| {
+                    let mut rough = 0.0f64;
+                    for (term, freqs) in &matched {
+                        let df = *corpus_df.get(term).unwrap_or(&1) as f64;
+                        let idf = ((total_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.0);
+                        let tf: f64 = freqs
+                            .iter()
+                            .map(|(fname, &f)| {
+                                let boost = field_params.get(fname.as_str()).map_or(1.0, |p| p.0);
+                                (f as f64) * boost
+                            })
+                            .sum();
+                        rough += idf * ((tf * (k1 + 1.0)) / (tf + k1));
+                    }
+                    let ts = posting_ts.unwrap_or(*run_until);
+                    (doc_id, ts, rough, matched)
+                })
+                .collect();
         candidates.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
+            if options.sort_latest {
+                b.1.cmp(&a.1)
+                    .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(Ordering::Equal))
+                    .then_with(|| a.0.cmp(&b.0))
+            } else {
+                b.2.partial_cmp(&a.2)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.0.cmp(&b.0))
+            }
         });
 
         let inspect_cap = (limit.saturating_mul(8)).max(64).min(candidates.len());
-        for (doc_id, _, matched) in candidates.into_iter().take(inspect_cap) {
+        for (doc_id, _, _, matched) in candidates.into_iter().take(inspect_cap) {
             if !seen_ids.insert(doc_id.clone()) {
                 continue;
             }
@@ -276,20 +311,44 @@ pub async fn search_routed_catalog<S: Store>(
     }
 
     scored_hits.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| b.event.created_at.cmp(&a.event.created_at))
-            .then_with(|| a.id.cmp(&b.id))
+        if options.sort_latest {
+            b.event
+                .created_at
+                .cmp(&a.event.created_at)
+                .then_with(|| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal))
+                .then_with(|| a.id.cmp(&b.id))
+        } else {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| b.event.created_at.cmp(&a.event.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        }
     });
     scored_hits.truncate(limit);
     Ok(scored_hits)
 }
 
+fn parse_nip50_sort_extensions(raw: &str) -> (String, bool) {
+    let mut sort_latest = false;
+    let mut kept = Vec::new();
+    for token in raw.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if lower == "sort:latest" || lower == "sort:newest" {
+            sort_latest = true;
+        } else if lower == "sort:relevance" {
+            sort_latest = false;
+        } else {
+            kept.push(token);
+        }
+    }
+    (kept.join(" "), sort_latest)
+}
+
 /// Answer a standard NIP-50 `nostr::Filter` (with `filter.search`) directly against a routed catalog.
 ///
 /// Honors all standard Nostr filter fields (`search`, `kinds`, `authors`, `ids`, `since`, `until`,
-/// generic `#e`/`#p`/`#t` tags, and `limit`).
+/// generic `#e`/`#p`/`#t` tags, NIP-50 `sort:latest`/`sort:newest`, and `limit`).
 pub async fn query_routed_catalog_with_filter<S: Store>(
     store: Arc<S>,
     catalog_root: &Hash,
@@ -300,7 +359,7 @@ pub async fn query_routed_catalog_with_filter<S: Store>(
     if effective_limit == 0 {
         return Ok(Vec::new());
     }
-    let Some(query) = filter
+    let Some(raw_query) = filter
         .search
         .as_deref()
         .map(str::trim)
@@ -310,6 +369,10 @@ pub async fn query_routed_catalog_with_filter<S: Store>(
             "NIP-50 routed catalog query requires non-empty filter.search".into(),
         ));
     };
+    let (query, sort_latest) = parse_nip50_sort_extensions(raw_query);
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
 
     let options = RoutedSearchQueryOptions {
         limit: effective_limit.saturating_mul(4).max(effective_limit),
@@ -325,9 +388,10 @@ pub async fn query_routed_catalog_with_filter<S: Store>(
             .map(|a| a.iter().map(|pk| pk.to_hex()).collect()),
         since: filter.since.map(|t| t.as_secs()),
         until: filter.until.map(|t| t.as_secs()),
+        sort_latest,
     };
 
-    let hits = search_routed_catalog(store, catalog_root, query, &options).await?;
+    let hits = search_routed_catalog(store, catalog_root, &query, &options).await?;
     let mut events = Vec::with_capacity(effective_limit.min(hits.len()));
     for hit in hits {
         if stored_event_matches_filter_without_search(filter, &hit.event) {
