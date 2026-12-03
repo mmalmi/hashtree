@@ -2888,7 +2888,7 @@ impl LmdbBlobStore {
         &self,
         items: &[(Hash, &[u8])],
     ) -> Result<PutManyReport, StoreError> {
-        const LMDB_PUT_MANY_COMMIT_CHUNK: usize = 1024;
+        const LMDB_PUT_MANY_COMMIT_CHUNK: usize = 2048;
         let total = items.len();
         if items.is_empty() {
             return Ok(PutManyReport::default());
@@ -5930,11 +5930,11 @@ mod tests {
         assert!(store.put_sync(existing_hash, &existing)?);
         store.pin_sync(&existing_hash)?;
 
-        let mut items = Vec::with_capacity(1302);
-        let mut expected_new_hashes = Vec::with_capacity(1300);
+        let mut items = Vec::with_capacity(2302);
+        let mut expected_new_hashes = Vec::with_capacity(2300);
         let mut expected_bytes = 0u64;
         items.push((existing_hash, existing.clone()));
-        for i in 0..1300u32 {
+        for i in 0..2300u32 {
             let data = format!("chunked-inline-blob-{i:04}").into_bytes();
             let hash = sha256(&data);
             expected_bytes += data.len() as u64;
@@ -5949,13 +5949,13 @@ mod tests {
 
         let report = store.put_many_report_sync(&items)?;
         assert_eq!(report.total, items.len());
-        assert_eq!(report.inserted, 1300);
+        assert_eq!(report.inserted, 2300);
         assert_eq!(report.inserted_bytes, expected_bytes);
         assert_eq!(report.inserted_hashes, expected_new_hashes);
         assert_eq!(store.put_many_sync(&items)?, 0);
         assert_eq!(
-            store.get_sync(&expected_new_hashes[1299])?.as_deref(),
-            Some(b"chunked-inline-blob-1299".as_slice())
+            store.get_sync(&expected_new_hashes[2299])?.as_deref(),
+            Some(b"chunked-inline-blob-2299".as_slice())
         );
 
         Ok(())

@@ -287,11 +287,9 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     } else {
         None
     };
-    // Keep 4 slots when P2P intake is active (4-subscription P2P budget), and
-    // scale to 8 parallel relay fetch slots on relay-only catch-up.
+    // Use 8 parallel author fetch slots (matching pubsub max_active_subscriptions).
     // Each worker owns one persistent connection per relay so relays paginate in parallel.
-    let slot_count = if pubsub_runtime.is_some() { 4 } else { 8 };
-    let sources: Vec<_> = (0..slot_count)
+    let sources: Vec<_> = (0..8)
         .map(|_| {
             policy
                 .relays
@@ -334,7 +332,32 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                             None => None,
                         }
                     };
-                    let (fetched, peer_report) = tokio::join!(relay_fetch, peer_fetch);
+                    tokio::pin!(peer_fetch);
+                    // Run P2P intake alongside relays, but never stall a completed
+                    // relay fetch for seconds waiting on silent/unconnected peers.
+                    let (fetched, peer_report) = {
+                        tokio::pin!(relay_fetch);
+                        let mut early_peer: Option<Option<_>> = None;
+                        let fetched = loop {
+                            tokio::select! {
+                                res = &mut relay_fetch => break res,
+                                rep = &mut peer_fetch, if early_peer.is_none() => {
+                                    early_peer = Some(rep);
+                                }
+                            }
+                        };
+                        let peer_report = match early_peer {
+                            Some(rep) => rep,
+                            None => tokio::time::timeout(
+                                std::time::Duration::from_millis(250),
+                                &mut peer_fetch,
+                            )
+                            .await
+                            .ok()
+                            .flatten(),
+                        };
+                        (fetched, peer_report)
+                    };
                     // A peer result never rescues incomplete required relay coverage.
                     let mut fetched = fetched?;
                     let supplement = Some(pubsub::merge(&mut fetched.events, peer_report, &filter, &policy)?);

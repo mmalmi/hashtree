@@ -150,7 +150,7 @@ impl<S: Store> BTree<S> {
     /// Defaults to one; opt in only when store futures can run on scoped workers.
     /// Descendant reads share this bound rather than spawning at every depth.
     pub fn with_read_concurrency(mut self, concurrency: usize) -> Self {
-        self.read_child_concurrency = concurrency.clamp(1, 16);
+        self.read_child_concurrency = concurrency.clamp(1, 64);
         self
     }
 

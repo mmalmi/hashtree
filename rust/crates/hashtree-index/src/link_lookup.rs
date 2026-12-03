@@ -94,28 +94,85 @@ impl<S: Store> BTree<S> {
         keys: &[String],
         required: bool,
     ) -> Result<BTreeMap<String, Cid>, BTreeError> {
-        // Split the largest ranges before assigning workers. A recently split
-        // two-child root otherwise limits every requested worker count to two.
-        // Each expanded node is removed, so no node is read a second time.
-        let target_keys = keys.len().div_ceil(self.read_child_concurrency);
+        // Split oversized ranges in parallel waves before assigning workers so
+        // skewed subtrees (e.g. a two-child root) saturate all workers without
+        // tail stragglers. Each expanded node is removed so none is read twice.
+        let target_keys = keys
+            .len()
+            .div_ceil(self.read_child_concurrency.saturating_mul(4))
+            .max(1);
         let mut found = BTreeMap::new();
-        while let Some(index) = work
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, start, end))| end - start > target_keys)
-            .max_by_key(|(_, (_, start, end))| end - start)
-            .map(|(index, _)| index)
-        {
-            let (cid, start, end) = work.swap_remove(index);
-            match self.lookup_step(&cid, &keys[start..end], required).await? {
-                LookupStep::Found(links) => found.extend(links),
-                LookupStep::Children(children) => work.extend(
-                    children
+        loop {
+            let mut expand = Vec::new();
+            let mut idx = 0;
+            while idx < work.len() {
+                let (_, start, end) = work[idx];
+                if end - start > target_keys {
+                    expand.push(work.swap_remove(idx));
+                } else {
+                    idx += 1;
+                }
+            }
+            if expand.is_empty() {
+                break;
+            }
+            let wave_steps: Vec<(usize, LookupStep)> = if expand.len() == 1 {
+                let (cid, start, end) = &expand[0];
+                vec![(
+                    *start,
+                    self.lookup_step(cid, &keys[*start..*end], required).await?,
+                )]
+            } else {
+                let next_expand = AtomicUsize::new(0);
+                std::thread::scope(|scope| {
+                    let handles = (0..self.read_child_concurrency.min(expand.len()))
+                        .map(|_| {
+                            let next_expand = &next_expand;
+                            let expand = &expand;
+                            scope.spawn(move || {
+                                let mut local = Vec::new();
+                                while let Some((cid, start, end)) =
+                                    expand.get(next_expand.fetch_add(1, Ordering::Relaxed))
+                                {
+                                    let step = futures::executor::block_on(self.lookup_step(
+                                        cid,
+                                        &keys[*start..*end],
+                                        required,
+                                    ))?;
+                                    local.push((*start, step));
+                                }
+                                Ok::<_, BTreeError>(local)
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    let results = handles
                         .into_iter()
-                        .map(|(cid, begin, end)| (cid, start + begin, start + end)),
-                ),
+                        .map(|handle| {
+                            handle
+                                .join()
+                                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                        })
+                        .collect::<Vec<_>>();
+                    let mut all = Vec::with_capacity(expand.len());
+                    for result in results {
+                        all.extend(result?);
+                    }
+                    Ok::<_, BTreeError>(all)
+                })?
+            };
+            for (start, step) in wave_steps {
+                match step {
+                    LookupStep::Found(links) => found.extend(links),
+                    LookupStep::Children(children) => work.extend(
+                        children
+                            .into_iter()
+                            .map(|(cid, begin, end)| (cid, start + begin, start + end)),
+                    ),
+                }
             }
         }
+        // Dispatch largest remaining subtrees first so tiny leaves fill the tail.
+        work.sort_unstable_by_key(|&(_, start, end)| std::cmp::Reverse(end - start));
         // Local Store futures perform blocking reads. Scoped OS workers overlap
         // those reads; async-only fanout on one executor cannot. Queue only
         // relevant branches and disable recursive fanout inside each worker.

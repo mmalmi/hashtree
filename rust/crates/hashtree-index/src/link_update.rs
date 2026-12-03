@@ -85,48 +85,99 @@ impl<S: Store> BTree<S> {
             .into_iter()
             .map(|(node, start, end)| Some(plan(node, start, end)))
             .collect::<Vec<_>>();
-        let target = changes.len().div_ceil(self.update_child_concurrency);
-        // A two-child root must not limit the entire operation to two workers.
-        // Expand large ranges once, remembering their original boundaries so
-        // rebuilding preserves exact nodes, roots and superseded-node order.
-        while let Some(index) = plans
-            .iter()
-            .enumerate()
-            .filter_map(|(index, plan)| match plan {
-                Some(UpdatePlan::Task(_, start, end)) if end - start > target => {
-                    Some((index, end - start))
+        let target = changes
+            .len()
+            .div_ceil(self.update_child_concurrency.saturating_mul(4))
+            .max(1);
+        // Expand oversized ranges in parallel waves, remembering their original
+        // boundaries so rebuilding preserves exact nodes, roots and superseded-node order.
+        loop {
+            let mut expand = Vec::new();
+            for (index, slot) in plans.iter_mut().enumerate() {
+                if matches!(slot, Some(UpdatePlan::Task(_, start, end)) if *end - *start > target) {
+                    let Some(UpdatePlan::Task(node, start, end)) = slot.take() else {
+                        unreachable!()
+                    };
+                    expand.push((index, node, start, end));
                 }
-                _ => None,
-            })
-            .max_by_key(|(_, count)| *count)
-            .map(|(index, _)| index)
-        {
-            let Some(UpdatePlan::Task(node, start, end)) = plans[index].take() else {
-                unreachable!()
-            };
-            let entries = sort_entries(self.tree.list_directory_required(&node.cid).await?);
-            if is_leaf_node(&entries) {
-                let mut result = LinkNodeUpdate {
-                    nodes: self
-                        .update_link_leaf(&node.cid, entries, &changes[start..end])
-                        .await?,
-                    superseded_nodes: Vec::new(),
+            }
+            if expand.is_empty() {
+                break;
+            }
+            let wave_entries: Vec<(usize, BuiltNode, usize, usize, Vec<TreeEntry>)> =
+                if expand.len() == 1 {
+                    let (index, node, start, end) = expand.pop().unwrap();
+                    let entries = sort_entries(self.tree.list_directory_required(&node.cid).await?);
+                    vec![(index, node, start, end, entries)]
+                } else {
+                    let next_expand = AtomicUsize::new(0);
+                    let fetched = std::thread::scope(|scope| {
+                        let handles = (0..self.update_child_concurrency.min(expand.len()))
+                            .map(|_| {
+                                let next_expand = &next_expand;
+                                let expand = &expand;
+                                scope.spawn(move || {
+                                    let mut local = Vec::new();
+                                    while let Some(pos) = Some(next_expand.fetch_add(1, Ordering::Relaxed))
+                                        .filter(|&p| p < expand.len())
+                                    {
+                                        let entries = sort_entries(futures::executor::block_on(
+                                            self.tree.list_directory_required(&expand[pos].1.cid),
+                                        )?);
+                                        local.push((pos, entries));
+                                    }
+                                    Ok::<_, BTreeError>(local)
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        let results = handles
+                            .into_iter()
+                            .map(|handle| {
+                                handle
+                                    .join()
+                                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                            })
+                            .collect::<Vec<_>>();
+                        let mut by_pos: Vec<Option<Vec<TreeEntry>>> = vec![None; expand.len()];
+                        for result in results {
+                            for (pos, entries) in result? {
+                                by_pos[pos] = Some(entries);
+                            }
+                        }
+                        Ok::<_, BTreeError>(by_pos)
+                    })?;
+                    expand
+                        .into_iter()
+                        .zip(fetched)
+                        .map(|((index, node, start, end), entries)| {
+                            (index, node, start, end, entries.expect("expanded entries"))
+                        })
+                        .collect()
                 };
-                Self::record_replaced_link_node(node.cid, &mut result);
-                plans[index] = Some(UpdatePlan::Ready(result));
-            } else {
-                let child_work = Self::link_child_work(entries, &changes[start..end]);
-                let mut original = Vec::with_capacity(child_work.len());
-                let mut children = Vec::with_capacity(child_work.len());
-                for (child, begin, finish) in child_work {
-                    original.push(child.clone());
-                    children.push(plans.len());
-                    plans.push(Some(plan(child, start + begin, start + finish)));
+            for (index, node, start, end, entries) in wave_entries {
+                if is_leaf_node(&entries) {
+                    let mut result = LinkNodeUpdate {
+                        nodes: self
+                            .update_link_leaf(&node.cid, entries, &changes[start..end])
+                            .await?,
+                        superseded_nodes: Vec::new(),
+                    };
+                    Self::record_replaced_link_node(node.cid, &mut result);
+                    plans[index] = Some(UpdatePlan::Ready(result));
+                } else {
+                    let child_work = Self::link_child_work(entries, &changes[start..end]);
+                    let mut original = Vec::with_capacity(child_work.len());
+                    let mut children = Vec::with_capacity(child_work.len());
+                    for (child, begin, finish) in child_work {
+                        original.push(child.clone());
+                        children.push(plans.len());
+                        plans.push(Some(plan(child, start + begin, start + finish)));
+                    }
+                    plans[index] = Some(UpdatePlan::Branch(node.cid, original, children));
                 }
-                plans[index] = Some(UpdatePlan::Branch(node.cid, original, children));
             }
         }
-        let jobs = plans
+        let mut jobs = plans
             .iter()
             .enumerate()
             .filter_map(|(index, plan)| match plan {
@@ -136,6 +187,8 @@ impl<S: Store> BTree<S> {
                 _ => None,
             })
             .collect::<Vec<_>>();
+        // Start largest subtrees first so small tasks fill the tail cleanly.
+        jobs.sort_unstable_by_key(|&(_, _, start, end)| std::cmp::Reverse(end - start));
         let next = AtomicUsize::new(0);
         let results = std::thread::scope(|scope| {
             let handles = (0..self.update_child_concurrency.min(jobs.len()))

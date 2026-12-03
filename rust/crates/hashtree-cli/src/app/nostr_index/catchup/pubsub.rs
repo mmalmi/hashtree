@@ -95,7 +95,7 @@ impl Runtime {
                 // Reserve only part of the peer budget for inbound sessions.
                 max_inbound_routed_peers: MAX_PEERS / 4,
                 query_timeout: timeout,
-                max_active_subscriptions: 4,
+                max_active_subscriptions: 8,
                 // At most 128 wire frames (under 8 MiB of payload) per replay/query.
                 max_replay_events: MAX_REPLAY_EVENTS,
                 ..Default::default()
