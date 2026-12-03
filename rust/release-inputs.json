@@ -10,7 +10,9 @@
     "windows_20261116": "https://github.com/curl/curl/actions/runs/44907236048/job/136855318107",
     "windows_20261116_official": "https://github.com/actions/runner-images/blob/b47f3f6dc25e42d39230fef67b53c60044baa7f3/images/windows/Windows2022-Readme.md",
     "windows_20261123": "https://github.com/mmalmi/hashtree/actions/runs/46413476761/job/141830241853",
-    "windows_20261123_official": "https://github.com/actions/runner-images/blob/2de05d9dcc9c5a9f28c8810d78f80e8f3d717e57/images/windows/Windows2022-Readme.md"
+    "windows_20261123_official": "https://github.com/actions/runner-images/blob/2de05d9dcc9c5a9f28c8810d78f80e8f3d717e57/images/windows/Windows2022-Readme.md",
+    "windows_20261129": "https://github.com/mmalmi/hashtree/actions/runs/47100467833/job/144240049509",
+    "windows_20261129_official": "https://github.com/actions/runner-images/blob/bc889a9db478c307d0469a706810ef7b5d551f89/images/windows/Windows2022-Readme.md"
   },
   "linux": {
     "aarch64-unknown-linux-musl": {
@@ -837,6 +839,12 @@
             "windows_sdk_version": "10.0.26100.0",
             "visual_studio_version": "17.14.37906.3",
             "image_version": "20261123.376.1"
+          },
+          {
+            "msvc_tools_version": "14.44.35207",
+            "windows_sdk_version": "10.0.26100.0",
+            "visual_studio_version": "17.14.37906.3",
+            "image_version": "20261129.381.1"
           }
         ]
       },
