@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.5.5 - 2026-12-03
+
+- **Release binary size optimization & dependency reduction (`hashtree-cli 0.5.5`, `hashtree-cashu-cli 0.3.3`, `git-remote-htree 0.4.6`, `hashtree-config 0.2.86`, `hashtree-lmdb 0.3.3`, `hashtree-nostr-social-graph-heed 0.2.1-hashtree.3`):** Decouple `htree-cashu` from `hashtree-cli` (moving `CashuConfig` into `hashtree-config`) and split release Cargo invocations so Cashu/CDK and `reqwest` compression crates do not unify into `htree`; replace the duplicated release `git-remote-htree` binary with a pure-`std` sibling launcher dispatching to `htree __git-remote-htree`; eliminate `aws-lc-rs`/`aws-lc-sys`, `rayon`, `mime_guess`, and runtime `reqwest/blocking` from release binaries; tighten `axum`, `tower-http`, `heed`, `rustls`, and `regex` features and deduplicate `dirs`, `lru`, `socket2`, `webpki-roots`, and `git-remote-htree`'s `tokio-tungstenite`; enable `opt-level = "s"`, fat LTO, `codegen-units = 1`, and `strip = "symbols"` in `[profile.release]` with `opt-level = 3` preserved for hot crypto/hashing/compression crates (cutting `aarch64-apple-darwin` `.tar.gz` size by 58.5% from 49.49 MiB to 20.53 MiB while improving 32 MiB encrypted `cat` throughput by 11.5%).
+- **Routed BM25 search & NIP-50 pubsub (`hashtree-index 0.3.3`, `hashtree-nostr 0.4.3`, `hashtree-nostr-pubsub 0.4.3`, `hashtree-cli 0.5.5`):** Move the routed leveled search engine and Nostr search indexing into workspace crates, add `htree sync-post-search` and NIP-50 pubsub queries, carry `createdAt` on routed postings for exact Latest ranking and time filtering, cache `seen_events` with concurrent author prefetching, and skip events exceeding the 256 KiB packed-page value limit.
+- **Blossom batch owner check & pubkey blob timeline (`hashtree-blossom 0.3.3`, `hashtree-cli 0.5.5`):** Add the `POST /list/<pubkey>/check` batch ownership/durability check endpoint and `OwnerUploadPlan` client fallback, backed by an indexed LMDB `pubkey_blob_timeline` table with bounded legacy backfill; coalesce LMDB pin-tree leaf verification in physical pack and parallel loose-file order and add batched `/__iris/store` endpoints.
+- **Haps packaging:** Add the official Hashtree Haps listing (`listings/hashtree.json`) and rendered icon (`listings/media/hashtree.png`).
+
 ## 0.5.4 - 2026-12-02
 
 - **B-tree & search performance (`hashtree-index 0.3.2`):** Optimize Rust B-tree node encoding/decoding, point lookups, prefix/range iteration, diffing, mutations, and full-text search hot paths; fix unbalanced B-tree node splitting on overflow.

@@ -38,20 +38,20 @@ uuid = { version = "1.0", features = ["v4"] }
 
 # Internal (path for local dev, version for publishing)
 hashtree-core = { version = "0.3.3", path = "crates/hashtree-core" }
-hashtree-index = { version = "0.3.2", path = "crates/hashtree-index" }
-hashtree-collection = { version = "0.3.2", path = "crates/hashtree-collection" }
-hashtree-lmdb = { version = "=0.3.2", path = "crates/hashtree-lmdb" }
+hashtree-index = { version = "0.3.3", path = "crates/hashtree-index" }
+hashtree-collection = { version = "0.3.3", path = "crates/hashtree-collection" }
+hashtree-lmdb = { version = "=0.3.3", path = "crates/hashtree-lmdb" }
 hashtree-s3 = { version = "0.3.1", path = "crates/hashtree-s3" }
-hashtree-blossom = { version = "0.3.2", path = "crates/hashtree-blossom" }
+hashtree-blossom = { version = "0.3.3", path = "crates/hashtree-blossom" }
 hashtree-resolver = { version = "0.3.2", path = "crates/hashtree-resolver" }
-hashtree-config = { version = "0.2.85", path = "crates/hashtree-config" }
-hashtree-fs = { version = "0.3.2", path = "crates/hashtree-fs" }
-hashtree-nostr = { version = "0.4.2", path = "crates/hashtree-nostr" }
-hashtree-nostr-pubsub = { version = "0.4.2", path = "crates/hashtree-nostr-pubsub" }
+hashtree-config = { version = "0.2.86", path = "crates/hashtree-config" }
+hashtree-fs = { version = "0.3.3", path = "crates/hashtree-fs" }
+hashtree-nostr = { version = "0.4.3", path = "crates/hashtree-nostr" }
+hashtree-nostr-pubsub = { version = "0.4.3", path = "crates/hashtree-nostr-pubsub" }
 hashtree-network = { version = "0.4.1", path = "crates/hashtree-network" }
 hashtree-paid-retrieval = { version = "0.1.1", path = "crates/hashtree-paid-retrieval" }
 hashtree-fips-transport = { version = "0.5.3", path = "crates/hashtree-fips-transport" }
-hashtree-updater = { version = "0.3.2", path = "crates/hashtree-updater" }
+hashtree-updater = { version = "0.3.3", path = "crates/hashtree-updater" }
 cashu-service = { version = "0.3.0", default-features = false }
 nostr-pubsub = "=0.1.24"
 nostr-pubsub-fips = "=0.6.6"
@@ -86,7 +86,7 @@ bytes = "1.0"
 toml = "0.8"
 lru = "0.16"
 nostr-social-graph = "=0.2.4"
-nostr-social-graph-heed = { package = "hashtree-nostr-social-graph-heed", version = "=0.2.1-hashtree.2", path = "vendor/nostr-social-graph-heed" }
+nostr-social-graph-heed = { package = "hashtree-nostr-social-graph-heed", version = "=0.2.1-hashtree.3", path = "vendor/nostr-social-graph-heed" }
 
 [profile.release]
 opt-level = "s"

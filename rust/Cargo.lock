@@ -3358,7 +3358,7 @@ dependencies = [
 
 [[package]]
 name = "git-remote-htree"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3672,7 +3672,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-blossom"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3692,7 +3692,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-cashu-cli"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "cashu-service",
@@ -3705,7 +3705,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-cli"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3784,7 +3784,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-client"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3807,7 +3807,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-collection"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "futures",
@@ -3822,7 +3822,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-config"
-version = "0.2.85"
+version = "0.2.86"
 dependencies = [
  "anyhow",
  "dirs",
@@ -3854,7 +3854,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-embedded"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3870,14 +3870,14 @@ dependencies = [
 
 [[package]]
 name = "hashtree-embedded-ffi"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "hashtree-embedded",
 ]
 
 [[package]]
 name = "hashtree-ffi"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "axum",
  "futures",
@@ -3926,7 +3926,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-fs"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "hashtree-core",
@@ -3991,7 +3991,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-index"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "futures",
@@ -4006,7 +4006,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-lmdb"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "futures",
@@ -4050,7 +4050,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-nostr"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-trait",
  "futures",
@@ -4076,7 +4076,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-nostr-pubsub"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-trait",
  "hashtree-core",
@@ -4089,7 +4089,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-nostr-social-graph-heed"
-version = "0.2.1-hashtree.2"
+version = "0.2.1-hashtree.3"
 dependencies = [
  "hashtree-heed",
  "nostr-social-graph",
@@ -4182,7 +4182,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-updater"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "flate2",
@@ -8680,7 +8680,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-hashtree-updater"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "hashtree-blossom",
  "hashtree-core",
