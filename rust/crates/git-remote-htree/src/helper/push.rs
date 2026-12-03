@@ -527,55 +527,99 @@ async fn upload_archive_to_writer<S: Store>(
     server: &str,
     counters: &UploadCounters,
     concurrency: usize,
+    force_upload: bool,
 ) -> Result<()> {
-    // A repeat need not be paced: submitting an already owned blob does
-    // not create another dated owner record. The signed writes and the final
-    // ownership check still run for the entire tree.
-    let (unconfirmed, mut new_claims) = blossom.owner_claim_window(server, hashes).await?;
+    let plan = blossom.plan_owner_uploads(server, hashes).await?;
     let mut batch_supported = true;
     let mut window = Vec::new();
     let mut bytes = 0usize;
-    for &hash in hashes {
-        if unconfirmed.contains(&hash) {
-            if new_claims == hashtree_blossom::OWNER_LIST_PAGE_SIZE {
-                upload_window_to_writer(
-                    std::mem::take(&mut window),
-                    blossom,
-                    server,
-                    counters,
-                    concurrency,
-                    &mut batch_supported,
-                )
-                .await?;
-                bytes = 0;
-                // BUD-02 can only page by timestamp. Separate a full wave
-                // of new owner claims from the next by one server second.
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                new_claims = 0;
+
+    match plan {
+        hashtree_blossom::OwnerUploadPlan::BatchChecked { unconfirmed } => {
+            if !force_upload {
+                let confirmed = hashes.len().saturating_sub(unconfirmed.len());
+                if confirmed > 0 {
+                    record_batch_upload_result(counters, confirmed, 0);
+                }
             }
-            new_claims += 1;
+            for &hash in hashes {
+                if !force_upload && !unconfirmed.contains(&hash) {
+                    continue;
+                }
+                let data = store.get(&hash).await?.with_context(|| {
+                    format!(
+                        "required archive block {} disappeared before upload",
+                        hex::encode(hash)
+                    )
+                })?;
+                bytes = bytes.saturating_add(data.len());
+                window.push(PendingUpload { hash, data });
+                if bytes >= PENDING_UPLOAD_FLUSH_BYTES
+                    || window.len() >= hashtree_blossom::BATCH_UPLOAD_MAX_BLOBS
+                {
+                    upload_window_to_writer(
+                        std::mem::take(&mut window),
+                        blossom,
+                        server,
+                        counters,
+                        concurrency,
+                        &mut batch_supported,
+                    )
+                    .await?;
+                    bytes = 0;
+                }
+            }
         }
-        let data = store.get(&hash).await?.with_context(|| {
-            format!(
-                "required archive block {} disappeared before upload",
-                hex::encode(hash)
-            )
-        })?;
-        bytes = bytes.saturating_add(data.len());
-        window.push(PendingUpload { hash, data });
-        if bytes >= PENDING_UPLOAD_FLUSH_BYTES
-            || window.len() >= hashtree_blossom::BATCH_UPLOAD_MAX_BLOBS
-        {
-            upload_window_to_writer(
-                std::mem::take(&mut window),
-                blossom,
-                server,
-                counters,
-                concurrency,
-                &mut batch_supported,
-            )
-            .await?;
-            bytes = 0;
+        hashtree_blossom::OwnerUploadPlan::PagedList {
+            unconfirmed,
+            occupied_in_latest_second: mut new_claims,
+        } => {
+            // A repeat need not be paced: submitting an already owned blob does
+            // not create another dated owner record. The signed writes and the final
+            // ownership check still run for the entire tree.
+            for &hash in hashes {
+                if unconfirmed.contains(&hash) {
+                    if new_claims == hashtree_blossom::OWNER_LIST_PAGE_SIZE {
+                        upload_window_to_writer(
+                            std::mem::take(&mut window),
+                            blossom,
+                            server,
+                            counters,
+                            concurrency,
+                            &mut batch_supported,
+                        )
+                        .await?;
+                        bytes = 0;
+                        // BUD-02 can only page by timestamp. Separate a full wave
+                        // of new owner claims from the next by one server second.
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        new_claims = 0;
+                    }
+                    new_claims += 1;
+                }
+                let data = store.get(&hash).await?.with_context(|| {
+                    format!(
+                        "required archive block {} disappeared before upload",
+                        hex::encode(hash)
+                    )
+                })?;
+                bytes = bytes.saturating_add(data.len());
+                window.push(PendingUpload { hash, data });
+                if bytes >= PENDING_UPLOAD_FLUSH_BYTES
+                    || window.len() >= hashtree_blossom::BATCH_UPLOAD_MAX_BLOBS
+                {
+                    upload_window_to_writer(
+                        std::mem::take(&mut window),
+                        blossom,
+                        server,
+                        counters,
+                        concurrency,
+                        &mut batch_supported,
+                    )
+                    .await?;
+                    bytes = 0;
+                }
+            }
         }
     }
     upload_window_to_writer(
@@ -2469,7 +2513,10 @@ impl RemoteHelper {
             let mut created = None;
             for _ in 0..8 {
                 let mut rand_bytes = [0u8; 16];
-                let _ = getrandom::fill(&mut rand_bytes);
+                nostr_sdk::nostr::secp256k1::rand::RngCore::fill_bytes(
+                    &mut nostr_sdk::nostr::secp256k1::rand::rngs::OsRng,
+                    &mut rand_bytes,
+                );
                 let candidate = std::env::temp_dir()
                     .join(format!("htree-git-pack-{}", hex::encode(rand_bytes)));
                 let mut builder = std::fs::DirBuilder::new();
@@ -2989,6 +3036,7 @@ impl RemoteHelper {
                     server,
                     &counters,
                     concurrency,
+                    self.config.blossom.force_upload,
                 )
                 .await;
                 progress.finish().await;

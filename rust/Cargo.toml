@@ -63,13 +63,13 @@ aws-sdk-s3 = { version = "1", default-features = false, features = ["sigv4a", "h
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 
 # Storage
-heed = { package = "hashtree-heed", version = "=0.20.5-hashtree.3", path = "vendor/heed", features = ["read-txn-no-tls"] }
+heed = { package = "hashtree-heed", version = "=0.20.5-hashtree.3", path = "vendor/heed", default-features = false, features = ["read-txn-no-tls"] }
 tempfile = "3"
 
 # HTTP/Web
-axum = { version = "0.7", features = ["ws", "multipart"] }
+axum = { version = "0.7", default-features = false, features = ["http1", "json", "matched-path", "original-uri", "query", "tokio", "ws", "multipart"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
+tower-http = { version = "0.6", features = ["cors"] }
 
 # Nostr
 nostr = { version = "0.44.7", features = ["nip44"] }
@@ -78,12 +78,46 @@ nostr-relay-pool = { version = "0.44.3", default-features = false }
 
 # Utilities
 anyhow = "1"
-dirs = "5"
+dirs = "6"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 bytes = "1.0"
 toml = "0.8"
-lru = "0.12"
+lru = "0.16"
 nostr-social-graph = "=0.2.4"
 nostr-social-graph-heed = { package = "hashtree-nostr-social-graph-heed", version = "=0.2.1-hashtree.2", path = "vendor/nostr-social-graph-heed" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+
+# Keep hot content-addressing, encryption, and compression paths at opt-level=3.
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.aes-gcm]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.ghash]
+opt-level = 3
+
+[profile.release.package.hashtree-core]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.polyval]
+opt-level = 3
+
+[profile.release.package.sha1]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3

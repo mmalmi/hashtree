@@ -13,9 +13,10 @@ name = "htree-cashu"
 path = "src/main.rs"
 
 [dependencies]
-hashtree-cli = { version = "0.5.4", path = "../hashtree-cli", default-features = false, features = ["cashu", "lmdb"] }
+cashu-service = { workspace = true, default-features = false, features = ["wallet"] }
+hashtree-config.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true
-tokio = { version = "1", features = ["full"] }
-rustls = { version = "0.23", features = ["ring"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

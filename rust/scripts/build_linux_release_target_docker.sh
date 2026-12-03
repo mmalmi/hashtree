@@ -145,9 +145,12 @@ if [ -f /work/rust/Cargo.lock ]; then
 fi
 cargo build --release --target ${TARGET} --target-dir /target-dir \\
     --jobs "\${CARGO_BUILD_JOBS:-4}" \\
-    -p hashtree-cashu-cli \\
     -p hashtree-cli \\
     --features hashtree-cli/fips-webrtc \\
+    \$locked_flag
+cargo build --release --target ${TARGET} --target-dir /target-dir \\
+    --jobs "\${CARGO_BUILD_JOBS:-4}" \\
+    -p hashtree-cashu-cli \\
     \$locked_flag
 rm -rf "\$CARGO_HOME/registry/src"
 EOF

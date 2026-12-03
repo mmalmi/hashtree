@@ -1,14 +1,14 @@
-use crate::cashu::{
+use anyhow::{bail, Result};
+use cashu_service::{
     create_topup_quote, legacy_cashu_wallet_state_path, load_wallet_overview, normalize_mint_url,
     CashuWalletEntry,
 };
-use crate::Config;
-use anyhow::{bail, Result};
+use hashtree_config::{save_cashu_config, CashuConfig};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub async fn print_balance(
-    config: &Config,
+    config: &CashuConfig,
     data_dir: &Path,
     mint_filter: Option<&str>,
 ) -> Result<()> {
@@ -30,7 +30,7 @@ pub async fn print_balance(
             println!("  - {} {}", total.balance, total.unit);
         }
     }
-    if let Some(default_mint) = &config.cashu.default_mint {
+    if let Some(default_mint) = &config.default_mint {
         println!("Default mint: {default_mint}");
     } else {
         println!("Default mint: none");
@@ -44,7 +44,7 @@ pub async fn print_balance(
             .push(entry);
     }
 
-    let mut mint_urls: BTreeSet<String> = config.cashu.accepted_mints.iter().cloned().collect();
+    let mut mint_urls: BTreeSet<String> = config.accepted_mints.iter().cloned().collect();
     mint_urls.extend(grouped.keys().cloned());
 
     if mint_urls.is_empty() {
@@ -56,12 +56,8 @@ pub async fn print_balance(
 
     println!("Mints:");
     for mint_url in mint_urls {
-        let accepted = config
-            .cashu
-            .accepted_mints
-            .iter()
-            .any(|mint| mint == &mint_url);
-        let default = config.cashu.default_mint.as_deref() == Some(mint_url.as_str());
+        let accepted = config.accepted_mints.iter().any(|mint| mint == &mint_url);
+        let default = config.default_mint.as_deref() == Some(mint_url.as_str());
         let flags = flags_for_mint(accepted, default);
         if let Some(entries) = grouped.get(&mint_url) {
             for entry in entries {
@@ -83,7 +79,7 @@ pub async fn print_balance(
 }
 
 pub async fn topup_balance(
-    config: &Config,
+    config: &CashuConfig,
     data_dir: &Path,
     amount_sat: u64,
     mint: Option<&str>,
@@ -115,15 +111,15 @@ pub async fn topup_balance(
     Ok(())
 }
 
-pub fn list_mints(config: &Config) {
-    if config.cashu.accepted_mints.is_empty() {
+pub fn list_mints(config: &CashuConfig) {
+    if config.accepted_mints.is_empty() {
         println!("No accepted Cashu mints configured.");
         return;
     }
 
     println!("Accepted Cashu mints:");
-    for mint_url in &config.cashu.accepted_mints {
-        let suffix = if config.cashu.default_mint.as_deref() == Some(mint_url.as_str()) {
+    for mint_url in &config.accepted_mints {
+        let suffix = if config.default_mint.as_deref() == Some(mint_url.as_str()) {
             " (default)"
         } else {
             ""
@@ -132,76 +128,62 @@ pub fn list_mints(config: &Config) {
     }
 }
 
-pub fn add_mint(config: &mut Config, raw_url: &str, make_default: bool) -> Result<()> {
+pub fn add_mint(config: &mut CashuConfig, raw_url: &str, make_default: bool) -> Result<()> {
     let mint_url = normalize_mint_url(raw_url)?;
-    if !config
-        .cashu
-        .accepted_mints
-        .iter()
-        .any(|mint| mint == &mint_url)
-    {
-        config.cashu.accepted_mints.push(mint_url.clone());
-        config.cashu.accepted_mints.sort();
+    if !config.accepted_mints.iter().any(|mint| mint == &mint_url) {
+        config.accepted_mints.push(mint_url.clone());
+        config.accepted_mints.sort();
     }
 
-    if make_default || config.cashu.default_mint.is_none() {
-        config.cashu.default_mint = Some(mint_url.clone());
+    if make_default || config.default_mint.is_none() {
+        config.default_mint = Some(mint_url.clone());
     }
 
-    config.save()?;
+    save_cashu_config(config)?;
 
     println!("Accepted mint: {mint_url}");
-    if config.cashu.default_mint.as_deref() == Some(mint_url.as_str()) {
+    if config.default_mint.as_deref() == Some(mint_url.as_str()) {
         println!("Default mint: {mint_url}");
     }
     Ok(())
 }
 
-pub fn remove_mint(config: &mut Config, raw_url: &str) -> Result<()> {
+pub fn remove_mint(config: &mut CashuConfig, raw_url: &str) -> Result<()> {
     let mint_url = normalize_mint_url(raw_url)?;
-    let original_len = config.cashu.accepted_mints.len();
-    config.cashu.accepted_mints.retain(|mint| mint != &mint_url);
+    let original_len = config.accepted_mints.len();
+    config.accepted_mints.retain(|mint| mint != &mint_url);
 
-    if config.cashu.accepted_mints.len() == original_len {
+    if config.accepted_mints.len() == original_len {
         bail!("Mint not found in accepted list: {mint_url}");
     }
 
-    if config.cashu.default_mint.as_deref() == Some(mint_url.as_str()) {
-        config.cashu.default_mint = config.cashu.accepted_mints.first().cloned();
+    if config.default_mint.as_deref() == Some(mint_url.as_str()) {
+        config.default_mint = config.accepted_mints.first().cloned();
     }
 
-    config.save()?;
+    save_cashu_config(config)?;
     println!("Removed mint: {mint_url}");
-    match &config.cashu.default_mint {
+    match &config.default_mint {
         Some(default_mint) => println!("Default mint: {default_mint}"),
         None => println!("Default mint: none"),
     }
     Ok(())
 }
 
-pub fn set_default_mint(config: &mut Config, raw_url: &str) -> Result<()> {
+pub fn set_default_mint(config: &mut CashuConfig, raw_url: &str) -> Result<()> {
     let mint_url = normalize_mint_url(raw_url)?;
-    if !config
-        .cashu
-        .accepted_mints
-        .iter()
-        .any(|mint| mint == &mint_url)
-    {
+    if !config.accepted_mints.iter().any(|mint| mint == &mint_url) {
         bail!("Mint is not in accepted list: {mint_url}");
     }
-    config.cashu.default_mint = Some(mint_url.clone());
-    config.save()?;
+    config.default_mint = Some(mint_url.clone());
+    save_cashu_config(config)?;
     println!("Default mint: {mint_url}");
     Ok(())
 }
 
-fn print_single_mint_balance(config: &Config, entries: &[CashuWalletEntry], mint_url: &str) {
-    let accepted = config
-        .cashu
-        .accepted_mints
-        .iter()
-        .any(|mint| mint == mint_url);
-    let default = config.cashu.default_mint.as_deref() == Some(mint_url);
+fn print_single_mint_balance(config: &CashuConfig, entries: &[CashuWalletEntry], mint_url: &str) {
+    let accepted = config.accepted_mints.iter().any(|mint| mint == mint_url);
+    let default = config.default_mint.as_deref() == Some(mint_url);
     let mint_entries: Vec<&CashuWalletEntry> = entries
         .iter()
         .filter(|entry| entry.mint_url == mint_url)
@@ -253,11 +235,10 @@ fn format_amount(amount: u64, unit: &str) -> String {
     format!("{amount} {unit}")
 }
 
-pub fn resolve_selected_mint(config: &Config, mint: Option<&str>) -> Result<String> {
+pub fn resolve_selected_mint(config: &CashuConfig, mint: Option<&str>) -> Result<String> {
     if let Some(raw_mint) = mint {
         let mint_url = normalize_mint_url(raw_mint)?;
         if !config
-            .cashu
             .accepted_mints
             .iter()
             .any(|accepted| accepted == &mint_url)
@@ -267,7 +248,7 @@ pub fn resolve_selected_mint(config: &Config, mint: Option<&str>) -> Result<Stri
         return Ok(mint_url);
     }
 
-    if let Some(default_mint) = &config.cashu.default_mint {
+    if let Some(default_mint) = &config.default_mint {
         return Ok(default_mint.clone());
     }
 
@@ -280,36 +261,36 @@ mod tests {
 
     #[test]
     fn test_add_remove_and_default_mint() {
-        let mut config = Config::default();
+        let mut config = CashuConfig::default();
         add_mint_without_save(&mut config, "https://mint-b.example/", false).unwrap();
         add_mint_without_save(&mut config, "https://mint-a.example", true).unwrap();
         assert_eq!(
-            config.cashu.accepted_mints,
+            config.accepted_mints,
             vec![
                 "https://mint-a.example".to_string(),
                 "https://mint-b.example".to_string()
             ]
         );
         assert_eq!(
-            config.cashu.default_mint,
+            config.default_mint,
             Some("https://mint-a.example".to_string())
         );
 
         remove_mint_without_save(&mut config, "https://mint-a.example").unwrap();
         assert_eq!(
-            config.cashu.default_mint,
+            config.default_mint,
             Some("https://mint-b.example".to_string())
         );
     }
 
     #[test]
     fn test_resolve_selected_mint_prefers_explicit_or_default() {
-        let mut config = Config::default();
-        config.cashu.accepted_mints = vec![
+        let mut config = CashuConfig::default();
+        config.accepted_mints = vec![
             "https://mint-a.example".to_string(),
             "https://mint-b.example".to_string(),
         ];
-        config.cashu.default_mint = Some("https://mint-a.example".to_string());
+        config.default_mint = Some("https://mint-a.example".to_string());
 
         assert_eq!(
             resolve_selected_mint(&config, Some("https://mint-b.example/")).unwrap(),
@@ -322,28 +303,27 @@ mod tests {
         assert!(resolve_selected_mint(&config, Some("https://mint-c.example")).is_err());
     }
 
-    fn add_mint_without_save(config: &mut Config, raw_url: &str, make_default: bool) -> Result<()> {
+    fn add_mint_without_save(
+        config: &mut CashuConfig,
+        raw_url: &str,
+        make_default: bool,
+    ) -> Result<()> {
         let mint_url = normalize_mint_url(raw_url)?;
-        if !config
-            .cashu
-            .accepted_mints
-            .iter()
-            .any(|mint| mint == &mint_url)
-        {
-            config.cashu.accepted_mints.push(mint_url.clone());
-            config.cashu.accepted_mints.sort();
+        if !config.accepted_mints.iter().any(|mint| mint == &mint_url) {
+            config.accepted_mints.push(mint_url.clone());
+            config.accepted_mints.sort();
         }
-        if make_default || config.cashu.default_mint.is_none() {
-            config.cashu.default_mint = Some(mint_url);
+        if make_default || config.default_mint.is_none() {
+            config.default_mint = Some(mint_url);
         }
         Ok(())
     }
 
-    fn remove_mint_without_save(config: &mut Config, raw_url: &str) -> Result<()> {
+    fn remove_mint_without_save(config: &mut CashuConfig, raw_url: &str) -> Result<()> {
         let mint_url = normalize_mint_url(raw_url)?;
-        config.cashu.accepted_mints.retain(|mint| mint != &mint_url);
-        if config.cashu.default_mint.as_deref() == Some(mint_url.as_str()) {
-            config.cashu.default_mint = config.cashu.accepted_mints.first().cloned();
+        config.accepted_mints.retain(|mint| mint != &mint_url);
+        if config.default_mint.as_deref() == Some(mint_url.as_str()) {
+            config.default_mint = config.accepted_mints.first().cloned();
         }
         Ok(())
     }

@@ -39,7 +39,7 @@ for arg in "$@"; do
     esac
 
     if [[ "$arg" == *"--target "* ]]; then
-        target="$(printf '%s\n' "$arg" | sed -n 's/.*--target \([^ ]*\).*/\1/p')"
+        target="$(printf '%s\n' "$arg" | sed -n '/--target /{s/.*--target \([^ ]*\).*/\1/p; q;}')"
     fi
 done
 

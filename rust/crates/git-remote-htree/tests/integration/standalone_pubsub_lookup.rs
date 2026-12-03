@@ -96,7 +96,7 @@ async fn relay(State(state): State<Fixture>, upgrade: WebSocketUpgrade) -> Respo
             for event in state.historical.iter().filter(|event| matches(event)) {
                 if socket
                     .send(Message::Text(
-                        serde_json::json!(["EVENT", id, event]).to_string(),
+                        serde_json::json!(["EVENT", id, event]).to_string().into(),
                     ))
                     .await
                     .is_err()
@@ -105,7 +105,9 @@ async fn relay(State(state): State<Fixture>, upgrade: WebSocketUpgrade) -> Respo
                 }
             }
             if socket
-                .send(Message::Text(serde_json::json!(["EOSE", id]).to_string()))
+                .send(Message::Text(
+                    serde_json::json!(["EOSE", id]).to_string().into(),
+                ))
                 .await
                 .is_err()
             {
@@ -121,7 +123,7 @@ async fn relay(State(state): State<Fixture>, upgrade: WebSocketUpgrade) -> Respo
             for event in state.after_eose.iter().filter(|event| matches(event)) {
                 if socket
                     .send(Message::Text(
-                        serde_json::json!(["EVENT", id, event]).to_string(),
+                        serde_json::json!(["EVENT", id, event]).to_string().into(),
                     ))
                     .await
                     .is_err()

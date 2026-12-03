@@ -37,6 +37,14 @@ fn env_usize(name: &str) -> Option<usize> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(feature = "git-remote-wrapper")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__git-remote-htree")) {
+        let args = std::iter::once(std::ffi::OsString::from("git-remote-htree"))
+            .chain(std::env::args_os().skip(2));
+        git_remote_htree::main_entry_with_args(args);
+        return Ok(());
+    }
+
     // Parse arguments and apply process-wide settings first, while this is
     // still the only thread: some commands adjust environment variables.
     let command = app::run()?;

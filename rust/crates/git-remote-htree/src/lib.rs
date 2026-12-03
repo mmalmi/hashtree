@@ -70,9 +70,18 @@ fn htree_binary_available() -> bool {
 /// Entry point for the git remote helper
 /// Call this from main() to run the helper
 pub fn main_entry() {
+    main_entry_with_args(std::env::args_os());
+}
+
+/// Entry point accepting explicit argv (used when dispatched through `htree`).
+pub fn main_entry_with_args<I, T>(args: I)
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
     // Capability discovery must not open a store, resolve a signer, or connect
     // to relays. Package publishers use this before allowing source writes.
-    let args: Vec<_> = std::env::args_os().collect();
     if args.len() == 2 && args[1] == "--publisher-capabilities" {
         println!(
             "{}",
@@ -89,13 +98,17 @@ pub fn main_entry() {
     // Install TLS crypto provider for reqwest/rustls
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    if let Err(e) = run() {
+    let string_args: Vec<String> = args
+        .into_iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    if let Err(e) = run(&string_args) {
         eprintln!("Error: {:#}", e);
         std::process::exit(1);
     }
 }
 
-fn run() -> Result<()> {
+fn run(args: &[String]) -> Result<()> {
     // Suppress broken pipe signals - git may close the pipe early
     #[cfg(unix)]
     {
@@ -116,7 +129,6 @@ fn run() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let args: Vec<String> = std::env::args().collect();
     debug!("git-remote-htree called with args: {:?}", args);
 
     // Git calls us as: git-remote-htree <remote-name> <url>
@@ -399,7 +411,10 @@ fn keyed_clone_url(base: &str, key: hashtree_core::LinkKeyBytes) -> String {
 /// Generate a new random secret key for private repos
 pub fn generate_secret_key() -> hashtree_core::LinkKeyBytes {
     let mut key = [0u8; 33];
-    getrandom::fill(&mut key).expect("Failed to generate random bytes");
+    nostr_sdk::nostr::secp256k1::rand::RngCore::fill_bytes(
+        &mut nostr_sdk::nostr::secp256k1::rand::rngs::OsRng,
+        &mut key,
+    );
     hashtree_core::LinkKeyBytes::Versioned(key)
 }
 

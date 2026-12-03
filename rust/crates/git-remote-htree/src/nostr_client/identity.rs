@@ -25,13 +25,9 @@ pub struct StoredKeyLists {
 impl StoredKey {
     /// Create from secret key hex, deriving pubkey
     pub fn from_secret_hex(secret_hex: &str, petname: Option<String>) -> Result<Self> {
-        use secp256k1::{Secp256k1, SecretKey as SecpSecretKey};
-
         let sk_bytes = hex::decode(secret_hex).context("Invalid hex in secret key")?;
-        let sk = SecpSecretKey::from_slice(&sk_bytes).context("Invalid secret key")?;
-        let secp = Secp256k1::new();
-        let pk = sk.x_only_public_key(&secp).0;
-        let pubkey_hex = hex::encode(pk.serialize());
+        let sk = SecretKey::from_slice(&sk_bytes).context("Invalid secret key")?;
+        let pubkey_hex = Keys::new(sk).public_key().to_hex();
 
         Ok(Self {
             secret_hex: Some(secret_hex.to_string()),

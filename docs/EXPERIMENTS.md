@@ -2,6 +2,50 @@
 
 This file records performance and behavior experiments without identifying data. Do not store pubkeys, secrets, IP addresses, private hostnames, exact private repo names, or raw content hashes here unless explicitly requested.
 
+## 2026-12-03 - Release binary size optimization and dependency reduction
+
+We audited the Rust release binaries (`htree`, `htree-cashu`, `git-remote-htree`), release packaging scripts, and workspace dependency graphs on macOS ARM64 (`aarch64-apple-darwin`) to reduce release archive size and trim unnecessary dependencies without regressing functionality or hot-path throughput.
+
+Changes applied:
+- **Decoupled `hashtree-cashu-cli` from `hashtree-cli` and split release builds**: moved `CashuConfig` plus section-preserving `load_cashu_config`/`save_cashu_config` into `hashtree-config`, moved `cashu_cli.rs` into `hashtree-cashu-cli`, and split `hashtree-cli` and `hashtree-cashu-cli` into separate `cargo build` commands across `build_release_artifacts.sh`, `build_linux_release_target_docker.sh`, `build_haps_payload.py`, and `.github/workflows/release.yml` so `cdk`/`reqwest` compression features (`zstd-sys`, `brotli`, `rustls-native-certs`) no longer unify into `htree`.
+- **Replaced duplicated `git-remote-htree` release binary with a pure-`std` launcher**: `htree` already links `git-remote-htree` for CLI subcommands (`repos`, `pr`, `discovery`, `user`, `sync`). Added `git_remote_htree::main_entry_with_args` and early `htree __git-remote-htree` dispatch in `hashtree-cli/src/main.rs`, and replaced `hashtree-cli/src/git_remote.rs` with a pure-`std` sibling launcher (`exec` on Unix, exit-code forwarding on Windows). Standalone `crates/git-remote-htree` remains unchanged for standalone `cargo install git-remote-htree`.
+- **Trimmed and deduplicated dependencies**:
+  - Disabled default features on `rustls` (`ring`, `std`, `tls12`) and dev `tokio-rustls` in `hashtree-cli`, `hashtree-cashu-cli`, and `git-remote-htree`, eliminating `aws-lc-rs`/`aws-lc-sys` from all release binaries.
+  - Removed `rayon` from `hashtree-cli` (replaced 3 calls in `post_search_sync` with a bounded `std::thread::scope` helper) and removed unused `serde_bytes`.
+  - Removed unused `clap`, `tokio-stream`, `secp256k1`, and `getrandom` from `git-remote-htree`, moved `reqwest/blocking` to `[dev-dependencies]` in both `hashtree-cli` and `git-remote-htree`, and upgraded `git-remote-htree`'s `tokio-tungstenite` from `0.24` to `0.26`.
+  - Tightened `axum`, `tower-http`, `heed`, `hashtree-lmdb`, `hashtree-nostr-social-graph-heed`, and `regex` features (dropping `mime_guess`, `serde_urlencoded`, unused `heed` JSON serde, and `hashtree-lmdb` runtime `serde_json`), and unified workspace versions of `dirs` (`6`), `lru` (`0.16`), `socket2` (`0.6`), and `webpki-roots` (`1`).
+- **Configured `[profile.release]` + archive compression**: set `opt-level = "s"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"`, kept `opt-level = 3` overrides for 9 hot hashing/crypto/compression crates (`aes`, `aes-gcm`, `flate2`, `ghash`, `hashtree-core`, `miniz_oxide`, `polyval`, `sha1`, `sha2`), and used `gzip -9n` / zip `compresslevel=9` in `build_release_artifacts.sh`.
+- **Rejected options**:
+  - `panic = "abort"` was rejected because `hashtree-heed`, `hashtree-network`, `hashtree-cli`, and `hashtree-embedded-ffi` rely on `std::panic::catch_unwind`.
+  - Archive symlinks for `git-remote-htree` were rejected because `build_haps_payload.py` and `verify_published_install.py` require regular files (`member.isfile()`), and Windows installers require a regular `.exe`.
+  - Upgrading `toml` `0.8 -> 1.1` was rejected because transitive `nostr-social-memory` pins `toml 0.8` and would duplicate `toml` inside `htree`.
+
+Release artifact comparison (`aarch64-apple-darwin`, same 32 MiB encrypted `htree add`/`cat` 5-run median workload):
+
+| Variant | `htree` | `htree-cashu` | `git-remote-htree` | Total bins | `.tar.gz` | Cold build | Peak RSS | 32 MiB enc `add` | 32 MiB enc `cat` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline (default profile, unified build) | 82.15 MiB | 22.97 MiB | 23.62 MiB | 128.74 MiB | 49.49 MiB | 423.7 s | — | — | — |
+| Deps + decouple + launcher (default `opt=3`) | 87.67 MiB | 20.74 MiB | 463 KiB | 108.87 MiB | 41.20 MiB | 297.6 s | — | 2,104 ms (min 1,294 ms) | 136.0 ms (235.4 MiB/s) |
+| Profile A (`s`, `lto="thin"`, `cgu=1`, `strip`) | 42.32 MiB | 12.04 MiB | 333 KiB | 54.68 MiB | 23.40 MiB | 428.4 s | — | 752.3 ms (42.5 MiB/s) | 173.0 ms (185.0 MiB/s) |
+| Profile B (`s`, `lto=true`, `cgu=1`, `strip`) | 31.30 MiB | 8.31 MiB | 296 KiB | 39.89 MiB | 20.48 MiB | 498.0 s | 7.74 GB | 898.8 ms (35.6 MiB/s) | 182.4 ms (175.4 MiB/s) |
+| Profile C (`3`, `lto=true`, `cgu=1`, `strip`) | 44.67 MiB | 10.28 MiB | 313 KiB | 55.26 MiB | 27.30 MiB | 754.8 s | 11.14 GB | 849.0 ms (37.7 MiB/s) | 125.8 ms (254.3 MiB/s) |
+| **Final (`s` + 9 hot crypto `3`, `lto=true`, `cgu=1`, `strip`, `gzip -9n`)** | **31.41 MiB** | **8.29 MiB** | **296 KiB** | **39.99 MiB** | **20.53 MiB** | **478.8 s** | **7.66 GB** | **861.5 ms (37.1 MiB/s)** | **121.9 ms (262.4 MiB/s)** |
+| **Delta vs baseline** | **-61.8%** | **-63.9%** | **-98.8%** | **-68.9%** | **-58.5%** | **+55.1 s** | — | no regression | **+11.5% faster** |
+
+Note: With `lto = "thin"`, `strip = "symbols"` still left `6.12 MiB` of Mach-O dyld `export_size` in `htree` (`1.30 MiB` in `htree-cashu`). Fat LTO (`lto = true`) dropped `export_size` to `6.6 KiB` / `5.9 KiB`, while adding `opt-level = 3` only for the 9 hot crypto/hashing/compression crates recovered and exceeded `opt-level = 3` `cat` throughput (`262.4 MiB/s` vs `254.3 MiB/s`) at `+57 KiB` `.tar.gz` overhead.
+
+Normal dependency graph reductions (`cargo tree -e normal`):
+
+| Target | Unique crates (before → after) | Duplicate crate versions (before → after) |
+| --- | ---: | ---: |
+| `htree` (`fips-webrtc` release build) | 487 (unified) / 437 (solo) → 427 | 35 → 31 |
+| `htree` (default features) | 346 → 334 | 25 → 21 |
+| `git-remote-htree` (standalone crate) | 253 → 233 | 16 → 14 |
+| `git-remote-htree` (release archive launcher) | 487 → 0 external crates | — |
+| `htree-cashu` | 408 → 251 (-38.5%) | 26 → 6 (-77%) |
+
+Verification: packaged release tarball passed `smoke_release_webrtc_unix.sh`, 32 MiB encrypted `add`/`cat` round-trip, `htree-cashu` mint config preservation smoke, and direct + symlink `git-remote-htree` smoke; `scripts/release-gate.sh --lane static`, `rust/tests/test_cli_default_features.sh`, `cargo package --locked --allow-dirty --no-verify` (all 8 modified crates), and Rust test suites (`hashtree-cashu-cli` 4, `hashtree-config` 26, `hashtree-index` 68, `hashtree-lmdb` 170+, `hashtree-nostr` 156, `hashtree-nostr-social-graph-heed` 24, `git-remote-htree` 239 unit + `publisher_capabilities`) passed.
+
 ## 2026-12-01 - `hashtree-index` Rust and TypeScript B-tree, search, and diff hot-path optimization
 
 We audited and benchmarked both `rust/crates/hashtree-index` and `ts/packages/hashtree-index` on macOS ARM64 (`MemoryStore` with counting wrappers verifying exact store read/write counts and bit-for-bit identical output roots across matching workloads).

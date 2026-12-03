@@ -175,8 +175,18 @@ fn backfill_routed_run_timestamps_matches_direct_timestamped_build() {
             make_doc("doc-02", "trump election rally", None, 1_700_000_900),
         ];
         let stamped_docs = vec![
-            make_doc("doc-01", "trump tariffs debate", Some(1_700_000_100), 1_700_000_100),
-            make_doc("doc-02", "trump election rally", Some(1_700_000_900), 1_700_000_900),
+            make_doc(
+                "doc-01",
+                "trump tariffs debate",
+                Some(1_700_000_100),
+                1_700_000_100,
+            ),
+            make_doc(
+                "doc-02",
+                "trump election rally",
+                Some(1_700_000_900),
+                1_700_000_900,
+            ),
         ];
 
         let opts = RoutedBaseRunBuildOptions {
@@ -203,15 +213,11 @@ fn backfill_routed_run_timestamps_matches_direct_timestamped_build() {
             let v: serde_json::Value = serde_json::from_str(doc.value.as_deref()?).ok()?;
             v.get("created_at")?.as_u64()
         };
-        let upgraded = backfill_routed_run_timestamps(
-            Arc::clone(&store),
-            legacy.root,
-            &compact_opts,
-            extract,
-        )
-        .await
-        .unwrap()
-        .expect("legacy run should be upgraded");
+        let upgraded =
+            backfill_routed_run_timestamps(Arc::clone(&store), legacy.root, &compact_opts, extract)
+                .await
+                .unwrap()
+                .expect("legacy run should be upgraded");
 
         assert_eq!(upgraded.root, direct.root);
         assert_eq!(upgraded.manifest, direct.manifest);

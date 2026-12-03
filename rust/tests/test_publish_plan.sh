@@ -62,6 +62,7 @@ plan_line() {
 
 fuse_line="$(plan_line hashtree-fuse)"
 fuser_line="$(plan_line hashtree-fuser)"
+config_line="$(plan_line hashtree-config)"
 core_line="$(plan_line hashtree-core)"
 bittorrent_line="$(plan_line hashtree-bittorrent)"
 collection_line="$(plan_line hashtree-collection)"
@@ -105,8 +106,8 @@ if [ "$core_line" -ge "$transport_line" ] || [ "$transport_line" -ge "$cli_line"
     exit 1
 fi
 
-if [ "$cli_line" -ge "$cashu_cli_line" ]; then
-    echo "hashtree-cli must be published before hashtree-cashu-cli" >&2
+if [ "$config_line" -ge "$cashu_cli_line" ]; then
+    echo "hashtree-config must be published before hashtree-cashu-cli" >&2
     exit 1
 fi
 

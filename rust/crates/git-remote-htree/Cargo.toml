@@ -32,15 +32,13 @@ nostr-sdk.workspace = true
 nostr-relay-pool.workspace = true
 nostr-pubsub.workspace = true
 nostr-pubsub-relay.workspace = true
-secp256k1 = { version = "0.29", features = ["global-context"] }
 
 # Blossom client
 hashtree-blossom = { workspace = true, features = ["store"] }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
-tokio-stream = "0.1"
-tokio-tungstenite = "0.24"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 
 # Serialization
 serde.workspace = true
@@ -55,17 +53,13 @@ hex.workspace = true
 libc = "0.2"
 sha1 = "0.10"
 sha2.workspace = true
-getrandom = "0.3"
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
-
-# CLI
-clap.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 # TLS crypto provider
-rustls = { version = "0.23", features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [features]
 default = ["lmdb"]
@@ -75,6 +69,7 @@ lmdb = ["dep:hashtree-lmdb"]
 tempfile.workspace = true
 hashtree-lmdb.workspace = true
 axum.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 
 [[bench]]
 name = "git_storage"

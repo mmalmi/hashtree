@@ -14,7 +14,7 @@ name = "nostr_social_graph_heed"
 path = "src/lib.rs"
 
 [dependencies]
-heed = { package = "hashtree-heed", version = "=0.20.5-hashtree.3", path = "../heed", features = ["read-txn-no-tls"] }
+heed = { package = "hashtree-heed", version = "=0.20.5-hashtree.3", path = "../heed", default-features = false, features = ["read-txn-no-tls", "serde-bincode"] }
 nostr-social-graph = "=0.2.4"
 thiserror = "2"
 

@@ -1,15 +1,16 @@
+mod cashu_cli;
+
 use anyhow::Result;
-use clap::{Parser, Subcommand};
-use hashtree_cli::cashu::{
-    load_mint_balance, load_wallet_activity, load_wallet_overview, receive_payment_token,
-    revoke_pending_payment, send_lightning_payment, send_payment_token,
-};
-use hashtree_cli::cashu_cli::{
+use cashu_cli::{
     add_mint, list_mints, print_balance, remove_mint, resolve_selected_mint, set_default_mint,
     topup_balance,
 };
-use hashtree_cli::config::get_hashtree_dir;
-use hashtree_cli::Config;
+use cashu_service::{
+    load_mint_balance, load_wallet_activity, load_wallet_overview, receive_payment_token,
+    revoke_pending_payment, send_lightning_payment, send_payment_token,
+};
+use clap::{Parser, Subcommand};
+use hashtree_config::{get_hashtree_dir, load_cashu_config, CashuConfig};
 use serde_json::json;
 use std::path::PathBuf;
 use tokio::io::AsyncReadExt;
@@ -135,10 +136,10 @@ enum InternalCommands {
     },
 }
 
-fn mint_state_json(config: &Config) -> serde_json::Value {
+fn mint_state_json(config: &CashuConfig) -> serde_json::Value {
     json!({
-        "accepted_mints": config.cashu.accepted_mints.clone(),
-        "default_mint": config.cashu.default_mint.clone(),
+        "accepted_mints": config.accepted_mints.clone(),
+        "default_mint": config.default_mint.clone(),
     })
 }
 
@@ -148,7 +149,7 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let data_dir = cli.data_dir();
-    let mut config = Config::load()?;
+    let mut config = load_cashu_config()?;
 
     match cli.command {
         Commands::Balance { mint } => {
@@ -197,8 +198,8 @@ async fn main() -> Result<()> {
                         })).collect::<Vec<_>>(),
                         "warnings": overview.warnings,
                         "legacy_state_detected": overview.legacy_state_detected,
-                        "accepted_mints": config.cashu.accepted_mints.clone(),
-                        "default_mint": config.cashu.default_mint.clone(),
+                        "accepted_mints": config.accepted_mints.clone(),
+                        "default_mint": config.default_mint.clone(),
                         "history": history.iter().map(|entry| json!({
                             "id": entry.id,
                             "kind": entry.kind,

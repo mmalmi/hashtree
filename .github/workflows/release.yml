@@ -461,9 +461,10 @@ jobs:
         shell: pwsh
         run: |
           cargo build --release --locked --target ${{ matrix.target }} `
-            -p hashtree-cashu-cli `
             -p hashtree-cli `
             --features hashtree-cli/fips-webrtc
+          cargo build --release --locked --target ${{ matrix.target }} `
+            -p hashtree-cashu-cli
 
       - name: Package (Windows)
         if: runner.os == 'Windows'

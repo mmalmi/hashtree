@@ -30,7 +30,6 @@ use hashtree_nostr::search::{
 };
 use hashtree_nostr::{NostrEventManifest, StoredNostrEvent, HASHTREE_LABEL, HASHTREE_ROOT_KIND};
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
-use rayon::prelude::*;
 use serde_json::json;
 
 use self::http_store::{
@@ -210,7 +209,8 @@ pub(crate) async fn run_post_search_sync(args: PostSearchSyncArgs) -> Result<()>
     let mut run_state: LeveledRunState = db
         .get_meta_json("leveled_runs")?
         .unwrap_or_else(|| create_leveled_run_state(batch_size as u64));
-    let mut force_publish = upgrade_legacy_run_timestamps(&mut db, &local_store, &mut run_state).await?;
+    let mut force_publish =
+        upgrade_legacy_run_timestamps(&mut db, &local_store, &mut run_state).await?;
     let mut author_backfill_map = db.load_author_backfill_map()?;
     let mut author_cursor_idx = 0usize;
     let mut pending_backfill_saves: Vec<(String, AuthorBackfillRecord)> = Vec::new();
@@ -293,11 +293,16 @@ pub(crate) async fn run_post_search_sync(args: PostSearchSyncArgs) -> Result<()>
             let (del_events, first_del) = snapshot_reader
                 .fetch_recent_by_kind(snapshot_manifest.as_ref().unwrap(), 5, max_sweep, stop_del)
                 .await?;
-            let valid_del_keys: Vec<String> = del_events
-                .par_iter()
-                .filter(|ev| verify_stored_event(ev))
-                .flat_map(|ev| extract_valid_deletion_keys(ev))
-                .collect();
+            let valid_del_keys: Vec<String> = par_map(&del_events, |ev| {
+                if verify_stored_event(ev) {
+                    extract_valid_deletion_keys(ev)
+                } else {
+                    Vec::new()
+                }
+            })
+            .into_iter()
+            .flatten()
+            .collect();
             del_added_since_publish += db.insert_deletion_keys(&valid_del_keys)?;
             if let Some((ts, id)) = first_del {
                 del_cursor.newest_created_at = Some(ts);
@@ -919,10 +924,40 @@ fn verify_and_filter_events(
         return Ok(Vec::new());
     }
     // 2. Parallel C libsecp256k1 Schnorr signature verification across all CPU cores!
+    let valid_flags = par_map(&candidates, verify_stored_event);
     Ok(candidates
-        .into_par_iter()
-        .filter(verify_stored_event)
+        .into_iter()
+        .zip(valid_flags)
+        .filter_map(|(ev, valid)| valid.then_some(ev))
         .collect())
+}
+
+fn par_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], f: F) -> Vec<R> {
+    if items.len() <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let threads = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(items.len());
+    if threads <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let chunk_size = items.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(chunk_size)
+            .map(|chunk| scope.spawn(|| chunk.iter().map(&f).collect::<Vec<R>>()))
+            .collect();
+        let mut out = Vec::with_capacity(items.len());
+        for handle in handles {
+            match handle.join() {
+                Ok(mut part) => out.append(&mut part),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        out
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1027,14 +1062,11 @@ async fn flush_pending_batch(
     // Parallel document enrichment (stemming + topic classification) across all CPU cores!
     let mut docs: Vec<SearchDocument> = Vec::with_capacity(batch_events.len());
     let mut kept_events: Vec<StoredNostrEvent> = Vec::with_capacity(batch_events.len());
-    let enriched: Vec<SearchDocument> = batch_events
-        .par_iter()
-        .map(|ev| {
-            let pk = ev.pubkey.to_lowercase();
-            let names = profiles.get(&pk).map(Vec::as_slice).unwrap_or(&[]);
-            create_enriched_post_search_document(ev, names)
-        })
-        .collect();
+    let enriched: Vec<SearchDocument> = par_map(&batch_events, |ev| {
+        let pk = ev.pubkey.to_lowercase();
+        let names = profiles.get(&pk).map(Vec::as_slice).unwrap_or(&[]);
+        create_enriched_post_search_document(ev, names)
+    });
     for (ev, doc) in batch_events.into_iter().zip(enriched) {
         let too_large = doc.value.as_ref().is_some_and(|v| {
             serde_json::to_string(v).map_or(true, |escaped| {

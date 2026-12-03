@@ -227,7 +227,8 @@ async fn fetch_events_via_raw_relay_query(
     for relay_url in relays {
         let relay_events = match tokio::time::timeout(timeout, async {
             let (mut ws, _) = connect_async(relay_url).await?;
-            ws.send(WsMessage::Text(request_json.clone())).await?;
+            ws.send(WsMessage::Text(request_json.clone().into()))
+                .await?;
 
             let mut relay_events = Vec::new();
             let mut reached_eose = false;

@@ -123,7 +123,10 @@ pub async fn search_routed_catalog<S: Store>(
     let mut active_runs = Vec::with_capacity(matching_runs.len());
     for run_desc in matching_runs {
         let run_hash = nhash_decode(&run_desc.root)?.hash;
-        active_runs.push((run_desc.until, open_routed_run(Arc::clone(&store), run_hash).await?));
+        active_runs.push((
+            run_desc.until,
+            open_routed_run(Arc::clone(&store), run_hash).await?,
+        ));
     }
     if active_runs.is_empty() {
         return Ok(Vec::new());

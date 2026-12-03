@@ -314,16 +314,21 @@ build_target() {
     local target="$1"
     local release_features
     release_features="$(target_release_features "$target")"
-    local cargo_args=(
+    local cli_cargo_args=(
+        build
+        --release
+        --target "$target"
+        -p hashtree-cli
+    )
+    local cashu_cargo_args=(
         build
         --release
         --target "$target"
         -p hashtree-cashu-cli
-        -p hashtree-cli
     )
 
     if [ -n "$release_features" ]; then
-        cargo_args+=(--features "$release_features")
+        cli_cargo_args+=(--features "$release_features")
     fi
 
     if [ "$PACKAGE_ONLY" -eq 1 ]; then
@@ -331,7 +336,8 @@ build_target() {
     fi
 
     if [ -f "${RUST_DIR}/Cargo.lock" ]; then
-        cargo_args+=(--locked)
+        cli_cargo_args+=(--locked)
+        cashu_cargo_args+=(--locked)
     fi
 
     case "$target" in
@@ -345,7 +351,8 @@ build_target() {
                     (
                         cd "$RUST_DIR"
                         export CARGO_TARGET_DIR="$TARGET_DIR"
-                        "$CROSS_BIN" "${cargo_args[@]}"
+                        "$CROSS_BIN" "${cli_cargo_args[@]}"
+                        "$CROSS_BIN" "${cashu_cargo_args[@]}"
                     )
                     ;;
             esac
@@ -366,7 +373,8 @@ build_target() {
                 if [ "$host_arch" != "$target_arch" ]; then
                     export PKG_CONFIG_ALLOW_CROSS=1
                 fi
-                "$CARGO_BIN" "${cargo_args[@]}"
+                "$CARGO_BIN" "${cli_cargo_args[@]}"
+                "$CARGO_BIN" "${cashu_cargo_args[@]}"
             )
             ;;
         x86_64-pc-windows-msvc)
@@ -402,7 +410,7 @@ package_unix_target() {
 
     (
         cd "$stage_dir"
-        COPYFILE_DISABLE=1 tar -czf "${OUTPUT_DIR}/hashtree-${target}.tar.gz" hashtree
+        COPYFILE_DISABLE=1 tar -cf - hashtree | gzip -9n >"${OUTPUT_DIR}/hashtree-${target}.tar.gz"
     )
 
     rm -rf "$stage_dir"
@@ -432,7 +440,7 @@ import pathlib
 import zipfile
 
 root = pathlib.Path("hashtree")
-with zipfile.ZipFile("hashtree-x86_64-pc-windows-msvc.zip", "w", compression=zipfile.ZIP_DEFLATED) as zf:
+with zipfile.ZipFile("hashtree-x86_64-pc-windows-msvc.zip", "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
     for path in sorted(root.rglob("*")):
         if path.is_file():
             zf.write(path, path.as_posix())

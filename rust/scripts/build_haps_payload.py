@@ -117,8 +117,11 @@ def build(root, package_target):
     if expected_os == "Windows":
         run(["cargo", "build", "--release", "--locked", "--target", build_target,
              "--target-dir", str(binaries),
-             "-p", "hashtree-cashu-cli", "-p", "hashtree-cli",
+             "-p", "hashtree-cli",
              "--features", "hashtree-cli/fips-webrtc"])
+        run(["cargo", "build", "--release", "--locked", "--target", build_target,
+             "--target-dir", str(binaries),
+             "-p", "hashtree-cashu-cli"])
         run(["pwsh", "-NoProfile", "-File", "scripts/package_release_windows.ps1",
              "-Target", build_target, "-BinaryDirectory", str(binaries / build_target / "release"),
              "-OutputDirectory", str(output)])

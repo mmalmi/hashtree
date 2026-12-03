@@ -378,7 +378,8 @@ pub mod test_relay {
                                     let event_msg =
                                         serde_json::json!(["EVENT", &filter.sub_id, &event]);
                                     let mut w = write_clone.lock().await;
-                                    let _ = w.send(Message::Text(event_msg.to_string())).await;
+                                    let _ =
+                                        w.send(Message::Text(event_msg.to_string().into())).await;
                                     break; // Only send once per subscription
                                 }
                             }
@@ -423,7 +424,7 @@ pub mod test_relay {
                         if reject_event_kinds.contains(&kind) {
                             let ok_msg = serde_json::json!(["OK", id, false, "rejected for test"]);
                             let mut w = write.lock().await;
-                            let _ = w.send(Message::Text(ok_msg.to_string())).await;
+                            let _ = w.send(Message::Text(ok_msg.to_string().into())).await;
                             continue;
                         }
 
@@ -434,7 +435,7 @@ pub mod test_relay {
                         let ok_msg = serde_json::json!(["OK", id, true, ""]);
                         {
                             let mut w = write.lock().await;
-                            let _ = w.send(Message::Text(ok_msg.to_string())).await;
+                            let _ = w.send(Message::Text(ok_msg.to_string().into())).await;
                         }
 
                         // Broadcast to all connections
@@ -552,7 +553,7 @@ pub mod test_relay {
                     if should_respond_empty_once {
                         let eose = serde_json::json!(["EOSE", &sub_id]);
                         let mut w = write.lock().await;
-                        let _ = w.send(Message::Text(eose.to_string())).await;
+                        let _ = w.send(Message::Text(eose.to_string().into())).await;
                         continue;
                     }
 
@@ -570,7 +571,7 @@ pub mod test_relay {
                         for filter in &filters {
                             if filter.matches(event) {
                                 let event_msg = serde_json::json!(["EVENT", &sub_id, event]);
-                                let _ = w.send(Message::Text(event_msg.to_string())).await;
+                                let _ = w.send(Message::Text(event_msg.to_string().into())).await;
                                 break;
                             }
                         }
@@ -579,7 +580,7 @@ pub mod test_relay {
 
                     // Send EOSE
                     let eose = serde_json::json!(["EOSE", &sub_id]);
-                    let _ = w.send(Message::Text(eose.to_string())).await;
+                    let _ = w.send(Message::Text(eose.to_string().into())).await;
                 }
                 "CLOSE" if parsed.len() >= 2 => {
                     if let Some(sub_id) = parsed[1].as_str() {

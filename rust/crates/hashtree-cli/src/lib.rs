@@ -3,8 +3,6 @@ pub mod blossom_push;
 pub mod bootstrap;
 #[cfg(feature = "cashu")]
 pub mod cashu;
-#[cfg(feature = "cashu")]
-pub mod cashu_cli;
 pub mod cashu_helper;
 pub mod config;
 pub mod daemon;

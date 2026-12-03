@@ -778,7 +778,9 @@ fn publish_event_to_relay(relay_url: &str, event: &nostr::Event) {
         // Send EVENT message
         let event_json = serde_json::to_value(event).unwrap();
         let msg = serde_json::json!(["EVENT", event_json]);
-        ws.send(Message::Text(msg.to_string())).await.unwrap();
+        ws.send(Message::Text(msg.to_string().into()))
+            .await
+            .unwrap();
 
         // Wait for OK response
         let timeout = tokio::time::timeout(Duration::from_secs(3), ws.next()).await;
@@ -821,7 +823,9 @@ fn query_relay_for_status(
             "#e": [pr_event_id]
         });
         let req = serde_json::json!(["REQ", "status-query", filter]);
-        ws.send(Message::Text(req.to_string())).await.unwrap();
+        ws.send(Message::Text(req.to_string().into()))
+            .await
+            .unwrap();
 
         let mut events = Vec::new();
 

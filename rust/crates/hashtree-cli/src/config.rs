@@ -627,15 +627,7 @@ pub struct SyncConfig {
     pub blossom_timeout_ms: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct CashuConfig {
-    /// Cashu mint base URLs available to explicit wallet operations.
-    #[serde(default)]
-    pub accepted_mints: Vec<String>,
-    /// Default mint to use for wallet operations.
-    #[serde(default)]
-    pub default_mint: Option<String>,
-}
+pub use hashtree_config::CashuConfig;
 
 fn default_sync_enabled() -> bool {
     true

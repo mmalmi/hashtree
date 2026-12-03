@@ -199,7 +199,13 @@ async fn nip50_sort_latest_uses_posting_timestamps_over_bm25_and_backfill_order(
             1_750_000_000 + i * 100,
         ));
     }
-    let newest1 = sign_stored(&keys, 1, "Short mention of trump today", vec![], 1_796_240_000);
+    let newest1 = sign_stored(
+        &keys,
+        1,
+        "Short mention of trump today",
+        vec![],
+        1_796_240_000,
+    );
     let newest2 = sign_stored(&keys, 1, "Another fresh trump note", vec![], 1_796_230_000);
     run0_events.push(newest1.clone());
     run0_events.push(newest2.clone());

@@ -19,7 +19,7 @@ serde_json.workspace = true
 hex.workspace = true
 thiserror.workspace = true
 unicode-normalization = "0.1"
-regex = "1"
+regex = { version = "1", default-features = false, features = ["std", "perf-cache", "unicode-gencat", "unicode-perl", "unicode-case"] }
 nostr-sdk.workspace = true
 nostr.workspace = true
 nostr-relay-pool.workspace = true

@@ -41,7 +41,20 @@ pub struct Config {
     #[serde(default)]
     pub sync: SyncConfig,
     #[serde(default)]
+    pub cashu: CashuConfig,
+    #[serde(default)]
     pub updater: UpdaterConfig,
+}
+
+/// Cashu wallet configuration shared by CLI and `htree-cashu`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CashuConfig {
+    /// Cashu mint base URLs available to explicit wallet operations.
+    #[serde(default)]
+    pub accepted_mints: Vec<String>,
+    /// Default mint to use for wallet operations.
+    #[serde(default)]
+    pub default_mint: Option<String>,
 }
 
 /// Server configuration
@@ -442,6 +455,53 @@ impl Config {
 
         Ok(())
     }
+}
+
+/// Load only the `[cashu]` section from `~/.hashtree/config.toml` without rewriting
+/// unrelated sections when the file already exists.
+pub fn load_cashu_config() -> Result<CashuConfig> {
+    load_cashu_config_from(&get_config_path())
+}
+
+/// Persist only the `[cashu]` section into `~/.hashtree/config.toml`, preserving any
+/// other sections and CLI-specific keys present in the file.
+pub fn save_cashu_config(cashu: &CashuConfig) -> Result<()> {
+    save_cashu_config_to(&get_config_path(), cashu)
+}
+
+fn load_cashu_config_from(config_path: &std::path::Path) -> Result<CashuConfig> {
+    if !config_path.exists() {
+        return Ok(CashuConfig::default());
+    }
+    let content = fs::read_to_string(config_path).context("Failed to read config file")?;
+    let table: toml::Table = toml::from_str(&content).context("Failed to parse config file")?;
+    match table.get("cashu") {
+        Some(value) => value
+            .clone()
+            .try_into()
+            .context("Failed to parse [cashu] config section"),
+        None => Ok(CashuConfig::default()),
+    }
+}
+
+fn save_cashu_config_to(config_path: &std::path::Path, cashu: &CashuConfig) -> Result<()> {
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut table: toml::Table = if config_path.exists() {
+        let content = fs::read_to_string(config_path).context("Failed to read config file")?;
+        toml::from_str(&content).context("Failed to parse config file")?
+    } else {
+        toml::Value::try_from(Config::default())?
+            .try_into()
+            .context("Failed to build default config table")?
+    };
+
+    table.insert("cashu".to_string(), toml::Value::try_from(cashu)?);
+    let content = toml::to_string_pretty(&table)?;
+    fs::write(config_path, content)?;
+    Ok(())
 }
 
 /// Get the hashtree directory (~/.hashtree)
@@ -1065,5 +1125,44 @@ crawl_depth = 5
         .expect("deserialize nostr config");
 
         assert_eq!(config.social_graph_crawl_depth, 5);
+    }
+
+    #[test]
+    fn test_save_cashu_config_preserves_other_sections() {
+        let dir =
+            std::env::temp_dir().join(format!("hashtree-config-cashu-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "[server]\nenable_fips = false\n[paid_retrieval]\nmax_price_sat = 7\n",
+        )
+        .expect("write initial config");
+
+        let mut cashu = load_cashu_config_from(&path).expect("load default cashu");
+        assert!(cashu.accepted_mints.is_empty());
+        cashu
+            .accepted_mints
+            .push("https://mint.example".to_string());
+        cashu.default_mint = Some("https://mint.example".to_string());
+        save_cashu_config_to(&path, &cashu).expect("save cashu");
+
+        let reloaded = load_cashu_config_from(&path).expect("reload cashu");
+        assert_eq!(reloaded, cashu);
+
+        let raw: toml::Table =
+            toml::from_str(&fs::read_to_string(&path).expect("read config")).expect("parse toml");
+        assert_eq!(
+            raw["server"]["enable_fips"].as_bool(),
+            Some(false),
+            "CLI-specific server fields must be preserved"
+        );
+        assert_eq!(
+            raw["paid_retrieval"]["max_price_sat"].as_integer(),
+            Some(7),
+            "CLI-specific paid_retrieval section must be preserved"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
