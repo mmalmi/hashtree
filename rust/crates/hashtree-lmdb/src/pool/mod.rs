@@ -923,31 +923,39 @@ impl PoolStore {
     ) -> Result<(), StoreError> {
         let mut existing_to_check = Vec::new();
         let mut missing = Vec::new();
+        const POOL_PREWARM_SLICE_LEN: usize = 16;
         if unique.len() >= 128 {
-            let workers = (unique.len() / 32).clamp(2, 32);
-            let chunk_len = unique.len().div_ceil(workers);
+            let workers = (unique.len() / POOL_PREWARM_SLICE_LEN).clamp(2, 64);
+            let next = std::sync::atomic::AtomicUsize::new(0);
             let chunk_results: Vec<
                 Result<(Vec<(Hash, &Vec<u8>)>, Vec<(Hash, &Vec<u8>)>), StoreError>,
             > = std::thread::scope(|scope| {
-                let handles = unique
-                    .chunks(chunk_len)
-                    .map(|chunk| {
+                let next = &next;
+                let handles = (0..workers)
+                    .map(|_| {
                         scope.spawn(move || {
                             let rtxn = self.env.read_txn().map_err(map_heed)?;
                             let mut chunk_existing = Vec::new();
                             let mut chunk_missing = Vec::new();
-                            for &(hash, data) in chunk {
-                                if let Some(encoded) =
-                                    self.locations.get(&rtxn, &hash).map_err(map_heed)?
-                                {
-                                    let location = LocationRecord::decode(encoded)?;
-                                    if verify_existing
-                                        || matches!(location, LocationRecord::Pending { .. })
+                            loop {
+                                let start = next.fetch_add(POOL_PREWARM_SLICE_LEN, Ordering::Relaxed);
+                                if start >= unique.len() {
+                                    break;
+                                }
+                                let end = (start + POOL_PREWARM_SLICE_LEN).min(unique.len());
+                                for &(hash, data) in &unique[start..end] {
+                                    if let Some(encoded) =
+                                        self.locations.get(&rtxn, &hash).map_err(map_heed)?
                                     {
-                                        chunk_existing.push((hash, data));
+                                        let location = LocationRecord::decode(encoded)?;
+                                        if verify_existing
+                                            || matches!(location, LocationRecord::Pending { .. })
+                                        {
+                                            chunk_existing.push((hash, data));
+                                        }
+                                    } else {
+                                        chunk_missing.push((hash, data));
                                     }
-                                } else {
-                                    chunk_missing.push((hash, data));
                                 }
                             }
                             Ok((chunk_existing, chunk_missing))
@@ -968,6 +976,8 @@ impl PoolStore {
                 existing_to_check.extend(chunk_existing);
                 missing.extend(chunk_missing);
             }
+            existing_to_check.sort_unstable_by_key(|(hash, _)| *hash);
+            missing.sort_unstable_by_key(|(hash, _)| *hash);
         } else {
             let rtxn = self.env.read_txn().map_err(map_heed)?;
             for &(hash, data) in unique {
@@ -992,25 +1002,36 @@ impl PoolStore {
 
         let assignments = self.choose_write_members_for_batch(&missing)?;
 
-        // Prewarm cold by_member and last_accessed leaf pages in parallel
-        // read-only transactions before acquiring the single-threaded write txn.
+        // Prewarm cold by_member and last_accessed leaf pages with dynamic
+        // work-stealing before acquiring the single-threaded write txn.
         if assignments.len() >= 128 {
-            let workers = (assignments.len() / 32).clamp(2, 32);
-            let chunk_len = assignments.len().div_ceil(workers);
+            let workers = (assignments.len() / POOL_PREWARM_SLICE_LEN).clamp(2, 64);
+            let next = std::sync::atomic::AtomicUsize::new(0);
             std::thread::scope(|scope| {
-                let handles = assignments
-                    .chunks(chunk_len)
-                    .map(|chunk| {
+                let next = &next;
+                let assignments = &assignments;
+                let handles = (0..workers)
+                    .map(|_| {
                         scope.spawn(move || -> Result<(), StoreError> {
                             let rtxn = self.env.read_txn().map_err(map_heed)?;
-                            for &(hash, _, target) in chunk {
-                                let _ = self
-                                    .by_member
-                                    .get(&rtxn, &member_hash_key(target, hash))
-                                    .map_err(map_heed)?;
-                            }
-                            for &(hash, _, _) in chunk {
-                                let _ = self.last_accessed.get(&rtxn, &hash).map_err(map_heed)?;
+                            loop {
+                                let start =
+                                    next.fetch_add(POOL_PREWARM_SLICE_LEN, Ordering::Relaxed);
+                                if start >= assignments.len() {
+                                    break;
+                                }
+                                let end = (start + POOL_PREWARM_SLICE_LEN).min(assignments.len());
+                                let chunk = &assignments[start..end];
+                                for &(hash, _, target) in chunk {
+                                    let _ = self
+                                        .by_member
+                                        .get(&rtxn, &member_hash_key(target, hash))
+                                        .map_err(map_heed)?;
+                                }
+                                for &(hash, _, _) in chunk {
+                                    let _ =
+                                        self.last_accessed.get(&rtxn, &hash).map_err(map_heed)?;
+                                }
                             }
                             Ok(())
                         })
@@ -1150,18 +1171,27 @@ impl PoolStore {
         }
 
         if plans.len() >= 128 {
-            // Re-prewarm `locations` leaf pages in parallel if the member write
-            // pushed catalog pages out of the OS page cache.
-            let workers = (plans.len() / 32).clamp(2, 32);
-            let chunk_len = plans.len().div_ceil(workers);
+            // Re-prewarm `locations` leaf pages with dynamic work-stealing if
+            // the member write pushed catalog pages out of the OS page cache.
+            let workers = (plans.len() / POOL_PREWARM_SLICE_LEN).clamp(2, 64);
+            let next = std::sync::atomic::AtomicUsize::new(0);
             std::thread::scope(|scope| {
-                let handles = plans
-                    .chunks(chunk_len)
-                    .map(|chunk| {
+                let next = &next;
+                let plans = &plans;
+                let handles = (0..workers)
+                    .map(|_| {
                         scope.spawn(move || -> Result<(), StoreError> {
                             let rtxn = self.env.read_txn().map_err(map_heed)?;
-                            for &(hash, _, _, _) in chunk {
-                                let _ = self.locations.get(&rtxn, &hash).map_err(map_heed)?;
+                            loop {
+                                let start =
+                                    next.fetch_add(POOL_PREWARM_SLICE_LEN, Ordering::Relaxed);
+                                if start >= plans.len() {
+                                    break;
+                                }
+                                let end = (start + POOL_PREWARM_SLICE_LEN).min(plans.len());
+                                for &(hash, _, _, _) in &plans[start..end] {
+                                    let _ = self.locations.get(&rtxn, &hash).map_err(map_heed)?;
+                                }
                             }
                             Ok(())
                         })

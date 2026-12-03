@@ -2327,34 +2327,54 @@ impl LmdbBlobStore {
         }
 
         if sorted_hashes.len() >= 128 {
-            let workers = (sorted_hashes.len() / 32).clamp(2, 32);
-            let chunk_len = sorted_hashes.len().div_ceil(workers);
+            const PREWARM_SLICE_LEN: usize = 16;
+            let workers = (sorted_hashes.len() / PREWARM_SLICE_LEN).clamp(2, 64);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let flags = (0..sorted_hashes.len())
+                .map(|_| std::sync::atomic::AtomicBool::new(false))
+                .collect::<Vec<_>>();
             std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
-                for (hash_chunk, existing_chunk) in sorted_hashes
-                    .chunks(chunk_len)
-                    .zip(existing.chunks_mut(chunk_len))
-                {
-                    handles.push(scope.spawn(move || -> Result<(), StoreError> {
-                        let rtxn = self.env.read_txn().map_err(map_heed_error)?;
-                        Self::mark_existing_hashes_in_db(
-                            self.metadata,
-                            &rtxn,
-                            hash_chunk,
-                            existing_chunk,
-                        )?;
-                        if existing_chunk.iter().all(|exists| *exists) {
-                            return Ok(());
-                        }
-                        Self::mark_existing_hashes_in_db(
-                            self.blobs,
-                            &rtxn,
-                            hash_chunk,
-                            existing_chunk,
-                        )?;
-                        Ok(())
-                    }));
-                }
+                let next = &next;
+                let flags = &flags;
+                let handles = (0..workers)
+                    .map(|_| {
+                        scope.spawn(move || -> Result<(), StoreError> {
+                            let rtxn = self.env.read_txn().map_err(map_heed_error)?;
+                            let mut local = [false; PREWARM_SLICE_LEN];
+                            loop {
+                                let start = next.fetch_add(PREWARM_SLICE_LEN, Ordering::Relaxed);
+                                if start >= sorted_hashes.len() {
+                                    break;
+                                }
+                                let end = (start + PREWARM_SLICE_LEN).min(sorted_hashes.len());
+                                let len = end - start;
+                                let hash_chunk = &sorted_hashes[start..end];
+                                let existing_chunk = &mut local[..len];
+                                existing_chunk.fill(false);
+                                Self::mark_existing_hashes_in_db(
+                                    self.metadata,
+                                    &rtxn,
+                                    hash_chunk,
+                                    existing_chunk,
+                                )?;
+                                if !existing_chunk.iter().all(|exists| *exists) {
+                                    Self::mark_existing_hashes_in_db(
+                                        self.blobs,
+                                        &rtxn,
+                                        hash_chunk,
+                                        existing_chunk,
+                                    )?;
+                                }
+                                for (offset, &exists) in existing_chunk.iter().enumerate() {
+                                    if exists {
+                                        flags[start + offset].store(true, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            Ok(())
+                        })
+                    })
+                    .collect::<Vec<_>>();
                 let mut first_err = None;
                 for handle in handles {
                     match handle
@@ -2372,7 +2392,10 @@ impl LmdbBlobStore {
                 }
                 Ok(())
             })?;
-            return Ok(existing);
+            return Ok(flags
+                .into_iter()
+                .map(|flag| flag.into_inner())
+                .collect());
         }
 
         let rtxn = self.env.read_txn().map_err(map_heed_error)?;
@@ -2616,33 +2639,46 @@ impl LmdbBlobStore {
         let mut sorted_indices = (0..items.len()).collect::<Vec<_>>();
         sorted_indices.sort_unstable_by_key(|&idx| items[idx].0);
         if sorted_indices.len() >= 128 {
-            // Prewarm cold `blobs` and `metadata` LMDB leaf pages in parallel
-            // read-only transactions before acquiring the single-threaded write txn.
-            let workers = (sorted_indices.len() / 32).clamp(2, 32);
-            let chunk_len = sorted_indices.len().div_ceil(workers);
+            // Prewarm cold `blobs`, `metadata`, and `pins` LMDB leaf pages in
+            // parallel with dynamic work-stealing before the single-threaded write txn.
+            const PREWARM_SLICE_LEN: usize = 16;
+            let workers = (sorted_indices.len() / PREWARM_SLICE_LEN).clamp(2, 64);
+            let next = std::sync::atomic::AtomicUsize::new(0);
             std::thread::scope(|scope| {
-                let handles = sorted_indices
-                    .chunks(chunk_len)
-                    .map(|chunk| {
+                let next = &next;
+                let sorted_indices = &sorted_indices;
+                let handles = (0..workers)
+                    .map(|_| {
                         scope.spawn(move || -> Result<(), StoreError> {
                             let rtxn = self.env.read_txn().map_err(map_heed_error)?;
-                            let keys = chunk
-                                .iter()
-                                .map(|&idx| items[idx].0.as_slice())
-                                .collect::<Vec<_>>();
-                            let _ = self
-                                .blobs
-                                .contains_raw_keys_without_data(&rtxn, &keys)
-                                .map_err(map_heed_error)?;
-                            let _ = self
-                                .metadata
-                                .contains_raw_keys_without_data(&rtxn, &keys)
-                                .map_err(map_heed_error)?;
-                            if !self.pins.is_empty(&rtxn).map_err(map_heed_error)? {
+                            let has_pins = !self.pins.is_empty(&rtxn).map_err(map_heed_error)?;
+                            let mut keys = Vec::with_capacity(PREWARM_SLICE_LEN);
+                            loop {
+                                let start = next.fetch_add(PREWARM_SLICE_LEN, Ordering::Relaxed);
+                                if start >= sorted_indices.len() {
+                                    break;
+                                }
+                                let end = (start + PREWARM_SLICE_LEN).min(sorted_indices.len());
+                                keys.clear();
+                                keys.extend(
+                                    sorted_indices[start..end]
+                                        .iter()
+                                        .map(|&idx| items[idx].0.as_slice()),
+                                );
                                 let _ = self
-                                    .pins
+                                    .blobs
                                     .contains_raw_keys_without_data(&rtxn, &keys)
                                     .map_err(map_heed_error)?;
+                                let _ = self
+                                    .metadata
+                                    .contains_raw_keys_without_data(&rtxn, &keys)
+                                    .map_err(map_heed_error)?;
+                                if has_pins {
+                                    let _ = self
+                                        .pins
+                                        .contains_raw_keys_without_data(&rtxn, &keys)
+                                        .map_err(map_heed_error)?;
+                                }
                             }
                             Ok(())
                         })
@@ -3070,12 +3106,53 @@ impl LmdbBlobStore {
             Ok(Ok((chunk_loose, chunk_packs)))
         };
         if sorted_hashes.len() >= 128 {
-            let workers = (sorted_hashes.len() / 32).clamp(2, 32);
-            let chunk_len = sorted_hashes.len().div_ceil(workers);
+            const VERIFY_SLICE_LEN: usize = 16;
+            let workers = (sorted_hashes.len() / VERIFY_SLICE_LEN).clamp(2, 64);
+            let next = std::sync::atomic::AtomicUsize::new(0);
             let chunk_results = std::thread::scope(|scope| {
-                let handles = sorted_hashes
-                    .chunks(chunk_len)
-                    .map(|chunk| scope.spawn(move || inspect_chunk(chunk)))
+                let next = &next;
+                let inspect_chunk = &inspect_chunk;
+                let handles = (0..workers)
+                    .map(|_| {
+                        scope.spawn(
+                            move || -> Result<
+                                Result<
+                                    (
+                                        Vec<(Hash, Option<u64>)>,
+                                        std::collections::BTreeMap<String, Vec<(u64, u64, Hash)>>,
+                                    ),
+                                    VerifyBatchOutcome,
+                                >,
+                                StoreError,
+                            > {
+                                let mut worker_loose = Vec::new();
+                                let mut worker_packs: std::collections::BTreeMap<
+                                    String,
+                                    Vec<(u64, u64, Hash)>,
+                                > = std::collections::BTreeMap::new();
+                                loop {
+                                    let start = next.fetch_add(VERIFY_SLICE_LEN, Ordering::Relaxed);
+                                    if start >= sorted_hashes.len() {
+                                        break;
+                                    }
+                                    let end = (start + VERIFY_SLICE_LEN).min(sorted_hashes.len());
+                                    match inspect_chunk(&sorted_hashes[start..end])? {
+                                        Ok((chunk_loose, chunk_packs)) => {
+                                            worker_loose.extend(chunk_loose);
+                                            for (pack_name, entries) in chunk_packs {
+                                                worker_packs
+                                                    .entry(pack_name)
+                                                    .or_default()
+                                                    .extend(entries);
+                                            }
+                                        }
+                                        Err(outcome) => return Ok(Err(outcome)),
+                                    }
+                                }
+                                Ok(Ok((worker_loose, worker_packs)))
+                            },
+                        )
+                    })
                     .collect::<Vec<_>>();
                 handles
                     .into_iter()

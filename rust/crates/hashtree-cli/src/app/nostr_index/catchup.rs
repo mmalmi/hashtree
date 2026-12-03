@@ -232,13 +232,13 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
         read_cache.clone(),
         NostrEventStoreOptions {
             index_commit_batch_size: Some(state.policy.index_commit_batch_size),
-            btree_update_concurrency: Some(if local_only { 32 } else { 4 }),
+            btree_update_concurrency: Some(if local_only { 64 } else { 4 }),
             ..Default::default()
         },
     )
-    // The local router performs synchronous reads. Thirty-two bounded workers keep
-    // mirrored RAID/NCQ queues fed; keep optional remote storage on its existing path.
-    .with_index_read_concurrency(if local_only { 32 } else { 1 })
+    // The local router performs synchronous reads. Sixty-four bounded workers keep
+    // mirrored RAID/NCQ queues (2x32 slots) fed; keep remote storage on its existing path.
+    .with_index_read_concurrency(if local_only { 64 } else { 1 })
     .with_index_write_buffer_bytes(usize::from(args.index_write_buffer_mib) * 1024 * 1024);
     if repair_bridge_active {
         repair_witness
