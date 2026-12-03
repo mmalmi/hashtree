@@ -907,7 +907,7 @@ impl PoolStore {
         // Process large batches in bounded chunks so pages prewarmed in
         // parallel stay hot in the OS page cache across Pending -> member
         // write -> verify -> Stored commits even under concurrent host I/O.
-        const POOL_PUT_MANY_COMMIT_CHUNK: usize = 2048;
+        const POOL_PUT_MANY_COMMIT_CHUNK: usize = 4096;
         let mut inserted = HashSet::new();
         for chunk in unique.chunks(POOL_PUT_MANY_COMMIT_CHUNK) {
             self.put_many_unique_chunk(chunk, verify_existing, &mut inserted)?;

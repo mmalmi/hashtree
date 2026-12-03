@@ -467,3 +467,37 @@ async fn incoming_pages_repair_every_encountered_note_and_late_failure_keeps_old
     }
     assert!(f.id(&result.root, &f.notes[400]).await.is_none());
 }
+
+#[tokio::test]
+async fn batch_parallel_reconcile_matches_single_author_for_clean_and_damaged_roots() {
+    let f = Fixture::new(6, &[4]).await;
+    let unknown = format!("{:064x}", 11);
+    let parallel_events = NostrEventStore::new(Arc::clone(&f.store)).with_index_read_concurrency(32);
+
+    // Clean original root: fast parallel read-only path scans without modifying root.
+    let clean = parallel_events
+        .reconcile_authors_note_ids_for_append(
+            &f.original,
+            &[(f.author.as_str(), &f.notes[..2]), (unknown.as_str(), &[])],
+        )
+        .await
+        .unwrap();
+    assert_eq!(clean.root, f.original);
+    assert_eq!(clean.ids_restored, 0);
+    assert_eq!(clean.entries_scanned, 5);
+
+    // Damaged root: detects missing ID in parallel and falls back to exact repair.
+    let repaired = parallel_events
+        .reconcile_authors_note_ids_for_append(
+            &f.root,
+            &[(f.author.as_str(), &f.notes[..2]), (unknown.as_str(), &[])],
+        )
+        .await
+        .unwrap();
+    assert_eq!(repaired.entries_scanned, 5);
+    assert_eq!(repaired.ids_restored, 1);
+    assert_eq!(
+        f.id(&repaired.root, &f.notes[4]).await,
+        f.id(&f.original, &f.notes[4]).await
+    );
+}

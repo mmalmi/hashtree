@@ -2451,7 +2451,7 @@ fn put_many_optimistic_chunks_large_batch_across_pool_commits() {
     pool.add_member(PoolMemberConfig::new(member_dir, 64 * 1024 * 1024))
         .expect("add member");
 
-    let items: Vec<(Hash, Vec<u8>)> = (0..2300u32)
+    let items: Vec<(Hash, Vec<u8>)> = (0..4300u32)
         .map(|i| {
             let data = format!("pool-chunked-item-{i:04}").into_bytes();
             (sha256(&data), data)
@@ -2460,15 +2460,15 @@ fn put_many_optimistic_chunks_large_batch_across_pool_commits() {
     let report = pool
         .put_many_optimistic_report_sync(&items)
         .expect("chunked put_many_optimistic_report_sync");
-    assert_eq!(report.total, 2300);
-    assert_eq!(report.inserted, 2300);
-    assert_eq!(report.inserted_hashes.len(), 2300);
+    assert_eq!(report.total, 4300);
+    assert_eq!(report.inserted, 4300);
+    assert_eq!(report.inserted_hashes.len(), 4300);
     assert_eq!(
         report.inserted_hashes[0], items[0].0,
         "report preserves caller order"
     );
     assert_eq!(
-        report.inserted_hashes[2299], items[2299].0,
+        report.inserted_hashes[4299], items[4299].0,
         "report preserves caller order at tail"
     );
     assert_eq!(
@@ -2477,7 +2477,7 @@ fn put_many_optimistic_chunks_large_batch_across_pool_commits() {
         0
     );
     assert_eq!(
-        pool.get_sync(&items[2299].0).expect("get tail").as_deref(),
-        Some(items[2299].1.as_slice())
+        pool.get_sync(&items[4299].0).expect("get tail").as_deref(),
+        Some(items[4299].1.as_slice())
     );
 }

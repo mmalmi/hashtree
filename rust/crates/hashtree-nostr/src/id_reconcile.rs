@@ -144,6 +144,208 @@ impl<S: Store> NostrEventStore<S> {
         })
     }
 
+    /// Reconcile the bounded append retention sample across a batch of authors.
+    ///
+    /// When local parallel reads are enabled, scans every author's newest
+    /// ordinary-note projection in parallel and verifies all retained IDs in
+    /// one batched `by_id` lookup. Falls back to sequential per-author repair
+    /// only if any retained ID is missing from `by_id`.
+    pub async fn reconcile_authors_note_ids_for_append(
+        &self,
+        root: &Cid,
+        authors: &[(&str, &[StoredNostrEvent])],
+    ) -> Result<NostrIdReconciliation, NostrEventStoreError> {
+        if authors.is_empty() {
+            return Ok(NostrIdReconciliation {
+                root: root.clone(),
+                entries_scanned: 0,
+                ids_restored: 0,
+            });
+        }
+        if authors.len() == 1 || self.index_read_concurrency <= 1 {
+            let mut current_root = root.clone();
+            let mut entries_scanned = 0u64;
+            let mut ids_restored = 0u64;
+            for &(author, incoming) in authors {
+                let rec = self
+                    .reconcile_author_note_ids_for_append(&current_root, author, incoming)
+                    .await?;
+                current_root = rec.root;
+                entries_scanned = entries_scanned.saturating_add(rec.entries_scanned);
+                ids_restored = ids_restored.saturating_add(rec.ids_restored);
+            }
+            return Ok(NostrIdReconciliation {
+                root: current_root,
+                entries_scanned,
+                ids_restored,
+            });
+        }
+
+        for &(author, incoming) in authors {
+            validate_lower_hex(author, 64, "pubkey")?;
+            for event in incoming.iter().filter(|event| event.kind == 1) {
+                if event.pubkey != author {
+                    return Err(NostrEventStoreError::Validation(
+                        "incoming note belongs to another author".into(),
+                    ));
+                }
+                validate_lower_hex(&event.id, 64, "event id")?;
+            }
+        }
+
+        let manifest = self.get_manifest(Some(root)).await?;
+        let author_root = manifest.by_author_kind_time.clone().ok_or_else(|| {
+            NostrEventStoreError::Validation(
+                "ID reconciliation needs an author-kind-time index".into(),
+            )
+        })?;
+        let by_id_root = manifest.by_id.clone().ok_or_else(|| {
+            NostrEventStoreError::Validation(
+                "ID reconciliation needs an existing by-ID index".into(),
+            )
+        })?;
+
+        let worker_count = self.index_read_concurrency.min(authors.len()).max(1);
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let worker_results: Vec<Result<Vec<(usize, Vec<(String, Cid)>)>, NostrEventStoreError>> =
+            std::thread::scope(|scope| {
+                let next_idx = &next_idx;
+                let author_root = &author_root;
+                let handles = (0..worker_count)
+                    .map(|_| {
+                        scope.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(&(author, _)) = authors.get(idx) else {
+                                    break;
+                                };
+                                let prefix = format!("{author}:{}:", pad_kind(1));
+                                let end = format!("{author}:{};", pad_kind(1));
+                                let rows = futures::executor::block_on(
+                                    self.index
+                                        .range_links_required(author_root, &prefix, &end, 3, false),
+                                )?;
+                                local.push((idx, rows));
+                            }
+                            Ok(local)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect()
+            });
+
+        let mut per_author_selected: Vec<BTreeMap<String, Cid>> =
+            vec![BTreeMap::new(); authors.len()];
+        for result in worker_results {
+            for (idx, rows) in result? {
+                per_author_selected[idx].extend(rows);
+            }
+        }
+
+        let mut incoming_keys = BTreeSet::new();
+        let mut incoming_key_authors: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (idx, &(_, incoming)) in authors.iter().enumerate() {
+            for event in incoming.iter().filter(|event| event.kind == 1) {
+                let key = author_kind_time_key(event);
+                incoming_keys.insert(key.clone());
+                incoming_key_authors.entry(key).or_default().push(idx);
+            }
+        }
+        if !incoming_keys.is_empty() {
+            let found_incoming = self
+                .index
+                .get_links_required(&author_root, incoming_keys)
+                .await?;
+            for (key, cid) in found_incoming {
+                if let Some(indices) = incoming_key_authors.get(&key) {
+                    for &idx in indices {
+                        per_author_selected[idx].insert(key.clone(), cid.clone());
+                    }
+                }
+            }
+        }
+
+        let mut entries_scanned = 0u64;
+        let mut all_ids = BTreeSet::new();
+        let mut checks: Vec<(String, Cid)> = Vec::new();
+        for (idx, selected) in per_author_selected.into_iter().enumerate() {
+            let author = authors[idx].0;
+            let prefix = format!("{author}:{}:", pad_kind(1));
+            entries_scanned = entries_scanned.saturating_add(selected.len() as u64);
+            for (key, cid) in selected {
+                let suffix = key.strip_prefix(&prefix).ok_or_else(|| {
+                    NostrEventStoreError::Validation(
+                        "ID reconciliation escaped author range".into(),
+                    )
+                })?;
+                let (timestamp, id) = suffix.split_once(':').ok_or_else(|| {
+                    NostrEventStoreError::Validation("invalid author-kind-time key".into())
+                })?;
+                validate_lower_hex(timestamp, 16, "reverse timestamp")?;
+                validate_lower_hex(id, 64, "event id")?;
+                all_ids.insert(id.to_owned());
+                checks.push((id.to_owned(), cid));
+            }
+        }
+
+        if checks.is_empty() {
+            return Ok(NostrIdReconciliation {
+                root: root.clone(),
+                entries_scanned,
+                ids_restored: 0,
+            });
+        }
+
+        let existing = self.index.get_links_required(&by_id_root, all_ids).await?;
+        let mut needs_repair = false;
+        for (id, cid) in checks {
+            match existing.get(&id) {
+                Some(found) if found == &cid => {}
+                Some(_) => {
+                    return Err(NostrEventStoreError::Validation(format!(
+                        "by-ID and author projection disagree for {id}"
+                    )))
+                }
+                None => {
+                    needs_repair = true;
+                }
+            }
+        }
+
+        if !needs_repair {
+            return Ok(NostrIdReconciliation {
+                root: root.clone(),
+                entries_scanned,
+                ids_restored: 0,
+            });
+        }
+
+        let mut current_root = root.clone();
+        let mut total_scanned = 0u64;
+        let mut total_restored = 0u64;
+        for &(author, incoming) in authors {
+            let rec = self
+                .reconcile_author_note_ids_for_append(&current_root, author, incoming)
+                .await?;
+            current_root = rec.root;
+            total_scanned = total_scanned.saturating_add(rec.entries_scanned);
+            total_restored = total_restored.saturating_add(rec.ids_restored);
+        }
+        Ok(NostrIdReconciliation {
+            root: current_root,
+            entries_scanned: total_scanned,
+            ids_restored: total_restored,
+        })
+    }
+
     async fn reconcile_note_id_entries(
         &self,
         manifest: &mut NostrEventManifest,

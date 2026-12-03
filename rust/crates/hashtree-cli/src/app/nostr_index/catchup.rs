@@ -413,45 +413,36 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                         )
                         .await?;
                     }
-                    let reconciliation = event_store
-                        .reconcile_author_note_ids_for_append(&root, author, &events)
-                        .await
-                        .with_context(|| format!("reconcile retained note IDs for author {author}"))?;
-                    if reconciliation.ids_restored == 0 {
-                        pending.push(
-                            coverage::BatchAuthorCoverage {
-                                author: author.clone(),
-                                received,
-                                sources: fetched.sources,
-                                pubsub: supplement,
-                            },
-                            events,
-                            reconciliation.entries_scanned,
-                            fetch_ms,
-                            author_started,
-                        );
-                        if pending.authors.len() >= author_commit_batch_size
-                            || pending.events.len() >= batch_limit
-                        {
-                            (root, state) = flush_pending_author_batch(
-                                root,
-                                state,
-                                &mut pending,
-                                store,
-                                event_store,
-                                read_cache,
-                                state_file,
-                                coverage_directory,
-                                author_count,
-                                trace_append,
-                                trace_budget,
-                            )
-                            .await?;
-                        }
-                        return Ok((root, state, pending));
+                    pending.push(
+                        coverage::BatchAuthorCoverage {
+                            author: author.clone(),
+                            received,
+                            sources: fetched.sources,
+                            pubsub: supplement,
+                        },
+                        events,
+                        fetch_ms,
+                        author_started,
+                    );
+                    if pending.authors.len() >= author_commit_batch_size
+                        || pending.events.len() >= batch_limit
+                    {
+                        (root, state) = flush_pending_author_batch(
+                            root,
+                            state,
+                            &mut pending,
+                            store,
+                            event_store,
+                            read_cache,
+                            state_file,
+                            coverage_directory,
+                            author_count,
+                            trace_append,
+                            trace_budget,
+                        )
+                        .await?;
                     }
-                    // Rare author ID restoration mutated root: flush prior batch first, then
-                    // fall through to single-author commit on the freshly committed root.
+                    return Ok((root, state, pending));
                 }
 
                 if !pending.is_empty() {
@@ -613,8 +604,8 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
 #[derive(Default)]
 struct PendingAuthorBatch {
     authors: Vec<coverage::BatchAuthorCoverage>,
+    author_events: Vec<Vec<hashtree_nostr::StoredNostrEvent>>,
     events: Vec<hashtree_nostr::StoredNostrEvent>,
-    ids_scanned: u64,
     fetch_ms: u128,
     started: Option<Instant>,
 }
@@ -628,13 +619,12 @@ impl PendingAuthorBatch {
         &mut self,
         author: coverage::BatchAuthorCoverage,
         events: Vec<hashtree_nostr::StoredNostrEvent>,
-        ids_scanned: u64,
         fetch_ms: u128,
         started: Instant,
     ) {
         self.authors.push(author);
-        self.events.extend(events);
-        self.ids_scanned = self.ids_scanned.saturating_add(ids_scanned);
+        self.events.extend(events.iter().cloned());
+        self.author_events.push(events);
         self.fetch_ms = self.fetch_ms.saturating_add(fetch_ms);
         if self.started.is_none() {
             self.started = Some(started);
@@ -657,8 +647,8 @@ async fn flush_pending_author_batch<S: hashtree_core::Store>(
     trace_budget: &progress::TraceBudget,
 ) -> Result<(hashtree_core::Cid, CatchupState)> {
     let authors = std::mem::take(&mut pending.authors);
+    let author_events = std::mem::take(&mut pending.author_events);
     let raw_events = std::mem::take(&mut pending.events);
-    let ids_scanned = std::mem::take(&mut pending.ids_scanned);
     let fetch_ms = std::mem::take(&mut pending.fetch_ms);
     let batch_started = pending.started.take().unwrap_or_else(Instant::now);
 
@@ -667,11 +657,25 @@ async fn flush_pending_author_batch<S: hashtree_core::Store>(
     let last_ordinal = state.next_author + batch_authors - 1;
     let events = prepare_append_events(raw_events);
 
-    let append_started = Instant::now();
     let trace = progress::AppendTrace::new(trace_append, last_ordinal, trace_budget);
+    trace.phase(progress::AuthorPhase::Reconcile, read_cache);
+    let author_inputs = authors
+        .iter()
+        .zip(&author_events)
+        .map(|(coverage, events)| (coverage.author.as_str(), events.as_slice()))
+        .collect::<Vec<_>>();
+    let reconciliation = event_store
+        .reconcile_authors_note_ids_for_append(&root, &author_inputs)
+        .await
+        .with_context(|| format!("reconcile retained note IDs for batch ending {last_ordinal}"))?;
+    let reconciled_root = reconciliation.root;
+    let ids_scanned = reconciliation.entries_scanned;
+    let ids_restored = reconciliation.ids_restored;
+
+    let append_started = Instant::now();
     trace.phase(progress::AuthorPhase::Append, read_cache);
     let next_root = if events.is_empty() {
-        root
+        reconciled_root
     } else {
         let observer = |mut row: hashtree_nostr::NostrAppendProgress| {
             row.batches = 1;
@@ -679,7 +683,7 @@ async fn flush_pending_author_batch<S: hashtree_core::Store>(
         };
         let report = event_store
             .build_with_superseded_nodes_and_observer(
-                Some(&root),
+                Some(&reconciled_root),
                 events,
                 trace_append.then_some(&observer),
             )
@@ -704,7 +708,7 @@ async fn flush_pending_author_batch<S: hashtree_core::Store>(
 
     trace.phase(progress::AuthorPhase::Sync, read_cache);
     let sync_started = Instant::now();
-    if total_received > 0 {
+    if total_received > 0 || ids_restored > 0 {
         store.force_sync().context("force-sync catchup blocks")?;
     }
     let sync_ms = sync_started.elapsed().as_millis();
@@ -724,7 +728,7 @@ async fn flush_pending_author_batch<S: hashtree_core::Store>(
     let (read_hits, read_misses, cache_bytes, cache_entries) = read_cache.read_stats();
     let (write_calls, submitted_write_bytes) = read_cache.write_stats();
     eprintln!(
-        "Nostr catchup checkpoint: authors={}/{} interval={}..{} events_received={} author_events={} batch_authors={} ids_scanned={} ids_restored=0 fetch_ms={} append_ms={} validate_ms={} sync_ms={} checkpoint_ms={} elapsed_ms={} read_cache_hits={} read_cache_misses={} read_cache_bytes={} read_cache_entries={} store_write_calls={} store_submitted_write_bytes={}",
+        "Nostr catchup checkpoint: authors={}/{} interval={}..{} events_received={} author_events={} batch_authors={} ids_scanned={} ids_restored={} fetch_ms={} append_ms={} validate_ms={} sync_ms={} checkpoint_ms={} elapsed_ms={} read_cache_hits={} read_cache_misses={} read_cache_bytes={} read_cache_entries={} store_write_calls={} store_submitted_write_bytes={}",
         next_state.next_author,
         author_count,
         next_state.pass_since,
@@ -733,6 +737,7 @@ async fn flush_pending_author_batch<S: hashtree_core::Store>(
         total_received,
         batch_authors,
         ids_scanned,
+        ids_restored,
         fetch_ms,
         append_ms,
         validate_ms,

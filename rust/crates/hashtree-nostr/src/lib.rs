@@ -970,7 +970,7 @@ impl<S: Store> NostrEventStore<S> {
     /// Opt into bounded bulk-read workers for synchronous local stores.
     /// The same limit follows buffered writers and collection lookups.
     pub fn with_index_read_concurrency(mut self, concurrency: usize) -> Self {
-        self.index_read_concurrency = concurrency.clamp(1, 16);
+        self.index_read_concurrency = concurrency.clamp(1, 64);
         self.index = self
             .index
             .with_read_concurrency(self.index_read_concurrency);
