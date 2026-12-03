@@ -40,7 +40,7 @@ for i,cmd in enumerate(profile['testCommands']):
   cmd=cmd+['--config='+config.name,'--workers=1']
   extra={'QUALIFICATION_REPORT':str(evidence/f'gate-{i+1}.json')}
  run(cmd,f'gate-{i+1}',extra=extra)
-run(['pnpm','exec','playwright','test','--config='+config.name,'tests/navigation-shell.spec.ts','tests/home-feed-tabs-ui.spec.ts','tests/profile-sections.spec.ts','tests/page-scroll-shell.spec.ts','tests/mobile-navigation.spec.ts','tests/settings-layout.spec.ts'],'desktop-and-mobile',extra={'QUALIFICATION_REPORT':str(evidence/'desktop-and-mobile.json')})
+run(['pnpm','exec','playwright','test','--config='+config.name,'tests/navigation-shell.spec.ts','tests/home-feed-tabs-ui.spec.ts','tests/profile-sections.spec.ts','tests/page-scroll-shell.spec.ts','tests/mobile-navigation.spec.ts','tests/settings-layout.spec.ts','tests/thread-recursive-ui.spec.ts','tests/thread-pagination-ui.spec.ts'],'desktop-and-mobile',extra={'QUALIFICATION_REPORT':str(evidence/'desktop-and-mobile.json')})
 assert run(['python3','/stage/procedure/network-proof.py',str(evidence/'network-after.json')],'network-after')==0
 proxy.shutdown();proxy.server_close()
 assert all(r['exit']==0 for r in records),'See retained failures; no publication.'
