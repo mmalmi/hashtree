@@ -2210,6 +2210,13 @@ pub async fn pin_tree(
             .into_response();
     }
 
+    struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     let cid = Cid {
         hash: decoded.hash,
         key: decoded.decrypt_key,
@@ -2217,8 +2224,17 @@ pub async fn pin_tree(
     let store = Arc::clone(&state.store);
     let limits = store.tree_index_limits();
     let label = canonical.clone();
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
     let result = tokio::task::spawn_blocking(move || {
-        store.pin_and_index_tree(&cid, "pinned", Some(&label), PRIORITY_OWN, limits)
+        store.pin_and_index_tree_cancellable(
+            &cid,
+            "pinned",
+            Some(&label),
+            PRIORITY_OWN,
+            limits,
+            Some(&cancel),
+        )
     })
     .await;
 
@@ -2251,6 +2267,11 @@ pub async fn pin_tree(
             error @ (PinTreeError::MissingDescendant { .. } | PinTreeError::InvalidDag { .. }),
         )) => (
             StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"success": false, "error": error.to_string()})),
+        )
+            .into_response(),
+        Ok(Err(error @ PinTreeError::Cancelled)) => (
+            StatusCode::REQUEST_TIMEOUT,
             Json(json!({"success": false, "error": error.to_string()})),
         )
             .into_response(),

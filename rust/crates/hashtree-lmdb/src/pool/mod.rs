@@ -908,7 +908,7 @@ impl PoolStore {
         let mut existing_to_check = Vec::new();
         let mut missing = Vec::new();
         if unique.len() >= 128 {
-            let workers = (unique.len() / 32).clamp(2, 8);
+            let workers = (unique.len() / 32).clamp(2, 16);
             let chunk_len = unique.len().div_ceil(workers);
             let chunk_results: Vec<
                 Result<(Vec<(Hash, &Vec<u8>)>, Vec<(Hash, &Vec<u8>)>), StoreError>,
@@ -979,7 +979,7 @@ impl PoolStore {
         // Prewarm cold by_member and last_accessed leaf pages in parallel
         // read-only transactions before acquiring the single-threaded write txn.
         if assignments.len() >= 128 {
-            let workers = (assignments.len() / 32).clamp(2, 8);
+            let workers = (assignments.len() / 32).clamp(2, 16);
             let chunk_len = assignments.len().div_ceil(workers);
             std::thread::scope(|scope| {
                 let handles = assignments
@@ -1131,6 +1131,40 @@ impl PoolStore {
                     return Err(error);
                 }
             }
+        }
+
+        if plans.len() >= 128 {
+            // Re-prewarm `locations` leaf pages in parallel if the member write
+            // pushed catalog pages out of the OS page cache.
+            let workers = (plans.len() / 32).clamp(2, 16);
+            let chunk_len = plans.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                let handles = plans
+                    .chunks(chunk_len)
+                    .map(|chunk| {
+                        scope.spawn(move || -> Result<(), StoreError> {
+                            let rtxn = self.env.read_txn().map_err(map_heed)?;
+                            for &(hash, _, _, _) in chunk {
+                                let _ = self.locations.get(&rtxn, &hash).map_err(map_heed)?;
+                            }
+                            Ok(())
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let mut first_err = None;
+                for handle in handles {
+                    if let Err(err) = handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    {
+                        first_err.get_or_insert(err);
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                Ok(())
+            })?;
         }
 
         let mut wtxn = self.env.write_txn().map_err(map_heed)?;

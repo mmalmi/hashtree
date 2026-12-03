@@ -4,13 +4,16 @@ use hashtree_core::store::Store;
 use hashtree_core::{
     decode_tree_node_by_cid, sha256, to_hex, types::Hash, Cid, HashTree, HashTreeConfig, LinkType,
 };
+use lru::LruCache;
 use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
+use std::num::NonZeroUsize;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,6 +22,10 @@ use super::{BlobMetadata, HashtreeStore, VerifiedLocalBlob, PRIORITY_FOLLOWED, P
 
 const MAX_PINNED_TREE_NODES: usize = 10_000_000;
 const MAX_UNBOUNDED_PINNED_TREE_BYTES: u64 = 1 << 50;
+const VERIFIED_SUBTREE_CACHE_MAX_ENTRIES: usize = 512;
+const VERIFIED_SUBTREE_CACHE_MAX_TOTAL_HASHES: usize = 512_000;
+const VERIFIED_SUBTREE_MIN_HASHES: usize = 2;
+const VERIFY_BLOBS_CANCEL_CHUNK_SIZE: usize = 2_048;
 const ORPHAN_SCAN_PAGE_SIZE: usize = 4_096;
 const RETENTION_ROOTS_LOCK_FILE: &str = ".retention-roots.lock";
 const MAX_PROFILE_REPAIR_RETENTION_LEASE_BYTES: u64 = 64 * 1024;
@@ -244,8 +251,81 @@ pub enum PinTreeError {
     NodeLimitExceeded { max_nodes: usize },
     #[error("DAG exceeds the {max_bytes} byte limit")]
     ByteLimitExceeded { max_bytes: u64 },
+    #[error("tree pin cancelled")]
+    Cancelled,
     #[error("storage error: {0}")]
     Storage(String),
+}
+
+type VerifiedSubtreeKey = (Hash, Option<hashtree_core::ObjectKey>, bool);
+
+#[derive(Clone)]
+pub(super) struct VerifiedSubtree {
+    tracked: Arc<Vec<(Hash, u64)>>,
+    logical_bytes: u64,
+    visited_nodes: usize,
+}
+
+pub(super) struct VerifiedSubtreeCache {
+    generation: u64,
+    total_hashes: usize,
+    entries: LruCache<VerifiedSubtreeKey, VerifiedSubtree>,
+}
+
+impl VerifiedSubtreeCache {
+    pub(super) fn new() -> Self {
+        Self {
+            generation: 0,
+            total_hashes: 0,
+            entries: LruCache::new(
+                NonZeroUsize::new(VERIFIED_SUBTREE_CACHE_MAX_ENTRIES)
+                    .expect("nonzero subtree cache"),
+            ),
+        }
+    }
+
+    fn sync_generation(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.entries.clear();
+            self.total_hashes = 0;
+            self.generation = generation;
+        }
+    }
+
+    fn get(&mut self, generation: u64, key: &VerifiedSubtreeKey) -> Option<VerifiedSubtree> {
+        self.sync_generation(generation);
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, generation: u64, key: VerifiedSubtreeKey, value: VerifiedSubtree) {
+        self.sync_generation(generation);
+        let new_hashes = value.tracked.len();
+        if new_hashes < VERIFIED_SUBTREE_MIN_HASHES
+            || new_hashes > VERIFIED_SUBTREE_CACHE_MAX_TOTAL_HASHES
+        {
+            return;
+        }
+        if let Some(prev) = self.entries.pop(&key) {
+            self.total_hashes = self.total_hashes.saturating_sub(prev.tracked.len());
+        }
+        while self.total_hashes + new_hashes > VERIFIED_SUBTREE_CACHE_MAX_TOTAL_HASHES
+            || self.entries.len() == VERIFIED_SUBTREE_CACHE_MAX_ENTRIES
+        {
+            let Some((_, evicted)) = self.entries.pop_lru() else {
+                break;
+            };
+            self.total_hashes = self.total_hashes.saturating_sub(evicted.tracked.len());
+        }
+        self.total_hashes += new_hashes;
+        self.entries.put(key, value);
+    }
+}
+
+fn check_pin_cancelled(cancel: Option<&AtomicBool>) -> std::result::Result<(), PinTreeError> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(PinTreeError::Cancelled);
+    }
+    Ok(())
 }
 
 struct TreeIndexPlan {
@@ -1313,9 +1393,23 @@ impl HashtreeStore {
         priority: u8,
         limits: TreeIndexLimits,
     ) -> std::result::Result<PinTreeResult, PinTreeError> {
+        self.pin_and_index_tree_cancellable(root, owner, name, priority, limits, None)
+    }
+
+    /// Same as [`pin_and_index_tree`], aborting early if `cancel` becomes true.
+    pub fn pin_and_index_tree_cancellable(
+        &self,
+        root: &Cid,
+        owner: &str,
+        name: Option<&str>,
+        priority: u8,
+        limits: TreeIndexLimits,
+        cancel: Option<&AtomicBool>,
+    ) -> std::result::Result<PinTreeResult, PinTreeError> {
         let store = self.store_arc();
         let tree = HashTree::new(HashTreeConfig::new(store).public());
-        let plan = sync_block_on(self.collect_tree_index(&tree, root, limits))?;
+        let plan = sync_block_on(self.collect_tree_index(&tree, root, limits, cancel))?;
+        check_pin_cancelled(cancel)?;
         let already_pinned = self
             .write_tree_index(
                 &root.hash,
@@ -1377,6 +1471,7 @@ impl HashtreeStore {
                 max_nodes: MAX_PINNED_TREE_NODES,
                 max_bytes: MAX_UNBOUNDED_PINNED_TREE_BYTES,
             },
+            None,
         ))?;
         self.write_tree_index(
             root_hash,
@@ -1445,21 +1540,50 @@ impl HashtreeStore {
         Ok(already_pinned)
     }
 
-    async fn collect_tree_index<S: Store>(
+    fn cached_verified_subtree(
+        &self,
+        generation: u64,
+        key: &VerifiedSubtreeKey,
+    ) -> std::result::Result<Option<VerifiedSubtree>, PinTreeError> {
+        let cached = self
+            .verified_subtrees
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.get(generation, key));
+        let Some(subtree) = cached else {
+            return Ok(None);
+        };
+        if self
+            .router
+            .blob_size_sync(&key.0)
+            .map_err(|error| PinTreeError::Storage(error.to_string()))?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(subtree))
+    }
+
+    async fn collect_subtree_uncached<S: Store>(
         &self,
         tree: &HashTree<S>,
         root: &Cid,
+        root_count_bytes: bool,
+        root_require_tree: bool,
+        root_is_missing_root: bool,
         limits: TreeIndexLimits,
-    ) -> std::result::Result<TreeIndexPlan, PinTreeError> {
-        let mut hashes = HashSet::new();
+        cancel: Option<&AtomicBool>,
+    ) -> std::result::Result<VerifiedSubtree, PinTreeError> {
+        let mut hashes: HashMap<Hash, u64> = HashMap::new();
         let mut visited = HashSet::new();
         let mut leaf_hashes = Vec::new();
         let mut total_size = 0u64;
         let mut stored_size = 0u64;
         // (cid, count logical bytes, decode/follow tree nodes, require a tree node)
-        let mut stack = vec![(root.clone(), true, true, false)];
+        let mut stack = vec![(root.clone(), root_count_bytes, true, root_require_tree)];
 
         while let Some((cid, count_bytes, follow_tree, require_tree)) = stack.pop() {
+            check_pin_cancelled(cancel)?;
             let visit_key = (cid.hash, cid.key, follow_tree);
             if !visited.insert(visit_key) {
                 continue;
@@ -1471,7 +1595,7 @@ impl HashtreeStore {
             }
 
             let missing = || {
-                if cid.hash == root.hash {
+                if root_is_missing_root && cid.hash == root.hash {
                     PinTreeError::MissingRoot {
                         hash: to_hex(&cid.hash),
                     }
@@ -1486,7 +1610,7 @@ impl HashtreeStore {
                 .blob_size_sync(&cid.hash)
                 .map_err(|error| PinTreeError::Storage(error.to_string()))?
                 .ok_or_else(missing)?;
-            if hashes.insert(cid.hash) {
+            if hashes.insert(cid.hash, size).is_none() {
                 stored_size = stored_size
                     .checked_add(size)
                     .filter(|size| *size <= limits.max_bytes)
@@ -1585,30 +1709,31 @@ impl HashtreeStore {
             }
         }
 
-        // Verify leaf blobs in one coalesced backend pass (single LMDB/catalog
-        // transaction, physical-offset sequential pack reads, and bounded
-        // parallel loose external-file reads) instead of random single-blob I/O.
+        // Verify leaf blobs in bounded coalesced chunks so packfile reads remain
+        // offset-ordered while client disconnects still cancel promptly.
         leaf_hashes.sort_unstable();
         leaf_hashes.dedup();
         let pending_leaves: Vec<Hash> = leaf_hashes
             .into_iter()
-            .filter(|hash| !hashes.contains(hash))
+            .filter(|hash| !hashes.contains_key(hash))
             .collect();
-        if !pending_leaves.is_empty() {
+        for chunk in pending_leaves.chunks(VERIFY_BLOBS_CANCEL_CHUNK_SIZE) {
+            check_pin_cancelled(cancel)?;
             let verified = self
                 .router
-                .verify_blobs_sync(&pending_leaves)
+                .verify_blobs_sync(chunk)
                 .map_err(|error| PinTreeError::Storage(error.to_string()))?;
-            for (hash, status) in pending_leaves.into_iter().zip(verified) {
+            for (&hash, status) in chunk.iter().zip(verified) {
                 match status {
                     VerifiedLocalBlob::Verified(size) => {
-                        hashes.insert(hash);
-                        stored_size = stored_size
-                            .checked_add(size)
-                            .filter(|size| *size <= limits.max_bytes)
-                            .ok_or(PinTreeError::ByteLimitExceeded {
-                                max_bytes: limits.max_bytes,
-                            })?;
+                        if hashes.insert(hash, size).is_none() {
+                            stored_size = stored_size
+                                .checked_add(size)
+                                .filter(|size| *size <= limits.max_bytes)
+                                .ok_or(PinTreeError::ByteLimitExceeded {
+                                    max_bytes: limits.max_bytes,
+                                })?;
+                        }
                     }
                     VerifiedLocalBlob::Missing => {
                         return Err(PinTreeError::MissingDescendant {
@@ -1626,8 +1751,307 @@ impl HashtreeStore {
             }
         }
 
+        let tracked = hashes.into_iter().collect::<Vec<_>>();
+        Ok(VerifiedSubtree {
+            tracked: Arc::new(tracked),
+            logical_bytes: total_size,
+            visited_nodes: visited.len(),
+        })
+    }
+
+    async fn collect_tree_index<S: Store>(
+        &self,
+        tree: &HashTree<S>,
+        root: &Cid,
+        limits: TreeIndexLimits,
+        cancel: Option<&AtomicBool>,
+    ) -> std::result::Result<TreeIndexPlan, PinTreeError> {
+        check_pin_cancelled(cancel)?;
+        let start_generation = self.router.delete_generation();
+        let root_key = (root.hash, root.key, true);
+        if let Some(cached) = self.cached_verified_subtree(start_generation, &root_key)? {
+            if cached.visited_nodes > limits.max_nodes {
+                return Err(PinTreeError::NodeLimitExceeded {
+                    max_nodes: limits.max_nodes,
+                });
+            }
+            if cached.logical_bytes > limits.max_bytes {
+                return Err(PinTreeError::ByteLimitExceeded {
+                    max_bytes: limits.max_bytes,
+                });
+            }
+            let mut stored_size = 0u64;
+            let mut tracked_hashes = HashSet::with_capacity(cached.tracked.len());
+            for &(hash, size) in cached.tracked.iter() {
+                if tracked_hashes.insert(hash) {
+                    stored_size = stored_size
+                        .checked_add(size)
+                        .filter(|size| *size <= limits.max_bytes)
+                        .ok_or(PinTreeError::ByteLimitExceeded {
+                            max_bytes: limits.max_bytes,
+                        })?;
+                }
+            }
+            return Ok(TreeIndexPlan {
+                tracked_hashes,
+                total_size: cached.logical_bytes,
+            });
+        }
+
+        let missing_root = || PinTreeError::MissingRoot {
+            hash: to_hex(&root.hash),
+        };
+        let root_size = self
+            .router
+            .blob_size_sync(&root.hash)
+            .map_err(|error| PinTreeError::Storage(error.to_string()))?
+            .ok_or_else(missing_root)?;
+        if limits.max_nodes == 0 {
+            return Err(PinTreeError::NodeLimitExceeded {
+                max_nodes: limits.max_nodes,
+            });
+        }
+        if root_size > limits.max_bytes {
+            return Err(PinTreeError::ByteLimitExceeded {
+                max_bytes: limits.max_bytes,
+            });
+        }
+        let root_data = tree
+            .get_blob(&root.hash)
+            .await
+            .map_err(|error| PinTreeError::Storage(error.to_string()))?
+            .ok_or_else(missing_root)?;
+        if root_data.len() as u64 != root_size || sha256(&root_data) != root.hash {
+            return Err(PinTreeError::InvalidDag {
+                hash: to_hex(&root.hash),
+                message: "stored payload does not match its size or content hash".to_string(),
+            });
+        }
+        let root_node =
+            decode_tree_node_by_cid(root, root_data).map_err(|error| PinTreeError::InvalidDag {
+                hash: to_hex(&root.hash),
+                message: error.to_string(),
+            })?;
+        let Some(root_node) = root_node else {
+            let mut tracked_hashes = HashSet::with_capacity(1);
+            tracked_hashes.insert(root.hash);
+            return Ok(TreeIndexPlan {
+                tracked_hashes,
+                total_size: root_size,
+            });
+        };
+
+        let mut hashes: HashMap<Hash, u64> = HashMap::new();
+        hashes.insert(root.hash, root_size);
+        let mut stored_size = root_size;
+        let mut total_size = 0u64;
+        let mut visited_count = 1usize;
+        let mut direct_leaves: Vec<Hash> = Vec::new();
+        let mut direct_leaf_seen: HashSet<(Hash, Option<hashtree_core::ObjectKey>)> =
+            HashSet::new();
+        let mut newly_verified: HashMap<VerifiedSubtreeKey, VerifiedSubtree> = HashMap::new();
+
+        if visited_count.saturating_add(root_node.links.len()) > limits.max_nodes {
+            return Err(PinTreeError::NodeLimitExceeded {
+                max_nodes: limits.max_nodes,
+            });
+        }
+
+        let merge_subtree = |subtree: &VerifiedSubtree,
+                             count_logical: bool,
+                             hashes: &mut HashMap<Hash, u64>,
+                             stored_size: &mut u64,
+                             total_size: &mut u64,
+                             visited_count: &mut usize|
+         -> std::result::Result<(), PinTreeError> {
+            *visited_count = visited_count.saturating_add(subtree.visited_nodes);
+            if *visited_count > limits.max_nodes {
+                return Err(PinTreeError::NodeLimitExceeded {
+                    max_nodes: limits.max_nodes,
+                });
+            }
+            if count_logical {
+                *total_size = total_size
+                    .checked_add(subtree.logical_bytes)
+                    .filter(|size| *size <= limits.max_bytes)
+                    .ok_or(PinTreeError::ByteLimitExceeded {
+                        max_bytes: limits.max_bytes,
+                    })?;
+            }
+            for &(hash, size) in subtree.tracked.iter() {
+                if hashes.insert(hash, size).is_none() {
+                    *stored_size = stored_size
+                        .checked_add(size)
+                        .filter(|size| *size <= limits.max_bytes)
+                        .ok_or(PinTreeError::ByteLimitExceeded {
+                            max_bytes: limits.max_bytes,
+                        })?;
+                }
+            }
+            Ok(())
+        };
+
+        for link in &root_node.links {
+            check_pin_cancelled(cancel)?;
+            match link.link_type {
+                LinkType::Blob => {
+                    total_size = total_size
+                        .checked_add(link.size)
+                        .filter(|size| *size <= limits.max_bytes)
+                        .ok_or(PinTreeError::ByteLimitExceeded {
+                            max_bytes: limits.max_bytes,
+                        })?;
+                    if direct_leaf_seen.insert((link.hash, link.key)) {
+                        visited_count = visited_count.saturating_add(1);
+                        if visited_count > limits.max_nodes {
+                            return Err(PinTreeError::NodeLimitExceeded {
+                                max_nodes: limits.max_nodes,
+                            });
+                        }
+                        direct_leaves.push(link.hash);
+                    }
+                }
+                LinkType::File => {
+                    total_size = total_size
+                        .checked_add(link.size)
+                        .filter(|size| *size <= limits.max_bytes)
+                        .ok_or(PinTreeError::ByteLimitExceeded {
+                            max_bytes: limits.max_bytes,
+                        })?;
+                    let child_key = (link.hash, link.key, false);
+                    let subtree = if let Some(cached) = newly_verified.get(&child_key).cloned() {
+                        cached
+                    } else if let Some(cached) =
+                        self.cached_verified_subtree(start_generation, &child_key)?
+                    {
+                        cached
+                    } else {
+                        let remaining = TreeIndexLimits {
+                            max_nodes: limits.max_nodes.saturating_sub(visited_count),
+                            max_bytes: limits.max_bytes,
+                        };
+                        let fresh = self
+                            .collect_subtree_uncached(
+                                tree,
+                                &link.to_cid(),
+                                false,
+                                false,
+                                false,
+                                remaining,
+                                cancel,
+                            )
+                            .await?;
+                        newly_verified.insert(child_key, fresh.clone());
+                        fresh
+                    };
+                    merge_subtree(
+                        &subtree,
+                        false,
+                        &mut hashes,
+                        &mut stored_size,
+                        &mut total_size,
+                        &mut visited_count,
+                    )?;
+                }
+                LinkType::Dir | LinkType::Fanout => {
+                    let child_key = (link.hash, link.key, true);
+                    let subtree = if let Some(cached) = newly_verified.get(&child_key).cloned() {
+                        cached
+                    } else if let Some(cached) =
+                        self.cached_verified_subtree(start_generation, &child_key)?
+                    {
+                        cached
+                    } else {
+                        let remaining = TreeIndexLimits {
+                            max_nodes: limits.max_nodes.saturating_sub(visited_count),
+                            max_bytes: limits.max_bytes,
+                        };
+                        let fresh = self
+                            .collect_subtree_uncached(
+                                tree,
+                                &link.to_cid(),
+                                true,
+                                true,
+                                false,
+                                remaining,
+                                cancel,
+                            )
+                            .await?;
+                        newly_verified.insert(child_key, fresh.clone());
+                        fresh
+                    };
+                    merge_subtree(
+                        &subtree,
+                        true,
+                        &mut hashes,
+                        &mut stored_size,
+                        &mut total_size,
+                        &mut visited_count,
+                    )?;
+                }
+            }
+        }
+
+        direct_leaves.sort_unstable();
+        direct_leaves.dedup();
+        let pending_leaves: Vec<Hash> = direct_leaves
+            .into_iter()
+            .filter(|hash| !hashes.contains_key(hash))
+            .collect();
+        for chunk in pending_leaves.chunks(VERIFY_BLOBS_CANCEL_CHUNK_SIZE) {
+            check_pin_cancelled(cancel)?;
+            let verified = self
+                .router
+                .verify_blobs_sync(chunk)
+                .map_err(|error| PinTreeError::Storage(error.to_string()))?;
+            for (&hash, status) in chunk.iter().zip(verified) {
+                match status {
+                    VerifiedLocalBlob::Verified(size) => {
+                        if hashes.insert(hash, size).is_none() {
+                            stored_size = stored_size
+                                .checked_add(size)
+                                .filter(|size| *size <= limits.max_bytes)
+                                .ok_or(PinTreeError::ByteLimitExceeded {
+                                    max_bytes: limits.max_bytes,
+                                })?;
+                        }
+                    }
+                    VerifiedLocalBlob::Missing => {
+                        return Err(PinTreeError::MissingDescendant {
+                            hash: to_hex(&hash),
+                        });
+                    }
+                    VerifiedLocalBlob::Corrupt => {
+                        return Err(PinTreeError::InvalidDag {
+                            hash: to_hex(&hash),
+                            message: "stored payload does not match its size or content hash"
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if self.router.delete_generation() == start_generation {
+            let root_tracked = Arc::new(hashes.iter().map(|(&h, &s)| (h, s)).collect::<Vec<_>>());
+            if let Ok(mut cache) = self.verified_subtrees.lock() {
+                for (key, subtree) in newly_verified {
+                    cache.insert(start_generation, key, subtree);
+                }
+                cache.insert(
+                    start_generation,
+                    root_key,
+                    VerifiedSubtree {
+                        tracked: root_tracked,
+                        logical_bytes: total_size,
+                        visited_nodes: visited_count,
+                    },
+                );
+            }
+        }
+
         Ok(TreeIndexPlan {
-            tracked_hashes: hashes,
+            tracked_hashes: hashes.into_keys().collect(),
             total_size,
         })
     }

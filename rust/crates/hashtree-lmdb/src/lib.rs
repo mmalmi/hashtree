@@ -2613,13 +2613,56 @@ impl LmdbBlobStore {
         total: usize,
         items: &[(Hash, &[u8])],
     ) -> Result<PutManyReport, StoreError> {
+        let mut sorted_indices = (0..items.len()).collect::<Vec<_>>();
+        sorted_indices.sort_unstable_by_key(|&idx| items[idx].0);
+        if sorted_indices.len() >= 128 {
+            // Prewarm cold `blobs` and `metadata` LMDB leaf pages in parallel
+            // read-only transactions before acquiring the single-threaded write txn.
+            let workers = (sorted_indices.len() / 32).clamp(2, 16);
+            let chunk_len = sorted_indices.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                let handles = sorted_indices
+                    .chunks(chunk_len)
+                    .map(|chunk| {
+                        scope.spawn(move || -> Result<(), StoreError> {
+                            let rtxn = self.env.read_txn().map_err(map_heed_error)?;
+                            let keys = chunk
+                                .iter()
+                                .map(|&idx| items[idx].0.as_slice())
+                                .collect::<Vec<_>>();
+                            let _ = self
+                                .blobs
+                                .contains_raw_keys_without_data(&rtxn, &keys)
+                                .map_err(map_heed_error)?;
+                            let _ = self
+                                .metadata
+                                .contains_raw_keys_without_data(&rtxn, &keys)
+                                .map_err(map_heed_error)?;
+                            Ok(())
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let mut first_err = None;
+                for handle in handles {
+                    if let Err(err) = handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    {
+                        first_err.get_or_insert(err);
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                Ok(())
+            })?;
+        }
+
         let mut wtxn = self.env.write_txn().map_err(map_heed_error)?;
         let mut report = PutManyReport {
             total,
             ..PutManyReport::default()
         };
-        let mut sorted_indices = (0..items.len()).collect::<Vec<_>>();
-        sorted_indices.sort_unstable_by_key(|&idx| items[idx].0);
         let sorted_keys = sorted_indices
             .iter()
             .map(|&idx| items[idx].0.as_slice())
@@ -2932,18 +2975,30 @@ impl LmdbBlobStore {
         let mut loose_external: Vec<(Hash, Option<u64>)> = Vec::new();
         let mut pack_groups: std::collections::BTreeMap<String, Vec<(u64, u64, Hash)>> =
             std::collections::BTreeMap::new();
-        {
+        let inspect_chunk = |hashes: &[Hash]| -> Result<
+            Result<
+                (
+                    Vec<(Hash, Option<u64>)>,
+                    std::collections::BTreeMap<String, Vec<(u64, u64, Hash)>>,
+                ),
+                VerifyBatchOutcome,
+            >,
+            StoreError,
+        > {
+            let mut chunk_loose = Vec::new();
+            let mut chunk_packs: std::collections::BTreeMap<String, Vec<(u64, u64, Hash)>> =
+                std::collections::BTreeMap::new();
             let rtxn = self
                 .env
                 .read_txn()
                 .map_err(|e| StoreError::Other(e.to_string()))?;
-            for hash in sorted_hashes {
+            for hash in hashes {
                 let Some(blob) = self
                     .blobs
                     .get(&rtxn, hash)
                     .map_err(|e| StoreError::Other(e.to_string()))?
                 else {
-                    return Ok(VerifyBatchOutcome::Missing);
+                    return Ok(Err(VerifyBatchOutcome::Missing));
                 };
                 if self.is_external_blob_ref(hash, blob) {
                     let expected_size = self
@@ -2953,16 +3008,54 @@ impl LmdbBlobStore {
                         .map(Self::decode_blob_meta)
                         .transpose()?
                         .map(|meta| meta.size);
-                    loose_external.push((*hash, expected_size));
+                    chunk_loose.push((*hash, expected_size));
                 } else if let Some(pack_ref) = Self::decode_external_pack_ref(blob)? {
-                    pack_groups.entry(pack_ref.name).or_default().push((
+                    chunk_packs.entry(pack_ref.name).or_default().push((
                         pack_ref.offset,
                         pack_ref.len,
                         *hash,
                     ));
                 } else if hashtree_core::sha256(blob) != *hash {
-                    return Ok(VerifyBatchOutcome::Corrupt);
+                    return Ok(Err(VerifyBatchOutcome::Corrupt));
                 }
+            }
+            Ok(Ok((chunk_loose, chunk_packs)))
+        };
+        if sorted_hashes.len() >= 128 {
+            let workers = (sorted_hashes.len() / 32).clamp(2, 16);
+            let chunk_len = sorted_hashes.len().div_ceil(workers);
+            let chunk_results = std::thread::scope(|scope| {
+                let handles = sorted_hashes
+                    .chunks(chunk_len)
+                    .map(|chunk| scope.spawn(move || inspect_chunk(chunk)))
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for result in chunk_results {
+                match result? {
+                    Ok((chunk_loose, chunk_packs)) => {
+                        loose_external.extend(chunk_loose);
+                        for (pack_name, entries) in chunk_packs {
+                            pack_groups.entry(pack_name).or_default().extend(entries);
+                        }
+                    }
+                    Err(outcome) => return Ok(outcome),
+                }
+            }
+        } else {
+            match inspect_chunk(sorted_hashes)? {
+                Ok((chunk_loose, chunk_packs)) => {
+                    loose_external = chunk_loose;
+                    pack_groups = chunk_packs;
+                }
+                Err(outcome) => return Ok(outcome),
             }
         }
 

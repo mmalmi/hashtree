@@ -189,3 +189,97 @@ async fn pin_tree_verifies_payload_hash_without_pool_validation() -> Result<()> 
     handle.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn pin_tree_reuses_verified_subtrees_invalidates_on_delete_and_honors_cancel() -> Result<()> {
+    use crate::storage::{PinTreeError, PRIORITY_OWN};
+    use std::sync::atomic::AtomicBool;
+
+    let temp = TempDir::new()?;
+    let store = Arc::new(HashtreeStore::with_options_and_backend(
+        temp.path(),
+        None,
+        64 * 1024 * 1024,
+        false,
+        &StorageBackend::Lmdb,
+    )?);
+    let tree = HashTree::new(HashTreeConfig::new(store.store_arc()).public());
+
+    let (blob_a, size_a) = tree.put(b"run-00 payload alpha").await?;
+    let (blob_b, size_b) = tree.put(b"run-00 payload beta").await?;
+    let run_0 = tree
+        .put_directory(vec![
+            DirEntry::from_cid("a", &blob_a)
+                .with_size(size_a)
+                .with_link_type(LinkType::Blob),
+            DirEntry::from_cid("b", &blob_b)
+                .with_size(size_b)
+                .with_link_type(LinkType::Blob),
+        ])
+        .await?;
+    let root_1 = tree
+        .put_directory(vec![
+            DirEntry::from_cid("run-00", &run_0).with_link_type(LinkType::Dir)
+        ])
+        .await?;
+
+    let limits = store.tree_index_limits();
+    // Cancellation aborts before writing any pin/index state.
+    let cancelled = AtomicBool::new(true);
+    let err = store
+        .pin_and_index_tree_cancellable(
+            &root_1,
+            "pinned",
+            Some("r1"),
+            PRIORITY_OWN,
+            limits,
+            Some(&cancelled),
+        )
+        .unwrap_err();
+    assert!(matches!(err, PinTreeError::Cancelled));
+    assert!(!store.is_pinned(&root_1.hash)?);
+    assert!(store.get_tree_meta(&root_1.hash)?.is_none());
+
+    // First full pin verifies and caches the run-00 subtree.
+    let res_1 = store.pin_and_index_tree(&root_1, "pinned", Some("r1"), PRIORITY_OWN, limits)?;
+    assert_eq!(res_1.indexed_hashes, 4);
+    assert_eq!(res_1.total_size, size_a + size_b);
+    assert!(!res_1.already_pinned);
+
+    // Second catalog root shares immutable run-00 and adds run-01.
+    let (blob_c, size_c) = tree.put(b"run-01 payload gamma").await?;
+    let run_1 = tree
+        .put_directory(vec![DirEntry::from_cid("c", &blob_c)
+            .with_size(size_c)
+            .with_link_type(LinkType::Blob)])
+        .await?;
+    let root_2 = tree
+        .put_directory(vec![
+            DirEntry::from_cid("run-00", &run_0).with_link_type(LinkType::Dir),
+            DirEntry::from_cid("run-01", &run_1).with_link_type(LinkType::Dir),
+        ])
+        .await?;
+    let res_2 = store.pin_and_index_tree(&root_2, "pinned", Some("r2"), PRIORITY_OWN, limits)?;
+    assert_eq!(res_2.indexed_hashes, 6);
+    assert_eq!(res_2.total_size, size_a + size_b + size_c);
+    assert!(!res_2.already_pinned);
+
+    // Deleting a blob through the router invalidates the cached subtree so a
+    // new root referencing it is rejected as MissingDescendant.
+    assert!(store.router().delete_sync(&blob_a.hash)?);
+    let (blob_d, size_d) = tree.put(b"run-02 payload delta").await?;
+    let root_3 = tree
+        .put_directory(vec![
+            DirEntry::from_cid("run-00", &run_0).with_link_type(LinkType::Dir),
+            DirEntry::from_cid("d", &blob_d)
+                .with_size(size_d)
+                .with_link_type(LinkType::Blob),
+        ])
+        .await?;
+    let missing = store
+        .pin_and_index_tree(&root_3, "pinned", Some("r3"), PRIORITY_OWN, limits)
+        .unwrap_err();
+    assert!(matches!(missing, PinTreeError::MissingDescendant { .. }));
+    assert!(!store.is_pinned(&root_3.hash)?);
+    Ok(())
+}

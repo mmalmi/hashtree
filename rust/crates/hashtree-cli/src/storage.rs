@@ -1764,6 +1764,8 @@ enum S3SyncMessage {
 pub struct StorageRouter {
     /// Primary local store (always used)
     local: Arc<LocalStore>,
+    /// Monotonic counter incremented whenever any blob is deleted through this router.
+    delete_generation: std::sync::atomic::AtomicU64,
     /// Optional S3 client for backup
     #[cfg(feature = "s3")]
     s3_client: Option<aws_sdk_s3::Client>,
@@ -1842,6 +1844,7 @@ impl StorageRouter {
     pub fn new(local: Arc<LocalStore>) -> Self {
         Self {
             local,
+            delete_generation: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "s3")]
             s3_client: None,
             #[cfg(feature = "s3")]
@@ -1851,6 +1854,14 @@ impl StorageRouter {
             #[cfg(feature = "s3")]
             sync_tx: None,
         }
+    }
+
+    pub(crate) fn delete_generation(&self) -> u64 {
+        self.delete_generation.load(Ordering::Acquire)
+    }
+
+    fn bump_delete_generation(&self) {
+        self.delete_generation.fetch_add(1, Ordering::Release);
     }
 
     pub fn force_sync(&self) -> Result<(), StoreError> {
@@ -2004,6 +2015,7 @@ impl StorageRouter {
 
         Ok(Self {
             local,
+            delete_generation: std::sync::atomic::AtomicU64::new(0),
             s3_client: Some(s3_client),
             s3_bucket: Some(bucket),
             s3_prefix: prefix,
@@ -2247,6 +2259,9 @@ impl StorageRouter {
     /// Delete data from both local and S3 stores
     pub fn delete_sync(&self, hash: &Hash) -> Result<bool, StoreError> {
         let deleted = self.local.delete_sync(hash)?;
+        if deleted {
+            self.bump_delete_generation();
+        }
 
         // Queue S3 delete if configured
         #[cfg(feature = "s3")]
@@ -2259,6 +2274,9 @@ impl StorageRouter {
 
     pub fn delete_many_sync(&self, hashes: &[Hash]) -> Result<usize, StoreError> {
         let deleted = self.local.delete_many_sync(hashes)?;
+        if deleted > 0 {
+            self.bump_delete_generation();
+        }
 
         #[cfg(feature = "s3")]
         if let Some(ref tx) = self.sync_tx {
@@ -2273,11 +2291,19 @@ impl StorageRouter {
     /// Delete data from local store only (don't propagate to S3)
     /// Used for eviction where we want to keep archives and cold tiers intact.
     pub fn delete_local_only(&self, hash: &Hash) -> Result<bool, StoreError> {
-        self.local.delete_writable_sync(hash)
+        let deleted = self.local.delete_writable_sync(hash)?;
+        if deleted {
+            self.bump_delete_generation();
+        }
+        Ok(deleted)
     }
 
     pub fn delete_many_local_only(&self, hashes: &[Hash]) -> Result<usize, StoreError> {
-        self.local.delete_many_writable_sync(hashes)
+        let deleted = self.local.delete_many_writable_sync(hashes)?;
+        if deleted > 0 {
+            self.bump_delete_generation();
+        }
+        Ok(deleted)
     }
 
     pub fn full_deletes_blocked(&self) -> bool {
@@ -2552,6 +2578,8 @@ pub struct HashtreeStore {
     blob_access_update_inflight: Arc<AtomicBool>,
     /// Immutable file chunk metadata cache for hot range-read workloads.
     file_metadata_cache: Mutex<LruCache<Hash, Arc<FileChunkMetadata>>>,
+    /// In-memory cache of subtrees already SHA-256 verified by pin/index walks.
+    verified_subtrees: Mutex<retention::VerifiedSubtreeCache>,
 }
 
 impl HashtreeStore {
@@ -2841,6 +2869,7 @@ impl HashtreeStore {
             blob_access_update_gate: BlobAccessUpdateGate::default(),
             blob_access_update_inflight: Arc::new(AtomicBool::new(false)),
             file_metadata_cache: Mutex::new(LruCache::new(file_metadata_cache_entries())),
+            verified_subtrees: Mutex::new(retention::VerifiedSubtreeCache::new()),
         })
     }
 

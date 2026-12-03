@@ -12,8 +12,8 @@ use crate::StoredNostrEvent;
 
 mod best_effort;
 pub use best_effort::{
-    fetch_catchup_author_with_coverage, CatchupAuthorResult, CatchupRunSources,
-    CatchupSourceCoverage, CatchupSourceStatus,
+    fetch_catchup_author_with_coverage, fetch_catchup_author_with_coverage_parallel,
+    CatchupAuthorResult, CatchupRunSources, CatchupSourceCoverage, CatchupSourceStatus,
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

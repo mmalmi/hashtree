@@ -6,8 +6,8 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use hashtree_cli::{Config, HashtreeStore};
 use hashtree_nostr::catchup::{
-    fetch_catchup_author_with_coverage, CatchupPolicy, CatchupRunSources, CatchupSourceMode,
-    CatchupState, DEFAULT_CATCHUP_OVERLAP_SECS,
+    fetch_catchup_author_with_coverage_parallel, CatchupPolicy, CatchupRunSources,
+    CatchupSourceMode, CatchupState, DEFAULT_CATCHUP_OVERLAP_SECS,
 };
 use hashtree_nostr::{prepare_append_events, NostrEventStore, NostrEventStoreOptions};
 use sha2::{Digest, Sha256};
@@ -232,13 +232,13 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
         read_cache.clone(),
         NostrEventStoreOptions {
             index_commit_batch_size: Some(state.policy.index_commit_batch_size),
-            btree_update_concurrency: Some(if local_only { 8 } else { 4 }),
+            btree_update_concurrency: Some(if local_only { 16 } else { 4 }),
             ..Default::default()
         },
     )
-    // The local router performs synchronous reads. Eight bounded workers won
-    // the cold-Pool sweep; keep optional remote storage on its existing path.
-    .with_index_read_concurrency(if local_only { 8 } else { 1 })
+    // The local router performs synchronous reads. Sixteen bounded workers keep
+    // mirrored RAID/NCQ queues fed; keep optional remote storage on its existing path.
+    .with_index_read_concurrency(if local_only { 16 } else { 1 })
     .with_index_write_buffer_bytes(usize::from(args.index_write_buffer_mib) * 1024 * 1024);
     if repair_bridge_active {
         repair_witness
@@ -275,8 +275,18 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     let run_sources = CatchupRunSources::default();
     // Four total authors includes the writer and buffered results, and fits the
     // existing four-subscription P2P budget without shortening observations.
+    // Each worker owns one persistent connection per relay so relays paginate in parallel.
     let sources: [_; 4] = std::array::from_fn(|_| {
-        relay::RelaySource::new(policy.fetch_timeout_secs, policy.max_bytes_per_author)
+        policy
+            .relays
+            .iter()
+            .map(|relay| {
+                (
+                    relay.clone(),
+                    relay::RelaySource::new(policy.fetch_timeout_secs, policy.max_bytes_per_author),
+                )
+            })
+            .collect::<Vec<_>>()
     });
     let pubsub_timeout =
         std::time::Duration::from_millis(config.server.fips_request_timeout_ms.max(250))
@@ -305,7 +315,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                 let started = Instant::now();
                 let events = async {
                     let filter = pubsub::filter(&policy, &authors[ordinal], pass_since, pass_until)?;
-                    let relay_fetch = fetch_catchup_author_with_coverage(
+                    let relay_fetch = fetch_catchup_author_with_coverage_parallel(
                         &mut source, &policy, &run_sources, &authors[ordinal], pass_since, pass_until,
                     );
                     let peer_fetch = async {
