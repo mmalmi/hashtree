@@ -11,9 +11,9 @@
   "apps": [
     {
       "id": "social",
-      "commit": "b81b54ce7257b085f135c78798f4798e50c1cb6a",
+      "commit": "efb1a94fdeec080028038b2ef8924f46aa2c538e",
       "archive": "archives/social-source.tar.gz",
-      "archiveSha256": "cf9aa638928852668797bfe3eb2dd5a7a50af4f21fec161af9bd534ec00ae279",
+      "archiveSha256": "1d502ace1eec62ab36033253fda0f5f9c5d1217aaaccf7b43443cdc0440e4d93",
       "lockSha256": "122a74713fa907fa468624b53c1b5b2b17bc5120dbd0f8f231b53122213018ca",
       "packageManager": "pnpm@10.28.2",
       "configSha256": "2a52cb36d2d75ee9c22a27148f5a73726f9769b31f8dcc8b22d97bdb22be10e8",
@@ -25,8 +25,9 @@
         "tests/guest-account-ui.spec.ts": "b3aa63b09a0863f4efa0f978d033d090aaa4aaa540f2e8db7562a46deef08e43",
         "tests/mobile-navigation.spec.ts": "1024cabeeff4fbe67ee2480da459c6bce68c4bf55b57890172e95a3f6a007929",
         "tests/home-feed-stability-ui.spec.ts": "cd58ad1ec08b493f7de38afa05b56cd5b08ef9cc9112e51d7770aecede4019b4",
-        "tests/thread-recursive-ui.spec.ts": "316013e1e85af9ac7bf150f0b09a927997821d025ede1c8e040ab4c6f7299c0b",
-        "tests/thread-pagination-ui.spec.ts": "06fbddae4dc2eeed06a12b2c98cbdc59589187b8552a328764283ac2adbb6ad1"
+        "tests/thread-recursive-ui.spec.ts": "97d35af1a4940d9b471f63e235db30bb1f803ea088bab3d0d17e105b4d153451",
+        "tests/thread-pagination-ui.spec.ts": "06fbddae4dc2eeed06a12b2c98cbdc59589187b8552a328764283ac2adbb6ad1",
+        "tests/archive-engagement-ui.spec.ts": "8a57c4cab4f21c26dfac7170882b44cb88130ab25e86bd457e6557a62d58c76b"
       },
       "env": {
         "PLAYWRIGHT_PORT": "4181",
