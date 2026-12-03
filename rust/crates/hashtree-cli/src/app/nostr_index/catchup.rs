@@ -65,12 +65,16 @@ pub(crate) struct CatchupArgs {
     fetch_timeout_secs: u64,
     #[arg(long, default_value_t = 256)]
     index_commit_batch_size: usize,
+    /// Commit up to this many consecutive authors together in one index build when
+    /// their combined events fit within `--index-commit-batch-size` (runtime tuning only).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=64))]
+    author_commit_batch_size: u16,
     /// Immutable read-cache payload budget in MiB (0 disables; not resume policy).
-    #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u16).range(0..=256))]
+    #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u16).range(0..=2048))]
     read_cache_mib: u16,
     /// Coalesce index projection writes below this MiB threshold (0 disables).
     /// Runtime tuning only; every event commit still flushes before checkpointing.
-    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u16).range(0..=64))]
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u16).range(0..=256))]
     index_write_buffer_mib: u16,
     /// Log content-free append phase starts and batch counts to stderr.
     /// Diagnostic only; batch completion is not an author checkpoint.
@@ -288,6 +292,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     } else {
         None
     };
+    let author_commit_batch_size = usize::from(args.author_commit_batch_size);
     let pipeline_result = pipeline::run(
         sources,
         state.next_author..end,
@@ -326,8 +331,8 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                 )
             }
         },
-        (root, state),
-        |(root, state), ordinal, (fetched, supplement, fetch_ms, author_started)| {
+        (root, state, PendingAuthorBatch::default()),
+        |(mut root, mut state, mut pending), ordinal, (fetched, supplement, fetch_ms, author_started)| {
             let author = &authors[ordinal];
             let store = &store;
             let event_store = &event_store;
@@ -341,9 +346,92 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
             async move {
                 // Fetches may finish out of order, but there is exactly one
                 // writer and its next author must match the saved frontier.
-                anyhow::ensure!(ordinal == state.next_author, "catchup author order changed");
+                let expected_ordinal = state.next_author + pending.authors.len();
+                anyhow::ensure!(ordinal == expected_ordinal, "catchup author order changed");
                 let received = fetched.events.len() as u64;
                 let events = prepare_append_events(fetched.events);
+                let batch_limit = state.policy.index_commit_batch_size;
+                let has_resume_cursor =
+                    append_checkpoint.as_ref().is_some() && ordinal == resume_author;
+                let force_single = author_commit_batch_size <= 1
+                    || has_resume_cursor
+                    || events.len() > batch_limit;
+
+                if !force_single {
+                    if !pending.is_empty() && pending.events.len() + events.len() > batch_limit {
+                        (root, state) = flush_pending_author_batch(
+                            root,
+                            state,
+                            &mut pending,
+                            store,
+                            event_store,
+                            read_cache,
+                            state_file,
+                            coverage_directory,
+                            author_count,
+                            trace_append,
+                            trace_budget,
+                        )
+                        .await?;
+                    }
+                    let reconciliation = event_store
+                        .reconcile_author_note_ids_for_append(&root, author, &events)
+                        .await
+                        .with_context(|| format!("reconcile retained note IDs for author {author}"))?;
+                    if reconciliation.ids_restored == 0 {
+                        pending.push(
+                            coverage::BatchAuthorCoverage {
+                                author: author.clone(),
+                                received,
+                                sources: fetched.sources,
+                                pubsub: supplement,
+                            },
+                            events,
+                            reconciliation.entries_scanned,
+                            fetch_ms,
+                            author_started,
+                        );
+                        if pending.authors.len() >= author_commit_batch_size
+                            || pending.events.len() >= batch_limit
+                        {
+                            (root, state) = flush_pending_author_batch(
+                                root,
+                                state,
+                                &mut pending,
+                                store,
+                                event_store,
+                                read_cache,
+                                state_file,
+                                coverage_directory,
+                                author_count,
+                                trace_append,
+                                trace_budget,
+                            )
+                            .await?;
+                        }
+                        return Ok((root, state, pending));
+                    }
+                    // Rare author ID restoration mutated root: flush prior batch first, then
+                    // fall through to single-author commit on the freshly committed root.
+                }
+
+                if !pending.is_empty() {
+                    (root, state) = flush_pending_author_batch(
+                        root,
+                        state,
+                        &mut pending,
+                        store,
+                        event_store,
+                        read_cache,
+                        state_file,
+                        coverage_directory,
+                        author_count,
+                        trace_append,
+                        trace_budget,
+                    )
+                    .await?;
+                }
+
                 let append_started = Instant::now();
                 let trace = progress::AppendTrace::new(trace_append, ordinal, trace_budget);
                 let resumed = append_checkpoint.as_ref().filter(|_| ordinal == resume_author);
@@ -441,7 +529,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                     write_calls,
                     submitted_write_bytes
                 );
-                Ok((next_root, state))
+                Ok((next_root, state, pending))
             }
         },
     )
@@ -449,7 +537,24 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     if let Some(runtime) = pubsub_runtime {
         runtime.shutdown().await;
     }
-    let (_, state) = pipeline_result?;
+    let (mut root, mut state, mut pending) = pipeline_result?;
+    if !pending.is_empty() {
+        (root, state) = flush_pending_author_batch(
+            root,
+            state,
+            &mut pending,
+            &store,
+            &event_store,
+            &read_cache,
+            &state_file,
+            &coverage_directory,
+            authors.len(),
+            trace_append,
+            &trace_budget,
+        )
+        .await?;
+    }
+    let _ = root;
     let mut output = serde_json::json!({
         "format": "hashtree/nostr-index-catchup@2",
         "root": state.root,
@@ -464,4 +569,143 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     output["source_mode"] = serde_json::json!(state.policy.source_mode);
     println!("{output}");
     Ok(())
+}
+
+#[derive(Default)]
+struct PendingAuthorBatch {
+    authors: Vec<coverage::BatchAuthorCoverage>,
+    events: Vec<hashtree_nostr::StoredNostrEvent>,
+    ids_scanned: u64,
+    fetch_ms: u128,
+    started: Option<Instant>,
+}
+
+impl PendingAuthorBatch {
+    fn is_empty(&self) -> bool {
+        self.authors.is_empty()
+    }
+
+    fn push(
+        &mut self,
+        author: coverage::BatchAuthorCoverage,
+        events: Vec<hashtree_nostr::StoredNostrEvent>,
+        ids_scanned: u64,
+        fetch_ms: u128,
+        started: Instant,
+    ) {
+        self.authors.push(author);
+        self.events.extend(events);
+        self.ids_scanned = self.ids_scanned.saturating_add(ids_scanned);
+        self.fetch_ms = self.fetch_ms.saturating_add(fetch_ms);
+        if self.started.is_none() {
+            self.started = Some(started);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_pending_author_batch<S: hashtree_core::Store>(
+    root: hashtree_core::Cid,
+    state: CatchupState,
+    pending: &mut PendingAuthorBatch,
+    store: &HashtreeStore,
+    event_store: &NostrEventStore<read_cache::CatchupReadCache<S>>,
+    read_cache: &Arc<read_cache::CatchupReadCache<S>>,
+    state_file: &std::path::Path,
+    coverage_directory: &std::path::Path,
+    author_count: usize,
+    trace_append: bool,
+    trace_budget: &progress::TraceBudget,
+) -> Result<(hashtree_core::Cid, CatchupState)> {
+    let authors = std::mem::take(&mut pending.authors);
+    let raw_events = std::mem::take(&mut pending.events);
+    let ids_scanned = std::mem::take(&mut pending.ids_scanned);
+    let fetch_ms = std::mem::take(&mut pending.fetch_ms);
+    let batch_started = pending.started.take().unwrap_or_else(Instant::now);
+
+    let batch_authors = authors.len();
+    let total_received: u64 = authors.iter().map(|author| author.received).sum();
+    let last_ordinal = state.next_author + batch_authors - 1;
+    let events = prepare_append_events(raw_events);
+
+    let append_started = Instant::now();
+    let trace = progress::AppendTrace::new(trace_append, last_ordinal, trace_budget);
+    trace.phase(progress::AuthorPhase::Append, read_cache);
+    let next_root = if events.is_empty() {
+        root
+    } else {
+        let observer = |mut row: hashtree_nostr::NostrAppendProgress| {
+            row.batches = 1;
+            trace.batch(row, read_cache);
+        };
+        let report = event_store
+            .build_with_superseded_nodes_and_observer(
+                Some(&root),
+                events,
+                trace_append.then_some(&observer),
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "append catchup author batch ending {}; {}",
+                    last_ordinal,
+                    store.physical_space_status()
+                )
+            })?;
+        report
+            .root
+            .context("catchup writer discarded its nonempty base root")?
+    };
+    let append_ms = append_started.elapsed().as_millis();
+
+    trace.phase(progress::AuthorPhase::Validate, read_cache);
+    let validate_started = Instant::now();
+    event_store.validate_index_root(Some(&next_root)).await?;
+    let validate_ms = validate_started.elapsed().as_millis();
+
+    trace.phase(progress::AuthorPhase::Sync, read_cache);
+    let sync_started = Instant::now();
+    if total_received > 0 {
+        store.force_sync().context("force-sync catchup blocks")?;
+    }
+    let sync_ms = sync_started.elapsed().as_millis();
+
+    trace.phase(progress::AuthorPhase::Checkpoint, read_cache);
+    let checkpoint_started = Instant::now();
+    let next_state = coverage::commit_batch_with_pubsub(
+        store,
+        coverage_directory,
+        state_file,
+        &state,
+        cid_to_nhash(&next_root)?,
+        authors,
+    )?;
+    trace.phase(progress::AuthorPhase::Saved, read_cache);
+
+    let (read_hits, read_misses, cache_bytes, cache_entries) = read_cache.read_stats();
+    let (write_calls, submitted_write_bytes) = read_cache.write_stats();
+    eprintln!(
+        "Nostr catchup checkpoint: authors={}/{} interval={}..{} events_received={} author_events={} batch_authors={} ids_scanned={} ids_restored=0 fetch_ms={} append_ms={} validate_ms={} sync_ms={} checkpoint_ms={} elapsed_ms={} read_cache_hits={} read_cache_misses={} read_cache_bytes={} read_cache_entries={} store_write_calls={} store_submitted_write_bytes={}",
+        next_state.next_author,
+        author_count,
+        next_state.pass_since,
+        next_state.pass_until,
+        next_state.events_received,
+        total_received,
+        batch_authors,
+        ids_scanned,
+        fetch_ms,
+        append_ms,
+        validate_ms,
+        sync_ms,
+        checkpoint_started.elapsed().as_millis(),
+        batch_started.elapsed().as_millis(),
+        read_hits,
+        read_misses,
+        cache_bytes,
+        cache_entries,
+        write_calls,
+        submitted_write_bytes
+    );
+    Ok((next_root, next_state))
 }

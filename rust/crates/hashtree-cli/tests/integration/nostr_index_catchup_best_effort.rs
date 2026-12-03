@@ -1018,3 +1018,56 @@ async fn catchup_selected_missing_body_preserves_author_frontier_and_old_root() 
     assert_eq!(saved["events_received"], 0);
     assert!(saved["coverage_head"].is_null());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_multi_author_commit_batch_produces_equivalent_root_and_coverage_chain() {
+    let (authors, old, healthy, _) = fixture();
+    let temp = TempDir::new().unwrap();
+    let root = seed(&temp, &old, &authors).await;
+    let relay = Relay::new(healthy.clone(), false).await;
+
+    let mut command = catchup(&temp, &root, &[&relay]);
+    command.args(["--author-commit-batch-size", "3"]);
+    let raw = output(command).await;
+    let stderr = String::from_utf8_lossy(&raw.stderr).into_owned();
+    let result = success(raw);
+
+    assert_eq!(result["next_author"], 5);
+    assert_eq!(result["events_received"], 5);
+    // 5 authors with batch size 3 -> 2 commits (batch_authors=3 and batch_authors=2).
+    assert!(
+        stderr.contains("batch_authors=3") && stderr.contains("batch_authors=2"),
+        "expected two multi-author batch commits in stderr:\n{stderr}"
+    );
+
+    let found = query(&temp, result["root"].as_str().unwrap()).await;
+    let actual = found["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap().to_owned())
+        .collect::<BTreeSet<_>>();
+    let expected = old
+        .iter()
+        .chain(&healthy)
+        .map(|e| e.id.to_hex())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(actual, expected);
+
+    // Verify full 5-author linked coverage chain: batch 1 binds root at ordinal 2, batch 2 at ordinal 4.
+    let records = coverage_chain(&temp);
+    assert_eq!(records.len(), 5);
+    let mut running_root = root.clone();
+    for (ordinal, receipt) in records.iter().enumerate() {
+        assert_eq!(receipt["ordinal"], ordinal);
+        assert_eq!(receipt["author"], authors[ordinal]);
+        assert_eq!(receipt["before_root"], running_root);
+        running_root = receipt["after_root"].as_str().unwrap().to_owned();
+    }
+    assert_eq!(running_root, result["root"].as_str().unwrap());
+    assert_eq!(records[0]["after_root"], root);
+    assert_eq!(records[1]["after_root"], root);
+    assert_ne!(records[2]["after_root"], root);
+    assert_eq!(records[3]["after_root"], records[2]["after_root"]);
+    assert_eq!(records[4]["after_root"], result["root"]);
+}

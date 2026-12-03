@@ -232,6 +232,13 @@ fn persist_with_pubsub(
     persist_bytes(store, directory, &path, &bytes)?;
     Ok(head)
 }
+pub(super) struct BatchAuthorCoverage {
+    pub author: String,
+    pub received: u64,
+    pub sources: Vec<CatchupSourceCoverage>,
+    pub pubsub: Option<super::pubsub::Receipt>,
+}
+
 pub(super) fn commit_with_pubsub(
     store: &HashtreeStore,
     directory: &Path,
@@ -248,6 +255,44 @@ pub(super) fn commit_with_pubsub(
     store.admit_checkpoint_write(checkpoint, serde_json::to_vec(&after)?.len() + 1)?;
     super::super::persist_json_atomic(checkpoint, &after, "Nostr catchup checkpoint")?;
     Ok(after)
+}
+
+/// Persist one linked per-author coverage receipt for every author in a batched
+/// commit, binding the final receipt to `final_root`, then atomically advance
+/// the checkpoint once.
+pub(super) fn commit_batch_with_pubsub(
+    store: &HashtreeStore,
+    directory: &Path,
+    checkpoint: &Path,
+    before: &CatchupState,
+    final_root: String,
+    batch: Vec<BatchAuthorCoverage>,
+) -> Result<CatchupState> {
+    ensure!(!batch.is_empty(), "coverage batch must not be empty");
+    let total = batch.len();
+    let mut step_before = before.clone();
+    for (index, item) in batch.into_iter().enumerate() {
+        let mut step_after = step_before.clone();
+        step_after.next_author += 1;
+        step_after.events_received = step_after.events_received.saturating_add(item.received);
+        if index + 1 == total {
+            step_after.root = final_root.clone();
+        }
+        let head = persist_with_pubsub(
+            store,
+            directory,
+            &step_before,
+            &step_after,
+            &item.author,
+            item.sources,
+            item.pubsub,
+        )?;
+        step_after.coverage_head = Some(head);
+        step_before = step_after;
+    }
+    store.admit_checkpoint_write(checkpoint, serde_json::to_vec(&step_before)?.len() + 1)?;
+    super::super::persist_json_atomic(checkpoint, &step_before, "Nostr catchup checkpoint")?;
+    Ok(step_before)
 }
 fn validate_pubsub(state: &CatchupState, receipt: Option<&super::pubsub::Receipt>) -> Result<()> {
     if let Some(receipt) = receipt {
@@ -556,5 +601,76 @@ mod tests {
             canonical(&value).unwrap(),
             r#"{"a":"value","z":[3,{"a":1,"b":2}]}"#
         );
+    }
+
+    #[test]
+    fn commit_batch_links_all_author_receipts_and_binds_final_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = store(&temp.path().join("store"));
+        let directory = temp.path().join("coverage");
+        let checkpoint = temp.path().join("catchup-state.json");
+        let mut before = state();
+        let authors = vec!["a".repeat(64), "b".repeat(64), "c".repeat(64)];
+        before.policy.author_count = authors.len();
+        let final_root = hashtree_core::nhash_encode(&[9u8; 32]).unwrap();
+
+        let after = commit_batch_with_pubsub(
+            &storage,
+            &directory,
+            &checkpoint,
+            &before,
+            final_root.clone(),
+            vec![
+                BatchAuthorCoverage {
+                    author: authors[0].clone(),
+                    received: 2,
+                    sources: sources(),
+                    pubsub: None,
+                },
+                BatchAuthorCoverage {
+                    author: authors[1].clone(),
+                    received: 0,
+                    sources: sources(),
+                    pubsub: None,
+                },
+                BatchAuthorCoverage {
+                    author: authors[2].clone(),
+                    received: 5,
+                    sources: sources(),
+                    pubsub: None,
+                },
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(after.next_author, 3);
+        assert_eq!(after.events_received, 7);
+        assert_eq!(after.root, final_root);
+        validate_head(&directory, &after, &authors).unwrap();
+
+        // Walk the linked coverage chain backwards from after.coverage_head to None.
+        let mut chain = Vec::new();
+        let mut cursor = after.coverage_head.clone();
+        while let Some(head) = cursor {
+            let bytes = read(&receipt_path(&directory, &head).unwrap()).unwrap();
+            assert_eq!(sha(&bytes), head);
+            let receipt: Receipt = serde_json::from_slice(&bytes).unwrap();
+            cursor = receipt.previous_head.clone();
+            chain.push(receipt);
+        }
+        chain.reverse();
+        assert_eq!(chain.len(), 3);
+        assert_eq!(chain[0].ordinal, 0);
+        assert_eq!(chain[0].before_root, before.root);
+        assert_eq!(chain[0].after_root, before.root);
+        assert_eq!(chain[0].events_received, 2);
+        assert_eq!(chain[1].ordinal, 1);
+        assert_eq!(chain[1].before_root, before.root);
+        assert_eq!(chain[1].after_root, before.root);
+        assert_eq!(chain[1].events_received, 0);
+        assert_eq!(chain[2].ordinal, 2);
+        assert_eq!(chain[2].before_root, before.root);
+        assert_eq!(chain[2].after_root, final_root);
+        assert_eq!(chain[2].events_received, 5);
     }
 }
