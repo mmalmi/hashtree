@@ -2436,3 +2436,48 @@ fn verify_blobs_sync_covers_inline_packs_loose_and_pool_members() {
         "unexpected error: {pool_err}"
     );
 }
+
+#[test]
+fn put_many_optimistic_chunks_large_batch_across_pool_commits() {
+    let temp = TempDir::new().expect("tempdir");
+    let catalog = temp.path().join("catalog");
+    let member_dir = temp.path().join("member");
+    fs::create_dir_all(&catalog).unwrap();
+    fs::create_dir_all(&member_dir).unwrap();
+
+    let mut cfg = PoolStoreConfig::default();
+    cfg.temperature.enabled = false;
+    let pool = PoolStore::open(&catalog, cfg).expect("open pool");
+    pool.add_member(PoolMemberConfig::new(member_dir, 64 * 1024 * 1024))
+        .expect("add member");
+
+    let items: Vec<(Hash, Vec<u8>)> = (0..1300u32)
+        .map(|i| {
+            let data = format!("pool-chunked-item-{i:04}").into_bytes();
+            (sha256(&data), data)
+        })
+        .collect();
+    let report = pool
+        .put_many_optimistic_report_sync(&items)
+        .expect("chunked put_many_optimistic_report_sync");
+    assert_eq!(report.total, 1300);
+    assert_eq!(report.inserted, 1300);
+    assert_eq!(report.inserted_hashes.len(), 1300);
+    assert_eq!(
+        report.inserted_hashes[0], items[0].0,
+        "report preserves caller order"
+    );
+    assert_eq!(
+        report.inserted_hashes[1299], items[1299].0,
+        "report preserves caller order at tail"
+    );
+    assert_eq!(
+        pool.put_many_optimistic_sync(&items)
+            .expect("repeat chunked batch"),
+        0
+    );
+    assert_eq!(
+        pool.get_sync(&items[1299].0).expect("get tail").as_deref(),
+        Some(items[1299].1.as_slice())
+    );
+}

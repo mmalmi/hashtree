@@ -904,7 +904,23 @@ impl PoolStore {
         // write walks B-tree pages monotonically left-to-right.
         unique.sort_unstable_by_key(|(hash, _)| *hash);
 
+        // Process large batches in bounded chunks so pages prewarmed in
+        // parallel stay hot in the OS page cache across Pending -> member
+        // write -> verify -> Stored commits even under concurrent host I/O.
+        const POOL_PUT_MANY_COMMIT_CHUNK: usize = 1024;
         let mut inserted = HashSet::new();
+        for chunk in unique.chunks(POOL_PUT_MANY_COMMIT_CHUNK) {
+            self.put_many_unique_chunk(chunk, verify_existing, &mut inserted)?;
+        }
+        Ok(put_many_report(items.len(), &ordered, &inserted))
+    }
+
+    fn put_many_unique_chunk(
+        &self,
+        unique: &[(Hash, &Vec<u8>)],
+        verify_existing: bool,
+        inserted: &mut HashSet<Hash>,
+    ) -> Result<(), StoreError> {
         let mut existing_to_check = Vec::new();
         let mut missing = Vec::new();
         if unique.len() >= 128 {
@@ -954,7 +970,7 @@ impl PoolStore {
             }
         } else {
             let rtxn = self.env.read_txn().map_err(map_heed)?;
-            for (hash, data) in unique {
+            for &(hash, data) in unique {
                 if let Some(encoded) = self.locations.get(&rtxn, &hash).map_err(map_heed)? {
                     let location = LocationRecord::decode(encoded)?;
                     if verify_existing || matches!(location, LocationRecord::Pending { .. }) {
@@ -971,7 +987,7 @@ impl PoolStore {
             }
         }
         if missing.is_empty() {
-            return Ok(put_many_report(items.len(), &ordered, &inserted));
+            return Ok(());
         }
 
         let assignments = self.choose_write_members_for_batch(&missing)?;
@@ -1185,7 +1201,7 @@ impl PoolStore {
             }
         }
         wtxn.commit().map_err(map_heed)?;
-        Ok(put_many_report(items.len(), &ordered, &inserted))
+        Ok(())
     }
 
     pub fn put_many_sync(&self, items: &[(Hash, Vec<u8>)]) -> Result<usize, StoreError> {

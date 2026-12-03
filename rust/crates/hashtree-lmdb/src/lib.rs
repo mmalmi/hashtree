@@ -2327,7 +2327,7 @@ impl LmdbBlobStore {
         }
 
         if sorted_hashes.len() >= 128 {
-            let workers = (sorted_hashes.len() / 32).clamp(2, 8);
+            let workers = (sorted_hashes.len() / 32).clamp(2, 16);
             let chunk_len = sorted_hashes.len().div_ceil(workers);
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);
@@ -2638,6 +2638,12 @@ impl LmdbBlobStore {
                                 .metadata
                                 .contains_raw_keys_without_data(&rtxn, &keys)
                                 .map_err(map_heed_error)?;
+                            if !self.pins.is_empty(&rtxn).map_err(map_heed_error)? {
+                                let _ = self
+                                    .pins
+                                    .contains_raw_keys_without_data(&rtxn, &keys)
+                                    .map_err(map_heed_error)?;
+                            }
                             Ok(())
                         })
                     })
@@ -2882,6 +2888,7 @@ impl LmdbBlobStore {
         &self,
         items: &[(Hash, &[u8])],
     ) -> Result<PutManyReport, StoreError> {
+        const LMDB_PUT_MANY_COMMIT_CHUNK: usize = 1024;
         let total = items.len();
         if items.is_empty() {
             return Ok(PutManyReport::default());
@@ -2898,6 +2905,47 @@ impl LmdbBlobStore {
                 }
             })
             .collect::<Vec<_>>();
+
+        let pack_external = self
+            .external_blobs
+            .as_ref()
+            .and_then(|config| config.pack_target_bytes)
+            .is_some();
+        if write_items.len() <= LMDB_PUT_MANY_COMMIT_CHUNK || pack_external {
+            return self.put_many_refs_single_chunk(total, &write_items);
+        }
+
+        // Chunk large inline LMDB writes into bounded sorted windows so pages
+        // prewarmed in parallel stay resident in OS page cache until the write
+        // transaction commits (instead of being evicted by concurrent host I/O).
+        let mut sorted_items = write_items.clone();
+        sorted_items.sort_unstable_by_key(|(hash, _)| *hash);
+        let mut inserted_set = HashSet::new();
+        let mut total_inserted_bytes = 0u64;
+        for chunk in sorted_items.chunks(LMDB_PUT_MANY_COMMIT_CHUNK) {
+            let chunk_report = self.put_many_refs_single_chunk(chunk.len(), chunk)?;
+            total_inserted_bytes = total_inserted_bytes.saturating_add(chunk_report.inserted_bytes);
+            inserted_set.extend(chunk_report.inserted_hashes);
+        }
+        let mut report = PutManyReport {
+            total,
+            inserted: inserted_set.len(),
+            inserted_bytes: total_inserted_bytes,
+            inserted_hashes: Vec::with_capacity(inserted_set.len()),
+        };
+        for (hash, _) in &write_items {
+            if inserted_set.contains(hash) {
+                report.inserted_hashes.push(*hash);
+            }
+        }
+        Ok(report)
+    }
+
+    fn put_many_refs_single_chunk(
+        &self,
+        total: usize,
+        write_items: &[(Hash, &[u8])],
+    ) -> Result<PutManyReport, StoreError> {
         let incoming_bytes = write_items
             .iter()
             .map(|(_, data)| data.len() as u64)
@@ -2905,7 +2953,7 @@ impl LmdbBlobStore {
 
         let mut retried_after_eviction = false;
         loop {
-            match self.put_many_sync_attempt(total, &write_items) {
+            match self.put_many_sync_attempt(total, write_items) {
                 Ok(report) => {
                     if report.inserted_bytes > 0 {
                         self.enforce_max_bytes_after_insert(report.inserted_bytes)?;
@@ -5866,6 +5914,48 @@ mod tests {
         assert_eq!(
             store.stats()?.total_bytes,
             (existing.len() + new_one.len() + new_two.len()) as u64
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn put_many_report_chunks_large_inline_batch_and_preserves_order_and_pins(
+    ) -> Result<(), StoreError> {
+        let temp = TempDir::new().unwrap();
+        let store = LmdbBlobStore::new(temp.path().join("blobs"))?;
+
+        let existing = b"chunked existing blob".to_vec();
+        let existing_hash = sha256(&existing);
+        assert!(store.put_sync(existing_hash, &existing)?);
+        store.pin_sync(&existing_hash)?;
+
+        let mut items = Vec::with_capacity(1302);
+        let mut expected_new_hashes = Vec::with_capacity(1300);
+        let mut expected_bytes = 0u64;
+        items.push((existing_hash, existing.clone()));
+        for i in 0..1300u32 {
+            let data = format!("chunked-inline-blob-{i:04}").into_bytes();
+            let hash = sha256(&data);
+            expected_bytes += data.len() as u64;
+            expected_new_hashes.push(hash);
+            items.push((hash, data));
+            if i == 10 {
+                // Duplicate within the same large batch must be counted once.
+                let dup = format!("chunked-inline-blob-{i:04}").into_bytes();
+                items.push((hash, dup));
+            }
+        }
+
+        let report = store.put_many_report_sync(&items)?;
+        assert_eq!(report.total, items.len());
+        assert_eq!(report.inserted, 1300);
+        assert_eq!(report.inserted_bytes, expected_bytes);
+        assert_eq!(report.inserted_hashes, expected_new_hashes);
+        assert_eq!(store.put_many_sync(&items)?, 0);
+        assert_eq!(
+            store.get_sync(&expected_new_hashes[1299])?.as_deref(),
+            Some(b"chunked-inline-blob-1299".as_slice())
         );
 
         Ok(())
