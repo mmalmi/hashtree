@@ -246,21 +246,41 @@ async fn pin_tree_reuses_verified_subtrees_invalidates_on_delete_and_honors_canc
     assert_eq!(res_1.total_size, size_a + size_b);
     assert!(!res_1.already_pinned);
 
-    // Second catalog root shares immutable run-00 and adds run-01.
+    // Second catalog root shares immutable run-00 nested inside a rewritten `runs` dir.
     let (blob_c, size_c) = tree.put(b"run-01 payload gamma").await?;
     let run_1 = tree
         .put_directory(vec![DirEntry::from_cid("c", &blob_c)
             .with_size(size_c)
             .with_link_type(LinkType::Blob)])
         .await?;
-    let root_2 = tree
+    let runs_v1 = tree
+        .put_directory(vec![
+            DirEntry::from_cid("run-00", &run_0).with_link_type(LinkType::Dir)
+        ])
+        .await?;
+    let nested_root_1 = tree
+        .put_directory(vec![
+            DirEntry::from_cid("runs", &runs_v1).with_link_type(LinkType::Dir)
+        ])
+        .await?;
+    let nested_res_1 =
+        store.pin_and_index_tree(&nested_root_1, "pinned", Some("nr1"), PRIORITY_OWN, limits)?;
+    assert_eq!(nested_res_1.indexed_hashes, 5);
+    assert_eq!(nested_res_1.total_size, size_a + size_b);
+
+    let runs_v2 = tree
         .put_directory(vec![
             DirEntry::from_cid("run-00", &run_0).with_link_type(LinkType::Dir),
             DirEntry::from_cid("run-01", &run_1).with_link_type(LinkType::Dir),
         ])
         .await?;
+    let root_2 = tree
+        .put_directory(vec![
+            DirEntry::from_cid("runs", &runs_v2).with_link_type(LinkType::Dir)
+        ])
+        .await?;
     let res_2 = store.pin_and_index_tree(&root_2, "pinned", Some("r2"), PRIORITY_OWN, limits)?;
-    assert_eq!(res_2.indexed_hashes, 6);
+    assert_eq!(res_2.indexed_hashes, 7);
     assert_eq!(res_2.total_size, size_a + size_b + size_c);
     assert!(!res_2.already_pinned);
 
