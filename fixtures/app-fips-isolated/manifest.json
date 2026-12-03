@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "purpose": "Iris Social desktop shell verification",
+  "purpose": "Verify Iris Social contextual sidebars, page titles and narrow search",
   "image": "mcr.microsoft.com/playwright@sha256:eac9b0a5312cdab40ee8c2429df5bf19bffdccf8f3bf3c42268e173f97541645",
   "imageTagForProvenance": "v1.59.1-noble",
   "imageIndexSha256": "b0ab6f3cb99aa7803adbc14d9027ec1785fc6e433b97e134e0f8fe61683b6b53",
@@ -11,15 +11,15 @@
   "apps": [
     {
       "id": "social",
-      "commit": "a005c95dedab9fe00fdb8ea14bd284d45ac4b579",
+      "commit": "b467ebc03b02ba036dbe363c35a1c95a9641b247",
       "archive": "archives/social-source.tar.gz",
-      "archiveSha256": "4a09ea4c775de7361474ec4a81a0d24f7a91f8502e5ea25123af85be19c78406",
+      "archiveSha256": "6e00683d8f86fcbb913be29dd56a9f5d1257bc4931c41ad753c4f6dcd2c99d40",
       "lockSha256": "122a74713fa907fa468624b53c1b5b2b17bc5120dbd0f8f231b53122213018ca",
       "packageManager": "pnpm@10.28.2",
       "configSha256": "2a52cb36d2d75ee9c22a27148f5a73726f9769b31f8dcc8b22d97bdb22be10e8",
       "testFiles": {
-        "tests/desktop-columns.spec.ts": "b6968508479cf9342ef0803231a2cea09506940e2d7153065c63fd4b419abed6",
-        "tests/initial-paint.spec.ts": "83695de49d3771a5aeddf5ca23e9f876911ae9786bc6f5d6a269dd20754596d4",
+        "tests/desktop-columns.spec.ts": "dd09215914d673e8f6a7756468782fe82336b26c4292578c12eecca0836555e4",
+        "tests/initial-paint.spec.ts": "440e4a6ae956f3edde18b24e1c77c18784f5fd9285299c2c6367e3f9a5669fca",
         "scripts/release-site.mjs": "f7c4cd85c44a885883bc1dc119b2b0ceb362898eac4535b6080a5973baae032a",
         "scripts/runtime-cohort.json": "574ef8f5fbaafe0e08dd92b300ce9aed3835144afb03f8043b18a46d4279a411"
       },
@@ -33,7 +33,7 @@
         "VITE_PROFILE_SEARCH_INDEX": "npub1yscmnnadrmvape0mvgzfx9uyl267klnhzy8znsr6ysl8wtxngpqsnx6dm0/profile-search",
         "VITE_POST_SEARCH_INDEX": "npub1yscmnnadrmvape0mvgzfx9uyl267klnhzy8znsr6ysl8wtxngpqsnx6dm0/nostr-post-search"
       },
-      "baseline": "d09bd729a8d113cf694b831905fb50f2371d56a2"
+      "baseline": "a005c95dedab9fe00fdb8ea14bd284d45ac4b579"
     }
   ]
 }
