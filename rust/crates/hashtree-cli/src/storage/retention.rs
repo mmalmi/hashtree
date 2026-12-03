@@ -1941,6 +1941,14 @@ impl HashtreeStore {
                                 cancel,
                             )
                             .await?;
+                        // Each child subtree is fully SHA-256 verified before caching, so
+                        // caching immediately lets large multi-run trees make monotonic
+                        // progress even if a client timeout cancels a later sibling.
+                        if self.router.delete_generation() == start_generation {
+                            if let Ok(mut cache) = self.verified_subtrees.lock() {
+                                cache.insert(start_generation, child_key, fresh.clone());
+                            }
+                        }
                         newly_verified.insert(child_key, fresh.clone());
                         fresh
                     };
@@ -1977,6 +1985,11 @@ impl HashtreeStore {
                                 cancel,
                             )
                             .await?;
+                        if self.router.delete_generation() == start_generation {
+                            if let Ok(mut cache) = self.verified_subtrees.lock() {
+                                cache.insert(start_generation, child_key, fresh.clone());
+                            }
+                        }
                         newly_verified.insert(child_key, fresh.clone());
                         fresh
                     };
