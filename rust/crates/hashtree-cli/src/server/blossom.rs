@@ -595,6 +595,12 @@ pub struct UploadCheckResponse {
     pub present: String,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct OwnerCheckResponse {
+    pub count: usize,
+    pub owned: String,
+}
+
 /// Query parameters for list endpoint
 #[derive(Debug, Deserialize)]
 pub struct ListQuery {
@@ -2530,36 +2536,18 @@ pub async fn list_blobs(
             .unwrap();
     }
 
-    // Get blobs for this pubkey without blocking an async runtime worker.
+    // Get paginated blobs for this pubkey without blocking an async runtime worker.
     let store = state.store.clone();
-    match run_blob_metadata_read(move || store.list_blobs_by_pubkey(&pubkey_bytes)).await {
+    let since = query.since;
+    let until = query.until;
+    let limit = query.limit.unwrap_or(100).min(1000);
+    match run_blob_metadata_read(move || {
+        store.list_blobs_by_pubkey_page(&pubkey_bytes, since, until, limit)
+    })
+    .await
+    {
         Ok(Ok(blobs)) => {
-            // Apply filters
-            let mut filtered: Vec<_> = blobs
-                .into_iter()
-                .filter(|b| {
-                    if let Some(since) = query.since {
-                        if b.uploaded < since {
-                            return false;
-                        }
-                    }
-                    if let Some(until) = query.until {
-                        if b.uploaded > until {
-                            return false;
-                        }
-                    }
-                    true
-                })
-                .collect();
-
-            // Sort by uploaded descending (most recent first)
-            filtered.sort_by_key(|descriptor| std::cmp::Reverse(descriptor.uploaded));
-
-            // Apply limit
-            let limit = query.limit.unwrap_or(100).min(1000);
-            filtered.truncate(limit);
-
-            let descriptors: Vec<_> = filtered
+            let descriptors: Vec<_> = blobs
                 .into_iter()
                 .map(|mut descriptor| {
                     descriptor.url =
@@ -2575,13 +2563,146 @@ pub async fn list_blobs(
                 .body(Body::from(serde_json::to_string(&descriptors).unwrap()))
                 .unwrap()
         }
-        Ok(Err(_)) | Err(_) => Response::builder()
-            .status(StatusCode::INTERNAL_SERVER_ERROR)
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from("[]"))
-            .unwrap(),
+        Ok(Err(error)) => {
+            tracing::warn!("Blossom list_blobs storage error: {}", error);
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("[]"))
+                .unwrap()
+        }
+        Err(error) if error.is_busy() || error.is_timeout() => {
+            tracing::warn!("Blossom list_blobs unavailable: {}", error);
+            Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(header::RETRY_AFTER, "1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("[]"))
+                .unwrap()
+        }
+        Err(error) => {
+            tracing::warn!("Blossom list_blobs task failed: {}", error);
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("[]"))
+                .unwrap()
+        }
     }
+}
+
+/// POST /list/<pubkey>/check - Batch-check positive ownership and local blob presence for <pubkey>.
+pub async fn check_owned_blobs(
+    State(state): State<AppState>,
+    Path(pubkey): Path<String>,
+    headers: HeaderMap,
+    Json(payload): Json<UploadCheckRequest>,
+) -> impl IntoResponse {
+    if pubkey.len() != 64 || !pubkey.chars().all(|c| c.is_ascii_hexdigit()) {
+        return blossom_json_error(StatusCode::BAD_REQUEST, "Invalid pubkey format");
+    }
+
+    let pubkey_hex = pubkey.to_lowercase();
+    let pubkey_bytes: [u8; 32] = match from_hex(&pubkey_hex) {
+        Ok(bytes) => bytes,
+        Err(_) => return blossom_json_error(StatusCode::BAD_REQUEST, "Invalid pubkey format"),
+    };
+
+    let auth = match verify_blossom_auth(&headers, "list", None) {
+        Ok(auth) => auth,
+        Err((status, reason)) => return blossom_json_error(status, reason),
+    };
+
+    if !auth.pubkey.eq_ignore_ascii_case(&pubkey_hex) {
+        return blossom_json_error(StatusCode::FORBIDDEN, "Pubkey mismatch");
+    }
+
+    if payload.hashes.len() > MAX_UPLOAD_CHECK_HASHES {
+        return blossom_json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("Too many hashes; maximum is {}", MAX_UPLOAD_CHECK_HASHES),
+        );
+    }
+
+    let mut requested = Vec::with_capacity(payload.hashes.len());
+    let mut unique = Vec::new();
+    for hash in payload.hashes {
+        let hash = hash.trim().to_ascii_lowercase();
+        if !is_valid_sha256(&hash) {
+            return blossom_json_error(StatusCode::BAD_REQUEST, "Invalid SHA256 hash");
+        }
+        let bytes: [u8; 32] = match from_hex(&hash) {
+            Ok(bytes) => bytes,
+            Err(_) => return blossom_json_error(StatusCode::BAD_REQUEST, "Invalid SHA256 hash"),
+        };
+        requested.push(bytes);
+        unique.push(bytes);
+    }
+
+    unique.sort_unstable();
+    unique.dedup();
+
+    let owned_flags = if unique.is_empty() {
+        Vec::new()
+    } else {
+        let store = state.store.clone();
+        let lookup_hashes = unique.clone();
+        match run_blob_metadata_read(move || {
+            store.owned_present_hashes_for_pubkey(&pubkey_bytes, &lookup_hashes)
+        })
+        .await
+        {
+            Ok(Ok(owned)) => owned,
+            Ok(Err(error)) => {
+                tracing::warn!("Blossom owner check failed: {}", error);
+                return blossom_json_error(StatusCode::INTERNAL_SERVER_ERROR, "Storage error");
+            }
+            Err(error) if error.is_busy() => {
+                return blossom_retryable_json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    BLOB_READ_BUSY,
+                    1,
+                );
+            }
+            Err(error) if error.is_timeout() => {
+                return blossom_retryable_json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Owner check timed out",
+                    1,
+                );
+            }
+            Err(error) => {
+                tracing::warn!("Blossom owner check task failed: {}", error);
+                return blossom_json_error(StatusCode::INTERNAL_SERVER_ERROR, "Storage error");
+            }
+        }
+    };
+
+    let owned_unique: HashSet<[u8; 32]> = unique
+        .into_iter()
+        .zip(owned_flags)
+        .filter_map(|(hash, owned)| owned.then_some(hash))
+        .collect();
+    let owned_bits: Vec<bool> = requested
+        .iter()
+        .map(|hash| owned_unique.contains(hash))
+        .collect();
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::to_string(&OwnerCheckResponse {
+                count: owned_bits.len(),
+                owned: encode_upload_check_bitset(&owned_bits),
+            })
+            .unwrap(),
+        ))
+        .unwrap()
 }
 
 // Helper functions

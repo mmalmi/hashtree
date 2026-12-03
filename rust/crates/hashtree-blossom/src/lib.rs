@@ -2,7 +2,7 @@
 
 mod batch_download;
 mod owned_list;
-pub use owned_list::OWNER_LIST_PAGE_SIZE;
+pub use owned_list::{OwnerUploadPlan, OWNER_LIST_PAGE_SIZE};
 
 use base64::Engine;
 use nostr::prelude::*;

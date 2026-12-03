@@ -10,21 +10,149 @@ struct OwnedBlob {
     uploaded: u64,
 }
 
+#[derive(Deserialize)]
+struct OwnerCheckResponse {
+    count: usize,
+    owned: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerUploadPlan {
+    /// Writer supports `POST /list/<pubkey>/check`, which positively checks both
+    /// ownership and local durability in O(requested) time without timestamp
+    /// pagination windows.
+    BatchChecked { unconfirmed: HashSet<[u8; 32]> },
+    /// Writer only supports standard BUD-02 `GET /list/<pubkey>` pagination.
+    PagedList {
+        unconfirmed: HashSet<[u8; 32]>,
+        occupied_in_latest_second: usize,
+    },
+}
+
 impl BlossomClient {
     /// The public key used for signed Blossom requests.
     pub fn signer_public_key(&self) -> PublicKey {
         self.keys.public_key()
     }
 
-    /// Check positive BUD-02 owner records for the client's signer on one writer.
-    /// A capped timestamp bucket can hide records. Never infer ownership for an
-    /// omitted hash, even if the server also reports that its bytes exist.
+    /// Batch-check positive ownership (and local presence) via Hashtree's
+    /// `POST /list/<pubkey>/check` extension. Returns `Ok(None)` when the
+    /// server does not implement the extension so callers can fall back to
+    /// standard BUD-02 `GET /list/<pubkey>`.
+    pub async fn check_owned_hashes_on_server(
+        &self,
+        server: &str,
+        requested: &HashSet<[u8; 32]>,
+    ) -> Result<Option<HashSet<[u8; 32]>>, BlossomError> {
+        if requested.is_empty() {
+            return Ok(Some(HashSet::new()));
+        }
+
+        let url = Url::parse(&format!(
+            "{}/list/{}/check",
+            server.trim_end_matches('/'),
+            self.keys.public_key().to_hex()
+        ))
+        .map_err(|err| BlossomError::UploadFailed(format!("invalid owner check URL: {err}")))?;
+        let host = url.host_str().unwrap_or_default().to_string();
+
+        let hashes: Vec<[u8; 32]> = requested.iter().copied().collect();
+        let mut unconfirmed = HashSet::new();
+
+        for chunk in hashes.chunks(UPLOAD_CHECK_BATCH_SIZE) {
+            let hex_hashes: Vec<String> = chunk.iter().map(hex::encode).collect();
+            let body = serde_json::to_vec(&UploadCheckRequest {
+                hashes: &hex_hashes,
+            })
+            .map_err(|err| {
+                BlossomError::UploadFailed(format!("failed to encode owner check request: {err}"))
+            })?;
+
+            let expires = Timestamp::now().as_secs().saturating_add(60);
+            let event = EventBuilder::new(Kind::Custom(24242), "Check owned blobs")
+                .tags([
+                    Tag::custom(TagKind::custom("t"), ["list"]),
+                    Tag::custom(TagKind::custom("server"), [host.as_str()]),
+                    Tag::custom(TagKind::custom("expiration"), [expires.to_string()]),
+                ])
+                .sign_with_keys(&self.keys)
+                .map_err(|err| BlossomError::Signing(err.to_string()))?;
+            let token = base64::engine::general_purpose::STANDARD.encode(event.as_json());
+
+            let response = self
+                .upload_http
+                .post(url.clone())
+                .header(AUTHORIZATION, format!("Nostr {token}"))
+                .header("Content-Type", "application/json")
+                .body(body)
+                .send()
+                .await?;
+
+            let status = response.status();
+            if status == StatusCode::NOT_FOUND
+                || status == StatusCode::METHOD_NOT_ALLOWED
+                || status == StatusCode::NOT_IMPLEMENTED
+            {
+                return Ok(None);
+            }
+            if status != StatusCode::OK {
+                return Err(BlossomError::UploadFailed(format!(
+                    "owner check returned {}",
+                    status
+                )));
+            }
+
+            let parsed: OwnerCheckResponse =
+                bounded_descriptor_json(response, MAX_PAGE_BYTES, "owner check").await?;
+            if parsed.count != chunk.len() {
+                return Err(BlossomError::UploadFailed(format!(
+                    "owner check returned count {}, expected {}",
+                    parsed.count,
+                    chunk.len()
+                )));
+            }
+            let owned_bits = decode_upload_check_bitset(&parsed.owned, parsed.count)
+                .ok_or_else(|| BlossomError::UploadFailed("invalid owner check bitset".into()))?;
+            for (&hash, owned) in chunk.iter().zip(owned_bits) {
+                if !owned {
+                    unconfirmed.insert(hash);
+                }
+            }
+        }
+
+        Ok(Some(unconfirmed))
+    }
+
+    /// Check positive owner records for the client's signer on one writer.
+    /// Uses `POST /list/<pubkey>/check` when supported, falling back to
+    /// paginated BUD-02 `GET /list/<pubkey>`.
     pub async fn unconfirmed_owners_on_server(
         &self,
         server: &str,
         requested: &HashSet<[u8; 32]>,
     ) -> Result<HashSet<[u8; 32]>, BlossomError> {
+        if let Some(unconfirmed) = self.check_owned_hashes_on_server(server, requested).await? {
+            return Ok(unconfirmed);
+        }
         Ok(self.scan_owner_records(server, requested, false).await?.0)
+    }
+
+    /// Plan writes for one writer, preferring `POST /list/<pubkey>/check` when
+    /// available and falling back to BUD-02 timestamp-window scanning.
+    pub async fn plan_owner_uploads(
+        &self,
+        server: &str,
+        requested: &HashSet<[u8; 32]>,
+    ) -> Result<OwnerUploadPlan, BlossomError> {
+        if let Some(unconfirmed) = self.check_owned_hashes_on_server(server, requested).await? {
+            return Ok(OwnerUploadPlan::BatchChecked { unconfirmed });
+        }
+        let (unconfirmed, occupied_in_latest_second) =
+            self.owner_claim_window(server, requested).await?;
+        Ok(OwnerUploadPlan::PagedList {
+            unconfirmed,
+            occupied_in_latest_second,
+        })
     }
 
     /// Plan writes against the last observed owner timestamp, including rows from
@@ -220,6 +348,159 @@ mod tests {
         let (unknown, occupied) = client.owner_claim_window(&url, &requested).await.unwrap();
         assert!(unknown.is_empty());
         assert_eq!(occupied, 500);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn owner_check_uses_batch_endpoint_and_falls_back_on_404() {
+        let client = BlossomClient::new_empty(Keys::generate());
+        let author = client.signer_public_key().to_hex();
+        let h0 = hash(0);
+        let h1 = hash(1);
+        let h2 = hash(2);
+        let requested: HashSet<_> = [h0, h1, h2].into_iter().collect();
+
+        // Case 1: server implements POST /list/<author>/check.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let expected_path = format!("POST /list/{author}/check HTTP/1.1\r\n");
+        let h0_hex = hex::encode(h0);
+        let h2_hex = hex::encode(h2);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(line, expected_path);
+            let mut content_len = 0usize;
+            loop {
+                line.clear();
+                assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = rest.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body_buf = vec![0u8; content_len];
+            tokio::io::AsyncReadExt::read_exact(&mut stream, &mut body_buf)
+                .await
+                .unwrap();
+            let payload: serde_json::Value = serde_json::from_slice(&body_buf).unwrap();
+            let hashes: Vec<&str> = payload["hashes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            let mut bitset = vec![0u8; hashes.len().div_ceil(8)];
+            for (idx, h) in hashes.iter().enumerate() {
+                if *h == h0_hex || *h == h2_hex {
+                    bitset[idx / 8] |= 1 << (idx % 8);
+                }
+            }
+            let resp_body = serde_json::to_vec(&serde_json::json!({
+                "count": hashes.len(),
+                "owned": base64::engine::general_purpose::STANDARD.encode(bitset),
+            }))
+            .unwrap();
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                resp_body.len()
+            );
+            stream
+                .get_mut()
+                .write_all(headers.as_bytes())
+                .await
+                .unwrap();
+            stream.get_mut().write_all(&resp_body).await.unwrap();
+        });
+
+        let plan = client.plan_owner_uploads(&url, &requested).await.unwrap();
+        assert_eq!(
+            plan,
+            OwnerUploadPlan::BatchChecked {
+                unconfirmed: [h1].into_iter().collect(),
+            }
+        );
+        server.await.unwrap();
+
+        // Case 2: third-party BUD-02 server returns 404 on /list/<author>/check -> falls back to GET /list/<author>.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let author_clone = author.clone();
+        let server = tokio::spawn(async move {
+            // First request: POST /list/<author>/check -> 404
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                line,
+                format!("POST /list/{author_clone}/check HTTP/1.1\r\n")
+            );
+            let mut content_len = 0usize;
+            loop {
+                line.clear();
+                assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = rest.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut discard = vec![0u8; content_len];
+            tokio::io::AsyncReadExt::read_exact(&mut stream, &mut discard)
+                .await
+                .unwrap();
+            stream
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+
+            // Second request: GET /list/<author>?limit=1000 -> 200 with h0 & h2
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            line.clear();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                line,
+                format!("GET /list/{author_clone}?limit=1000 HTTP/1.1\r\n")
+            );
+            loop {
+                line.clear();
+                assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let resp_body = serde_json::to_vec(&serde_json::json!([
+                {"sha256": hex::encode(h0), "uploaded": 42},
+                {"sha256": hex::encode(h2), "uploaded": 41},
+            ]))
+            .unwrap();
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                resp_body.len()
+            );
+            stream
+                .get_mut()
+                .write_all(headers.as_bytes())
+                .await
+                .unwrap();
+            stream.get_mut().write_all(&resp_body).await.unwrap();
+        });
+
+        let missing = client
+            .unconfirmed_owners_on_server(&url, &requested)
+            .await
+            .unwrap();
+        assert_eq!(missing, [h1].into_iter().collect());
         server.await.unwrap();
     }
 }

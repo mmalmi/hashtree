@@ -43,8 +43,11 @@ pub use upload::{
 };
 
 mod maintenance;
+mod pubkey_timeline;
 mod quota;
 mod retention;
+
+pub use pubkey_timeline::TimelineBackfillStep;
 
 use quota::CacheQuotaController;
 
@@ -2521,6 +2524,8 @@ pub struct HashtreeStore {
     pubkey_blobs: Database<Bytes, Bytes>,
     /// Pubkey listing index: pubkey (32 bytes) ++ sha256 (32 bytes) -> BlobMetadata JSON
     pubkey_blob_index: Database<Bytes, Bytes>,
+    /// Time-ordered pubkey listing index: pubkey (32B) ++ (!uploaded BE 8B) ++ sha256 (32B) -> size/mime
+    pubkey_blob_timeline: Database<Bytes, Bytes>,
     /// Tree metadata for eviction: tree_root_hash (32 bytes) -> TreeMeta (msgpack)
     tree_meta: Database<Bytes, Bytes>,
     /// Blob-to-tree mapping: blob_hash ++ tree_hash (64 bytes) -> ()
@@ -2736,7 +2741,7 @@ impl HashtreeStore {
         }
         env_options
             .map_size(metadata_map_size)
-            .max_dbs(11) // pins, pinned_refs, tracked_authors, blob_owners, pubkey_blobs, pubkey_blob_index, tree_meta, blob_trees, tree_refs, cached_roots, blobs
+            .max_dbs(12) // pins, pinned_refs, tracked_authors, blob_owners, pubkey_blobs, pubkey_blob_index, pubkey_blob_timeline, tree_meta, blob_trees, tree_refs, cached_roots, blobs
             .max_readers(LMDB_MAX_READERS);
         unsafe {
             env_options.flags(env_flags);
@@ -2760,6 +2765,15 @@ impl HashtreeStore {
         let blob_owners = env.create_database(&mut wtxn, Some("blob_owners"))?;
         let pubkey_blobs = env.create_database(&mut wtxn, Some("pubkey_blobs"))?;
         let pubkey_blob_index = env.create_database(&mut wtxn, Some("pubkey_blob_index"))?;
+        let pubkey_blob_timeline = env.create_database(&mut wtxn, Some("pubkey_blob_timeline"))?;
+        if pubkey_blob_timeline
+            .get(&wtxn, pubkey_timeline::TIMELINE_READY_KEY)?
+            .is_none()
+            && pubkey_blobs.is_empty(&wtxn)?
+            && pubkey_blob_index.is_empty(&wtxn)?
+        {
+            pubkey_blob_timeline.put(&mut wtxn, pubkey_timeline::TIMELINE_READY_KEY, &b"1"[..])?;
+        }
         let tree_meta = env.create_database(&mut wtxn, Some("tree_meta"))?;
         let blob_trees = env.create_database(&mut wtxn, Some("blob_trees"))?;
         let tree_refs = env.create_database(&mut wtxn, Some("tree_refs"))?;
@@ -2812,6 +2826,7 @@ impl HashtreeStore {
             blob_owners,
             pubkey_blobs,
             pubkey_blob_index,
+            pubkey_blob_timeline,
             tree_meta,
             blob_trees,
             tree_refs,
@@ -3047,13 +3062,21 @@ impl HashtreeStore {
             let metadata = BlobMetadata {
                 sha256: to_hex(hash),
                 size: data.len() as u64,
-                mime_type: "application/octet-stream".to_string(),
+                mime_type: pubkey_timeline::DEFAULT_BLOB_MIME_TYPE.to_string(),
                 uploaded: now,
             };
             self.pubkey_blob_index.put(
                 &mut wtxn,
                 &index_key[..],
                 &serde_json::to_vec(&metadata)?,
+            )?;
+            self.put_pubkey_blob_timeline_entry(
+                &mut wtxn,
+                pubkey,
+                hash,
+                now,
+                metadata.size,
+                &metadata.mime_type,
             )?;
         }
         wtxn.commit()?;
@@ -3410,11 +3433,19 @@ impl HashtreeStore {
         let metadata = BlobMetadata {
             sha256: to_hex(sha256),
             size,
-            mime_type: "application/octet-stream".to_string(),
+            mime_type: pubkey_timeline::DEFAULT_BLOB_MIME_TYPE.to_string(),
             uploaded: now,
         };
         self.pubkey_blob_index
             .put(&mut wtxn, &index_key[..], &serde_json::to_vec(&metadata)?)?;
+        self.put_pubkey_blob_timeline_entry(
+            &mut wtxn,
+            pubkey,
+            sha256,
+            now,
+            metadata.size,
+            &metadata.mime_type,
+        )?;
 
         wtxn.commit()?;
         Ok(())
@@ -3471,8 +3502,18 @@ impl HashtreeStore {
 
         // Remove this pubkey's ownership entry
         self.blob_owners.delete(&mut wtxn, &key[..])?;
-        self.pubkey_blob_index
-            .delete(&mut wtxn, &Self::pubkey_blob_key(pubkey, sha256)[..])?;
+        let index_key = Self::pubkey_blob_key(pubkey, sha256);
+        if let Some(existing_bytes) = self.pubkey_blob_index.get(&wtxn, &index_key[..])? {
+            if let Ok(existing) = serde_json::from_slice::<BlobMetadata>(existing_bytes) {
+                self.delete_pubkey_blob_timeline_entry(
+                    &mut wtxn,
+                    pubkey,
+                    sha256,
+                    existing.uploaded,
+                )?;
+            }
+        }
+        self.pubkey_blob_index.delete(&mut wtxn, &index_key[..])?;
 
         // Hex strings for logging and BlobMetadata (which stores sha256 as hex string)
         let sha256_hex = to_hex(sha256);
@@ -3480,6 +3521,14 @@ impl HashtreeStore {
         // Remove from pubkey's blob list
         if let Some(blobs_bytes) = self.pubkey_blobs.get(&wtxn, pubkey)? {
             if let Ok(mut blobs) = serde_json::from_slice::<Vec<BlobMetadata>>(blobs_bytes) {
+                for blob in blobs.iter().filter(|b| b.sha256 == sha256_hex) {
+                    self.delete_pubkey_blob_timeline_entry(
+                        &mut wtxn,
+                        pubkey,
+                        sha256,
+                        blob.uploaded,
+                    )?;
+                }
                 blobs.retain(|b| b.sha256 != sha256_hex);
                 let blobs_json = serde_json::to_vec(&blobs)?;
                 self.pubkey_blobs.put(&mut wtxn, pubkey, &blobs_json)?;

@@ -104,12 +104,23 @@ fn virtual_tree_hosts() -> &'static RwLock<HashMap<String, String>> {
     VIRTUAL_TREE_HOSTS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+fn is_list_owner_check_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/list/") else {
+        return false;
+    };
+    let Some(pubkey) = rest.strip_suffix("/check") else {
+        return false;
+    };
+    pubkey.len() == 64 && pubkey.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn pool_audit_request_is_allowed(method: &Method, path: &str) -> bool {
     if path == "/ws" || path == "/ws/" {
         return false;
     }
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
-        || (*method == Method::POST && matches!(path, "/blob/batch" | "/upload/check"))
+        || (*method == Method::POST
+            && (matches!(path, "/blob/batch" | "/upload/check") || is_list_owner_check_path(path)))
 }
 
 async fn pool_audit_read_only_middleware(
@@ -602,6 +613,10 @@ impl HashtreeServer {
                 "/list/:pubkey",
                 get(blossom::list_blobs).options(blossom::cors_preflight),
             )
+            .route(
+                "/list/:pubkey/check",
+                post(blossom::check_owned_blobs).options(blossom::cors_preflight),
+            )
             // Hashtree API endpoints
             .route("/health", get(handlers::health_check))
             .route("/api/pins", get(handlers::list_pins))
@@ -704,8 +719,57 @@ impl HashtreeServer {
             app = app.layer(cors);
         }
 
+        let timeline_backfill_task = if !self.state.store.is_pool_audit_read_only()
+            && matches!(self.state.store.is_pubkey_blob_timeline_ready(), Ok(false))
+        {
+            let store = Arc::clone(&self.state.store);
+            Some(tokio::spawn(async move {
+                let started_at = std::time::Instant::now();
+                let mut total_migrated = 0usize;
+                loop {
+                    let store_chunk = Arc::clone(&store);
+                    match tokio::task::spawn_blocking(move || {
+                        store_chunk.backfill_pubkey_blob_timeline_step(10_000)
+                    })
+                    .await
+                    {
+                        Ok(Ok(step)) => {
+                            total_migrated = total_migrated.saturating_add(step.migrated);
+                            if step.done {
+                                tracing::info!(
+                                    migrated = total_migrated,
+                                    elapsed_ms = started_at.elapsed().as_millis(),
+                                    "Pubkey blob timeline index backfill complete"
+                                );
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        Ok(Err(error)) => {
+                            tracing::warn!(
+                                "Pubkey blob timeline index backfill stopped with storage error: {error}"
+                            );
+                            break;
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                "Pubkey blob timeline index backfill task failed: {error}"
+                            );
+                            break;
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
         let make_service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-        serve_with_connection_limits(listener, make_service, shutdown).await?;
+        let serve_result = serve_with_connection_limits(listener, make_service, shutdown).await;
+        if let Some(handle) = timeline_backfill_task {
+            handle.abort();
+        }
+        serve_result?;
 
         Ok(local_addr.port())
     }
@@ -967,6 +1031,14 @@ mod tests {
         assert!(pool_audit_request_is_allowed(
             &Method::POST,
             "/upload/check"
+        ));
+        assert!(pool_audit_request_is_allowed(
+            &Method::POST,
+            &format!("/list/{}/check", "a".repeat(64))
+        ));
+        assert!(!pool_audit_request_is_allowed(
+            &Method::POST,
+            "/list/not-a-pubkey/check"
         ));
         for (method, path) in [
             (Method::GET, "/ws"),
@@ -2219,6 +2291,112 @@ mod tests {
         assert_eq!(
             payload["event_id"].as_str(),
             Some(expected_event_id.as_str())
+        );
+
+        handle.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn blossom_owner_check_and_paginated_list_round_trip() -> Result<()> {
+        use base64::Engine;
+        use nostr::JsonUtil;
+        let temp_dir = TempDir::new()?;
+        let store = Arc::new(HashtreeStore::new(temp_dir.path().join("db"))?);
+        let owner = Keys::generate();
+        let other = Keys::generate();
+        let owner_bytes: [u8; 32] = from_hex(&owner.public_key().to_hex())?;
+        let other_bytes: [u8; 32] = from_hex(&other.public_key().to_hex())?;
+
+        let owned_body = b"owner-check-owned-blob";
+        let other_body = b"owner-check-other-owner";
+        let cached_body = b"owner-check-cached-unowned";
+        let missing_hash = sha256(b"owner-check-missing");
+
+        store.put_owned_blob(owned_body, &owner_bytes)?;
+        store.put_owned_blob(other_body, &other_bytes)?;
+        store.put_cached_blob(cached_body)?;
+
+        let owned_hash = sha256(owned_body);
+        let other_hash = sha256(other_body);
+        let cached_hash = sha256(cached_body);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = HashtreeServer::new(store, format!("127.0.0.1:{port}"));
+        let handle = tokio::spawn(async move {
+            let _ = server.run_with_listener(listener).await;
+        });
+
+        let base_url = format!("http://127.0.0.1:{port}");
+        let owner_hex = owner.public_key().to_hex();
+
+        // Missing auth -> 401
+        let http = reqwest::Client::new();
+        let unauth = http
+            .post(format!("{base_url}/list/{owner_hex}/check"))
+            .json(&json!({ "hashes": [to_hex(&owned_hash)] }))
+            .send()
+            .await?;
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Wrong pubkey -> 403
+        let wrong_client = hashtree_blossom::BlossomClient::new_empty(other.clone());
+        let other_event = EventBuilder::new(Kind::Custom(24242), "Check owned blobs")
+            .tags([
+                nostr::Tag::custom(nostr::TagKind::custom("t"), ["list"]),
+                nostr::Tag::custom(nostr::TagKind::custom("server"), ["127.0.0.1"]),
+                nostr::Tag::custom(
+                    nostr::TagKind::custom("expiration"),
+                    [(Timestamp::now().as_secs() + 60).to_string()],
+                ),
+            ])
+            .sign_with_keys(&other)?;
+        let wrong_token = base64::engine::general_purpose::STANDARD.encode(other_event.as_json());
+        let forbidden = http
+            .post(format!("{base_url}/list/{owner_hex}/check"))
+            .header(header::AUTHORIZATION, format!("Nostr {wrong_token}"))
+            .json(&json!({ "hashes": [to_hex(&owned_hash)] }))
+            .send()
+            .await?;
+        assert_eq!(forbidden.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Authenticated owner client uses POST /list/<owner>/check and distinguishes owned vs cached/other/missing.
+        let owner_client = hashtree_blossom::BlossomClient::new_empty(owner.clone());
+        let requested: HashSet<[u8; 32]> = [owned_hash, other_hash, cached_hash, missing_hash]
+            .into_iter()
+            .collect();
+        let plan = owner_client
+            .plan_owner_uploads(&base_url, &requested)
+            .await?;
+        assert_eq!(
+            plan,
+            hashtree_blossom::OwnerUploadPlan::BatchChecked {
+                unconfirmed: [other_hash, cached_hash, missing_hash]
+                    .into_iter()
+                    .collect(),
+            }
+        );
+
+        // Standard GET /list/<owner> still works cleanly via the timeline index.
+        let (paged_missing, _) = owner_client
+            .owner_claim_window(&base_url, &requested)
+            .await?;
+        assert_eq!(
+            paged_missing,
+            [other_hash, cached_hash, missing_hash]
+                .into_iter()
+                .collect()
+        );
+        // Other owner sees only other_hash.
+        let other_missing = wrong_client
+            .unconfirmed_owners_on_server(&base_url, &requested)
+            .await?;
+        assert_eq!(
+            other_missing,
+            [owned_hash, cached_hash, missing_hash]
+                .into_iter()
+                .collect()
         );
 
         handle.abort();
