@@ -924,7 +924,7 @@ impl PoolStore {
         let mut existing_to_check = Vec::new();
         let mut missing = Vec::new();
         if unique.len() >= 128 {
-            let workers = (unique.len() / 32).clamp(2, 16);
+            let workers = (unique.len() / 32).clamp(2, 32);
             let chunk_len = unique.len().div_ceil(workers);
             let chunk_results: Vec<
                 Result<(Vec<(Hash, &Vec<u8>)>, Vec<(Hash, &Vec<u8>)>), StoreError>,
@@ -995,7 +995,7 @@ impl PoolStore {
         // Prewarm cold by_member and last_accessed leaf pages in parallel
         // read-only transactions before acquiring the single-threaded write txn.
         if assignments.len() >= 128 {
-            let workers = (assignments.len() / 32).clamp(2, 16);
+            let workers = (assignments.len() / 32).clamp(2, 32);
             let chunk_len = assignments.len().div_ceil(workers);
             std::thread::scope(|scope| {
                 let handles = assignments
@@ -1152,7 +1152,7 @@ impl PoolStore {
         if plans.len() >= 128 {
             // Re-prewarm `locations` leaf pages in parallel if the member write
             // pushed catalog pages out of the OS page cache.
-            let workers = (plans.len() / 32).clamp(2, 16);
+            let workers = (plans.len() / 32).clamp(2, 32);
             let chunk_len = plans.len().div_ceil(workers);
             std::thread::scope(|scope| {
                 let handles = plans
@@ -2522,6 +2522,7 @@ impl PoolStore {
         let mut below_high_watermark = Vec::with_capacity(active_members.len());
         let mut assignments = Vec::with_capacity(missing.len());
 
+        let mut current_target: Option<PoolMemberId> = None;
         for (hash, data) in missing {
             let incoming_bytes = data.len() as u64;
             candidates.clear();
@@ -2547,9 +2548,18 @@ impl PoolStore {
             } else {
                 below_high_watermark.as_slice()
             };
-            let target = adaptive
-                .choose_write(pool)
-                .ok_or_else(|| StoreError::Other("no writable pool member has capacity".into()))?;
+            // Keep one batch coalesced onto the chosen member as long as it
+            // remains eligible in the active watermark/capacity tier.
+            let target = match current_target {
+                Some(id) if pool.iter().any(|&(cand, _, _)| cand == id) => id,
+                _ => {
+                    let chosen = adaptive.choose_write(pool).ok_or_else(|| {
+                        StoreError::Other("no writable pool member has capacity".into())
+                    })?;
+                    current_target = Some(chosen);
+                    chosen
+                }
+            };
             if let Some(entry) = active_members.iter_mut().find(|entry| entry.0 == target) {
                 entry.1 = entry.1.saturating_add(incoming_bytes);
             }

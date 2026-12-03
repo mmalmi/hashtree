@@ -232,13 +232,13 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
         read_cache.clone(),
         NostrEventStoreOptions {
             index_commit_batch_size: Some(state.policy.index_commit_batch_size),
-            btree_update_concurrency: Some(if local_only { 16 } else { 4 }),
+            btree_update_concurrency: Some(if local_only { 32 } else { 4 }),
             ..Default::default()
         },
     )
-    // The local router performs synchronous reads. Sixteen bounded workers keep
+    // The local router performs synchronous reads. Thirty-two bounded workers keep
     // mirrored RAID/NCQ queues fed; keep optional remote storage on its existing path.
-    .with_index_read_concurrency(if local_only { 16 } else { 1 })
+    .with_index_read_concurrency(if local_only { 32 } else { 1 })
     .with_index_write_buffer_bytes(usize::from(args.index_write_buffer_mib) * 1024 * 1024);
     if repair_bridge_active {
         repair_witness
@@ -273,21 +273,6 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     let pass_since = state.pass_since;
     let pass_until = state.pass_until;
     let run_sources = CatchupRunSources::default();
-    // Four total authors includes the writer and buffered results, and fits the
-    // existing four-subscription P2P budget without shortening observations.
-    // Each worker owns one persistent connection per relay so relays paginate in parallel.
-    let sources: [_; 4] = std::array::from_fn(|_| {
-        policy
-            .relays
-            .iter()
-            .map(|relay| {
-                (
-                    relay.clone(),
-                    relay::RelaySource::new(policy.fetch_timeout_secs, policy.max_bytes_per_author),
-                )
-            })
-            .collect::<Vec<_>>()
-    });
     let pubsub_timeout =
         std::time::Duration::from_millis(config.server.fips_request_timeout_ms.max(250))
             .min(std::time::Duration::from_secs(policy.fetch_timeout_secs));
@@ -302,6 +287,27 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     } else {
         None
     };
+    // Keep 4 slots when P2P intake is active (4-subscription P2P budget), and
+    // scale to 8 parallel relay fetch slots on relay-only catch-up.
+    // Each worker owns one persistent connection per relay so relays paginate in parallel.
+    let slot_count = if pubsub_runtime.is_some() { 4 } else { 8 };
+    let sources: Vec<_> = (0..slot_count)
+        .map(|_| {
+            policy
+                .relays
+                .iter()
+                .map(|relay| {
+                    (
+                        relay.clone(),
+                        relay::RelaySource::new(
+                            policy.fetch_timeout_secs,
+                            policy.max_bytes_per_author,
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
     let author_commit_batch_size = usize::from(args.author_commit_batch_size);
     let pipeline_result = pipeline::run(
         sources,

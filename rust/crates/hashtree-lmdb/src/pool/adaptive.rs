@@ -138,30 +138,33 @@ impl AdaptivePoolState {
                 |(left_id, left_used, left_capacity), (right_id, right_used, right_capacity)| {
                     let left = self.outcomes.get(left_id).cloned().unwrap_or_default();
                     let right = self.outcomes.get(right_id).cloned().unwrap_or_default();
-                    if explore {
-                        return left.samples.cmp(&right.samples);
-                    }
-
                     // Compare utilization in coarse buckets so transient speed differences can
                     // influence scheduling without allowing the fast member to consume the pool.
                     let left_fill = fill_bucket(*left_used, *left_capacity);
                     let right_fill = fill_bucket(*right_used, *right_capacity);
-                    left.cooling(now)
+                    let base = left
+                        .cooling(now)
                         .cmp(&right.cooling(now))
-                        .then_with(|| left_fill.cmp(&right_fill))
-                        .then_with(|| {
-                            left.write_nanos_per_byte
-                                .unwrap_or(0.0)
-                                .partial_cmp(&right.write_nanos_per_byte.unwrap_or(0.0))
-                                .unwrap_or(Ordering::Equal)
-                        })
-                        .then_with(|| {
-                            right
-                                .reliability()
-                                .partial_cmp(&left.reliability())
-                                .unwrap_or(Ordering::Equal)
-                        })
-                        .then_with(|| left_id.cmp(right_id))
+                        .then_with(|| left_fill.cmp(&right_fill));
+                    if explore {
+                        return base
+                            .then_with(|| left.samples.cmp(&right.samples))
+                            .then_with(|| left_id.cmp(right_id));
+                    }
+
+                    base.then_with(|| {
+                        left.write_nanos_per_byte
+                            .unwrap_or(0.0)
+                            .partial_cmp(&right.write_nanos_per_byte.unwrap_or(0.0))
+                            .unwrap_or(Ordering::Equal)
+                    })
+                    .then_with(|| {
+                        right
+                            .reliability()
+                            .partial_cmp(&left.reliability())
+                            .unwrap_or(Ordering::Equal)
+                    })
+                    .then_with(|| left_id.cmp(right_id))
                 },
             )
             .map(|(id, _, _)| *id)
@@ -301,5 +304,27 @@ mod tests {
         let mut ordered = [slow, fast, slightly_faster];
         state.order_temperature_targets(&mut ordered);
         assert_eq!(ordered, [fast, slightly_faster, slow]);
+    }
+
+    #[test]
+    fn exploration_does_not_override_cooling_or_fill_bucket() {
+        let emptier = id(1);
+        let fuller = id(2);
+        let cooling = id(3);
+        let mut state = AdaptivePoolState::new(Duration::from_secs(60));
+        state.record_write(emptier, Duration::from_millis(5), 1_000, true);
+        state.record_write(cooling, Duration::ZERO, 1, false);
+        for _ in 0..EXPLORATION_INTERVAL * 2 {
+            assert_eq!(
+                state.choose_write(&[(emptier, 100, 1_000), (fuller, 600, 1_000)]),
+                Some(emptier),
+                "exploration must not spill writes into a fuller bucket"
+            );
+            assert_eq!(
+                state.choose_write(&[(emptier, 100, 1_000), (cooling, 100, 1_000)]),
+                Some(emptier),
+                "exploration must not route writes to a cooling member"
+            );
+        }
     }
 }

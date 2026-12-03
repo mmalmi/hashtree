@@ -170,11 +170,11 @@ async fn append(
         read_cache,
         NostrEventStoreOptions {
             index_commit_batch_size: Some(32),
-            btree_update_concurrency: Some(if local_only { 16 } else { 4 }),
+            btree_update_concurrency: Some(if local_only { 32 } else { 4 }),
             ..Default::default()
         },
     )
-    .with_index_read_concurrency(if local_only { 16 } else { 1 })
+    .with_index_read_concurrency(if local_only { 32 } else { 1 })
     .with_index_write_buffer_bytes(usize::from(args.index_write_buffer_mib) * 1024 * 1024);
     writer.validate_index_root(Some(&root)).await?;
     let batch_path = journal::batch_path(directory, &args.batch_sha256)?;

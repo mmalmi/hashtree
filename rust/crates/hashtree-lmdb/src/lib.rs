@@ -2327,7 +2327,7 @@ impl LmdbBlobStore {
         }
 
         if sorted_hashes.len() >= 128 {
-            let workers = (sorted_hashes.len() / 32).clamp(2, 16);
+            let workers = (sorted_hashes.len() / 32).clamp(2, 32);
             let chunk_len = sorted_hashes.len().div_ceil(workers);
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);
@@ -2618,7 +2618,7 @@ impl LmdbBlobStore {
         if sorted_indices.len() >= 128 {
             // Prewarm cold `blobs` and `metadata` LMDB leaf pages in parallel
             // read-only transactions before acquiring the single-threaded write txn.
-            let workers = (sorted_indices.len() / 32).clamp(2, 16);
+            let workers = (sorted_indices.len() / 32).clamp(2, 32);
             let chunk_len = sorted_indices.len().div_ceil(workers);
             std::thread::scope(|scope| {
                 let handles = sorted_indices
@@ -3070,7 +3070,7 @@ impl LmdbBlobStore {
             Ok(Ok((chunk_loose, chunk_packs)))
         };
         if sorted_hashes.len() >= 128 {
-            let workers = (sorted_hashes.len() / 32).clamp(2, 16);
+            let workers = (sorted_hashes.len() / 32).clamp(2, 32);
             let chunk_len = sorted_hashes.len().div_ceil(workers);
             let chunk_results = std::thread::scope(|scope| {
                 let handles = sorted_hashes

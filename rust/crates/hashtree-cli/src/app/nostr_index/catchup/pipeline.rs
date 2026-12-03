@@ -27,8 +27,8 @@ async fn fetch_one<S, T>(
     (ordinal, source, result)
 }
 
-pub(super) async fn run<S, T, W, Fetch, FetchFuture, Commit, CommitFuture, const N: usize>(
-    sources: [S; N],
+pub(super) async fn run<S, T, W, Fetch, FetchFuture, Commit, CommitFuture>(
+    sources: impl IntoIterator<Item = S>,
     authors: Range<usize>,
     mut fetch: Fetch,
     mut writer: W,
@@ -42,7 +42,8 @@ where
     Commit: FnMut(W, usize, T) -> CommitFuture,
     CommitFuture: Future<Output = Result<W>>,
 {
-    assert!((1..=4).contains(&N), "one to four owned author slots");
+    let sources: Vec<S> = sources.into_iter().collect();
+    assert!((1..=8).contains(&sources.len()), "one to eight owned author slots");
     let mut next_to_fetch = authors.clone();
     let mut fetching = JoinSet::new();
     let mut ready = BTreeMap::new();
