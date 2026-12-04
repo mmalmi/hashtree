@@ -730,4 +730,129 @@ describe('@hashtree/collection', () => {
     expect((await source.search('albums', 'harbor')).map((result) => result.id)).toEqual(['album-1']);
     expect((await source.queryIndex('artist', { prefix: 'artist-2' })).map((result) => result.key)).toEqual(['artist-2']);
   });
+
+  it('merges two collections with shared search roots and respects preferOther', async () => {
+    const store = new MemoryStore();
+    const sharedDefinition: CollectionDefinition<{
+      id: string;
+      title: string;
+      artist: string;
+      artistId: string;
+      album: string;
+      albumId: string;
+    }> = {
+      sourceId: 'catalog/shared/merge',
+      getId: (song) => song.id,
+      keyIndexes: [
+        {
+          name: 'artist',
+          keys: (song) => [song.artistId],
+        },
+      ],
+      searchIndexes: [
+        {
+          name: 'songs',
+          rootName: 'catalog-search',
+          prefix: 's:',
+          text: (song) => song.title,
+        },
+        {
+          name: 'artists',
+          rootName: 'catalog-search',
+          prefix: 'a:',
+          entries: (song, context) => [{
+            id: song.artistId,
+            cid: context.writeContext?.artistCid,
+            text: song.artist,
+          }],
+        },
+        {
+          name: 'albums',
+          rootName: 'catalog-search',
+          prefix: 'l:',
+          entries: (song, context) => [{
+            id: song.albumId,
+            cid: context.writeContext?.albumCid,
+            text: `${song.album} ${song.artist}`,
+          }],
+        },
+      ],
+    };
+
+    const writerA = new CollectionWriter(store, sharedDefinition);
+    await writerA.reindex([
+      {
+        item: {
+          id: 'song-1',
+          title: 'Iron Horizon',
+          artist: 'North Star',
+          artistId: 'artist-1',
+          album: 'First Dawn',
+          albumId: 'album-1',
+        },
+        cid: cidFromSeed(70),
+        context: { artistCid: cidFromSeed(71), albumCid: cidFromSeed(72) },
+      },
+      {
+        item: {
+          id: 'song-shared',
+          title: 'Shared Track',
+          artist: 'North Star',
+          artistId: 'artist-1',
+          album: 'First Dawn',
+          albumId: 'album-1',
+        },
+        cid: cidFromSeed(73),
+        context: { artistCid: cidFromSeed(71), albumCid: cidFromSeed(72) },
+      },
+    ]);
+
+    const writerB = new CollectionWriter(store, sharedDefinition);
+    await writerB.reindex([
+      {
+        item: {
+          id: 'song-shared',
+          title: 'Shared Track',
+          artist: 'North Star',
+          artistId: 'artist-1',
+          album: 'First Dawn',
+          albumId: 'album-1',
+        },
+        cid: cidFromSeed(83),
+        context: { artistCid: cidFromSeed(81), albumCid: cidFromSeed(82) },
+      },
+      {
+        item: {
+          id: 'song-2',
+          title: 'Solar Echo',
+          artist: 'Deep Valley',
+          artistId: 'artist-2',
+          album: 'Night Sky',
+          albumId: 'album-2',
+        },
+        cid: cidFromSeed(84),
+        context: { artistCid: cidFromSeed(85), albumCid: cidFromSeed(86) },
+      },
+    ]);
+
+    const keepBaseWriter = new CollectionWriter(store, sharedDefinition, writerA.manifest());
+    const keepBaseState = await keepBaseWriter.merge(writerB.manifest(), { preferOther: false });
+    expect(keepBaseState.itemCount).toBe(3);
+
+    const keepBaseSource = new CollectionSource(store, keepBaseWriter.manifest());
+    expect(keepBaseSource.manifest.indexes.songs.root).toEqual(keepBaseSource.manifest.indexes.artists.root);
+    expect(await keepBaseSource.get('song-1')).toEqual(cidFromSeed(70));
+    expect(await keepBaseSource.get('song-2')).toEqual(cidFromSeed(84));
+    expect(await keepBaseSource.get('song-shared')).toEqual(cidFromSeed(73));
+    expect((await keepBaseSource.search('songs', 'iron')).map((r) => r.id)).toEqual(['song-1']);
+    expect((await keepBaseSource.search('songs', 'solar')).map((r) => r.id)).toEqual(['song-2']);
+    expect((await keepBaseSource.search('artists', 'valley')).map((r) => r.id)).toEqual(['artist-2']);
+    expect((await keepBaseSource.search('albums', 'night')).map((r) => r.id)).toEqual(['album-2']);
+
+    const preferOtherWriter = new CollectionWriter(store, sharedDefinition, writerA.manifest());
+    const preferOtherState = await preferOtherWriter.merge(writerB.manifest(), { preferOther: true });
+    expect(preferOtherState.itemCount).toBe(3);
+    const preferOtherSource = new CollectionSource(store, preferOtherWriter.manifest());
+    expect(await preferOtherSource.get('song-shared')).toEqual(cidFromSeed(83));
+  });
 });

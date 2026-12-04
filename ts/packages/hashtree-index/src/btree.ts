@@ -330,6 +330,9 @@ export class BTree {
 
   /**
    * Merge two BTree roots with CID link values.
+   *
+   * Automatically merges the smaller tree into the larger one when stored
+   * counts are available and skips shared subtrees with identical CIDs.
    */
   async mergeLinks(
     base: CID | null,
@@ -340,14 +343,59 @@ export class BTree {
     if (!base) return other;
     if (this.cidEquals(base, other)) return base;
 
-    const changes: Array<[string, CID]> = [];
-    for await (const entry of this.linksEntries(other)) {
-      changes.push(entry);
-    }
-    if (changes.length === 0) return base;
+    const dirCache = new Map<string, TreeEntry[]>();
+    const listCached = async (cid: CID): Promise<TreeEntry[]> => {
+      const key = cidCacheKey(cid);
+      const cached = dirCache.get(key);
+      if (cached) return cached;
+      const entries = await this.tree.listDirectory(cid);
+      dirCache.set(key, entries);
+      return entries;
+    };
 
-    const nodes = await this.mergeLinkNode(base, changes, preferOther);
+    let targetBase = base;
+    let sourceOther = other;
+    let effectivePreferOther = preferOther;
+
+    const [baseCount, otherCount] = await Promise.all([
+      this.countStoredLinksFromEntries(await listCached(base)),
+      this.countStoredLinksFromEntries(await listCached(other)),
+    ]);
+    if (baseCount !== null && otherCount !== null) {
+      if (otherCount === 0) return base;
+      if (baseCount === 0) return other;
+      if (baseCount < otherCount) {
+        targetBase = other;
+        sourceOther = base;
+        effectivePreferOther = !preferOther;
+      }
+    }
+
+    const changes = await this.collectDiffLinkEntries(
+      [{ cid: targetBase, min: null, max: null }],
+      { cid: sourceOther, min: null, max: null },
+      16,
+      listCached,
+    );
+    if (changes.length === 0) return targetBase;
+
+    const nodes = await this.mergeLinkNode(targetBase, changes, effectivePreferOther, listCached);
     return this.finishBuiltNodes(nodes);
+  }
+
+  private countStoredLinksFromEntries(entries: TreeEntry[]): number | null {
+    if (this.isLeafNode(entries)) {
+      return this.countLinkEntries(entries);
+    }
+    let count = 0;
+    for (const entry of entries) {
+      const childCount = this.storedLinkSubtreeCount(entry);
+      if (childCount === null) {
+        return null;
+      }
+      count += childCount;
+    }
+    return count;
   }
 
   async build(items: Iterable<[string, string]>): Promise<CID | null> {
@@ -1097,22 +1145,202 @@ export class BTree {
     if (!base) return other;
     if (this.cidEquals(base, other)) return base;
 
-    const changes: Array<[string, string]> = [];
-    for await (const entry of this.entries(other)) {
-      changes.push(entry);
-    }
+    const dirCache = new Map<string, TreeEntry[]>();
+    const listCached = async (cid: CID): Promise<TreeEntry[]> => {
+      const key = cidCacheKey(cid);
+      const cached = dirCache.get(key);
+      if (cached) return cached;
+      const entries = await this.tree.listDirectory(cid);
+      dirCache.set(key, entries);
+      return entries;
+    };
+
+    const changes = await this.collectDiffStringEntries(
+      [{ cid: base, min: null, max: null }],
+      { cid: other, min: null, max: null },
+      16,
+      listCached,
+    );
     if (changes.length === 0) return base;
 
-    const nodes = await this.mergeStringNode(base, changes, preferOther);
+    const nodes = await this.mergeStringNode(base, changes, preferOther, listCached);
     return this.finishBuiltNodes(nodes);
+  }
+
+  private async collectDiffLinkEntries(
+    baseNodes: BoundedNode[],
+    otherNode: BoundedNode,
+    maxParallel: number,
+    listDir: (cid: CID) => Promise<TreeEntry[]>,
+  ): Promise<Array<[string, CID]>> {
+    if (baseNodes.some((candidate) => this.cidEquals(candidate.cid, otherNode.cid))) {
+      return [];
+    }
+
+    const [rawOtherEntries, ...rawBaseEntriesList] = await Promise.all([
+      listDir(otherNode.cid),
+      ...baseNodes.map((candidate) => listDir(candidate.cid)),
+    ]);
+    const otherEntries = this.sortEntries(rawOtherEntries);
+    if (otherEntries.length === 0) {
+      return [];
+    }
+
+    if (this.isLeafNode(otherEntries)) {
+      let baseLeafByKey: Map<string, CID> | null = null;
+      for (const rawBaseEntries of rawBaseEntriesList) {
+        if (this.isLeafNode(rawBaseEntries)) {
+          if (!baseLeafByKey) baseLeafByKey = new Map();
+          for (const entry of rawBaseEntries) {
+            if (entry.type === LinkType.File) {
+              baseLeafByKey.set(unescapeKey(entry.name), entry.cid);
+            }
+          }
+        } else if (rawBaseEntries.some((entry) => entry.type === LinkType.Dir && this.cidEquals(entry.cid, otherNode.cid))) {
+          return [];
+        }
+      }
+
+      const diff: Array<[string, CID]> = [];
+      for (const entry of otherEntries) {
+        if (entry.type !== LinkType.File) continue;
+        const key = unescapeKey(entry.name);
+        const existing = baseLeafByKey?.get(key);
+        if (existing && this.cidEquals(existing, entry.cid)) continue;
+        diff.push([key, entry.cid]);
+      }
+      return diff;
+    }
+
+    const baseChildren: BoundedNode[] = [];
+    const baseChildCids = new Set<string>();
+    for (let index = 0; index < baseNodes.length; index += 1) {
+      const sortedBaseEntries = this.sortEntries(rawBaseEntriesList[index]);
+      if (this.isLeafNode(sortedBaseEntries)) continue;
+      for (const child of expandInternalBounds(sortedBaseEntries, baseNodes[index])) {
+        baseChildren.push(child);
+        baseChildCids.add(cidCacheKey(child.cid));
+      }
+    }
+
+    const otherChildren = expandInternalBounds(otherEntries, otherNode);
+    const childResults = await mapWithConcurrency(
+      otherChildren,
+      maxParallel,
+      async (otherChild): Promise<Array<[string, CID]>> => {
+        if (baseChildCids.has(cidCacheKey(otherChild.cid))) {
+          return [];
+        }
+        const overlappingBase = baseChildren.filter((candidate) => boundedNodesOverlap(candidate, otherChild));
+        if (overlappingBase.length === 0) {
+          const collected: Array<[string, CID]> = [];
+          for await (const entry of this.linksEntries(otherChild.cid, { maxParallel })) {
+            collected.push(entry);
+          }
+          return collected;
+        }
+        return this.collectDiffLinkEntries(overlappingBase, otherChild, maxParallel, listDir);
+      },
+    );
+
+    return childResults.flat();
+  }
+
+  private async collectDiffStringEntries(
+    baseNodes: BoundedNode[],
+    otherNode: BoundedNode,
+    maxParallel: number,
+    listDir: (cid: CID) => Promise<TreeEntry[]>,
+  ): Promise<Array<[string, string]>> {
+    if (baseNodes.some((candidate) => this.cidEquals(candidate.cid, otherNode.cid))) {
+      return [];
+    }
+
+    const [rawOtherEntries, ...rawBaseEntriesList] = await Promise.all([
+      listDir(otherNode.cid),
+      ...baseNodes.map((candidate) => listDir(candidate.cid)),
+    ]);
+    const otherEntries = this.sortEntries(rawOtherEntries);
+    if (otherEntries.length === 0) {
+      return [];
+    }
+
+    if (this.isLeafNode(otherEntries)) {
+      let baseLeafByKey: Map<string, CID> | null = null;
+      for (const rawBaseEntries of rawBaseEntriesList) {
+        if (this.isLeafNode(rawBaseEntries)) {
+          if (!baseLeafByKey) baseLeafByKey = new Map();
+          for (const entry of rawBaseEntries) {
+            if (entry.type === LinkType.Blob) {
+              baseLeafByKey.set(unescapeKey(entry.name), entry.cid);
+            }
+          }
+        } else if (rawBaseEntries.some((entry) => entry.type === LinkType.Dir && this.cidEquals(entry.cid, otherNode.cid))) {
+          return [];
+        }
+      }
+
+      const toRead: Array<[string, CID]> = [];
+      for (const entry of otherEntries) {
+        if (entry.type !== LinkType.Blob) continue;
+        const key = unescapeKey(entry.name);
+        const existing = baseLeafByKey?.get(key);
+        if (existing && this.cidEquals(existing, entry.cid)) continue;
+        toRead.push([key, entry.cid]);
+      }
+
+      const readResults = await mapWithConcurrency(
+        toRead,
+        maxParallel,
+        async ([key, cid]): Promise<[string, string] | null> => {
+          const data = await this.tree.readFile(cid);
+          return data ? [key, textDecoder.decode(data)] : null;
+        },
+      );
+      return readResults.filter((item): item is [string, string] => item !== null);
+    }
+
+    const baseChildren: BoundedNode[] = [];
+    const baseChildCids = new Set<string>();
+    for (let index = 0; index < baseNodes.length; index += 1) {
+      const sortedBaseEntries = this.sortEntries(rawBaseEntriesList[index]);
+      if (this.isLeafNode(sortedBaseEntries)) continue;
+      for (const child of expandInternalBounds(sortedBaseEntries, baseNodes[index])) {
+        baseChildren.push(child);
+        baseChildCids.add(cidCacheKey(child.cid));
+      }
+    }
+
+    const otherChildren = expandInternalBounds(otherEntries, otherNode);
+    const childResults = await mapWithConcurrency(
+      otherChildren,
+      maxParallel,
+      async (otherChild): Promise<Array<[string, string]>> => {
+        if (baseChildCids.has(cidCacheKey(otherChild.cid))) {
+          return [];
+        }
+        const overlappingBase = baseChildren.filter((candidate) => boundedNodesOverlap(candidate, otherChild));
+        if (overlappingBase.length === 0) {
+          const collected: Array<[string, string]> = [];
+          for await (const entry of this.range(otherChild.cid, undefined, undefined, { maxParallel })) {
+            collected.push(entry);
+          }
+          return collected;
+        }
+        return this.collectDiffStringEntries(overlappingBase, otherChild, maxParallel, listDir);
+      },
+    );
+
+    return childResults.flat();
   }
 
   private async mergeLinkNode(
     node: CID,
     changes: ReadonlyArray<[string, CID]>,
     preferOther: boolean,
+    listDir: (cid: CID) => Promise<TreeEntry[]> = (cid) => this.tree.listDirectory(cid),
   ): Promise<BuiltNode[]> {
-    const entries = this.sortEntries(await this.tree.listDirectory(node));
+    const entries = this.sortEntries(await listDir(node));
     if (this.isLeafNode(entries)) {
       return this.mergeLinkLeaf(node, entries, changes, preferOther);
     }
@@ -1122,7 +1350,7 @@ export class BTree {
     const results = await Promise.all(work.map(([child, start, end]) =>
       start === end
         ? Promise.resolve([child])
-        : this.mergeLinkNode(child.cid, changes.slice(start, end), preferOther),
+        : this.mergeLinkNode(child.cid, changes.slice(start, end), preferOther, listDir),
     ));
     const children = results.flat();
     if (
@@ -1207,8 +1435,9 @@ export class BTree {
     node: CID,
     changes: ReadonlyArray<[string, string]>,
     preferOther: boolean,
+    listDir: (cid: CID) => Promise<TreeEntry[]> = (cid) => this.tree.listDirectory(cid),
   ): Promise<BuiltNode[]> {
-    const entries = this.sortEntries(await this.tree.listDirectory(node));
+    const entries = this.sortEntries(await listDir(node));
     if (this.isLeafNode(entries)) {
       return this.mergeStringLeaf(node, entries, changes, preferOther);
     }
@@ -1218,7 +1447,7 @@ export class BTree {
     const results = await Promise.all(work.map(([child, start, end]) =>
       start === end
         ? Promise.resolve([child])
-        : this.mergeStringNode(child.cid, changes.slice(start, end), preferOther),
+        : this.mergeStringNode(child.cid, changes.slice(start, end), preferOther, listDir),
     ));
     const children = results.flat();
     if (
@@ -1351,6 +1580,56 @@ interface BuiltNode {
   firstKey: string;
   cid: CID;
   count: number | null;
+}
+
+interface BoundedNode {
+  cid: CID;
+  min: string | null;
+  max: string | null;
+}
+
+function expandInternalBounds(sortedEntries: TreeEntry[], parent: BoundedNode): BoundedNode[] {
+  const children: BoundedNode[] = [];
+  for (let i = 0; i < sortedEntries.length; i += 1) {
+    const entry = sortedEntries[i];
+    if (entry.type !== LinkType.Dir) continue;
+    children.push({
+      cid: entry.cid,
+      min: i === 0 ? parent.min : unescapeKey(entry.name),
+      max: i + 1 < sortedEntries.length ? unescapeKey(sortedEntries[i + 1].name) : parent.max,
+    });
+  }
+  return children;
+}
+
+function boundedNodesOverlap(left: BoundedNode, right: BoundedNode): boolean {
+  if (left.max !== null && right.min !== null && compareKeys(right.min, left.max) >= 0) {
+    return false;
+  }
+  if (right.max !== null && left.min !== null && compareKeys(left.min, right.max) >= 0) {
+    return false;
+  }
+  return true;
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  maxParallel: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(items.length, Math.floor(maxParallel)));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const runWorker = async (): Promise<void> => {
+    while (nextIndex < items.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      results[index] = await worker(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  return results;
 }
 
 function treeEntry(name: string, cid: CID, size: number, type: LinkType): TreeEntry {

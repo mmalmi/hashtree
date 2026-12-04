@@ -1280,3 +1280,75 @@ it('supports parallel in-order rangeLinks and range scans while staying narrow o
   await expect(inFlightScan).rejects.toThrow('in-flight cancel');
   releaseGet();
 });
+
+it('merges a huge tree into a tiny tree and two forked trees without scanning shared subtrees', async () => {
+  const store = new MemoryStore();
+  const ht = new HashTree({ store });
+  const btree = new BTree(store, { order: 4 });
+
+  const largeEntries: Array<[string, CID]> = [];
+  for (let i = 0; i < 180; i += 1) {
+    const { cid } = await ht.putFile(new TextEncoder().encode(`large:${i}`));
+    largeEntries.push([`k:${String(i).padStart(4, '0')}`, cid]);
+  }
+  const largeRoot = (await btree.buildLinks(largeEntries))!;
+
+  const { cid: conflictBaseCid } = await ht.putFile(new TextEncoder().encode('tiny-conflict-base'));
+  const { cid: tinyExtraCid } = await ht.putFile(new TextEncoder().encode('tiny-extra'));
+  const tinyRoot = (await btree.buildLinks([
+    ['k:0050', conflictBaseCid],
+    ['k:9999', tinyExtraCid],
+  ]))!;
+
+  // Merging a 180-entry tree into a 2-entry tree auto-swaps and reads only O(small * log(large)) blocks
+  const get = vi.spyOn(store, 'get');
+  const mergedKeepTiny = (await btree.mergeLinks(tinyRoot, largeRoot, false))!;
+  const readsKeepTiny = get.mock.calls.length;
+  expect(readsKeepTiny).toBeLessThan(35);
+  expect(await btree.countStoredLinks(mergedKeepTiny)).toBe(181);
+  expect(await btree.getLink(mergedKeepTiny, 'k:0050')).toEqual(conflictBaseCid);
+  expect(await btree.getLink(mergedKeepTiny, 'k:9999')).toEqual(tinyExtraCid);
+  expect(await btree.getLink(mergedKeepTiny, 'k:0123')).toEqual(largeEntries[123][1]);
+
+  get.mockClear();
+  const mergedPreferLarge = (await btree.mergeLinks(tinyRoot, largeRoot, true))!;
+  const readsPreferLarge = get.mock.calls.length;
+  expect(readsPreferLarge).toBeLessThan(35);
+  expect(await btree.countStoredLinks(mergedPreferLarge)).toBe(181);
+  expect(await btree.getLink(mergedPreferLarge, 'k:0050')).toEqual(largeEntries[50][1]);
+  expect(await btree.getLink(mergedPreferLarge, 'k:9999')).toEqual(tinyExtraCid);
+
+  // Two forks of the same 180-entry tree that each mutate 2 keys skip all shared subtrees
+  const { cid: forkACid1 } = await ht.putFile(new TextEncoder().encode('fork-a-1'));
+  const { cid: forkACid2 } = await ht.putFile(new TextEncoder().encode('fork-a-2'));
+  const { cid: forkBCid1 } = await ht.putFile(new TextEncoder().encode('fork-b-1'));
+  const { cid: forkBCid2 } = await ht.putFile(new TextEncoder().encode('fork-b-2'));
+  let forkA = await btree.insertLink(largeRoot, 'k:0005a', forkACid1);
+  forkA = await btree.insertLink(forkA, 'k:0175a', forkACid2);
+  let forkB = await btree.insertLink(largeRoot, 'k:0088b', forkBCid1);
+  forkB = await btree.insertLink(forkB, 'k:0140', forkBCid2);
+
+  get.mockClear();
+  const mergedForks = (await btree.mergeLinks(forkA, forkB, true))!;
+  const readsForks = get.mock.calls.length;
+  expect(readsForks).toBeLessThan(55);
+  expect(await btree.countStoredLinks(mergedForks)).toBe(183);
+  expect(await btree.getLink(mergedForks, 'k:0005a')).toEqual(forkACid1);
+  expect(await btree.getLink(mergedForks, 'k:0175a')).toEqual(forkACid2);
+  expect(await btree.getLink(mergedForks, 'k:0088b')).toEqual(forkBCid1);
+  expect(await btree.getLink(mergedForks, 'k:0140')).toEqual(forkBCid2);
+
+  // String merge also skips shared subtrees
+  const stringEntries: Array<[string, string]> = Array.from({ length: 120 }, (_, i) => [
+    `s:${String(i).padStart(4, '0')}`,
+    `val:${i}`,
+  ]);
+  const stringBase = (await btree.build(stringEntries))!;
+  const stringFork = await btree.insert(stringBase, 's:0060a', 'added-in-fork');
+  get.mockClear();
+  const mergedStrings = (await btree.merge(stringBase, stringFork, true))!;
+  expect(get.mock.calls.length).toBeLessThan(40);
+  expect(await btree.get(mergedStrings, 's:0060a')).toBe('added-in-fork');
+  expect(await btree.get(mergedStrings, 's:0000')).toBe('val:0');
+  expect(await btree.get(mergedStrings, 's:0119')).toBe('val:119');
+});

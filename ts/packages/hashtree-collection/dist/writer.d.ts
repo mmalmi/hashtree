@@ -26,6 +26,14 @@ export declare class CollectionWriter<T> {
     batch(mutations: Iterable<CollectionMutation<T>>): Promise<CollectionState>;
     rebuild(entries: CollectionReindexEntries<T>): Promise<CollectionState>;
     reindex(entries: CollectionReindexEntries<T>): Promise<CollectionState>;
+    /**
+     * Merge another collection manifest or state into this collection using
+     * B-tree index merges across byId, key indexes, and search index groups.
+     */
+    merge(other: CollectionManifest | CollectionState, options?: {
+        preferOther?: boolean;
+    }): Promise<CollectionState>;
+    private readDistinctSearchRootsFromState;
     private readSearchRootGroup;
     private assignSearchRootGroups;
 }

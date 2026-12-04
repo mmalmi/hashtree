@@ -359,6 +359,80 @@ export class CollectionWriter<T> {
     return this.rebuild(entries);
   }
 
+  /**
+   * Merge another collection manifest or state into this collection using
+   * B-tree index merges across byId, key indexes, and search index groups.
+   */
+  async merge(
+    other: CollectionManifest | CollectionState,
+    options: { preferOther?: boolean } = {},
+  ): Promise<CollectionState> {
+    const otherState = isCollectionManifest(other)
+      ? collectionStateFromManifest(this.definition, other)
+      : other;
+    const preferOther = options.preferOther ?? false;
+
+    this.state.byIdRoot = await this.byIdIndex.mergeLinks(
+      this.state.byIdRoot,
+      otherState.byIdRoot,
+      preferOther,
+    );
+
+    for (const index of this.definition.keyIndexes ?? []) {
+      const baseRoot = this.state.keyRoots[index.name] ?? null;
+      const otherRoot = otherState.keyRoots[index.name] ?? null;
+      this.state.keyRoots[index.name] = await this.linkIndex.mergeLinks(
+        baseRoot,
+        otherRoot,
+        preferOther,
+      );
+    }
+
+    const mergedSearchGroups = new Map<string, CID | null>();
+    for (const index of this.definition.searchIndexes ?? []) {
+      const rootName = index.rootName ?? index.name;
+      if (mergedSearchGroups.has(rootName)) {
+        continue;
+      }
+      const searchIndex = this.searchIndexes.get(index.name);
+      if (!searchIndex) {
+        continue;
+      }
+      let mergedRoot = this.readSearchRootGroup(rootName);
+      const otherRoots = this.readDistinctSearchRootsFromState(otherState, rootName);
+      for (const otherRoot of otherRoots) {
+        mergedRoot = await searchIndex.mergeLinks(mergedRoot, otherRoot, preferOther);
+      }
+      mergedSearchGroups.set(rootName, mergedRoot);
+    }
+
+    if (mergedSearchGroups.size > 0) {
+      this.assignSearchRootGroups(mergedSearchGroups);
+    }
+
+    const storedCount = await this.byIdIndex.countStoredLinks(this.state.byIdRoot);
+    this.state.itemCount = storedCount ?? await this.byIdIndex.countLinks(this.state.byIdRoot);
+    this.state.updatedAt = this.state.itemCount > 0 ? Date.now() : 0;
+    return this.snapshot;
+  }
+
+  private readDistinctSearchRootsFromState(state: CollectionState, rootName: string): CID[] {
+    const roots: CID[] = [];
+    for (const index of this.definition.searchIndexes ?? []) {
+      if ((index.rootName ?? index.name) !== rootName) {
+        continue;
+      }
+      const root = state.searchRoots[index.name] ?? null;
+      if (!root) {
+        continue;
+      }
+      if (!roots.some((existing) => cidsEqual(existing, root))) {
+        roots.push(root);
+      }
+    }
+    return roots;
+  }
+
   private readSearchRootGroup(rootName: string): CID | null {
     for (const index of this.definition.searchIndexes ?? []) {
       if ((index.rootName ?? index.name) === rootName) {
@@ -376,4 +450,33 @@ export class CollectionWriter<T> {
       }
     }
   }
+}
+
+function isCollectionManifest(value: CollectionManifest | CollectionState): value is CollectionManifest {
+  return 'indexes' in value && 'sourceId' in value;
+}
+
+function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
+  if (left.length !== right.length) {
+    return false;
+  }
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function cidsEqual(left: CID, right: CID): boolean {
+  if (!bytesEqual(left.hash, right.hash)) {
+    return false;
+  }
+  if (!left.key && !right.key) {
+    return true;
+  }
+  if (!left.key || !right.key) {
+    return false;
+  }
+  return bytesEqual(left.key, right.key);
 }

@@ -86,8 +86,12 @@ export declare class BTree {
     sampleLinks(root: CID | null, limit: number, options?: BTreeSampleOptions): Promise<Array<[string, CID]>>;
     /**
      * Merge two BTree roots with CID link values.
+     *
+     * Automatically merges the smaller tree into the larger one when stored
+     * counts are available and skips shared subtrees with identical CIDs.
      */
     mergeLinks(base: CID | null, other: CID | null, preferOther?: boolean): Promise<CID | null>;
+    private countStoredLinksFromEntries;
     build(items: Iterable<[string, string]>): Promise<CID | null>;
     buildLinks(items: Iterable<[string, CID]>): Promise<CID | null>;
     /**
@@ -126,6 +130,8 @@ export declare class BTree {
     range(root: CID, start?: string, end?: string, options?: BTreeRangeOptions): AsyncGenerator<[string, string]>;
     prefix(root: CID, prefix: string, options?: BTreeRangeOptions): AsyncGenerator<[string, string]>;
     merge(base: CID | null, other: CID | null, preferOther?: boolean): Promise<CID | null>;
+    private collectDiffLinkEntries;
+    private collectDiffStringEntries;
     private mergeLinkNode;
     private mergeLinkLeaf;
     private mergeStringNode;
