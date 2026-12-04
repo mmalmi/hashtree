@@ -51,13 +51,16 @@ impl RelaySource {
         self.sequence += 1;
         let id = format!("catchup-count-{}", self.sequence);
         let socket = self.sockets.get_mut(relay).expect("connected source");
+        let mut filter = serde_json::json!({
+            "authors": [query.author],
+            "since": query.since, "until": query.until,
+        });
+        if !query.kinds.is_empty() {
+            filter["kinds"] = serde_json::json!(query.kinds);
+        }
         socket
             .send(Message::Text(
-                serde_json::json!(["COUNT", id, {
-                    "authors": [query.author], "kinds": query.kinds,
-                    "since": query.since, "until": query.until,
-                }])
-                .to_string(),
+                serde_json::json!(["COUNT", id, filter]).to_string(),
             ))
             .await
             .map_err(|error| QueryFailure::transport("send COUNT", error))?;

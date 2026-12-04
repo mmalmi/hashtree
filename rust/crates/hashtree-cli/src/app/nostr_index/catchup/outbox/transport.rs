@@ -293,12 +293,14 @@ pub(super) async fn reconcile_negentropy(
         .initiate()
         .map_err(|err| anyhow!("negentropy initiate failed: {err}"))?;
 
-    let filter = serde_json::json!({
+    let mut filter = serde_json::json!({
         "authors": [author],
-        "kinds": kinds,
         "since": since,
         "until": until,
     });
+    if !kinds.is_empty() {
+        filter["kinds"] = serde_json::json!(kinds);
+    }
     let open_frame =
         serde_json::json!(["NEG-OPEN", sub_id, filter, hex::encode(initial_msg)]).to_string();
     tokio::time::timeout_at(deadline, socket.send(Message::Text(open_frame)))
@@ -420,13 +422,15 @@ pub(super) async fn query_author_req(
     max_bytes: usize,
     deadline: Instant,
 ) -> Result<Vec<StoredNostrEvent>> {
-    let filter = serde_json::json!({
+    let mut filter = serde_json::json!({
         "authors": [author],
-        "kinds": kinds,
         "since": since,
         "until": until,
         "limit": limit,
     });
+    if !kinds.is_empty() {
+        filter["kinds"] = serde_json::json!(kinds);
+    }
     run_verified_req(
         socket, sub_id, filter, author, kinds, since, until, limit, max_bytes, deadline,
     )
@@ -553,11 +557,15 @@ async fn run_verified_req(
                 if event.pubkey.to_hex() != author
                     || event.created_at.as_secs() < since
                     || event.created_at.as_secs() > until
-                    || !kinds.contains(&event.kind.as_u16())
+                    || (!kinds.is_empty() && !kinds.contains(&event.kind.as_u16()))
                 {
                     continue;
                 }
-                events.insert(event.id, stored_event_from_nostr_sdk_event(&event));
+                let stored = stored_event_from_nostr_sdk_event(&event);
+                if kinds.is_empty() && !hashtree_nostr::catchup::is_durable_public_event(&stored) {
+                    continue;
+                }
+                events.insert(event.id, stored);
                 if events.len() >= limit {
                     // Bounded supplemental fetch: stop once limit is reached.
                     break;

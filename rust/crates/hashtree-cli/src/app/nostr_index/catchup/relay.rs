@@ -149,9 +149,12 @@ impl RelaySource {
         let subscription = format!("catchup-{}", self.sequence);
         let socket = self.sockets.get_mut(relay).expect("connected source");
         let mut filter = serde_json::json!({
-            "kinds": query.kinds, "since": query.since,
+            "since": query.since,
             "until": query.until, "limit": query.limit,
         });
+        if !query.kinds.is_empty() {
+            filter["kinds"] = serde_json::json!(query.kinds);
+        }
         if filter_author {
             filter["authors"] = serde_json::json!([query.author]);
         }
@@ -231,7 +234,7 @@ impl RelaySource {
                     if (filter_author && event.pubkey.to_hex() != query.author)
                         || event.created_at.as_secs() < query.since
                         || event.created_at.as_secs() > query.until
-                        || !query.kinds.contains(&event.kind.as_u16())
+                        || (!query.kinds.is_empty() && !query.kinds.contains(&event.kind.as_u16()))
                     {
                         return Err(CatchupError(
                             "signed event does not match requested filter".into(),

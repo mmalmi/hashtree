@@ -11,10 +11,12 @@ use serde::{Deserialize, Serialize};
 use crate::StoredNostrEvent;
 
 mod best_effort;
+mod public_filter;
 pub use best_effort::{
     fetch_catchup_author_with_coverage, fetch_catchup_author_with_coverage_parallel,
     CatchupAuthorResult, CatchupRunSources, CatchupSourceCoverage, CatchupSourceStatus,
 };
+pub use public_filter::is_durable_public_event;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -92,7 +94,6 @@ impl CatchupState {
         }
         if policy.author_count == 0
             || policy.relays.is_empty()
-            || policy.kinds.is_empty()
             || policy.page_size == 0
             || policy.max_pages_per_author == 0
             || policy.max_events_per_author == 0
@@ -347,13 +348,19 @@ pub async fn fetch_catchup_author(
             }
             let oldest = events.iter().map(|event| event.created_at).min();
             for event in events {
-                if event.pubkey != author
-                    || event.created_at < lower
-                    || event.created_at > upper
-                    || !policy
-                        .kinds
-                        .iter()
-                        .any(|kind| u32::from(*kind) == event.kind)
+                if event.pubkey != author || event.created_at < lower || event.created_at > upper {
+                    return Err(CatchupError(format!(
+                        "author {author}, relay {relay}: event outside requested filter"
+                    )));
+                }
+                if policy.kinds.is_empty() {
+                    if !is_durable_public_event(&event) {
+                        continue;
+                    }
+                } else if !policy
+                    .kinds
+                    .iter()
+                    .any(|kind| u32::from(*kind) == event.kind)
                 {
                     return Err(CatchupError(format!(
                         "author {author}, relay {relay}: event outside requested filter"

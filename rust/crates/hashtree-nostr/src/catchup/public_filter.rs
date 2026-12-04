@@ -1,8 +1,17 @@
-use hashtree_nostr::StoredNostrEvent;
-use serde_json::Value;
+//! Structural privacy and durability filter for public Nostr archiving.
+//!
+//! Blacklist-only (no kind allowlist): retains all durable public event kinds
+//! (`0..=65535`) while excluding ephemeral kinds (`20000..30000`), private/DM,
+//! wallet, draft, protected-tag, encrypted-list, and non-public subtype events.
+//! Shared by historical catch-up (when `policy.kinds` is empty) and the forward
+//! archive ingestor so both enforce the exact same public boundary.
 use std::collections::BTreeMap;
 
-fn is_hash(value: &str) -> bool {
+use serde_json::Value;
+
+use crate::StoredNostrEvent;
+
+fn is_hex_hash(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -25,14 +34,14 @@ fn is_public_root(event: &StoredNostrEvent) -> bool {
     hashtree_label
         && fields.get("d").is_some_and(|value| !value.is_empty())
         && fields.get("hash").is_some_and(|hash| {
-            is_hash(hash) && (event.content.is_empty() || event.content.as_str() == *hash)
+            is_hex_hash(hash) && (event.content.is_empty() || event.content.as_str() == *hash)
         })
         && fields.get("key").is_none_or(|key| {
-            is_hash(key)
+            is_hex_hash(key)
                 || key
                     .strip_prefix("01")
                     .or_else(|| key.strip_prefix("02"))
-                    .is_some_and(is_hash)
+                    .is_some_and(is_hex_hash)
         })
 }
 
@@ -75,7 +84,7 @@ fn is_haps_record(event: &StoredNostrEvent) -> bool {
             !extension && record["name"] == *name
         }
         (["haps", "attestation", release], Some("haps.attestation.v1")) => {
-            !extension && is_hash(release) && record["release"] == *release
+            !extension && is_hex_hash(release) && record["release"] == *release
         }
         _ => false,
     }
@@ -104,7 +113,7 @@ fn is_haps_attestation(event: &StoredNostrEvent) -> bool {
         }
     }
     let approved = facts.get("approved").copied();
-    facts.get("d").is_some_and(|subject| is_hash(subject))
+    facts.get("d").is_some_and(|subject| is_hex_hash(subject))
         && facts.get("i") == facts.get("d")
         && facts.get("type") == Some(&"haps_release_attestation")
         && facts.get("schema") == Some(&"1")
@@ -117,12 +126,80 @@ fn is_haps_attestation(event: &StoredNostrEvent) -> bool {
         }
 }
 
-// Keep the mixed public/private event profiles in sync with the forward collector.
-pub(super) fn allows_public_subtype(event: &StoredNostrEvent) -> bool {
+fn allows_public_subtype(event: &StoredNostrEvent) -> bool {
     match event.kind {
         30064 => is_public_root(event),
         30078 => is_public_root(event) || is_haps_record(event),
         37368 => is_haps_attestation(event),
         _ => true,
     }
+}
+
+/// Returns true iff `event` is a durable, non-ephemeral, public Nostr event.
+///
+/// Uses a blacklist of ephemeral/private kinds and tags rather than a kind
+/// allowlist so new public Nostr kinds are retained automatically.
+pub fn is_durable_public_event(event: &StoredNostrEvent) -> bool {
+    event.kind <= 65_535
+        && !(20_000..30_000).contains(&event.kind)
+        && !matches!(
+            event.kind,
+            4 | 13
+                | 14
+                | 15
+                | 44
+                | 1059
+                | 1060
+                | 1234
+                | 7375
+                | 7376
+                | 10013
+                | 17375
+                | 30024
+                | 31234
+        )
+        && !event.tags.iter().any(|tag| {
+            matches!(
+                tag.first().map(String::as_str),
+                Some("h" | "private" | "encrypted" | "-")
+            ) || (event.kind == 9734 && tag.first().map(String::as_str) == Some("anon"))
+        })
+        && (event.content.is_empty()
+            || !matches!(
+                event.kind,
+                10000
+                    | 10001
+                    | 10003
+                    | 10004
+                    | 10005
+                    | 10006
+                    | 10007
+                    | 10009
+                    | 10012
+                    | 10015
+                    | 10017
+                    | 10018
+                    | 10020
+                    | 10021
+                    | 10030
+                    | 10050
+                    | 10054
+                    | 10063
+                    | 10064
+                    | 10101
+                    | 10102
+                    | 10992
+                    | 30000
+                    | 30002
+                    | 30003
+                    | 30004
+                    | 30005
+                    | 30006
+                    | 30007
+                    | 30008
+                    | 30015
+                    | 30030
+                    | 30063
+            ))
+        && allows_public_subtype(event)
 }

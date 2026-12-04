@@ -48,8 +48,10 @@ pub(crate) struct CatchupArgs {
     /// Source relay (repeatable); strict requires every source to complete.
     #[arg(long = "relay", required = true)]
     relays: Vec<String>,
-    /// Kind to retain (repeatable). Include kind 5 for deletion events.
-    #[arg(long = "kind", required = true)]
+    /// Optional kind allowlist (repeatable). When omitted, retains all durable
+    /// public kinds (excluding ephemeral 20000..30000 and private/encrypted events).
+    /// When specified, must include kind 5 for deletion events.
+    #[arg(long = "kind")]
     kinds: Vec<u16>,
     /// Stop successfully after this many durable author checkpoints.
     #[arg(long)]
@@ -138,7 +140,9 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     let mut kinds = args.kinds;
     kinds.sort();
     kinds.dedup();
-    if !kinds.contains(&5) || kinds.iter().any(|kind| (20000..30000).contains(kind)) {
+    if !kinds.is_empty()
+        && (!kinds.contains(&5) || kinds.iter().any(|kind| (20000..30000).contains(kind)))
+    {
         anyhow::bail!("catchup must retain kind 5 and cannot retain ephemeral kinds");
     }
     let base_root = parse_root_text(&args.root).context("parse exact catchup base root")?;
@@ -966,9 +970,32 @@ mod tests {
         };
         assert_eq!(args.compact_max_depth, 8);
 
-        let mut too_large = base;
+        let mut too_large = base.clone();
         too_large.extend(["--compact-max-depth", "65"]);
         assert!(Cli::try_parse_from(&too_large).is_err());
+
+        // Omitting --kind is allowed and represents all durable public kinds.
+        let no_kinds = vec![
+            "htree",
+            "nostr-index",
+            "catch-up",
+            "--root",
+            "nhash1example",
+            "--authors-file",
+            "/tmp/authors.txt",
+            "--since",
+            "1700000000",
+            "--relay",
+            "wss://relay.example",
+        ];
+        let cli = Cli::try_parse_from(&no_kinds).unwrap();
+        let Commands::NostrIndex { command } = cli.command else {
+            panic!("expected nostr-index command");
+        };
+        let NostrIndexCommands::CatchUp { options: args } = *command.0 else {
+            panic!("expected catch-up command");
+        };
+        assert!(args.kinds.is_empty());
     }
 
     #[tokio::test]

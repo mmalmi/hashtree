@@ -126,12 +126,15 @@ pub(super) fn filter(
     since: u64,
     until: u64,
 ) -> Result<Filter> {
-    Ok(Filter::new()
+    let mut filter = Filter::new()
         .author(PublicKey::from_hex(author)?)
-        .kinds(policy.kinds.iter().copied().map(Kind::from))
         .since(Timestamp::from_secs(since))
         .until(Timestamp::from_secs(until))
-        .limit(policy.max_events_per_author.saturating_add(1)))
+        .limit(policy.max_events_per_author.saturating_add(1));
+    if !policy.kinds.is_empty() {
+        filter = filter.kinds(policy.kinds.iter().copied().map(Kind::from));
+    }
+    Ok(filter)
 }
 
 pub(super) async fn query(
@@ -192,6 +195,9 @@ pub(super) fn merge(
         // VerifiedEvent is the pubsub trust boundary; conversion preserves the
         // signed body and the normal index append path validates it again.
         let event = stored_event_from_nostr_sdk_event(event);
+        if policy.kinds.is_empty() && !hashtree_nostr::catchup::is_durable_public_event(&event) {
+            continue;
+        }
         if !peer_events.contains_key(&event.id) {
             peer_bytes = peer_bytes.saturating_add(serde_json::to_vec(&event)?.len());
             ensure!(

@@ -108,70 +108,9 @@ pub(super) fn validate(
     })
 }
 
-// Keep the structural privacy policy consistent with the forward collector.
+// Keep the structural privacy policy consistent with historical catch-up and the forward collector.
 fn durable_public(event: &StoredNostrEvent) -> bool {
-    event.kind <= 65_535
-        && !(20_000..30_000).contains(&event.kind)
-        && !matches!(
-            event.kind,
-            4 | 13
-                | 14
-                | 15
-                | 44
-                | 1059
-                | 1060
-                | 1234
-                | 7375
-                | 7376
-                | 10013
-                | 17375
-                | 30024
-                | 31234
-        )
-        && !event.tags.iter().any(|tag| {
-            matches!(
-                tag.first().map(String::as_str),
-                Some("h" | "private" | "encrypted" | "-")
-            ) || (event.kind == 9734 && tag.first().map(String::as_str) == Some("anon"))
-        })
-        && (event.content.is_empty()
-            || !matches!(
-                event.kind,
-                10000
-                    | 10001
-                    | 10003
-                    | 10004
-                    | 10005
-                    | 10006
-                    | 10007
-                    | 10009
-                    | 10012
-                    | 10015
-                    | 10017
-                    | 10018
-                    | 10020
-                    | 10021
-                    | 10030
-                    | 10050
-                    | 10054
-                    | 10063
-                    | 10064
-                    | 10101
-                    | 10102
-                    | 10992
-                    | 30000
-                    | 30002
-                    | 30003
-                    | 30004
-                    | 30005
-                    | 30006
-                    | 30007
-                    | 30008
-                    | 30015
-                    | 30030
-                    | 30063
-            ))
-        && super::public_subtypes::allows_public_subtype(event)
+    hashtree_nostr::catchup::is_durable_public_event(event)
 }
 
 pub(super) fn verify_graph_authors(

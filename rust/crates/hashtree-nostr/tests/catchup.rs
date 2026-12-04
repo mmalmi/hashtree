@@ -90,7 +90,7 @@ impl CatchupSource for Source {
                     event.pubkey == query.author
                         && event.created_at >= query.since
                         && event.created_at <= query.until
-                        && query.kinds.contains(&(event.kind as u16))
+                        && (query.kinds.is_empty() || query.kinds.contains(&(event.kind as u16)))
                 })
                 .map(|event| &event.id)
                 .collect::<std::collections::BTreeSet<_>>()
@@ -706,4 +706,58 @@ async fn completed_empty_windows_do_not_reset_an_existing_root() {
         store.build(original.as_ref(), fetched).await.unwrap(),
         original
     );
+}
+
+#[tokio::test]
+async fn empty_kinds_policy_retains_all_durable_public_kinds_and_preserves_pagination() {
+    let keys = Keys::generate();
+    let author = keys.public_key().to_hex();
+    let mut all_kinds_policy = policy();
+    all_kinds_policy.kinds.clear();
+    all_kinds_policy.page_size = 2;
+
+    // Empty kinds policy is valid in CatchupState::prepare.
+    let state = CatchupState::prepare(None, all_kinds_policy.clone(), Some(100), 100).unwrap();
+    assert!(state.policy.kinds.is_empty());
+
+    let public_note = event(&keys, 40, "public note", Kind::TextNote);
+    let public_video = event(&keys, 30, "divine video", Kind::Custom(34236));
+    let public_custom = event(&keys, 20, "arbitrary public kind", Kind::Custom(39999));
+    let ephemeral = event(&keys, 35, "ephemeral", Kind::Custom(20001));
+    let private_dm = event(&keys, 25, "nip04 dm", Kind::Custom(4));
+    let gift_wrap = event(&keys, 25, "nip59 gift wrap", Kind::Custom(1059));
+    let cashu_token = event(&keys, 15, "wallet token", Kind::Custom(7375));
+    let protected_note = hashtree_nostr::stored_event_from_nostr_sdk_event(
+        &EventBuilder::new(Kind::TextNote, "protected")
+            .tag(nostr::Tag::custom(nostr::TagKind::custom("-"), Vec::<String>::new()))
+            .custom_created_at(Timestamp::from(22))
+            .sign_with_keys(&keys)
+            .unwrap(),
+    );
+
+    let mut source = Source {
+        counts_available: true,
+        ..Default::default()
+    };
+    source.events.insert(
+        "relay-a".into(),
+        vec![
+            public_note.clone(),
+            ephemeral,
+            public_video.clone(),
+            private_dm,
+            gift_wrap,
+            protected_note,
+            public_custom.clone(),
+            cashu_token,
+        ],
+    );
+
+    let fetched = fetch_catchup_author(&mut source, &all_kinds_policy, &author, 10, 100)
+        .await
+        .unwrap();
+    let mut fetched_kinds: Vec<u32> = fetched.iter().map(|ev| ev.kind).collect();
+    fetched_kinds.sort_unstable();
+    assert_eq!(fetched_kinds, vec![1, 34236, 39999]);
+    assert!(source.requests.iter().all(|req| req.kinds.is_empty()));
 }
