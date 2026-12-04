@@ -760,8 +760,23 @@ async fn compact_archive_before_commit<S: hashtree_core::Store>(
             tree.elapsed_ms,
         );
     };
+    let on_wave = |index: hashtree_nostr::NostrEventIndex,
+                   wave: hashtree_index::CompactWaveProgress| {
+        if wave.expanded_in_wave >= 256 || wave.next_expand == 0 {
+            eprintln!(
+                "Nostr catchup compact wave: index={} wave={} expanded={} total_reads={} kept={} next_expand={} elapsed_ms={}",
+                index.name(),
+                wave.wave,
+                wave.expanded_in_wave,
+                wave.total_nodes_read,
+                wave.kept_so_far,
+                wave.next_expand,
+                started.elapsed().as_millis(),
+            );
+        }
+    };
     let report = event_store
-        .compact_index_trees_with_observer(root, options, Some(&on_tree))
+        .compact_index_trees_with_observers(root, options, Some(&on_tree), Some(&on_wave))
         .await
         .context("compact imbalanced catch-up index B-trees")?;
     if report.compacted_any {

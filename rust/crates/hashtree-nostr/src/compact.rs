@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use hashtree_core::{BufferedStore, Cid, HashTreeError, Store};
-use hashtree_index::{BTree, BTreeCompactReport, BTreeOptions, CompactLinksOptions};
+use hashtree_index::{
+    BTree, BTreeCompactReport, BTreeOptions, CompactLinksOptions, CompactWaveProgress,
+};
 
 use crate::{
     NostrEventIndex, NostrEventManifest, NostrEventStore, NostrEventStoreError,
@@ -33,8 +35,8 @@ impl Default for NostrIndexCompactOptions {
         Self {
             target_order: 64,
             max_depth: 8,
-            max_consecutive_unary: 2,
-            preserve_height: 2,
+            max_consecutive_unary: 3,
+            preserve_height: 3,
             verify: true,
         }
     }
@@ -103,6 +105,17 @@ impl<S: Store> NostrEventStore<S> {
         options: NostrIndexCompactOptions,
         on_tree: Option<&dyn Fn(&NostrIndexTreeCompactReport)>,
     ) -> Result<NostrIndexCompactReport, NostrEventStoreError> {
+        self.compact_index_trees_with_observers(root, options, on_tree, None)
+            .await
+    }
+
+    pub async fn compact_index_trees_with_observers(
+        &self,
+        root: &Cid,
+        options: NostrIndexCompactOptions,
+        on_tree: Option<&dyn Fn(&NostrIndexTreeCompactReport)>,
+        on_wave: Option<&dyn Fn(NostrEventIndex, CompactWaveProgress)>,
+    ) -> Result<NostrIndexCompactReport, NostrEventStoreError> {
         self.validate_index_root(Some(root)).await?;
         let canonical_metadata_cid = self
             .get_canonical_manifest(root)
@@ -139,25 +152,43 @@ impl<S: Store> NostrEventStore<S> {
             // Small trees (<= 100k entries) compact down to leaves quickly; large trees
             // use the configured preserve_height so compaction avoids cold leaf scans.
             let probe = btree.probe_link_tree_depth(tree_root).await?;
-            let preserve_height = if probe
+            let is_small = probe
                 .total_entries
-                .is_some_and(|count| count <= SMALL_TREE_FULL_LEAF_PRESERVE_THRESHOLD)
-            {
+                .is_some_and(|count| count <= SMALL_TREE_FULL_LEAF_PRESERVE_THRESHOLD);
+            let preserve_height = if is_small {
                 1
             } else {
                 options.preserve_height.max(1)
+            };
+            let min_consecutive_unary = if options.max_consecutive_unary == 0 {
+                0
+            } else if is_small {
+                options.max_consecutive_unary.min(2)
+            } else {
+                options.max_consecutive_unary.max(preserve_height)
             };
 
             let compact_options = CompactLinksOptions {
                 target_order: Some(options.target_order.max(3)),
                 min_depth_to_compact: options.max_depth,
-                min_consecutive_unary_to_compact: options.max_consecutive_unary,
+                min_consecutive_unary_to_compact: min_consecutive_unary,
                 preserve_height,
                 verify: options.verify,
                 verify_max_depth: 256,
             };
 
-            let report = btree.compact_links(tree_root, compact_options).await?;
+            let wave_observer = |progress: CompactWaveProgress| {
+                if let Some(callback) = on_wave {
+                    callback(index, progress);
+                }
+            };
+            let report = btree
+                .compact_links_with_progress(
+                    tree_root,
+                    compact_options,
+                    on_wave.map(|_| &wave_observer as &dyn Fn(CompactWaveProgress)),
+                )
+                .await?;
             if report.compacted {
                 compacted_any = true;
                 set_manifest_index_root(&mut next_manifest, index, report.root.clone());

@@ -55,6 +55,15 @@ pub struct LinkTreeDepthProbe {
     pub nodes_read: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactWaveProgress {
+    pub wave: usize,
+    pub expanded_in_wave: usize,
+    pub total_nodes_read: usize,
+    pub kept_so_far: usize,
+    pub next_expand: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct BTreeCompactReport {
     pub root: Cid,
@@ -287,6 +296,15 @@ impl<S: Store> BTree<S> {
         root: &Cid,
         options: CompactLinksOptions,
     ) -> Result<BTreeCompactReport, BTreeError> {
+        self.compact_links_with_progress(root, options, None).await
+    }
+
+    pub async fn compact_links_with_progress(
+        &self,
+        root: &Cid,
+        options: CompactLinksOptions,
+        on_wave: Option<&dyn Fn(CompactWaveProgress)>,
+    ) -> Result<BTreeCompactReport, BTreeError> {
         let probe = self.probe_link_tree_depth(root).await?;
         let mut nodes_read = probe.nodes_read;
 
@@ -342,13 +360,16 @@ impl<S: Store> BTree<S> {
             level: 1,
         }];
 
+        let mut wave = 0usize;
         loop {
-            let has_expand = frontier
+            let expanded_in_wave = frontier
                 .iter()
-                .any(|item| matches!(item, FrontierItem::Expand { .. }));
-            if !has_expand {
+                .filter(|item| matches!(item, FrontierItem::Expand { .. }))
+                .count();
+            if expanded_in_wave == 0 {
                 break;
             }
+            wave += 1;
 
             let mut next_frontier = Vec::with_capacity(frontier.len());
             let mut batch: Vec<(BuiltNode, usize)> = Vec::new();
@@ -396,6 +417,18 @@ impl<S: Store> BTree<S> {
                                     node: entry_to_built_node(&entries[0]),
                                     level: level + 1,
                                 });
+                            } else if level > stop_level
+                                && (node.count.is_some() || sum_positive_counts(&entries).is_some())
+                            {
+                                // Already past stop_level (via unary unwrapping) and non-unary:
+                                // keep this subtree itself instead of exploding its children.
+                                let count = node.count.or_else(|| sum_positive_counts(&entries));
+                                let first_key = unescape_key(&entries[0].name);
+                                next_frontier.push(FrontierItem::Kept(BuiltNode {
+                                    first_key,
+                                    cid: node.cid,
+                                    count,
+                                }));
                             } else if level >= stop_level
                                 && entries.iter().all(|entry| entry.size > 0)
                             {
@@ -443,6 +476,20 @@ impl<S: Store> BTree<S> {
                 let fetched = self.read_expand_batch(&batch).await?;
                 nodes_read += fetched.len();
                 flush_chunk(&mut batch, &mut pending, fetched, &mut next_frontier)?;
+            }
+
+            if let Some(callback) = on_wave {
+                let next_expand = next_frontier
+                    .iter()
+                    .filter(|item| matches!(item, FrontierItem::Expand { .. }))
+                    .count();
+                callback(CompactWaveProgress {
+                    wave,
+                    expanded_in_wave,
+                    total_nodes_read: nodes_read,
+                    kept_so_far: next_frontier.len() - next_expand,
+                    next_expand,
+                });
             }
 
             frontier = next_frontier;

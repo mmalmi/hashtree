@@ -6,7 +6,9 @@ mod link_lookup;
 mod link_update;
 pub mod routed;
 mod search;
-pub use compact::{BTreeCompactReport, CompactLinksOptions, LinkTreeDepthProbe};
+pub use compact::{
+    BTreeCompactReport, CompactLinksOptions, CompactWaveProgress, LinkTreeDepthProbe,
+};
 pub use link_diff::{LinkComparisonLimits, LinkComparisonReport, LinkTreeVerifier};
 
 use std::borrow::Cow;
