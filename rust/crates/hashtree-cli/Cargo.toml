@@ -1,6 +1,6 @@
 [package]
 name = "hashtree-cli"
-version = "0.5.5"
+version = "0.5.6"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -20,7 +20,7 @@ required-features = ["git-remote-wrapper"]
 
 [dependencies]
 # Git remote helper
-git-remote-htree = { version = "=0.4.6", path = "../git-remote-htree" }
+git-remote-htree = { version = "=0.4.7", path = "../git-remote-htree" }
 
 # Core hashtree crates
 hashtree-core.workspace = true
@@ -34,8 +34,8 @@ hashtree-nostr-pubsub.workspace = true
 hashtree-fips-transport.workspace = true
 hashtree-network.workspace = true
 hashtree-paid-retrieval = { workspace = true, features = ["cashu", "fips", "peer-credit"] }
-peer-payments = { package = "hashtree-peer-payments", path = "../../vendor/peer-payments", version = "=0.1.0" }
-fips-credit-link = { package = "hashtree-fips-credit-link", path = "../../vendor/fips-credit-link", version = "=0.1.0" }
+peer-payments = { package = "hashtree-peer-payments", path = "../../vendor/peer-payments", version = "=0.1.1" }
+fips-credit-link = { package = "hashtree-fips-credit-link", path = "../../vendor/fips-credit-link", version = "=0.1.1" }
 hashtree-bittorrent = { version = "0.2.1", path = "../hashtree-bittorrent", optional = true, features = ["libtorrent"] }
 hashtree-resolver = { workspace = true, features = ["nostr"] }
 hashtree-updater = { workspace = true, features = ["nostr-pubsub"] }
@@ -135,7 +135,7 @@ public-provider-stress = []
 
 [dev-dependencies]
 hashtree-paid-retrieval = { workspace = true, features = ["test-support"] }
-nvpn-fips-core = "=0.4.123"
+nvpn-fips-core = "=0.4.129"
 rcgen = "0.13"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

@@ -154,7 +154,7 @@ async fn check_strict_reader(
         endpoint.clone(),
         FipsPubsubClientOptions {
             query_timeout: Duration::from_secs(8),
-            routed_peers: vec![daemon.endpoint_npub.clone()],
+            routed_peers: vec![daemon.endpoint.identity()],
             max_connected_peers: 1,
             fanout: 1,
             ..Default::default()

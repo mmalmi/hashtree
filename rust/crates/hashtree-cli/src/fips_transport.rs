@@ -154,9 +154,25 @@ pub async fn start_daemon_fips_transport(
     .context("Failed to start FIPS endpoint")?;
     let request_timeout = Duration::from_millis(config.server.fips_request_timeout_ms.max(1));
     let pubsub_client = if daemon_fips_pubsub_required(config) {
+        let routed_peers = match config
+            .nostr
+            .fips_pubsub_peers
+            .iter()
+            .map(|peer| {
+                PeerIdentity::from_pubkey_str(peer)
+                    .with_context(|| format!("Invalid nostr.fips_pubsub_peers entry: {peer}"))
+            })
+            .collect::<Result<Vec<_>>>()
+        {
+            Ok(peers) => peers,
+            Err(error) => {
+                let _ = endpoint.native_endpoint.shutdown().await;
+                return Err(error);
+            }
+        };
         let options = FipsPubsubClientOptions {
             query_timeout: request_timeout,
-            routed_peers: config.nostr.fips_pubsub_peers.clone(),
+            routed_peers,
             max_inbound_routed_peers: config.nostr.fips_pubsub_max_inbound_routed_peers,
             max_frame_bytes: config
                 .nostr
@@ -933,7 +949,7 @@ fips_trusted_raters = ["invalid-key"]"#,
                 remote_endpoint.native_endpoint.clone(),
                 FipsPubsubClientOptions {
                     query_timeout: Duration::from_secs(2),
-                    routed_peers: vec![daemon.endpoint_npub.clone()],
+                    routed_peers: vec![daemon.endpoint.identity()],
                     ..Default::default()
                 },
             )

@@ -1789,10 +1789,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
- "js-sys",
  "num-traits",
  "serde",
- "wasm-bindgen",
  "windows-link 0.2.1",
 ]
 
@@ -3358,7 +3356,7 @@ dependencies = [
 
 [[package]]
 name = "git-remote-htree"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3705,7 +3703,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-cli"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3784,7 +3782,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-client"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3807,7 +3805,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-collection"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "async-trait",
  "futures",
@@ -3854,7 +3852,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-embedded"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3870,7 +3868,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-embedded-ffi"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "hashtree-embedded",
 ]
@@ -3893,7 +3891,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-fips-credit-link"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hashtree-peer-payments",
  "nvpn-fips-core",
@@ -3906,7 +3904,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-fips-transport"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "async-trait",
  "hashtree-core",
@@ -3926,7 +3924,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-fs"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "async-trait",
  "hashtree-core",
@@ -3991,7 +3989,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-index"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "async-trait",
  "futures",
@@ -4006,7 +4004,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-lmdb"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "async-trait",
  "futures",
@@ -4050,7 +4048,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-nostr"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "async-trait",
  "futures",
@@ -4076,7 +4074,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-nostr-pubsub"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "async-trait",
  "hashtree-core",
@@ -4089,7 +4087,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-nostr-social-graph-heed"
-version = "0.2.1-hashtree.3"
+version = "0.2.1-hashtree.4"
 dependencies = [
  "hashtree-heed",
  "nostr-social-graph",
@@ -4099,7 +4097,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-paid-retrieval"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4123,7 +4121,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-peer-payments"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cashu-credit",
  "fs2",
@@ -4182,7 +4180,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-updater"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "async-trait",
  "flate2",
@@ -5500,21 +5498,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nostr-identity"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c15c2feb8886d6fe7df33dbcf429f835c752cc139d30463741fa0fdd345add6f"
-dependencies = [
- "anyhow",
- "nostr-sdk",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.18",
- "uuid",
-]
-
-[[package]]
 name = "nostr-pubsub"
 version = "0.1.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5528,9 +5511,9 @@ dependencies = [
 
 [[package]]
 name = "nostr-pubsub-fips"
-version = "0.6.6"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65a202b9198f979184b476ecb1b5614be02ac059e91901212ff3df7e4d9f19af"
+checksum = "3905e65017f38904f698f408a60d48678510aa16928901acb56e6ac385b8353a"
 dependencies = [
  "async-trait",
  "nostr",
@@ -5546,38 +5529,35 @@ dependencies = [
 
 [[package]]
 name = "nostr-pubsub-reconcile"
-version = "0.1.4"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63865303e25e95741c1ccaf51873124bfb2ebe74660a8d4c9c7df15b02d2f18a"
+checksum = "1d6192f6f32954400cdbb998907cbb651a0d81730cb1486ba396c6b5fe994c46"
 dependencies = [
  "sha2 0.10.9",
 ]
 
 [[package]]
 name = "nostr-pubsub-relay"
-version = "0.1.15"
+version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe53648d219d8fc5e3f8c2606d3dced398c383521127aeeaa9f3b345d2d3a9a9"
+checksum = "1a7d1861087b47de48ab94c8d3574335998ba41f1e726d3f295a6ca3c1411824"
 dependencies = [
  "async-trait",
  "nostr-pubsub",
  "nostr-sdk",
- "thiserror 2.0.18",
  "tokio",
 ]
 
 [[package]]
 name = "nostr-pubsub-social-graph"
-version = "0.3.2"
+version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5f30fb3320c0c24c66763a2aafa06b79f300611003e733f5268fbe5c5c00539"
+checksum = "b302e20cef0f603be60b0b45059882036c0dd50a26bfceae5697209f028af2b9"
 dependencies = [
  "async-trait",
  "nostr",
  "nostr-pubsub",
  "nostr-social-graph",
- "nostr-social-memory",
- "thiserror 2.0.18",
  "uuid",
 ]
 
@@ -5616,31 +5596,14 @@ dependencies = [
 
 [[package]]
 name = "nostr-social-graph"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89114d095777d8a8f74f420162b79637a12c1518135fde5fa04f1ec95c014272"
+checksum = "ee3e7350ed6ccd5c0442cf1a8d97a5cbcbd659c1739cd1690473ae1bdaeddb1d"
 dependencies = [
  "hex",
  "indexmap 2.14.0",
  "serde",
  "thiserror 2.0.18",
- "uuid",
-]
-
-[[package]]
-name = "nostr-social-memory"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b28fbf489df058c877fba6d660d041883683d40272b5dbb8cf56679f1c105a1"
-dependencies = [
- "anyhow",
- "chrono",
- "nostr-identity",
- "nostr-sdk",
- "nostr-social-graph",
- "serde",
- "serde_json",
- "toml 0.8.23",
  "uuid",
 ]
 
@@ -5770,9 +5733,9 @@ dependencies = [
 
 [[package]]
 name = "nvpn-fips-core"
-version = "0.4.123"
+version = "0.4.129"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b23ab830c7abdd3510dd2586688a0b29f4a34646d524e7937145df70903599c"
+checksum = "43717ba924236fa156ad36ac53d8423ff4451baa03d1810a59b391638199fc28"
 dependencies = [
  "async-wsocket",
  "base64 0.22.1",
@@ -5821,9 +5784,9 @@ dependencies = [
 
 [[package]]
 name = "nvpn-fips-identity"
-version = "0.3.3"
+version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2aa27c3342560d6a3d895d9e2f7f8dbb3a0f3ccf0e6c083ea418d935af134ae8"
+checksum = "b4291ccf8b534022d623d21e18b2b1b794688798c2d9dffc725f4e5707a7aebd"
 dependencies = [
  "bech32",
  "hex",
@@ -5836,15 +5799,15 @@ dependencies = [
 
 [[package]]
 name = "nvpn-fips-tcp"
-version = "0.2.6"
+version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "299df22559c4af63e7d276fcb90cf000f2f1cd5546c213f17d8860154c1383d7"
+checksum = "653a04169fbdbe996d8a0980da0a2ea4ef7d0685f3b4a90569acf5efca41b2f6"
 
 [[package]]
 name = "nvpn-fips-tcp-endpoint"
-version = "0.2.57"
+version = "0.2.63"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f3fa2f912e0d105a7ee4166c15df11ac5179d453a152b339e351868ecb871eb"
+checksum = "cee278b927bf8e173fc45d4dca8722cbcb787322e6e101ba732b87b4ded9d13c"
 dependencies = [
  "nvpn-fips-core",
  "nvpn-fips-tcp",
@@ -8679,7 +8642,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-hashtree-updater"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "hashtree-blossom",
  "hashtree-core",

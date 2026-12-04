@@ -2320,21 +2320,13 @@ fn verify_blobs_sync_covers_inline_packs_loose_and_pool_members() {
     let files_packed = dir.path().join("files-packed");
     let packed_id = pool
         .add_member(
-            PoolMemberConfig::new(dir.path().join("member-packed"), 64 * 1024 * 1024)
+            PoolMemberConfig::new(dir.path().join("member-packed"), 64 * 1024)
                 .with_external_blobs(files_packed.clone(), 64, false, Some(1024)),
         )
         .unwrap();
 
-    // Member 2: loose external blobs (no pack target).
-    let files_loose = dir.path().join("files-loose");
-    let loose_id = pool
-        .add_member(
-            PoolMemberConfig::new(dir.path().join("member-loose"), 64 * 1024 * 1024)
-                .with_external_blobs(files_loose.clone(), 64, false, None),
-        )
-        .unwrap();
-
-    // Seed inline + multi-pack + loose blobs directly into the pool.
+    // Seed inline + multi-pack + loose blobs across both members deterministically
+    // even when adaptive pool writes coalesce a single batch onto one member.
     let mut items = Vec::new();
     for idx in 0..40u32 {
         let len = if idx < 5 { 32 } else { 512 };
@@ -2344,7 +2336,18 @@ fn verify_blobs_sync_covers_inline_packs_loose_and_pool_members() {
         }
         items.push((sha256(&data), data));
     }
-    pool.put_many_sync(&items).unwrap();
+    pool.put_many_sync(&items[..20]).unwrap();
+
+    // Member 2: loose external blobs (no pack target). With member 1 already in a
+    // higher fill bucket, the second batch routes deterministically to member 2.
+    let files_loose = dir.path().join("files-loose");
+    let loose_id = pool
+        .add_member(
+            PoolMemberConfig::new(dir.path().join("member-loose"), 64 * 1024 * 1024)
+                .with_external_blobs(files_loose.clone(), 64, false, None),
+        )
+        .unwrap();
+    pool.put_many_sync(&items[20..]).unwrap();
 
     let missing_hash = sha256(b"definitely absent blob");
     let mut query: Vec<Hash> = items.iter().map(|(h, _)| *h).collect();

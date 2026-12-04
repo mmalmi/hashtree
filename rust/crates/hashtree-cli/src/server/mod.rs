@@ -2386,7 +2386,7 @@ mod tests {
             paged_missing,
             [other_hash, cached_hash, missing_hash]
                 .into_iter()
-                .collect()
+                .collect::<HashSet<_>>()
         );
         // Other owner sees only other_hash.
         let other_missing = wrong_client
@@ -2396,7 +2396,7 @@ mod tests {
             other_missing,
             [owned_hash, cached_hash, missing_hash]
                 .into_iter()
-                .collect()
+                .collect::<HashSet<_>>()
         );
 
         handle.abort();

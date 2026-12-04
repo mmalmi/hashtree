@@ -269,7 +269,8 @@ async fn query_fresh_root(
     provider: &str,
     key: &str,
 ) -> Result<Option<QueryEvent>> {
-    client.set_routed_peers(vec![provider.into()])?;
+    let provider = PeerIdentity::from_pubkey_str(provider)?;
+    client.set_routed_peers(vec![provider])?;
     let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
     let subscription = client
         .fresh_subscriber()
