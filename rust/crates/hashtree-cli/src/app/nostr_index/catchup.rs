@@ -17,6 +17,7 @@ use super::{cid_to_nhash, parse_root_text, persist_json_atomic, CrawlStateLock, 
 mod append_checkpoint;
 mod coverage;
 pub(crate) mod forward;
+mod outbox;
 mod pipeline;
 mod progress;
 mod pubsub;
@@ -76,6 +77,11 @@ pub(crate) struct CatchupArgs {
     /// Runtime tuning only; every event commit still flushes before checkpointing.
     #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u16).range(0..=256))]
     index_write_buffer_mib: u16,
+    /// Query up to this many NIP-65 (kind 10002, falling back to legacy kind 3)
+    /// public write relays per author as best-effort supplemental sources
+    /// (0 disables; runtime tuning only, not resume policy).
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=4))]
+    author_write_relays: u8,
     /// Log content-free append phase starts and batch counts to stderr.
     /// Diagnostic only; batch completion is not an author checkpoint.
     /// At most 40 rows per event batch, plus six rows per author.
@@ -287,6 +293,16 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     } else {
         None
     };
+    let outbox_session = if args.author_write_relays > 0 && state.next_author < end {
+        outbox::OutboxSession::discover(
+            &policy.relays,
+            &authors[state.next_author..end],
+            outbox::OutboxConfig::new(usize::from(args.author_write_relays)),
+        )
+        .await
+    } else {
+        None
+    };
     // Use 8 parallel author fetch slots (matching pubsub max_active_subscriptions).
     // Each worker owns one persistent connection per relay so relays paginate in parallel.
     let sources: Vec<_> = (0..8)
@@ -315,6 +331,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
             let policy = policy.clone();
             let run_sources = run_sources.clone();
             let pubsub_client = pubsub_runtime.as_ref().map(|runtime| runtime.client.clone());
+            let outbox_session = outbox_session.clone();
             async move {
                 let started = Instant::now();
                 let events = async {
@@ -361,6 +378,17 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                     // A peer result never rescues incomplete required relay coverage.
                     let mut fetched = fetched?;
                     let supplement = Some(pubsub::merge(&mut fetched.events, peer_report, &filter, &policy)?);
+                    if let Some(outbox) = outbox_session.as_ref() {
+                        outbox
+                            .supplement_author(
+                                &authors[ordinal],
+                                &policy,
+                                pass_since,
+                                pass_until,
+                                &mut fetched.events,
+                            )
+                            .await;
+                    }
                     Ok::<_, anyhow::Error>((fetched, supplement))
                 }.await;
                 let fetch_ms = started.elapsed().as_millis();
@@ -566,6 +594,9 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     .await;
     if let Some(runtime) = pubsub_runtime {
         runtime.shutdown().await;
+    }
+    if let Some(outbox) = outbox_session.as_ref() {
+        outbox.log_summary();
     }
     let (mut root, mut state, mut pending) = pipeline_result?;
     if !pending.is_empty() {

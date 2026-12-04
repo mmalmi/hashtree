@@ -5516,15 +5516,14 @@ dependencies = [
 
 [[package]]
 name = "nostr-pubsub"
-version = "0.1.24"
+version = "0.1.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aaf0527b041e92a7c1c5a404e07457cd917e85644dae2f1ca43b9f5c2ea498f5"
+checksum = "2005c8d1bab241997d8638e21bfb3511e8e34640fd05d0766181d030b84f9a45"
 dependencies = [
  "async-trait",
  "nostr",
  "serde",
  "serde_json",
- "thiserror 2.0.18",
 ]
 
 [[package]]
