@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { BTree, escapeKey, unescapeKey } from '../src/btree.js';
-import { MemoryStore, HashTree, LinkType, fromHex, toHex, type CID } from '@hashtree/core';
+import { MemoryStore, HashTree, LinkType, fromHex, toHex, type CID, type Store } from '@hashtree/core';
 
 function sequenceRandom(sequence: number[]): () => number {
   let index = 0;
@@ -1166,4 +1166,85 @@ it('never creates unary internal nodes and collapses pre-existing unary chains o
   const delta = (await btree.buildLinks([['c', { hash: new Uint8Array(32).fill(3) }]]))!;
   const healed = (await btree.mergeLinks(chainCid, delta, true))!;
   expect(await inspectShape(healed)).toEqual({ maxDepth: 1, unaryCount: 0 });
+});
+
+it('supports parallel in-order rangeLinks and range scans while staying narrow on leaf 0', async () => {
+  const backing = new MemoryStore();
+  const ht = new HashTree({ store: backing });
+  const writer = new BTree(backing, { order: 4 });
+  let linkRoot: CID | null = null;
+  let valueRoot: CID | null = null;
+  const expectedLinks: string[] = [];
+  const expectedValues: Array<[string, string]> = [];
+  for (let i = 0; i < 64; i += 1) {
+    const key = `k:${String(i).padStart(4, '0')}`;
+    const value = `v:${i}`;
+    const { cid } = await ht.putFile(new TextEncoder().encode(value));
+    linkRoot = await writer.insertLink(linkRoot, key, cid);
+    valueRoot = await writer.insert(valueRoot, key, value);
+    expectedLinks.push(key);
+    expectedValues.push([key, value]);
+  }
+
+  const wrapDelayedStore = (delayMs: number) => {
+    let active = 0;
+    const stats = { maxConcurrent: 0, gets: 0 };
+    const wrapped: Store = {
+      async get(hash) {
+        stats.gets += 1;
+        active += 1;
+        if (active > stats.maxConcurrent) stats.maxConcurrent = active;
+        try {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          return await backing.get(hash);
+        } finally {
+          active -= 1;
+        }
+      },
+      has: (hash) => backing.has(hash),
+      put: (hash, data) => backing.put(hash, data),
+      delete: (hash) => backing.delete(hash),
+    };
+    return { store: wrapped, stats };
+  };
+
+  // Single-key break stays narrow (concurrency = 1, zero speculative reads).
+  const narrow = wrapDelayedStore(4);
+  const narrowReader = new BTree(narrow.store, { order: 4 });
+  const firstOnly: string[] = [];
+  for await (const [k] of narrowReader.rangeLinks(linkRoot!, 'k:0010', 'k:0050', { maxParallel: 8 })) {
+    firstOnly.push(k);
+    break;
+  }
+  expect(firstOnly).toEqual(['k:0010']);
+  expect(narrow.stats.maxConcurrent).toBe(1);
+
+  // Full multi-leaf rangeLinks scan preserves exact order and overlaps reads.
+  const parallel = wrapDelayedStore(4);
+  const parallelReader = new BTree(parallel.store, { order: 4 });
+  const rangedLinks: string[] = [];
+  for await (const [k] of parallelReader.rangeLinks(linkRoot!, 'k:0005', 'k:0055', { maxParallel: 8 })) {
+    rangedLinks.push(k);
+  }
+  expect(rangedLinks).toEqual(expectedLinks.slice(5, 55));
+  expect(parallel.stats.maxConcurrent).toBeGreaterThan(1);
+
+  // String-value range() also supports maxParallel and matches exact bounds.
+  const parallelValues: Array<[string, string]> = [];
+  for await (const pair of parallelReader.range(valueRoot!, 'k:0012', 'k:0030', { maxParallel: 8 })) {
+    parallelValues.push(pair);
+  }
+  expect(parallelValues).toEqual(expectedValues.slice(12, 30));
+
+  // Pre-aborted signal fails cleanly.
+  const ac = new AbortController();
+  ac.abort(new Error('cancelled'));
+  await expect((async () => {
+    for await (const _entry of parallelReader.rangeLinks(linkRoot!, 'k:0000', 'k:0064', {
+      maxParallel: 8,
+      signal: ac.signal,
+    })) {
+      // should abort immediately
+    }
+  })()).rejects.toThrow('cancelled');
 });

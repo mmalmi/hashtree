@@ -1,9 +1,6 @@
 import { type SearchLinkResult } from '@hashtree/index';
-import type { CID, CollectionIndexLinkResult, CollectionManifest, CollectionSourceQueryDefinition, CollectionSearchManifestIndex, SearchOptions, Store } from './types.js';
-type QueryOptions = {
-    prefix?: string;
-    limit?: number;
-};
+import type { CID, CollectionIndexLinkResult, CollectionManifest, CollectionQueryOptions, CollectionSourceQueryDefinition, CollectionSearchManifestIndex, SearchOptions, Store } from './types.js';
+type QueryOptions = CollectionQueryOptions;
 export declare class CollectionSource {
     readonly manifest: CollectionManifest;
     private readonly linkIndex;

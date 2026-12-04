@@ -5,6 +5,7 @@ import {
   type CollectionManifest,
 } from '@hashtree/collection';
 import { HashTree, LinkType, type CID, type Store, toHex, sha256 } from '@hashtree/core';
+import { BTree } from '@hashtree/index';
 import {
   COLLECTION_MANIFEST_METADATA_FILE,
   collectionManifestToNostrEventManifest,
@@ -13,6 +14,11 @@ import {
   nostrEventCollectionManifestMetadata,
   nostrEventManifestToCollectionManifest,
 } from './eventCollection.js';
+import {
+  buildTimeRangeBounds,
+  mapConcurrent,
+  queryTimeOrderedRangePlan,
+} from './eventQueryRange.js';
 import {
   compareEvents,
   compareReplaceableEvents,
@@ -69,6 +75,12 @@ export interface ListEventsOptions {
   until?: number;
   /** Throw when a selected event blob is missing or unreadable instead of skipping it. */
   strict?: boolean;
+  /** Max concurrent B-tree / blob reads during query execution. Default: 16. */
+  concurrency?: number;
+  /** Max concurrent B-tree directory reads per range prefix once past leaf 0. */
+  maxParallel?: number;
+  /** Optional abort signal cancelling index traversal and event blob reads. */
+  signal?: AbortSignal;
 }
 
 export type NostrEventQueryValue<T> = T | readonly T[];
@@ -88,10 +100,14 @@ interface NormalizedNostrEventQuery {
 }
 
 interface NostrEventQueryPlan {
-  type: 'ids' | 'index';
+  type: 'ids' | 'replaceable' | 'index';
   indexName?: string;
   prefixes: string[];
+  keys?: string[];
 }
+
+const MAX_AUTHOR_KIND_PREFIXES = 64;
+const DEFAULT_POINT_LOOKUP_CONCURRENCY = 16;
 
 const EMPTY_NOSTR_EVENT_QUERY: NormalizedNostrEventQuery = {
   ids: [],
@@ -173,6 +189,7 @@ function selectNostrEventQueryPlan(
   query: NormalizedNostrEventQuery,
   manifest: NostrEventManifest | null,
   bounded: boolean,
+  hasUntil: boolean,
 ): NostrEventQueryPlan {
   if (query.ids.length > 0) {
     return { type: 'ids', prefixes: [] };
@@ -190,9 +207,31 @@ function selectNostrEventQueryPlan(
     }
   }
 
+  if (
+    query.tags.size === 0
+    && !hasUntil
+    && query.authors.length > 0
+    && query.kinds.length > 0
+    && manifest?.replaceable
+    && query.kinds.every(isReplaceableKind)
+  ) {
+    return {
+      type: 'replaceable',
+      indexName: MANIFEST_REPLACEABLE,
+      prefixes: [],
+      keys: query.authors.flatMap((author) => query.kinds.map((kind) => replaceableKey(author, kind))),
+    };
+  }
+
   // A bounded page across many authors should stop at the global page limit.
   // The author-bearing index can reject unrelated events before reading blobs.
-  if (bounded && manifest?.byKindTimeAuthor && query.authors.length >= 12 && query.kinds.length > 0) {
+  if (
+    bounded
+    && manifest?.byKindTimeAuthor
+    && query.authors.length >= 12
+    && query.kinds.length > 0
+    && !query.kinds.every(isReplaceableKind)
+  ) {
     return {
       type: 'index',
       indexName: MANIFEST_BY_KIND_TIME_AUTHOR,
@@ -201,12 +240,15 @@ function selectNostrEventQueryPlan(
   }
 
   if (query.authors.length > 0) {
-    if (query.kinds.length === 1) {
-      const kindPrefix = `${padKind(query.kinds[0]!)}:`;
+    if (
+      query.kinds.length > 0
+      && manifest?.byAuthorKindTime
+      && (query.kinds.length === 1 || query.authors.length * query.kinds.length <= MAX_AUTHOR_KIND_PREFIXES)
+    ) {
       return {
         type: 'index',
         indexName: MANIFEST_BY_AUTHOR_KIND_TIME,
-        prefixes: query.authors.map((author) => `${author}:${kindPrefix}`),
+        prefixes: query.authors.flatMap((author) => query.kinds.map((kind) => `${author}:${padKind(kind)}:`)),
       };
     }
 
@@ -230,6 +272,21 @@ function selectNostrEventQueryPlan(
     indexName: MANIFEST_BY_TIME,
     prefixes: [''],
   };
+}
+
+function manifestIndexRoot(manifest: NostrEventManifest, indexName: string): CID | null {
+  switch (indexName) {
+    case MANIFEST_BY_ID: return manifest.byId;
+    case MANIFEST_BY_AUTHOR_TIME: return manifest.byAuthorTime;
+    case MANIFEST_BY_AUTHOR_KIND_TIME: return manifest.byAuthorKindTime;
+    case MANIFEST_BY_KIND_TIME: return manifest.byKindTime;
+    case MANIFEST_BY_KIND_TIME_AUTHOR: return manifest.byKindTimeAuthor;
+    case MANIFEST_BY_TIME: return manifest.byTime;
+    case MANIFEST_BY_TAG: return manifest.byTag;
+    case MANIFEST_REPLACEABLE: return manifest.replaceable;
+    case MANIFEST_PARAMETERIZED_REPLACEABLE: return manifest.parameterizedReplaceable;
+    default: return null;
+  }
 }
 
 function mergeQueriedEvents(eventGroups: StoredNostrEvent[][], limit?: number): StoredNostrEvent[] {
@@ -493,26 +550,52 @@ export class NostrEventStore {
     query: NostrEventQuery = {},
     options: ListEventsOptions = {},
   ): Promise<StoredNostrEvent[]> {
-    const normalizedQuery = normalizeNostrEventQuery(query);
-    const manifest = normalizedQuery.ids.length ? null : await this.getManifest(root);
-    const plan = selectNostrEventQueryPlan(normalizedQuery, manifest, options.limit !== undefined);
-
-    if (plan.type === 'ids') {
-      return this.queryByIds(root, normalizedQuery, options);
+    options.signal?.throwIfAborted();
+    if (options.limit === 0) {
+      return [];
     }
-
-    const source = this.collectionSourceFromManifest(manifest!);
-    const groups = await Promise.all(
-      plan.prefixes.map((prefix) => this.collectEvents(
-        source,
-        plan.indexName!,
-        prefix,
-        options,
-        normalizedQuery,
-      )),
+    if (options.since !== undefined && options.until !== undefined && options.since > options.until) {
+      return [];
+    }
+    const normalizedQuery = normalizeNostrEventQuery(query);
+    const manifest = await this.getManifest(root);
+    options.signal?.throwIfAborted();
+    const plan = selectNostrEventQueryPlan(
+      normalizedQuery,
+      manifest,
+      options.limit !== undefined,
+      options.until !== undefined,
     );
 
-    return mergeQueriedEvents(groups, options.limit);
+    if (plan.type === 'ids') {
+      return this.queryByIds(manifest.byId, normalizedQuery, options);
+    }
+
+    if (plan.type === 'replaceable') {
+      return this.queryPointKeys(manifest.replaceable, plan.keys ?? [], normalizedQuery, options);
+    }
+
+    const indexRoot = manifestIndexRoot(manifest, plan.indexName!);
+    if (!indexRoot) {
+      return [];
+    }
+    const events = await queryTimeOrderedRangePlan({
+      btree: new BTree(this.store),
+      indexRoot,
+      prefixes: plan.prefixes,
+      isKindTimeAuthor: plan.indexName === MANIFEST_BY_KIND_TIME_AUTHOR,
+      authors: normalizedQuery.authors,
+      since: options.since,
+      until: options.until,
+      limit: options.limit,
+      concurrency: options.concurrency,
+      maxParallel: options.maxParallel,
+      signal: options.signal,
+      readEvent: (cid) => this.tryReadStoredEvent(cid, options.strict),
+      matchesQuery: (event) => matchesNostrEventQuery(event, normalizedQuery),
+    });
+
+    return mergeQueriedEvents([events], options.limit);
   }
 
   async *streamQuery(
@@ -520,11 +603,17 @@ export class NostrEventStore {
     query: NostrEventQuery = {},
     options: ListEventsOptions = {},
   ): AsyncGenerator<StoredNostrEvent> {
+    options.signal?.throwIfAborted();
     const normalizedQuery = normalizeNostrEventQuery(query);
     const manifest = normalizedQuery.ids.length ? null : await this.getManifest(root);
-    const plan = selectNostrEventQueryPlan(normalizedQuery, manifest, options.limit !== undefined);
+    const plan = selectNostrEventQueryPlan(
+      normalizedQuery,
+      manifest,
+      options.limit !== undefined,
+      options.until !== undefined,
+    );
 
-    if (plan.type === 'ids' || plan.prefixes.length !== 1) {
+    if (plan.type !== 'index' || plan.prefixes.length !== 1) {
       for (const event of await this.query(root, query, options)) {
         yield event;
       }
@@ -710,12 +799,23 @@ export class NostrEventStore {
     options: ListEventsOptions = {},
     query: NormalizedNostrEventQuery = EMPTY_NOSTR_EVENT_QUERY,
   ): AsyncGenerator<StoredNostrEvent> {
+    options.signal?.throwIfAborted();
+    const bounds = indexName === MANIFEST_BY_ID
+      ? null
+      : buildTimeRangeBounds(prefix, options.since, options.until);
+    const maxParallel = options.maxParallel ?? (indexName === MANIFEST_BY_KIND_TIME_AUTHOR ? 16 : 6);
     const iterator = indexName === MANIFEST_BY_ID
-      ? source.streamQueryById({ prefix })
-      : source.streamQueryIndex(indexName, { prefix });
+      ? source.streamQueryById({ prefix, maxParallel, signal: options.signal })
+      : source.streamQueryIndex(indexName, {
+          start: bounds?.start,
+          end: bounds?.end,
+          maxParallel,
+          signal: options.signal,
+        });
     let emitted = 0;
 
     for await (const { key, cid: eventCid } of iterator) {
+      options.signal?.throwIfAborted();
       const parts = indexName === MANIFEST_BY_KIND_TIME_AUTHOR ? key.split(':') : null;
       const createdAt = createdAtFromIndexKey(parts ? `${parts[1]}:${parts[3]}` : key);
       if (options.until !== undefined && createdAt > options.until) {
@@ -729,6 +829,7 @@ export class NostrEventStore {
         continue;
       }
       const event = await this.tryReadStoredEvent(eventCid, options.strict);
+      options.signal?.throwIfAborted();
       if (!event) {
         continue;
       }
@@ -745,25 +846,43 @@ export class NostrEventStore {
   }
 
   private async queryByIds(
-    root: CID | null,
+    byIdRoot: CID | null,
     query: NormalizedNostrEventQuery,
     options: ListEventsOptions = {},
   ): Promise<StoredNostrEvent[]> {
+    return this.queryPointKeys(byIdRoot, query.ids, query, options);
+  }
+
+  private async queryPointKeys(
+    indexRoot: CID | null,
+    keys: readonly string[],
+    query: NormalizedNostrEventQuery,
+    options: ListEventsOptions = {},
+  ): Promise<StoredNostrEvent[]> {
+    if (!indexRoot || keys.length === 0) {
+      return [];
+    }
+    const concurrency = Math.max(1, Math.trunc(options.concurrency ?? DEFAULT_POINT_LOOKUP_CONCURRENCY));
+    const btree = new BTree(this.store);
+    const cids = await mapConcurrent(
+      keys,
+      concurrency,
+      async (key) => await btree.getLink(indexRoot, key, { signal: options.signal }),
+      options.signal,
+    );
+    const present = cids.filter((cid): cid is CID => cid !== null);
+    const decoded = await mapConcurrent(
+      present,
+      concurrency,
+      async (cid) => await this.tryReadStoredEvent(cid, options.strict),
+      options.signal,
+    );
     const events: StoredNostrEvent[] = [];
-    for (const eventId of query.ids) {
-      const event = await this.getById(root, eventId);
-      if (!event) {
-        continue;
-      }
-      if (options.until !== undefined && event.created_at > options.until) {
-        continue;
-      }
-      if (options.since !== undefined && event.created_at < options.since) {
-        continue;
-      }
-      if (!matchesNostrEventQuery(event, query)) {
-        continue;
-      }
+    for (const event of decoded) {
+      if (!event) continue;
+      if (options.until !== undefined && event.created_at > options.until) continue;
+      if (options.since !== undefined && event.created_at < options.since) continue;
+      if (!matchesNostrEventQuery(event, query)) continue;
       events.push(event);
     }
 

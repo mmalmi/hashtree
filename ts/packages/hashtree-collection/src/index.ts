@@ -27,6 +27,7 @@ export type {
   CollectionMutation,
   CollectionPublishedSchema,
   CollectionPutMutation,
+  CollectionQueryOptions,
   CollectionReindexEntries,
   CollectionReindexEntry,
   CollectionRootMetadata,

@@ -152,6 +152,15 @@ export interface CollectionIndexLinkResult {
   cid: CID;
 }
 
+export interface CollectionQueryOptions {
+  prefix?: string;
+  start?: string;
+  end?: string;
+  limit?: number;
+  maxParallel?: number;
+  signal?: AbortSignal;
+}
+
 export interface FederatedCollectionSource {
   manifest: CollectionManifest;
   boost?: number;

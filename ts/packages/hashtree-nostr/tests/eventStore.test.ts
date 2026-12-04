@@ -400,4 +400,76 @@ describe('NostrEventStore', () => {
 
     expect(built).toEqual(incremental);
   });
+
+  it('seeks time ranges directly, merges dense kinds ahead of sparse kinds, and supports signal cancellation', async () => {
+    const backing = new MemoryStore();
+    const writer = new NostrEventStore(backing);
+    const followed = 'a'.repeat(64);
+    const other = 'b'.repeat(64);
+
+    const events: StoredNostrEvent[] = [];
+    // Recent dense kind-1 posts by followed author
+    for (let i = 0; i < 6; i += 1) {
+      events.push(await makeEvent({
+        pubkey: followed,
+        kind: 1,
+        created_at: 2_000 - i * 10,
+        content: `followed-${i}`,
+      }));
+    }
+    // Many sparse kind-20 posts by unrelated authors older in history
+    for (let i = 0; i < 80; i += 1) {
+      events.push(await makeEvent({
+        pubkey: other,
+        kind: 20,
+        created_at: 1_500 - i * 10,
+        content: `other-media-${i}`,
+      }));
+    }
+    // One ancient kind-20 post by followed author
+    events.push(await makeEvent({
+      pubkey: followed,
+      kind: 20,
+      created_at: 100,
+      content: 'ancient-followed-media',
+    }));
+    // Replaceable metadata event
+    events.push(await makeEvent({
+      pubkey: followed,
+      kind: 0,
+      created_at: 1_999,
+      content: JSON.stringify({ name: 'Followed' }),
+    }));
+
+    const root = await writer.build(null, events);
+    expect(root).not.toBeNull();
+
+    // Multi-author bounded query (>=12 authors -> byKindTimeAuthor) returns dense kind-1 posts
+    // without waiting on sparse kind-20 history.
+    const authors = [
+      followed,
+      ...Array.from({ length: 15 }, (_, i) => (i + 1).toString(16).padStart(64, 'c')),
+    ];
+    const page1 = await writer.query(root, { authors, kinds: [1, 20] }, { limit: 4 });
+    expect(page1.map((e) => e.content)).toEqual(['followed-0', 'followed-1', 'followed-2', 'followed-3']);
+
+    // Direct time-range seek via until skips newer posts accurately.
+    const page2 = await writer.query(root, { authors, kinds: [1, 20] }, { until: 1_960, limit: 3 });
+    expect(page2.map((e) => e.content)).toEqual(['followed-4', 'followed-5', 'ancient-followed-media']);
+
+    // Replaceable point lookup without until resolves cleanly.
+    const profiles = await writer.query(root, { authors: [followed], kinds: [0] }, { limit: 1 });
+    expect(profiles).toHaveLength(1);
+    expect(profiles[0]?.kind).toBe(0);
+
+    // Concurrent by-id point lookup preserves newest-first order.
+    const byIds = await writer.query(root, { ids: [events[5]!.id, events[0]!.id, events[2]!.id] });
+    expect(byIds.map((e) => e.content)).toEqual(['followed-0', 'followed-2', 'followed-5']);
+
+    // Pre-aborted signal cancels cleanly.
+    const ac = new AbortController();
+    ac.abort(new Error('query-aborted'));
+    await expect(writer.query(root, { authors, kinds: [1] }, { limit: 4, signal: ac.signal }))
+      .rejects.toThrow('query-aborted');
+  });
 });

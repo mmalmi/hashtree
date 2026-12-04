@@ -300,7 +300,10 @@ export class HashtreeNostrEventReader implements NostrEventReaderContract {
         const groups = await Promise.all(effectiveFilters.map(async (filter) => {
           const plan = planFilterQuery(filter, limit);
           if (plan.impossible) return [];
-          return await eventStore.query(replica.root, plan.query, plan.options);
+          return await eventStore.query(replica.root, plan.query, {
+            ...plan.options,
+            signal: cancellation.signal,
+          });
         }));
         queryOutput = { events: dedupeStoredEvents(groups.flat()) };
       }

@@ -1,4 +1,5 @@
 import { HashTree, LinkType, toHex } from '@hashtree/core';
+import { streamBTreeRangeEntries } from './btree-range.js';
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 export class BTree {
@@ -97,7 +98,19 @@ export class BTree {
             yield* this.verifiedLinksEntries(root);
             return;
         }
+        if ((options.maxParallel ?? 1) > 1 || options.signal) {
+            yield* this.rangeLinks(root, undefined, undefined, options);
+            return;
+        }
         yield* this.traverseLinksInOrder(root);
+    }
+    /**
+     * Range query for CID links in lexicographical key order `[start, end)`.
+     */
+    async *rangeLinks(root, start, end, options = {}) {
+        for await (const [key, entry] of streamBTreeRangeEntries(this.rangeScanContext(LinkType.File), root, start, end, options)) {
+            yield [key, entry.cid];
+        }
     }
     /**
      * Iterate all CID links and throw if stored subtree counts disagree with
@@ -116,9 +129,9 @@ export class BTree {
     /**
      * Prefix search for CID links.
      */
-    async *prefixLinks(root, prefix) {
+    async *prefixLinks(root, prefix, options = {}) {
         const endPrefix = incrementPrefix(prefix);
-        yield* this.rangeLinkTraverse(root, prefix, endPrefix);
+        yield* this.rangeLinks(root, prefix, endPrefix, options);
     }
     /**
      * Count CID links by walking the tree.
@@ -502,32 +515,17 @@ export class BTree {
         }
         return yieldedCount;
     }
-    async *rangeLinkTraverse(node, start, end) {
-        const entries = await this.tree.listDirectory(node);
-        const isLeaf = this.isLeafNode(entries);
-        const sorted = this.sortEntries(entries);
-        if (isLeaf) {
-            const startIndex = start !== undefined ? rangeFirstEntryIndex(sorted, start) : 0;
-            for (let i = startIndex; i < sorted.length; i++) {
-                const entry = sorted[i];
-                if (entry.type !== LinkType.File)
-                    continue;
-                const key = unescapeKey(entry.name);
-                if (end !== undefined && compareKeys(key, end) >= 0)
-                    return;
-                yield [key, entry.cid];
-            }
-        }
-        else {
-            const startIndex = start !== undefined ? rangeFirstChildIndex(sorted, start) : 0;
-            for (let i = startIndex; i < sorted.length; i++) {
-                const child = sorted[i];
-                const childMinKey = unescapeKey(child.name);
-                if (end !== undefined && compareKeys(childMinKey, end) >= 0)
-                    return;
-                yield* this.rangeLinkTraverse(child.cid, start, end);
-            }
-        }
+    rangeScanContext(entryType) {
+        return {
+            tree: this.tree,
+            entryType,
+            isLeafNode: (entries) => this.isLeafNode(entries),
+            sortEntries: (entries) => this.sortEntries(entries),
+            unescapeKey,
+            compareKeys,
+            rangeFirstEntryIndex,
+            rangeFirstChildIndex,
+        };
     }
     async countLinksRecursive(node, cache) {
         const cacheKey = cidCacheKey(node);
@@ -806,42 +804,18 @@ export class BTree {
             }
         }
     }
-    async *range(root, start, end) {
-        yield* this.rangeTraverse(root, start, end);
-    }
-    async *rangeTraverse(node, start, end) {
-        const entries = await this.tree.listDirectory(node);
-        const isLeaf = this.isLeafNode(entries);
-        const sorted = this.sortEntries(entries);
-        if (isLeaf) {
-            const startIndex = start !== undefined ? rangeFirstEntryIndex(sorted, start) : 0;
-            for (let i = startIndex; i < sorted.length; i++) {
-                const entry = sorted[i];
-                if (entry.type !== LinkType.Blob)
-                    continue;
-                const key = unescapeKey(entry.name);
-                if (end !== undefined && compareKeys(key, end) >= 0)
-                    return;
-                const data = await this.tree.readFile(entry.cid);
-                if (data) {
-                    yield [key, textDecoder.decode(data)];
-                }
-            }
-        }
-        else {
-            const startIndex = start !== undefined ? rangeFirstChildIndex(sorted, start) : 0;
-            for (let i = startIndex; i < sorted.length; i++) {
-                const child = sorted[i];
-                const childMinKey = unescapeKey(child.name);
-                if (end !== undefined && compareKeys(childMinKey, end) >= 0)
-                    return;
-                yield* this.rangeTraverse(child.cid, start, end);
+    async *range(root, start, end, options = {}) {
+        for await (const [key, entry] of streamBTreeRangeEntries(this.rangeScanContext(LinkType.Blob), root, start, end, options)) {
+            const data = await this.tree.readFile(entry.cid);
+            options.signal?.throwIfAborted();
+            if (data) {
+                yield [key, textDecoder.decode(data)];
             }
         }
     }
-    async *prefix(root, prefix) {
+    async *prefix(root, prefix, options = {}) {
         const endPrefix = incrementPrefix(prefix);
-        yield* this.range(root, prefix, endPrefix);
+        yield* this.range(root, prefix, endPrefix, options);
     }
     async merge(base, other, preferOther = false) {
         if (!other)

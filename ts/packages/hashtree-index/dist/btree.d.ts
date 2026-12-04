@@ -1,4 +1,6 @@
 import { type CID, type Store } from '@hashtree/core';
+import { type BTreeRangeOptions } from './btree-range.js';
+export type { BTreeRangeOptions };
 export interface BTreeOptions {
     /** Max entries per node before splitting. Default: 32 */
     order?: number;
@@ -7,7 +9,7 @@ export interface BTreeSampleOptions {
     totalCount?: number;
     random?: () => number;
 }
-export interface BTreeLinkEntriesOptions {
+export interface BTreeLinkEntriesOptions extends BTreeRangeOptions {
     verifyCount?: boolean;
 }
 export interface BTreeOperationOptions {
@@ -35,6 +37,10 @@ export declare class BTree {
      */
     linksEntries(root: CID | null, options?: BTreeLinkEntriesOptions): AsyncGenerator<[string, CID]>;
     /**
+     * Range query for CID links in lexicographical key order `[start, end)`.
+     */
+    rangeLinks(root: CID, start?: string, end?: string, options?: BTreeRangeOptions): AsyncGenerator<[string, CID]>;
+    /**
      * Iterate all CID links and throw if stored subtree counts disagree with
      * the number of yielded links. This protects callers from accepting a
      * partial traversal when a child node is unreadable or malformed.
@@ -43,7 +49,7 @@ export declare class BTree {
     /**
      * Prefix search for CID links.
      */
-    prefixLinks(root: CID, prefix: string): AsyncGenerator<[string, CID]>;
+    prefixLinks(root: CID, prefix: string, options?: BTreeRangeOptions): AsyncGenerator<[string, CID]>;
     /**
      * Count CID links by walking the tree.
      * Uses stored subtree sizes when available, but may scan descendants when
@@ -98,7 +104,7 @@ export declare class BTree {
     private splitLeafWithLinksSorted;
     private traverseLinksInOrder;
     private traverseLinksInOrderVerified;
-    private rangeLinkTraverse;
+    private rangeScanContext;
     private countLinksRecursive;
     private countLinkEntries;
     private storedLinkSubtreeCount;
@@ -117,9 +123,8 @@ export declare class BTree {
     delete(root: CID, key: string): Promise<CID | null>;
     entries(root: CID | null): AsyncGenerator<[string, string]>;
     private traverseInOrder;
-    range(root: CID, start?: string, end?: string): AsyncGenerator<[string, string]>;
-    private rangeTraverse;
-    prefix(root: CID, prefix: string): AsyncGenerator<[string, string]>;
+    range(root: CID, start?: string, end?: string, options?: BTreeRangeOptions): AsyncGenerator<[string, string]>;
+    prefix(root: CID, prefix: string, options?: BTreeRangeOptions): AsyncGenerator<[string, string]>;
     merge(base: CID | null, other: CID | null, preferOther?: boolean): Promise<CID | null>;
     private mergeLinkNode;
     private mergeLinkLeaf;

@@ -1,8 +1,9 @@
-import { BTree, type SearchIndex, type SearchLinkResult } from '@hashtree/index';
+import { BTree, type BTreeRangeOptions, type SearchIndex, type SearchLinkResult } from '@hashtree/index';
 import type {
   CID,
   CollectionIndexLinkResult,
   CollectionManifest,
+  CollectionQueryOptions,
   CollectionSourceQueryDefinition,
   CollectionSearchManifestIndex,
   SearchOptions,
@@ -11,7 +12,7 @@ import type {
 import { deserializeCid } from './cid.js';
 import { createSearchIndex, materializeSearchTerms } from './helpers.js';
 
-type QueryOptions = { prefix?: string; limit?: number };
+type QueryOptions = CollectionQueryOptions;
 
 export class CollectionSource {
   readonly manifest: CollectionManifest;
@@ -173,10 +174,16 @@ export class CollectionSource {
       return;
     }
 
+    const rangeOptions: BTreeRangeOptions = {
+      ...(options.maxParallel !== undefined ? { maxParallel: options.maxParallel } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+    };
     let emitted = 0;
-    const iterator = options.prefix
-      ? this.linkIndex.prefixLinks(root, options.prefix)
-      : this.linkIndex.linksEntries(root);
+    const iterator = options.start !== undefined || options.end !== undefined
+      ? this.linkIndex.rangeLinks(root, options.start, options.end, rangeOptions)
+      : options.prefix
+        ? this.linkIndex.prefixLinks(root, options.prefix, rangeOptions)
+        : this.linkIndex.linksEntries(root, rangeOptions);
 
     for await (const [key, cid] of iterator) {
       yield { key, cid };

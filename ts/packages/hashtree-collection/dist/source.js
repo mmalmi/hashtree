@@ -115,10 +115,16 @@ export class CollectionSource {
         if (!root || limit <= 0) {
             return;
         }
+        const rangeOptions = {
+            ...(options.maxParallel !== undefined ? { maxParallel: options.maxParallel } : {}),
+            ...(options.signal ? { signal: options.signal } : {}),
+        };
         let emitted = 0;
-        const iterator = options.prefix
-            ? this.linkIndex.prefixLinks(root, options.prefix)
-            : this.linkIndex.linksEntries(root);
+        const iterator = options.start !== undefined || options.end !== undefined
+            ? this.linkIndex.rangeLinks(root, options.start, options.end, rangeOptions)
+            : options.prefix
+                ? this.linkIndex.prefixLinks(root, options.prefix, rangeOptions)
+                : this.linkIndex.linksEntries(root, rangeOptions);
         for await (const [key, cid] of iterator) {
             yield { key, cid };
             emitted += 1;
