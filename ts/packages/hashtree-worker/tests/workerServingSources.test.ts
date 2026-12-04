@@ -277,4 +277,69 @@ describe('worker peer-serving source scope', () => {
     await expect(client.getBlobForPeer(block.hashHex, { sourceIds: [] })).resolves.toBeNull();
   });
 
+  it('coalesces concurrent downloaded blobs across IDB miss -> Blossom batch -> bulk IDB write', async () => {
+    const blobs = await Promise.all(
+      Array.from({ length: 6 }, async (_, i) => {
+        const data = new Uint8Array([100 + i, 200 + i, i]);
+        const hashBytes = await sha256(data);
+        const hash = toHex(hashBytes);
+        return { hash, hashBytes, data };
+      }),
+    );
+    const byHash = new Map(blobs.map((b) => [b.hash, b]));
+
+    const batchRequests: string[][] = [];
+    fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === 'https://blossom.example/blob/batch' && init?.method === 'POST') {
+        const parsed = JSON.parse(String(init.body)) as { hashes: string[] };
+        batchRequests.push(parsed.hashes);
+        const found = parsed.hashes
+          .map((h) => byHash.get(h))
+          .filter((item): item is (typeof blobs)[number] => item !== undefined);
+        const total = 12 + found.reduce((sum, item) => sum + 40 + item.data.length, 0);
+        const body = new Uint8Array(total);
+        body.set(new Uint8Array([72, 84, 66, 68, 86, 49, 0, 0]), 0);
+        const view = new DataView(body.buffer);
+        view.setUint32(8, found.length, false);
+        let offset = 12;
+        for (const item of found) {
+          body.set(item.hashBytes, offset);
+          offset += 32;
+          view.setBigUint64(offset, BigInt(item.data.length), false);
+          offset += 8;
+          body.set(item.data, offset);
+          offset += item.data.length;
+        }
+        return new Response(body.buffer, { status: 200 });
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    await client.setBlossomServers([{ url: 'https://blossom.example', read: true, preferBatchReads: true }]);
+
+    const putManySpy = vi.spyOn(IdbBlobStorage.prototype, 'putManyByHashTrusted');
+    const authSpy = vi.spyOn(IdbBlobStorage.prototype, 'authorizePeerSharing');
+    try {
+      const loaded = await Promise.all(
+        blobs.map((b) => client.getBlob(b.hash, { sourceIds: ['blossom'] })),
+      );
+      expect(loaded.map((r) => r.data)).toEqual(blobs.map((b) => b.data));
+      expect(batchRequests).toHaveLength(1);
+      expect(batchRequests[0]).toHaveLength(blobs.length);
+      expect(putManySpy).toHaveBeenCalledTimes(1);
+      expect(putManySpy.mock.calls[0]?.[0]).toHaveLength(blobs.length);
+      expect(authSpy).toHaveBeenCalledTimes(1);
+      expect(Array.from(authSpy.mock.calls[0]?.[0] ?? [])).toHaveLength(blobs.length);
+    } finally {
+      putManySpy.mockRestore();
+      authSpy.mockRestore();
+    }
+
+    fetch.mockImplementation(async () => new Response(null, { status: 404 }));
+    await restartWorker();
+    for (const b of blobs) {
+      await expect(client.getBlobForPeer(b.hash, { sourceIds: [] })).resolves.toEqual(b.data);
+    }
+  });
+
 });

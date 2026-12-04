@@ -101,6 +101,7 @@ export class DexieStore implements Store {
   private lastAccessFlushPromise: Promise<void> | null = null;
   private pendingEviction: Promise<unknown> = Promise.resolve();
   private lastAccessFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingGetBatch: Map<string, Array<(data: Uint8Array | null) => void>> | null = null;
 
   constructor(dbName: string = 'hashtree') {
     this.db = new HashTreeDB(dbName);
@@ -195,28 +196,69 @@ export class DexieStore implements Store {
     }
   }
 
+  private normalizeBlobData(data: Uint8Array): Uint8Array {
+    // Return directly - IDB returns a fresh copy already
+    // Only slice if the view doesn't match the buffer (rare edge case)
+    if (data.byteOffset === 0 && data.byteLength === data.buffer.byteLength) {
+      return data;
+    }
+    return new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
+  }
+
+  private async flushPendingGetBatch(
+    batch: Map<string, Array<(data: Uint8Array | null) => void>>,
+  ): Promise<void> {
+    const keys = Array.from(batch.keys());
+    try {
+      const entries = keys.length === 1
+        ? [await this.db.blobs.get(keys[0]!)]
+        : await this.db.blobs.bulkGet(keys);
+      for (let i = 0; i < keys.length; i += 1) {
+        const hashHex = keys[i]!;
+        const waiters = batch.get(hashHex)!;
+        const entry = entries[i];
+        if (!entry) {
+          for (const resolve of waiters) resolve(null);
+          continue;
+        }
+        // Batch LRU touch updates so hot read paths stay read-heavy.
+        this.scheduleLastAccessTouch(hashHex);
+        const normalized = this.normalizeBlobData(entry.data);
+        for (let j = 0; j < waiters.length; j += 1) {
+          waiters[j]!(j === 0 ? normalized : new Uint8Array(normalized));
+        }
+      }
+    } catch (e) {
+      console.error('[DexieStore] get error:', e);
+      for (const waiters of batch.values()) {
+        for (const resolve of waiters) resolve(null);
+      }
+    }
+  }
+
   async get(hash: Hash): Promise<Uint8Array | null> {
     if (!hash) return null;
     const hashHex = toHex(hash);
-    try {
-      const entry = await this.db.blobs.get(hashHex);
-      if (!entry) return null;
-
-      // Batch LRU touch updates so hot read paths stay read-heavy.
-      this.scheduleLastAccessTouch(hashHex);
-
-      // Return directly - IDB returns a fresh copy already
-      // Only slice if the view doesn't match the buffer (rare edge case)
-      const data = entry.data;
-      if (data.byteOffset === 0 && data.byteLength === data.buffer.byteLength) {
-        return data;
+    return new Promise<Uint8Array | null>((resolve) => {
+      let batch = this.pendingGetBatch;
+      if (!batch) {
+        batch = new Map();
+        this.pendingGetBatch = batch;
+        const scheduled = batch;
+        queueMicrotask(() => {
+          if (this.pendingGetBatch === scheduled) {
+            this.pendingGetBatch = null;
+          }
+          void this.flushPendingGetBatch(scheduled);
+        });
       }
-      // Rare: view is a subset of a larger buffer, need to copy
-      return new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
-    } catch (e) {
-      console.error('[DexieStore] get error:', e);
-      return null;
-    }
+      let waiters = batch.get(hashHex);
+      if (!waiters) {
+        waiters = [];
+        batch.set(hashHex, waiters);
+      }
+      waiters.push(resolve);
+    });
   }
 
   async has(hash: Hash): Promise<boolean> {

@@ -1,6 +1,8 @@
 async function* streamRangeSerial(ctx, node, start, end, signal) {
     signal?.throwIfAborted();
-    const entries = await ctx.tree.listDirectory(node, signal);
+    const entries = ctx.listDirectory
+        ? await ctx.listDirectory(node, signal)
+        : await ctx.tree.listDirectory(node, signal);
     signal?.throwIfAborted();
     const sorted = ctx.sortEntries(entries);
     if (ctx.isLeafNode(entries)) {
@@ -148,7 +150,10 @@ async function* streamRangeParallel(ctx, root, start, end, signal, maxParallel) 
             }
             node.inFlight = true;
             inFlightCount += 1;
-            void ctx.tree.listDirectory(node.cid, localAbort.signal).then((entries) => {
+            const listDir = ctx.listDirectory
+                ? ctx.listDirectory(node.cid, localAbort.signal)
+                : ctx.tree.listDirectory(node.cid, localAbort.signal);
+            void listDir.then((entries) => {
                 node.inFlight = false;
                 inFlightCount -= 1;
                 if (localAbort.signal.aborted) {

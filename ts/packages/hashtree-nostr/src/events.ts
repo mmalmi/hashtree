@@ -1,4 +1,3 @@
-import { decode, encode } from '@msgpack/msgpack';
 import {
   CollectionSource,
   serializeCollectionManifestMetadata,
@@ -6,6 +5,11 @@ import {
 } from '@hashtree/collection';
 import { HashTree, LinkType, type CID, type Store, toHex, sha256 } from '@hashtree/core';
 import { BTree } from '@hashtree/index';
+import {
+  decodeStoredNostrEventMsgpack,
+  encodeStoredNostrEventMsgpack,
+  NOSTR_EVENT_ENVELOPE_VERSION,
+} from './eventCodec.js';
 import {
   COLLECTION_MANIFEST_METADATA_FILE,
   collectionManifestToNostrEventManifest,
@@ -16,7 +20,6 @@ import {
 } from './eventCollection.js';
 import {
   buildTimeRangeBounds,
-  mapConcurrent,
   queryTimeOrderedRangePlan,
 } from './eventQueryRange.js';
 import {
@@ -43,9 +46,13 @@ import {
   retainLatestReplaceableEvents,
   tagPrefix,
 } from './eventKeys.js';
-import { assertStringArray, validateEventShape, validateHex64, validateKind } from './eventValidation.js';
+import { validateEventShape, validateHex64, validateKind } from './eventValidation.js';
 
-export const NOSTR_EVENT_ENVELOPE_VERSION = 1;
+export {
+  decodeStoredNostrEventMsgpack,
+  encodeStoredNostrEventMsgpack,
+  NOSTR_EVENT_ENVELOPE_VERSION,
+};
 
 export interface StoredNostrEvent {
   id: string;
@@ -314,94 +321,23 @@ async function computeCanonicalEventId(event: Omit<StoredNostrEvent, 'sig'>): Pr
   return toHex(await sha256(new TextEncoder().encode(payload)));
 }
 
-export function encodeStoredNostrEventMsgpack(event: StoredNostrEvent): Uint8Array {
-  const normalized = validateEventShape(event);
-  return encode([
-    NOSTR_EVENT_ENVELOPE_VERSION,
-    normalized.id,
-    normalized.pubkey,
-    normalized.created_at,
-    normalized.kind,
-    normalized.tags,
-    normalized.content,
-    normalized.sig,
-  ]);
-}
+const DEFAULT_MANIFEST_CACHE_SIZE = 16;
 
-const eventTextDecoder = new TextDecoder('utf-8', { ignoreBOM: true, fatal: true });
-
-function decodeEventText(value: unknown): string {
-  if (!(value instanceof Uint8Array)) {
-    throw new Error('Invalid Nostr event envelope string');
-  }
-  return eventTextDecoder.decode(value);
-}
-
-const NOSTR_EVENT_MSGPACK_DECODE_OPTIONS = {
-  maxArrayLength: 100_000,
-  maxMapLength: 100_000,
-  maxStrLength: 16 * 1024 * 1024,
-  maxBinLength: 16 * 1024 * 1024,
-  maxExtLength: 0,
-} as const;
-
-export function decodeStoredNostrEventMsgpack(data: Uint8Array): StoredNostrEvent {
-  const bytes = new Uint8Array(data);
-  const decoded = decode(bytes, NOSTR_EVENT_MSGPACK_DECODE_OPTIONS);
-  if (!Array.isArray(decoded) || decoded.length !== 8) {
-    throw new Error('Invalid Nostr event envelope');
-  }
-
-  const [
-    version,
-    id,
-    pubkey,
-    createdAt,
-    kind,
-    tags,
-    content,
-    sig,
-  ] = decoded;
-
-  if (version !== NOSTR_EVENT_ENVELOPE_VERSION) {
-    throw new Error(`Unsupported Nostr event envelope version: ${String(version)}`);
-  }
-  if (typeof id !== 'string' || typeof pubkey !== 'string' || typeof content !== 'string' || typeof sig !== 'string') {
-    throw new Error('Invalid Nostr event envelope fields');
-  }
-  if (typeof createdAt !== 'number' || !Number.isInteger(createdAt) || createdAt < 0) {
-    throw new Error('Invalid Nostr event created_at');
-  }
-  if (typeof kind !== 'number' || !Number.isInteger(kind) || kind < 0) {
-    throw new Error('Invalid Nostr event kind');
-  }
-
-  assertStringArray(tags);
-
-  // MessagePack's default UTF-8 fast path strips leading U+FEFF. Decode the
-  // original string bytes only after checking their types: rawStrings alone
-  // cannot distinguish a MessagePack string from a binary value.
-  const raw = decode(bytes, { ...NOSTR_EVENT_MSGPACK_DECODE_OPTIONS, rawStrings: true }) as unknown[];
-  const rawTags = raw[5] as unknown[][];
-
-  return validateEventShape({
-    id: decodeEventText(raw[1]),
-    pubkey: decodeEventText(raw[2]),
-    created_at: createdAt,
-    kind,
-    tags: rawTags.map(tag => tag.map(decodeEventText)),
-    content: decodeEventText(raw[6]),
-    sig: decodeEventText(raw[7]),
-  });
+function manifestCidKey(cid: CID): string {
+  return `${toHex(cid.hash)}:${cid.key ? toHex(cid.key) : ''}`;
 }
 
 export class NostrEventStore {
   private readonly store: Store;
   private readonly tree: HashTree;
+  private readonly btree: BTree;
+  private readonly manifestCache = new Map<string, NostrEventManifest>();
+  private readonly inFlightManifests = new Map<string, Promise<NostrEventManifest>>();
 
   constructor(store: Store) {
     this.store = store;
     this.tree = new HashTree({ store });
+    this.btree = new BTree(store);
   }
 
   encodeEvent(event: StoredNostrEvent): Uint8Array {
@@ -409,7 +345,7 @@ export class NostrEventStore {
   }
 
   decodeEvent(data: Uint8Array): StoredNostrEvent {
-    return this.validateEventShape(decodeStoredNostrEventMsgpack(data));
+    return decodeStoredNostrEventMsgpack(data);
   }
 
   async add(root: CID | null, event: StoredNostrEvent): Promise<CID> {
@@ -417,7 +353,7 @@ export class NostrEventStore {
     const manifest = await this.getManifest(root);
     // The validated event id commits to immutable event contents. Replayed
     // relay history and outbox retries must not replace derived collection keys.
-    if (root && await this.collectionSourceFromManifest(manifest).get(normalized.id)) {
+    if (root && await this.btree.getLink(manifest.byId, normalized.id)) {
       return root;
     }
     const decision = await this.resolveReplaceableDecision(manifest, normalized);
@@ -477,8 +413,8 @@ export class NostrEventStore {
   }
 
   async getById(root: CID | null, eventId: string): Promise<StoredNostrEvent | null> {
-    const source = this.collectionSourceFromManifest(await this.getManifest(root));
-    const eventCid = await source.get(validateHex64(eventId, 'event id'));
+    const manifest = await this.getManifest(root);
+    const eventCid = await this.btree.getLink(manifest.byId, validateHex64(eventId, 'event id'));
     if (!eventCid) {
       return null;
     }
@@ -497,7 +433,7 @@ export class NostrEventStore {
 
   async listByAuthor(root: CID | null, pubkey: string, options: ListEventsOptions = {}): Promise<StoredNostrEvent[]> {
     return this.collectEvents(
-      this.collectionSourceFromManifest(await this.getManifest(root)),
+      await this.getManifest(root),
       MANIFEST_BY_AUTHOR_TIME,
       `${validateHex64(pubkey, 'pubkey')}:`,
       options,
@@ -511,7 +447,7 @@ export class NostrEventStore {
     options: ListEventsOptions = {}
   ): Promise<StoredNostrEvent[]> {
     return this.collectEvents(
-      this.collectionSourceFromManifest(await this.getManifest(root)),
+      await this.getManifest(root),
       MANIFEST_BY_AUTHOR_KIND_TIME,
       `${validateHex64(pubkey, 'pubkey')}:${validateKind(kind).toString(16).padStart(8, '0')}:`,
       options,
@@ -524,7 +460,7 @@ export class NostrEventStore {
     options: ListEventsOptions = {},
   ): AsyncGenerator<StoredNostrEvent> {
     yield* this.streamEvents(
-      this.collectionSourceFromManifest(await this.getManifest(root)),
+      await this.getManifest(root),
       MANIFEST_BY_AUTHOR_TIME,
       `${validateHex64(pubkey, 'pubkey')}:`,
       options,
@@ -538,7 +474,7 @@ export class NostrEventStore {
     options: ListEventsOptions = {},
   ): AsyncGenerator<StoredNostrEvent> {
     yield* this.streamEvents(
-      this.collectionSourceFromManifest(await this.getManifest(root)),
+      await this.getManifest(root),
       MANIFEST_BY_AUTHOR_KIND_TIME,
       `${validateHex64(pubkey, 'pubkey')}:${validateKind(kind).toString(16).padStart(8, '0')}:`,
       options,
@@ -580,7 +516,7 @@ export class NostrEventStore {
       return [];
     }
     const events = await queryTimeOrderedRangePlan({
-      btree: new BTree(this.store),
+      btree: this.btree,
       indexRoot,
       prefixes: plan.prefixes,
       isKindTimeAuthor: plan.indexName === MANIFEST_BY_KIND_TIME_AUTHOR,
@@ -621,7 +557,7 @@ export class NostrEventStore {
     }
 
     yield* this.streamEvents(
-      this.collectionSourceFromManifest(manifest!),
+      manifest!,
       plan.indexName!,
       plan.prefixes[0] ?? '',
       options,
@@ -630,9 +566,9 @@ export class NostrEventStore {
   }
 
   async getReplaceable(root: CID | null, pubkey: string, kind: number): Promise<StoredNostrEvent | null> {
-    const source = this.collectionSourceFromManifest(await this.getManifest(root));
-    const eventCid = await source.getIndexLink(
-      MANIFEST_REPLACEABLE,
+    const manifest = await this.getManifest(root);
+    const eventCid = await this.btree.getLink(
+      manifest.replaceable,
       replaceableKey(validateHex64(pubkey, 'pubkey'), validateKind(kind)),
     );
 
@@ -641,7 +577,7 @@ export class NostrEventStore {
 
   async listRecent(root: CID | null, options: ListEventsOptions = {}): Promise<StoredNostrEvent[]> {
     return this.collectEvents(
-      this.collectionSourceFromManifest(await this.getManifest(root)),
+      await this.getManifest(root),
       MANIFEST_BY_TIME,
       '',
       options,
@@ -653,7 +589,7 @@ export class NostrEventStore {
     options: ListEventsOptions = {},
   ): AsyncGenerator<StoredNostrEvent> {
     yield* this.streamEvents(
-      this.collectionSourceFromManifest(await this.getManifest(root)),
+      await this.getManifest(root),
       MANIFEST_BY_TIME,
       '',
       options,
@@ -667,7 +603,7 @@ export class NostrEventStore {
     options: ListEventsOptions = {}
   ): Promise<StoredNostrEvent[]> {
     return this.collectEvents(
-      this.collectionSourceFromManifest(await this.getManifest(root)),
+      await this.getManifest(root),
       MANIFEST_BY_TAG,
       tagPrefix(tagName, tagValue),
       options,
@@ -681,7 +617,7 @@ export class NostrEventStore {
     options: ListEventsOptions = {},
   ): AsyncGenerator<StoredNostrEvent> {
     yield* this.streamEvents(
-      this.collectionSourceFromManifest(await this.getManifest(root)),
+      await this.getManifest(root),
       MANIFEST_BY_TAG,
       tagPrefix(tagName, tagValue),
       options,
@@ -694,9 +630,9 @@ export class NostrEventStore {
     kind: number,
     dTag: string
   ): Promise<StoredNostrEvent | null> {
-    const source = this.collectionSourceFromManifest(await this.getManifest(root));
-    const eventCid = await source.getIndexLink(
-      MANIFEST_PARAMETERIZED_REPLACEABLE,
+    const manifest = await this.getManifest(root);
+    const eventCid = await this.btree.getLink(
+      manifest.parameterizedReplaceable,
       parameterizedReplaceableKey(
         validateHex64(pubkey, 'pubkey'),
         validateKind(kind),
@@ -709,33 +645,47 @@ export class NostrEventStore {
 
   async getManifest(root: CID | null): Promise<NostrEventManifest> {
     if (!root) {
-      return {
-        byId: null,
-        byAuthorTime: null,
-        byAuthorKindTime: null,
-        byKindTime: null,
-        byKindTimeAuthor: null,
-        byTime: null,
-        byTag: null,
-        replaceable: null,
-        parameterizedReplaceable: null,
-      };
+      return this.emptyManifest();
     }
 
-    const entries = await this.tree.listDirectory(root);
-    const getCid = (name: string): CID | null => entries.find(entry => entry.name === name)?.cid ?? null;
+    const cacheKey = manifestCidKey(root);
+    const cached = this.manifestCache.get(cacheKey);
+    if (cached) {
+      this.manifestCache.delete(cacheKey);
+      this.manifestCache.set(cacheKey, cached);
+      return cached;
+    }
 
-    return {
-      byId: getCid(MANIFEST_BY_ID),
-      byAuthorTime: getCid(MANIFEST_BY_AUTHOR_TIME),
-      byAuthorKindTime: getCid(MANIFEST_BY_AUTHOR_KIND_TIME),
-      byKindTime: getCid(MANIFEST_BY_KIND_TIME),
-      byKindTimeAuthor: getCid(MANIFEST_BY_KIND_TIME_AUTHOR),
-      byTime: getCid(MANIFEST_BY_TIME),
-      byTag: getCid(MANIFEST_BY_TAG),
-      replaceable: getCid(MANIFEST_REPLACEABLE),
-      parameterizedReplaceable: getCid(MANIFEST_PARAMETERIZED_REPLACEABLE),
-    };
+    let pending = this.inFlightManifests.get(cacheKey);
+    if (!pending) {
+      pending = this.tree.listDirectory(root).then((entries) => {
+        const getCid = (name: string): CID | null => entries.find(entry => entry.name === name)?.cid ?? null;
+        const manifest: NostrEventManifest = {
+          byId: getCid(MANIFEST_BY_ID),
+          byAuthorTime: getCid(MANIFEST_BY_AUTHOR_TIME),
+          byAuthorKindTime: getCid(MANIFEST_BY_AUTHOR_KIND_TIME),
+          byKindTime: getCid(MANIFEST_BY_KIND_TIME),
+          byKindTimeAuthor: getCid(MANIFEST_BY_KIND_TIME_AUTHOR),
+          byTime: getCid(MANIFEST_BY_TIME),
+          byTag: getCid(MANIFEST_BY_TAG),
+          replaceable: getCid(MANIFEST_REPLACEABLE),
+          parameterizedReplaceable: getCid(MANIFEST_PARAMETERIZED_REPLACEABLE),
+        };
+        if (this.manifestCache.size >= DEFAULT_MANIFEST_CACHE_SIZE) {
+          const oldest = this.manifestCache.keys().next().value;
+          if (oldest !== undefined) {
+            this.manifestCache.delete(oldest);
+          }
+        }
+        this.manifestCache.set(cacheKey, manifest);
+        return manifest;
+      }).finally(() => {
+        this.inFlightManifests.delete(cacheKey);
+      });
+      this.inFlightManifests.set(cacheKey, pending);
+    }
+
+    return pending;
   }
 
   async getCollectionManifest(
@@ -758,7 +708,7 @@ export class NostrEventStore {
     options: ListEventsOptions = {}
   ): Promise<StoredNostrEvent[]> {
     return this.collectEvents(
-      this.collectionSourceFromManifest(await this.getManifest(root)),
+      await this.getManifest(root),
       MANIFEST_BY_KIND_TIME,
       `${validateKind(kind).toString(16).padStart(8, '0')}:`,
       options,
@@ -771,7 +721,7 @@ export class NostrEventStore {
     options: ListEventsOptions = {},
   ): AsyncGenerator<StoredNostrEvent> {
     yield* this.streamEvents(
-      this.collectionSourceFromManifest(await this.getManifest(root)),
+      await this.getManifest(root),
       MANIFEST_BY_KIND_TIME,
       `${validateKind(kind).toString(16).padStart(8, '0')}:`,
       options,
@@ -779,69 +729,105 @@ export class NostrEventStore {
   }
 
   private async collectEvents(
-    source: CollectionSource,
+    manifest: NostrEventManifest,
     indexName: string,
     prefix: string,
     options: ListEventsOptions = {},
     query: NormalizedNostrEventQuery = EMPTY_NOSTR_EVENT_QUERY,
   ): Promise<StoredNostrEvent[]> {
     const events: StoredNostrEvent[] = [];
-    for await (const event of this.streamEvents(source, indexName, prefix, options, query)) {
+    for await (const event of this.streamEvents(manifest, indexName, prefix, options, query)) {
       events.push(event);
     }
     return events;
   }
 
   private async *streamEvents(
-    source: CollectionSource,
+    manifest: NostrEventManifest,
     indexName: string,
     prefix: string,
     options: ListEventsOptions = {},
     query: NormalizedNostrEventQuery = EMPTY_NOSTR_EVENT_QUERY,
   ): AsyncGenerator<StoredNostrEvent> {
     options.signal?.throwIfAborted();
+    if (options.limit === 0) {
+      return;
+    }
+    const manifestRoot = manifestIndexRoot(manifest, indexName);
+    if (!manifestRoot) {
+      return;
+    }
     const bounds = indexName === MANIFEST_BY_ID
       ? null
       : buildTimeRangeBounds(prefix, options.since, options.until);
     const maxParallel = options.maxParallel ?? (indexName === MANIFEST_BY_KIND_TIME_AUTHOR ? 16 : 6);
+    const concurrency = Math.max(1, Math.trunc(options.concurrency ?? DEFAULT_POINT_LOOKUP_CONCURRENCY));
+    const authorFilter = query.authors.length > 0 ? new Set(query.authors) : null;
     const iterator = indexName === MANIFEST_BY_ID
-      ? source.streamQueryById({ prefix, maxParallel, signal: options.signal })
-      : source.streamQueryIndex(indexName, {
-          start: bounds?.start,
-          end: bounds?.end,
+      ? this.btree.prefixLinks(manifestRoot, prefix, { maxParallel, signal: options.signal })[Symbol.asyncIterator]()
+      : this.btree.rangeLinks(manifestRoot, bounds?.start, bounds?.end, {
           maxParallel,
           signal: options.signal,
-        });
+        })[Symbol.asyncIterator]();
+
     let emitted = 0;
+    let sourceDone = false;
+    const inFlight: Array<Promise<StoredNostrEvent | null>> = [];
 
-    for await (const { key, cid: eventCid } of iterator) {
-      options.signal?.throwIfAborted();
-      const parts = indexName === MANIFEST_BY_KIND_TIME_AUTHOR ? key.split(':') : null;
-      const createdAt = createdAtFromIndexKey(parts ? `${parts[1]}:${parts[3]}` : key);
-      if (options.until !== undefined && createdAt > options.until) {
-        continue;
+    const fillWindow = async (): Promise<void> => {
+      const remaining = options.limit !== undefined ? options.limit - emitted : concurrency;
+      const targetWindow = Math.max(1, Math.min(concurrency, remaining));
+      while (!sourceDone && inFlight.length < targetWindow) {
+        options.signal?.throwIfAborted();
+        const next = await iterator.next();
+        if (next.done) {
+          sourceDone = true;
+          break;
+        }
+        const [key, eventCid] = next.value;
+        if (indexName !== MANIFEST_BY_ID) {
+          const parts = indexName === MANIFEST_BY_KIND_TIME_AUTHOR ? key.split(':') : null;
+          const createdAt = createdAtFromIndexKey(parts ? `${parts[1]}:${parts[3]}` : key);
+          if (options.until !== undefined && createdAt > options.until) {
+            continue;
+          }
+          if (options.since !== undefined && createdAt < options.since) {
+            sourceDone = true;
+            break;
+          }
+          if (parts && authorFilter && !authorFilter.has(parts[2]!)) {
+            continue;
+          }
+        }
+        inFlight.push(this.tryReadStoredEvent(eventCid, options.strict));
       }
-      if (options.since !== undefined && createdAt < options.since) {
-        break;
-      }
+    };
 
-      if (parts && query.authors.length > 0 && !query.authors.includes(parts[2]!)) {
-        continue;
+    try {
+      while (true) {
+        await fillWindow();
+        if (inFlight.length === 0) {
+          break;
+        }
+        const event = await inFlight.shift()!;
+        options.signal?.throwIfAborted();
+        if (!event) {
+          continue;
+        }
+        if (!matchesNostrEventQuery(event, query)) {
+          continue;
+        }
+        yield event;
+        emitted += 1;
+        if (options.limit !== undefined && emitted >= options.limit) {
+          break;
+        }
       }
-      const event = await this.tryReadStoredEvent(eventCid, options.strict);
-      options.signal?.throwIfAborted();
-      if (!event) {
-        continue;
+    } finally {
+      for (const pending of inFlight) {
+        void pending.catch(() => undefined);
       }
-      if (!matchesNostrEventQuery(event, query)) {
-        continue;
-      }
-
-      yield event;
-      emitted += 1;
-      if (options.limit !== undefined && emitted >= options.limit) {
-        break;
-      }
+      await iterator.return?.(undefined);
     }
   }
 
@@ -863,20 +849,46 @@ export class NostrEventStore {
       return [];
     }
     const concurrency = Math.max(1, Math.trunc(options.concurrency ?? DEFAULT_POINT_LOOKUP_CONCURRENCY));
-    const btree = new BTree(this.store);
-    const cids = await mapConcurrent(
-      keys,
-      concurrency,
-      async (key) => await btree.getLink(indexRoot, key, { signal: options.signal }),
-      options.signal,
-    );
-    const present = cids.filter((cid): cid is CID => cid !== null);
-    const decoded = await mapConcurrent(
-      present,
-      concurrency,
-      async (cid) => await this.tryReadStoredEvent(cid, options.strict),
-      options.signal,
-    );
+    const pendingReads: Array<Promise<StoredNostrEvent | null>> = [];
+    let activeReads = 0;
+    const readWaiters: Array<() => void> = [];
+    const acquireRead = async (): Promise<void> => {
+      if (activeReads < concurrency) {
+        activeReads += 1;
+        return;
+      }
+      await new Promise<void>((resolve) => readWaiters.push(resolve));
+      activeReads += 1;
+    };
+    const releaseRead = (): void => {
+      activeReads -= 1;
+      readWaiters.shift()?.();
+    };
+
+    let decoded: Array<StoredNostrEvent | null>;
+    try {
+      await this.btree.getLinks(indexRoot, keys, {
+        concurrency,
+        signal: options.signal,
+        onMatch: (_key, cid) => {
+          pendingReads.push((async () => {
+            await acquireRead();
+            try {
+              options.signal?.throwIfAborted();
+              return await this.tryReadStoredEvent(cid, options.strict);
+            } finally {
+              releaseRead();
+            }
+          })());
+        },
+      });
+      decoded = await Promise.all(pendingReads);
+    } catch (error) {
+      for (const pending of pendingReads) {
+        void pending.catch(() => undefined);
+      }
+      throw error;
+    }
     const events: StoredNostrEvent[] = [];
     for (const event of decoded) {
       if (!event) continue;
@@ -928,13 +940,6 @@ export class NostrEventStore {
     };
   }
 
-  private collectionSourceFromManifest(manifest: NostrEventManifest): CollectionSource {
-    return new CollectionSource(
-      this.store,
-      nostrEventManifestToCollectionManifest(manifest),
-    );
-  }
-
   private collectionWriterFromManifest(manifest: NostrEventManifest) {
     return createNostrEventCollectionWriter(this.store, manifest);
   }
@@ -959,8 +964,7 @@ export class NostrEventStore {
       return { accept: true };
     }
 
-    const source = this.collectionSourceFromManifest(manifest);
-    const existingCid = await source.getIndexLink(slot.indexName, slot.key);
+    const existingCid = await this.btree.getLink(manifestIndexRoot(manifest, slot.indexName), slot.key);
     if (!existingCid) {
       return { accept: true };
     }

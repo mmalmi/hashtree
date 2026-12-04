@@ -1352,3 +1352,55 @@ it('merges a huge tree into a tiny tree and two forked trees without scanning sh
   expect(await btree.get(mergedStrings, 's:0000')).toBe('val:0');
   expect(await btree.get(mergedStrings, 's:0119')).toBe('val:119');
 });
+
+it('wave-batches getLinks with single-visit node reads and reuses decoded node LRU cache', async () => {
+  const store = new MemoryStore();
+  const ht = new HashTree({ store });
+  const writer = new BTree(store, { order: 8 });
+  const entries: Array<[string, CID]> = [];
+  for (let i = 0; i < 200; i += 1) {
+    const { cid } = await ht.putFile(new TextEncoder().encode(`item:${i}`));
+    entries.push([`k:${String(i).padStart(4, '0')}`, cid]);
+  }
+  const root = (await writer.buildLinks(entries))!;
+
+  const reader = new BTree(store, { order: 8, nodeCacheSize: 256 });
+  const seenHashes = new Set<string>();
+  let totalGets = 0;
+  const origGet = store.get.bind(store);
+  const getSpy = vi.spyOn(store, 'get').mockImplementation(async (hash) => {
+    totalGets += 1;
+    seenHashes.add(Buffer.from(hash).toString('hex'));
+    return origGet(hash);
+  });
+
+  const keys = [
+    ...Array.from({ length: 40 }, (_, i) => `k:${String(i * 5).padStart(4, '0')}`),
+    'k:missing-a',
+    'k:missing-z',
+  ];
+  const streamed = new Map<string, CID>();
+  const results = await reader.getLinks(root, keys, {
+    onMatch: (key, cid) => streamed.set(key, cid),
+  });
+
+  expect(results.size).toBe(40);
+  expect(streamed.size).toBe(40);
+  for (let i = 0; i < 40; i += 1) {
+    const key = `k:${String(i * 5).padStart(4, '0')}`;
+    expect(results.get(key)).toEqual(entries[i * 5]![1]);
+    expect(streamed.get(key)).toEqual(entries[i * 5]![1]);
+  }
+  expect(results.has('k:missing-a')).toBe(false);
+  expect(results.has('k:missing-z')).toBe(false);
+  // Every visited B-tree node should be fetched at most once during the wave descent.
+  expect(totalGets).toBe(seenHashes.size);
+
+  // Repeat query hits the decoded node LRU cache with zero backing store reads.
+  getSpy.mockClear();
+  totalGets = 0;
+  const cachedResults = await reader.getLinks(root, keys);
+  expect(cachedResults).toEqual(results);
+  expect(totalGets).toBe(0);
+  getSpy.mockRestore();
+});

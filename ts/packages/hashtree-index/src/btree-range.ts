@@ -14,6 +14,7 @@ export interface BTreeRangeOptions {
 
 export interface BTreeRangeScanContext {
   tree: HashTree;
+  listDirectory?: (node: CID, signal?: AbortSignal) => Promise<TreeEntry[]>;
   entryType: LinkType;
   isLeafNode: (entries: TreeEntry[]) => boolean;
   sortEntries: (entries: TreeEntry[]) => TreeEntry[];
@@ -44,7 +45,9 @@ async function* streamRangeSerial(
   signal: AbortSignal | undefined,
 ): AsyncGenerator<[string, TreeEntry]> {
   signal?.throwIfAborted();
-  const entries = await ctx.tree.listDirectory(node, signal);
+  const entries = ctx.listDirectory
+    ? await ctx.listDirectory(node, signal)
+    : await ctx.tree.listDirectory(node, signal);
   signal?.throwIfAborted();
   const sorted = ctx.sortEntries(entries);
   if (ctx.isLeafNode(entries)) {
@@ -203,7 +206,10 @@ async function* streamRangeParallel(
       }
       node.inFlight = true;
       inFlightCount += 1;
-      void ctx.tree.listDirectory(node.cid, localAbort.signal).then(
+      const listDir = ctx.listDirectory
+        ? ctx.listDirectory(node.cid, localAbort.signal)
+        : ctx.tree.listDirectory(node.cid, localAbort.signal);
+      void listDir.then(
         (entries) => {
           node.inFlight = false;
           inFlightCount -= 1;

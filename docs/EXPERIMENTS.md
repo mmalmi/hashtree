@@ -2,6 +2,34 @@
 
 This file records performance and behavior experiments without identifying data. Do not store pubkeys, secrets, IP addresses, private hostnames, exact private repo names, or raw content hashes here unless explicitly requested.
 
+## 2026-12-05 - Full-stack `hashtree-nostr` index read-path optimization (TypeScript client/worker + Rust server cache)
+
+We audited the Nostr event archive query path from `@hashtree/nostr` and `@hashtree/index` down through `@hashtree/worker`, `@hashtree/dexie`, `@hashtree/core`, and `hashtree-cli`'s raw blob HTTP cache, benchmarking before and after on macOS ARM64 (Node.js synthetic delayed-store benchmark: 8 ms simulated blob RTT, 64 authors, 1,200 events, 3-run quiet medians).
+
+Changes applied:
+- **`@hashtree/nostr` single-pass MessagePack event decoder (`eventCodec.ts`)**: replaced double `@msgpack/msgpack` decoding (`decode` + `decode(..., { rawStrings: true })`) and duplicate `validateEventShape` calls with a direct single-pass fixed-envelope decoder that strictly enforces `str` wire types (rejecting `bin`), rejects malformed UTF-8 (`fatal: true`), and preserves leading `U+FEFF` (`ignoreBOM: true`).
+- **`@hashtree/index` + `@hashtree/nostr` wave-batched `BTree.getLinks`, decoded-node LRU cache, manifest cache, and pipelined `streamEvents`**:
+  - Added a bounded decoded `TreeEntry[]` LRU cache (default 512 nodes) and in-flight directory read deduplication to `BTree`, plus top-down level-by-level `BTree.getLinks(root, keys, { concurrency, signal, onMatch })` so multi-key point lookups read each shared B-tree node at most once and pipeline event blob reads as leaves resolve.
+  - Reused a shared `BTree` instance and bounded decoded manifest LRU cache (16 roots + in-flight dedup) inside `NostrEventStore`, switched `query({ ids })` / `query({ authors, kinds: [0] })` to `BTree.getLinks`, and switched `listByTag` / `streamByTag` / `streamEvents` from serial one-blob-at-a-time event reads to bounded ordered concurrent pipelining.
+- **`@hashtree/core` + `@hashtree/dexie` + `@hashtree/worker` zero-timer end-to-end microtask coalescing and single-hash verification**:
+  - Added a module-internal one-shot `WeakMap<Uint8Array, string>` token (`markVerifiedBlobData`) between `StoreBlobRoute`/`BlossomStore` and `BlobRouter.verifyBlobData`, eliminating redundant second SHA-256 hashing and buffer copies on already-verified local and Blossom blobs without weakening direct-call verification.
+  - Added `queueMicrotask` batch coalescing to `DexieStore.get` (`bulkGet`), `BlossomStore.getFromBatchEndpoint` (up to 64 hashes per `POST /blob/batch`, resolving verified waiters synchronously in one pass), and `hashtree-worker` downloaded-blob persistence (`putManyByHashTrusted` + `authorizePeerSharing` awaited before return, preserving synchronous durability and peer-sharing security invariants). Preserved `preferBatchReads` through `blossomTransport.ts`.
+- **`hashtree-cli` sharded `BlobCache` (`blob_cache.rs`)**: sharded both body and size caches across up to 16 hex-nibble shards (eliminating single-`Mutex` contention under parallel browser reads) and raised the default body cache budget from 128 MiB to 512 MiB (`HTREE_BLOB_BODY_CACHE_BYTES` override preserved).
+
+Before vs after (Node.js on macOS ARM64, 8 ms simulated blob RTT, 3-run quiet medians):
+
+| Workload | Before | After | Improvement | Store / HTTP ops (before → after) |
+| --- | ---: | ---: | ---: | --- |
+| `decodeStoredNostrEventMsgpack` (7,500 events) | 32.5 ms | 10.2 ms | 3.19× faster | 2 MsgPack passes → 1 direct pass |
+| Cold 64-author profile batch (`query({ authors, kinds: [0] })`) | 62.3 ms | 29.9 ms | 2.08× faster | 72 → 9 store gets (8.0× fewer; 9 unique blobs) |
+| Warm 64-author profile batch (same root) | 57.9 ms | 9.6 ms | 6.03× faster | 72 → 7 store gets (10.3× fewer; event blobs only) |
+| Cold 48-id lookup (`query({ ids })`) | 114.3 ms | 47.8 ms | 2.39× faster | 169 → 53 store gets (3.19× fewer; 53 unique blobs) |
+| Tag scan (`listByTag`, 40 events) | 403.4 ms | 67.0 ms | 6.02× faster | 48 → 47 store gets, ordered 16-way pipelined reads |
+| Warm 512 reads through `BlobRouter` + `StoreBlobRoute` | 22.7 ms | 15.6 ms | 1.46× faster | 2× SHA-256 + 2× copy → 1× SHA-256 + 1× copy |
+| 48 concurrent `BlossomStore` reads (`preferBatchReads`) | 44.0 ms | 30.6 ms | 1.44× faster | 51 → 4 HTTP reqs (12.8× fewer), 49 → 2 batch POSTs |
+
+Verification: all 8 affected TypeScript package test suites (`@hashtree/core`, `@hashtree/dexie`, `@hashtree/mesh`, `@hashtree/index`, `@hashtree/collection`, `@hashtree/nostr`, `@hashtree/nostr-pubsub`, `@hashtree/worker` — including new end-to-end coalescing, wave-batch, codec, and `bulkGet` regression tests) and `cargo test --locked -p hashtree-cli --lib blob_cache` passed.
+
 ## 2026-12-03 - Release binary size optimization and dependency reduction
 
 We audited the Rust release binaries (`htree`, `htree-cashu`, `git-remote-htree`), release packaging scripts, and workspace dependency graphs on macOS ARM64 (`aarch64-apple-darwin`) to reduce release archive size and trim unnecessary dependencies without regressing functionality or hot-path throughput.

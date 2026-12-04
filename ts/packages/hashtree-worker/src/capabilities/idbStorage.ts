@@ -87,6 +87,15 @@ export class IdbBlobStorage {
     void this.scheduleEviction();
   }
 
+  async putManyByHashTrusted(entries: ReadonlyArray<{ hashHex: string; data: Uint8Array }>): Promise<void> {
+    if (entries.length === 0) return;
+    await this.store.putMany(entries.map(({ hashHex, data }) => ({
+      hash: fromHex(hashHex),
+      data,
+    })));
+    void this.scheduleEviction(entries.length);
+  }
+
   async get(hashHex: string): Promise<Uint8Array | null> {
     return this.store.get(fromHex(hashHex));
   }
@@ -147,8 +156,8 @@ export class IdbBlobStorage {
     this.onPeerShareRevoked(hashHexes);
   }
 
-  private scheduleEviction(): void {
-    this.writesSinceEviction += 1;
+  private scheduleEviction(writeCount = 1): void {
+    this.writesSinceEviction += writeCount;
     if (this.writesSinceEviction < IdbBlobStorage.EVICTION_WRITE_INTERVAL) {
       return;
     }

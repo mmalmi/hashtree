@@ -6,9 +6,22 @@ export type { BTreeRangeOptions };
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
+const DEFAULT_NODE_CACHE_SIZE = 512;
+
 export interface BTreeOptions {
   /** Max entries per node before splitting. Default: 32 */
   order?: number;
+  /** Max decoded directory nodes cached in memory by immutable CID. Default: 512 (0 disables). */
+  nodeCacheSize?: number;
+}
+
+export interface BTreeBatchLookupOptions {
+  /** Max concurrent directory node fetches per B-tree level. Default: 16. */
+  concurrency?: number;
+  /** Optional abort signal. */
+  signal?: AbortSignal;
+  /** Invoked immediately as each matching leaf key resolves, enabling pipelined value reads. */
+  onMatch?: (key: string, cid: CID) => void;
 }
 
 export interface BTreeSampleOptions {
@@ -37,11 +50,70 @@ export class BTree {
   private tree: HashTree;
   private order: number;
   private maxKeys: number;
+  private nodeCacheSize: number;
+  private nodeCache = new Map<string, TreeEntry[]>();
+  private inFlightDirs = new Map<string, Promise<TreeEntry[]>>();
 
   constructor(store: Store, options: BTreeOptions = {}) {
     this.tree = new HashTree({ store });
     this.order = options.order ?? 32;
     this.maxKeys = this.order - 1;
+    this.nodeCacheSize = options.nodeCacheSize === undefined
+      ? DEFAULT_NODE_CACHE_SIZE
+      : Math.max(0, Math.trunc(options.nodeCacheSize));
+  }
+
+  private async listDirectoryCached(node: CID, signal?: AbortSignal): Promise<TreeEntry[]> {
+    signal?.throwIfAborted();
+    if (this.nodeCacheSize === 0) {
+      return this.tree.listDirectory(node, signal);
+    }
+    const key = cidCacheKey(node);
+    const cached = this.nodeCache.get(key);
+    if (cached) {
+      this.nodeCache.delete(key);
+      this.nodeCache.set(key, cached);
+      return cached;
+    }
+    let pending = this.inFlightDirs.get(key);
+    if (!pending) {
+      pending = this.tree.listDirectory(node).then((entries) => {
+        if (this.nodeCache.size >= this.nodeCacheSize) {
+          const oldest = this.nodeCache.keys().next().value;
+          if (oldest !== undefined) {
+            this.nodeCache.delete(oldest);
+          }
+        }
+        this.nodeCache.set(key, entries);
+        return entries;
+      }).finally(() => {
+        this.inFlightDirs.delete(key);
+      });
+      this.inFlightDirs.set(key, pending);
+    }
+    if (!signal) {
+      return pending;
+    }
+    return new Promise<TreeEntry[]>((resolve, reject) => {
+      if (signal.aborted) {
+        reject(signal.reason ?? new DOMException('The B-tree lookup was aborted', 'AbortError'));
+        return;
+      }
+      const onAbort = () => {
+        reject(signal.reason ?? new DOMException('The B-tree lookup was aborted', 'AbortError'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      pending!.then(
+        (entries) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(entries);
+        },
+        (error) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(error);
+        },
+      );
+    });
   }
 
   // ============ String Value Methods (existing) ============
@@ -69,7 +141,7 @@ export class BTree {
   async get(root: CID | null, key: string): Promise<string | null> {
     let current = root;
     while (current) {
-      const entries = await this.tree.listDirectory(current);
+      const entries = await this.listDirectoryCached(current);
       if (this.isLeafNode(entries)) {
         const escapedKey = escapeKey(key);
         const entry = entries.find(e => e.name === escapedKey);
@@ -138,7 +210,7 @@ export class BTree {
   ): Promise<CID | null> {
     let current = root;
     while (current) {
-      const entries = await this.tree.listDirectory(current, options.signal);
+      const entries = await this.listDirectoryCached(current, options.signal);
       if (this.isLeafNode(entries)) {
         const escapedKey = escapeKey(key);
         const entry = entries.find(e => e.name === escapedKey);
@@ -150,6 +222,101 @@ export class BTree {
       current = child.cid;
     }
     return null;
+  }
+
+  /**
+   * Top-down wave-batched lookup of multiple CID link keys.
+   * Reads each distinct internal/leaf node along the union of key paths at most
+   * once, and invokes `onMatch` as soon as each leaf resolves.
+   */
+  async getLinks(
+    root: CID | null,
+    keys: readonly string[],
+    options: BTreeBatchLookupOptions = {},
+  ): Promise<Map<string, CID>> {
+    const results = new Map<string, CID>();
+    if (!root || keys.length === 0) {
+      return results;
+    }
+    options.signal?.throwIfAborted();
+    const uniqueKeys = Array.from(new Set(keys));
+    uniqueKeys.sort(compareKeys);
+    const concurrency = Math.max(1, Math.trunc(options.concurrency ?? 16));
+
+    let frontier: Array<{ cid: CID; keys: string[] }> = [{ cid: root, keys: uniqueKeys }];
+    while (frontier.length > 0) {
+      options.signal?.throwIfAborted();
+      const nextFrontier: Array<{ cid: CID; keys: string[] }> = [];
+      let nextIdx = 0;
+      const width = Math.min(concurrency, frontier.length);
+      const waveGroups: Array<Array<{ cid: CID; keys: string[] }>> = new Array(frontier.length);
+
+      await Promise.all(Array.from({ length: width }, async () => {
+        while (nextIdx < frontier.length) {
+          options.signal?.throwIfAborted();
+          const idx = nextIdx;
+          nextIdx += 1;
+          const item = frontier[idx]!;
+          const entries = await this.listDirectoryCached(item.cid, options.signal);
+          options.signal?.throwIfAborted();
+          if (this.isLeafNode(entries)) {
+            const byName = new Map<string, TreeEntry>();
+            for (const entry of entries) {
+              if (entry.type === LinkType.File) {
+                byName.set(entry.name, entry);
+              }
+            }
+            for (const key of item.keys) {
+              const entry = byName.get(escapeKey(key));
+              if (entry) {
+                results.set(key, entry.cid);
+                options.onMatch?.(key, entry.cid);
+              }
+            }
+            waveGroups[idx] = [];
+            continue;
+          }
+
+          const sorted = this.sortEntries(entries);
+          if (sorted.length === 0) {
+            waveGroups[idx] = [];
+            continue;
+          }
+          const childBuckets = new Map<number, string[]>();
+          let childCursor = 0;
+          for (const key of item.keys) {
+            while (
+              childCursor + 1 < sorted.length
+              && compareKeys(unescapeKey(sorted[childCursor + 1]!.name), key) <= 0
+            ) {
+              childCursor += 1;
+            }
+            let bucket = childBuckets.get(childCursor);
+            if (!bucket) {
+              bucket = [];
+              childBuckets.set(childCursor, bucket);
+            }
+            bucket.push(key);
+          }
+          const children: Array<{ cid: CID; keys: string[] }> = [];
+          for (const [childIdx, childKeys] of childBuckets) {
+            children.push({ cid: sorted[childIdx]!.cid, keys: childKeys });
+          }
+          waveGroups[idx] = children;
+        }
+      }));
+
+      for (const group of waveGroups) {
+        if (group) {
+          for (const child of group) {
+            nextFrontier.push(child);
+          }
+        }
+      }
+      frontier = nextFrontier;
+    }
+
+    return results;
   }
 
   /**
@@ -760,6 +927,7 @@ export class BTree {
   private rangeScanContext(entryType: LinkType) {
     return {
       tree: this.tree,
+      listDirectory: (node: CID, signal?: AbortSignal) => this.listDirectoryCached(node, signal),
       entryType,
       isLeafNode: (entries: TreeEntry[]) => this.isLeafNode(entries),
       sortEntries: (entries: TreeEntry[]) => this.sortEntries(entries),

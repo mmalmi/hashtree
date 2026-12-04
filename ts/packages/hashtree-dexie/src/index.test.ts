@@ -454,4 +454,32 @@ describe('DexieStore', () => {
       expect(evicted).toBe(0);
     });
   });
+
+  it('coalesces concurrent get calls into one bulkGet transaction', async () => {
+    const items = Array.from({ length: 8 }, (_, i) => {
+      const data = new Uint8Array([i + 1, i + 10, i + 20]);
+      return { hash: makeHash(data), data };
+    });
+    for (const item of items) {
+      await store.put(item.hash, item.data);
+    }
+    const missing = makeHash(new Uint8Array([255, 254, 253]));
+
+    const db = (store as any).db;
+    const bulkGetSpy = vi.spyOn(db.blobs, 'bulkGet');
+    const singleGetSpy = vi.spyOn(db.blobs, 'get');
+    try {
+      const results = await Promise.all([
+        ...items.map((item) => store.get(item.hash)),
+        store.get(missing),
+      ]);
+      expect(results.slice(0, items.length)).toEqual(items.map((item) => item.data));
+      expect(results[items.length]).toBeNull();
+      expect(bulkGetSpy).toHaveBeenCalledTimes(1);
+      expect(singleGetSpy).not.toHaveBeenCalled();
+    } finally {
+      bulkGetSpy.mockRestore();
+      singleGetSpy.mockRestore();
+    }
+  });
 });

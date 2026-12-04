@@ -91,4 +91,24 @@ describe('signed Nostr MessagePack strings', () => {
       expect(() => decodeStoredNostrEventMsgpack(bytes)).toThrow();
     });
   }
+
+  it('rejects malformed envelopes with trailing bytes, bad version, or truncated payload', () => {
+    const valid = encodeStoredNostrEventMsgpack(signedEvent('hello', [['t', 'nostr']]));
+
+    const withTrailing = new Uint8Array(valid.length + 1);
+    withTrailing.set(valid, 0);
+    withTrailing[valid.length] = 0x00;
+    expect(() => decodeStoredNostrEventMsgpack(withTrailing)).toThrow('Invalid Nostr event envelope');
+
+    expect(() => decodeStoredNostrEventMsgpack(valid.subarray(0, valid.length - 1))).toThrow();
+
+    const wrongVersion = encode([2, ...envelope(signedEvent('hello')).slice(1)]);
+    expect(() => decodeStoredNostrEventMsgpack(wrongVersion)).toThrow('Unsupported Nostr event envelope version');
+
+    const badCreatedAt = encode([1, ...envelope(signedEvent('hello')).slice(1, 3), -5, 1, [], 'hello', '0'.repeat(128)]);
+    expect(() => decodeStoredNostrEventMsgpack(badCreatedAt)).toThrow('Invalid Nostr event created_at');
+
+    const badTags = encode([1, ...envelope(signedEvent('hello')).slice(1, 5), 'not-an-array', 'hello', '0'.repeat(128)]);
+    expect(() => decodeStoredNostrEventMsgpack(badTags)).toThrow('Nostr event tags must be an array');
+  });
 });

@@ -4,6 +4,16 @@ export type { BTreeRangeOptions };
 export interface BTreeOptions {
     /** Max entries per node before splitting. Default: 32 */
     order?: number;
+    /** Max decoded directory nodes cached in memory by immutable CID. Default: 512 (0 disables). */
+    nodeCacheSize?: number;
+}
+export interface BTreeBatchLookupOptions {
+    /** Max concurrent directory node fetches per B-tree level. Default: 16. */
+    concurrency?: number;
+    /** Optional abort signal. */
+    signal?: AbortSignal;
+    /** Invoked immediately as each matching leaf key resolves, enabling pipelined value reads. */
+    onMatch?: (key: string, cid: CID) => void;
 }
 export interface BTreeSampleOptions {
     totalCount?: number;
@@ -19,7 +29,11 @@ export declare class BTree {
     private tree;
     private order;
     private maxKeys;
+    private nodeCacheSize;
+    private nodeCache;
+    private inFlightDirs;
     constructor(store: Store, options?: BTreeOptions);
+    private listDirectoryCached;
     insert(root: CID | null, key: string, value: string): Promise<CID>;
     get(root: CID | null, key: string): Promise<string | null>;
     /**
@@ -32,6 +46,12 @@ export declare class BTree {
      * Get a CID link from the tree.
      */
     getLink(root: CID | null, key: string, options?: BTreeOperationOptions): Promise<CID | null>;
+    /**
+     * Top-down wave-batched lookup of multiple CID link keys.
+     * Reads each distinct internal/leaf node along the union of key paths at most
+     * once, and invokes `onMatch` as soon as each leaf resolves.
+     */
+    getLinks(root: CID | null, keys: readonly string[], options?: BTreeBatchLookupOptions): Promise<Map<string, CID>>;
     /**
      * Iterate all CID links in the tree.
      */

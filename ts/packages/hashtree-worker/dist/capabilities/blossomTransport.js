@@ -24,6 +24,7 @@ function normalizeServers(servers) {
             url,
             read: server.read ?? true,
             write: server.write ?? false,
+            ...(server.preferBatchReads === true ? { preferBatchReads: true } : {}),
         });
     }
     return Array.from(unique.values());

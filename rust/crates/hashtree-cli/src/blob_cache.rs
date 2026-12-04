@@ -4,9 +4,10 @@ use std::num::NonZeroUsize;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const DEFAULT_BLOB_BODY_CACHE_BYTES: usize = 128 * 1024 * 1024;
+const DEFAULT_BLOB_BODY_CACHE_BYTES: usize = 512 * 1024 * 1024;
 const DEFAULT_BLOB_BODY_CACHE_MAX_ITEM_BYTES: usize = 256 * 1024;
 const DEFAULT_BLOB_SIZE_CACHE_ENTRIES: usize = 65_536;
+const BLOB_CACHE_MAX_SHARDS: usize = 16;
 const BLOB_BODY_CACHE_BYTES_ENV: &str = "HTREE_BLOB_BODY_CACHE_BYTES";
 const BLOB_BODY_CACHE_MAX_ITEM_BYTES_ENV: &str = "HTREE_BLOB_BODY_CACHE_MAX_ITEM_BYTES";
 const BLOB_SIZE_CACHE_ENTRIES_ENV: &str = "HTREE_BLOB_SIZE_CACHE_ENTRIES";
@@ -141,8 +142,43 @@ impl BlobBodyCache {
 }
 
 pub(crate) struct BlobCache {
-    bodies: Mutex<BlobBodyCache>,
-    sizes: Mutex<BlobSizeCache>,
+    bodies: Vec<Mutex<BlobBodyCache>>,
+    sizes: Vec<Mutex<BlobSizeCache>>,
+}
+
+fn shard_index(hash_hex: &str, shard_count: usize) -> usize {
+    if shard_count <= 1 {
+        return 0;
+    }
+    let bytes = hash_hex.as_bytes();
+    if let Some(&first) = bytes.first() {
+        let nibble = match first {
+            b'0'..=b'9' => Some((first - b'0') as usize),
+            b'a'..=b'f' => Some((first - b'a' + 10) as usize),
+            b'A'..=b'F' => Some((first - b'A' + 10) as usize),
+            _ => None,
+        };
+        if let Some(nibble) = nibble {
+            if bytes.len() >= 2 {
+                let second = match bytes[1] {
+                    b'0'..=b'9' => Some((bytes[1] - b'0') as usize),
+                    b'a'..=b'f' => Some((bytes[1] - b'a' + 10) as usize),
+                    b'A'..=b'F' => Some((bytes[1] - b'A' + 10) as usize),
+                    _ => None,
+                };
+                if let Some(second) = second {
+                    return ((nibble << 4) | second) % shard_count;
+                }
+            }
+            return nibble % shard_count;
+        }
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (hash as usize) % shard_count
 }
 
 impl BlobCache {
@@ -167,21 +203,50 @@ impl BlobCache {
     }
 
     fn new(body_max_bytes: usize, body_max_item_bytes: usize, size_entries: usize) -> Self {
-        Self {
-            bodies: Mutex::new(BlobBodyCache::new(body_max_bytes, body_max_item_bytes)),
-            sizes: Mutex::new(BlobSizeCache::new(size_entries)),
-        }
+        let body_shards = if body_max_bytes == 0 || body_max_item_bytes == 0 {
+            1
+        } else {
+            BLOB_CACHE_MAX_SHARDS.min((body_max_bytes / body_max_item_bytes).max(1))
+        };
+        let body_base = body_max_bytes / body_shards;
+        let body_rem = body_max_bytes % body_shards;
+        let bodies = (0..body_shards)
+            .map(|idx| {
+                let cap = body_base + usize::from(idx < body_rem);
+                Mutex::new(BlobBodyCache::new(cap, body_max_item_bytes))
+            })
+            .collect();
+
+        let size_shards = BLOB_CACHE_MAX_SHARDS.min(size_entries.max(1));
+        let size_base = size_entries / size_shards;
+        let size_rem = size_entries % size_shards;
+        let sizes = (0..size_shards)
+            .map(|idx| {
+                let cap = size_base + usize::from(idx < size_rem);
+                Mutex::new(BlobSizeCache::new(cap))
+            })
+            .collect();
+
+        Self { bodies, sizes }
+    }
+
+    fn body_shard(&self, hash_hex: &str) -> &Mutex<BlobBodyCache> {
+        &self.bodies[shard_index(hash_hex, self.bodies.len())]
+    }
+
+    fn size_shard(&self, hash_hex: &str) -> &Mutex<BlobSizeCache> {
+        &self.sizes[shard_index(hash_hex, self.sizes.len())]
     }
 
     pub(crate) fn get_body(&self, hash_hex: &str) -> Option<Bytes> {
-        self.bodies
+        self.body_shard(hash_hex)
             .lock()
             .ok()
             .and_then(|mut cache| cache.get(hash_hex))
     }
 
     pub(crate) fn get_body_size(&self, hash_hex: &str) -> Option<u64> {
-        self.bodies
+        self.body_shard(hash_hex)
             .lock()
             .ok()?
             .cache
@@ -190,7 +255,7 @@ impl BlobCache {
     }
 
     pub(crate) fn put_body(&self, hash_hex: String, bytes: &[u8]) {
-        if let Ok(mut cache) = self.bodies.lock() {
+        if let Ok(mut cache) = self.body_shard(&hash_hex).lock() {
             if cache.max_bytes == 0
                 || cache.max_item_bytes == 0
                 || bytes.len() > cache.max_item_bytes
@@ -202,29 +267,29 @@ impl BlobCache {
     }
 
     pub(crate) fn put_body_bytes(&self, hash_hex: String, bytes: Bytes) {
-        if let Ok(mut cache) = self.bodies.lock() {
+        if let Ok(mut cache) = self.body_shard(&hash_hex).lock() {
             cache.put_bytes(hash_hex, bytes);
         }
     }
 
     pub(crate) fn get_size(&self, hash_hex: &str) -> Option<Option<u64>> {
-        self.sizes
+        self.size_shard(hash_hex)
             .lock()
             .ok()
             .and_then(|mut cache| cache.get(hash_hex))
     }
 
     pub(crate) fn put_size(&self, hash_hex: String, size: Option<u64>) {
-        if let Ok(mut cache) = self.sizes.lock() {
+        if let Ok(mut cache) = self.size_shard(&hash_hex).lock() {
             cache.put(hash_hex, size);
         }
     }
 
     pub(crate) fn remove(&self, hash_hex: &str) {
-        if let Ok(mut cache) = self.bodies.lock() {
+        if let Ok(mut cache) = self.body_shard(hash_hex).lock() {
             cache.remove(hash_hex);
         }
-        if let Ok(mut cache) = self.sizes.lock() {
+        if let Ok(mut cache) = self.size_shard(hash_hex).lock() {
             cache.remove(hash_hex);
         }
     }
@@ -271,5 +336,37 @@ mod tests {
         assert_eq!(cache.get_size("hit"), Some(Some(42)));
         assert_eq!(cache.get_size("miss"), Some(None));
         assert_eq!(cache.get_size("unknown"), None);
+    }
+
+    #[test]
+    fn sharded_body_cache_distributes_hex_keys_and_preserves_total_budget() {
+        let cache = BlobCache::new(16 * 1024, 512, 256);
+        assert_eq!(cache.bodies.len(), BLOB_CACHE_MAX_SHARDS);
+        assert_eq!(cache.sizes.len(), BLOB_CACHE_MAX_SHARDS);
+
+        let total_budget: usize = cache
+            .bodies
+            .iter()
+            .map(|shard| shard.lock().unwrap().max_bytes)
+            .sum();
+        assert_eq!(total_budget, 16 * 1024);
+
+        for nibble in 0u8..16 {
+            let key = format!("{:02x}{}", nibble, "0".repeat(62));
+            cache.put_body(key.clone(), &[nibble; 64]);
+            assert_eq!(cache.get_body(&key), Some(Bytes::from(vec![nibble; 64])));
+            assert_eq!(cache.get_body_size(&key), Some(64));
+        }
+
+        let non_empty_shards = cache
+            .bodies
+            .iter()
+            .filter(|shard| shard.lock().unwrap().current_bytes > 0)
+            .count();
+        assert_eq!(non_empty_shards, BLOB_CACHE_MAX_SHARDS);
+
+        let key = format!("00{}", "0".repeat(62));
+        cache.remove(&key);
+        assert!(cache.get_body(&key).is_none());
     }
 }

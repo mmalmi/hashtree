@@ -472,4 +472,62 @@ describe('NostrEventStore', () => {
     await expect(writer.query(root, { authors, kinds: [1] }, { limit: 4, signal: ac.signal }))
       .rejects.toThrow('query-aborted');
   });
+
+  it('reuses cached manifests and wave-batches replaceable/id lookups and concurrent tag scans', async () => {
+    const backing = new MemoryStore();
+    const writer = new NostrEventStore(backing);
+    const events: StoredNostrEvent[] = [];
+    const targetId = 'e'.repeat(64);
+    const authors = Array.from({ length: 24 }, (_, i) => (i + 1).toString(16).padStart(64, 'a'));
+
+    for (let i = 0; i < authors.length; i += 1) {
+      events.push(await makeEvent({
+        pubkey: authors[i]!,
+        kind: 0,
+        created_at: 2_000 + i,
+        content: JSON.stringify({ name: `user-${i}` }),
+      }));
+      events.push(await makeEvent({
+        pubkey: authors[i]!,
+        kind: 1,
+        created_at: 3_000 + i,
+        tags: [['e', targetId]],
+        content: `reply-${i}`,
+      }));
+    }
+
+    const root = (await writer.build(null, events))!;
+
+    let gets = 0;
+    const uniqueHashes = new Set<string>();
+    const countedStore = {
+      put: backing.put.bind(backing),
+      has: backing.has.bind(backing),
+      delete: backing.delete.bind(backing),
+      get: async (hash: Uint8Array) => {
+        gets += 1;
+        uniqueHashes.add(Buffer.from(hash).toString('hex'));
+        return backing.get(hash);
+      },
+    };
+    const reader = new NostrEventStore(countedStore);
+
+    // Cold batched replaceable profile query visits each manifest/index/event blob once.
+    const profiles = await reader.query(root, { authors, kinds: [0] });
+    expect(profiles).toHaveLength(authors.length);
+    expect(gets).toBe(uniqueHashes.size);
+
+    // Warm repeat query reuses manifest + B-tree node cache and reads only the 24 event blobs.
+    gets = 0;
+    const warmProfiles = await reader.query(root, { authors, kinds: [0] });
+    expect(warmProfiles.map((e) => e.id)).toEqual(profiles.map((e) => e.id));
+    expect(gets).toBe(authors.length);
+
+    // Concurrent tag listing preserves exact newest-first ordering and limit.
+    const replies = await reader.listByTag(root, 'e', targetId, { limit: 10 });
+    expect(replies).toHaveLength(10);
+    expect(replies.map((e) => e.content)).toEqual(
+      Array.from({ length: 10 }, (_, idx) => `reply-${authors.length - 1 - idx}`),
+    );
+  });
 });

@@ -368,6 +368,71 @@ function publishBlossomBandwidth(stats: BlossomBandwidthState): void {
   });
 }
 
+type PendingDownloadedPersistBatch = {
+  items: Map<string, Uint8Array>;
+  promise: Promise<void>;
+};
+
+const pendingDownloadedPersistBatches = new WeakMap<IdbBlobStorage, PendingDownloadedPersistBatch>();
+
+async function persistSingleDownloadedBlob(
+  targetStorage: IdbBlobStorage,
+  hashHex: string,
+  data: Uint8Array,
+): Promise<void> {
+  try {
+    await targetStorage.putByHashTrusted(hashHex, data);
+    await authorizePeerSharing([hashHex], targetStorage);
+  } catch (error) {
+    emitDiagnostic('warn', 'storage', 'blob-cache-write-failed', 'Could not persist downloaded blob', {
+      error: getErrorMessage(error),
+    });
+  }
+}
+
+/**
+ * Coalesce concurrent verified downloads resolving in the same microtask (e.g.
+ * from a single `/blob/batch` HTTP response) into one bulk IndexedDB put and
+ * one bulk peer-share authorization transaction, while awaiting completion
+ * before returning so durability and peer-serving invariants stay synchronous.
+ */
+function persistDownloadedBlob(
+  targetStorage: IdbBlobStorage,
+  hashHex: string,
+  data: Uint8Array,
+): Promise<void> {
+  let batch = pendingDownloadedPersistBatches.get(targetStorage);
+  if (!batch) {
+    const items = new Map<string, Uint8Array>();
+    const promise = Promise.resolve().then(async () => {
+      pendingDownloadedPersistBatches.delete(targetStorage);
+      const entries = Array.from(items, ([entryHashHex, entryData]) => ({
+        hashHex: entryHashHex,
+        data: entryData,
+      }));
+      if (entries.length === 0) {
+        return;
+      }
+      if (entries.length === 1) {
+        await persistSingleDownloadedBlob(targetStorage, entries[0]!.hashHex, entries[0]!.data);
+        return;
+      }
+      try {
+        await targetStorage.putManyByHashTrusted(entries);
+        await authorizePeerSharing(entries.map((entry) => entry.hashHex), targetStorage);
+      } catch {
+        for (const entry of entries) {
+          await persistSingleDownloadedBlob(targetStorage, entry.hashHex, entry.data);
+        }
+      }
+    });
+    batch = { items, promise };
+    pendingDownloadedPersistBatches.set(targetStorage, batch);
+  }
+  batch.items.set(hashHex, data);
+  return batch.promise;
+}
+
 function resetState(): void {
   if (probeInterval) {
     clearInterval(probeInterval);
@@ -500,19 +565,9 @@ async function loadRoutedBlobData(
   }
 
   const source = toBlobSource(result.routeId);
-  // The router verified these raw bytes against the requested hash. Persist
-  // their remote provenance before returning so a reloaded cache can serve
-  // them too. A local cache hit alone must never authorize private raw puts.
+  // The router verified these raw bytes against the requested hash.
   if (source !== 'idb' && targetStorage) {
-    try {
-      await targetStorage.putByHashTrusted(hashHex, result.data);
-      await authorizePeerSharing([hashHex], targetStorage);
-    } catch (error) {
-      // A full/unavailable cache must not turn a valid network read into a miss.
-      emitDiagnostic('warn', 'storage', 'blob-cache-write-failed', 'Could not persist downloaded blob', {
-        error: getErrorMessage(error),
-      });
-    }
+    await persistDownloadedBlob(targetStorage, hashHex, result.data);
   }
   emitDiagnostic('debug', 'mesh', 'blob-load-hit', 'Loaded blob through the blob router', {
     hashHex: hashHex.slice(0, 16),

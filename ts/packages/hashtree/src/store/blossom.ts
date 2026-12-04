@@ -5,6 +5,7 @@
 
 import { StoreWithMeta, Hash, toHex } from '../types.js';
 import { sha256 } from '../hash.js';
+import { markVerifiedBlobData } from '../blob-route.js';
 
 /**
  * Blossom server configuration
@@ -122,7 +123,17 @@ const BLOB_BATCH_DOWNLOAD_MAGIC = new Uint8Array([72, 84, 66, 68, 86, 49, 0, 0])
 const BLOB_BATCH_DOWNLOAD_CONTENT_TYPE = 'application/vnd.hashtree.blob-batch.v1+octet-stream';
 const MAX_BLOSSOM_BLOB_BYTES = 64 * 1024 * 1024;
 const MAX_BLOSSOM_BATCH_BYTES = 128 * 1024 * 1024;
+const MAX_COALESCED_BATCH_HASHES = 64;
 const HASH_HEX_64_RE = /^[0-9a-f]{64}$/;
+
+interface PendingBatchGroup {
+  server: BlossomServer;
+  hashes: string[];
+  waiters: Map<string, Array<{
+    resolve: (data: Uint8Array | null) => void;
+    reject: (error: Error) => void;
+  }>>;
+}
 
 function toValidatedHashHex(hash: Hash): string {
   if (!(hash instanceof Uint8Array) || hash.length !== 32) {
@@ -226,6 +237,7 @@ export class BlossomStore implements StoreWithMeta {
   private skipExistenceCheck: boolean;
   private serverHealth: Map<string, ServerHealth> = new Map();
   private readStats: Map<string, ReadServerStats> = new Map();
+  private pendingBatchReads: Map<string, PendingBatchGroup> = new Map();
   private hashAttempts: Map<string, HashAttempts> = new Map();
   private activeWrites = 0;
   private readonly writeWaiters: Array<() => void> = [];
@@ -422,63 +434,159 @@ export class BlossomStore implements StoreWithMeta {
     return false;
   }
 
-  private async getFromBatchEndpoint(
+  private async fetchBatchGroup(group: PendingBatchGroup): Promise<void> {
+    const { server, hashes, waiters } = group;
+    const signal = AbortSignal.timeout(this.getTimeoutMs);
+    try {
+      const response = await fetch(`${server.url}/blob/batch`, {
+        method: 'POST',
+        credentials: 'omit',
+        headers: {
+          'Accept': BLOB_BATCH_DOWNLOAD_CONTENT_TYPE,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ hashes }),
+        signal,
+      });
+      if (!response.ok) {
+        if (response.status === 404) {
+          for (const list of waiters.values()) {
+            for (const w of list) w.resolve(null);
+          }
+          return;
+        }
+        throw new Error(`Blossom batch endpoint ${server.url} returned HTTP ${response.status}`);
+      }
+
+      const bytes = await readResponseBytesBounded(response, MAX_BLOSSOM_BATCH_BYTES);
+      if (bytes.length < 12) {
+        throw new Error(`Blossom batch endpoint ${server.url} returned a short response`);
+      }
+      for (let i = 0; i < BLOB_BATCH_DOWNLOAD_MAGIC.length; i += 1) {
+        if (bytes[i] !== BLOB_BATCH_DOWNLOAD_MAGIC[i]) {
+          throw new Error(`Blossom batch endpoint ${server.url} returned invalid framing`);
+        }
+      }
+
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const count = view.getUint32(8, false);
+      const decodedEntries: Array<{ hashHex: string; data: Uint8Array }> = [];
+      let offset = 12;
+      for (let i = 0; i < count; i += 1) {
+        if (bytes.length - offset < 40) {
+          throw new Error(`Blossom batch endpoint ${server.url} returned a truncated entry`);
+        }
+        const entryHash = bytes.subarray(offset, offset + 32);
+        offset += 32;
+        const len = Number(view.getBigUint64(offset, false));
+        offset += 8;
+        if (!Number.isSafeInteger(len) || bytes.length - offset < len) {
+          throw new Error(`Blossom batch endpoint ${server.url} returned an invalid entry length`);
+        }
+        const entryHex = toHex(entryHash);
+        if (waiters.has(entryHex)) {
+          decodedEntries.push({
+            hashHex: entryHex,
+            data: bytes.slice(offset, offset + len),
+          });
+        }
+        offset += len;
+      }
+
+      const verified = await Promise.all(decodedEntries.map(async ({ hashHex, data }) => {
+        const computed = await sha256(data);
+        return { hashHex, data, valid: toHex(computed) === hashHex };
+      }));
+
+      const resolved = new Set<string>();
+      for (const { hashHex, data, valid } of verified) {
+        const list = waiters.get(hashHex);
+        if (!list || resolved.has(hashHex)) continue;
+        resolved.add(hashHex);
+        if (valid) {
+          for (let i = 0; i < list.length; i += 1) {
+            const payload = i === 0 ? data : new Uint8Array(data);
+            list[i]!.resolve(markVerifiedBlobData(hashHex, payload));
+          }
+        } else {
+          const err = new Error(`Blossom batch endpoint ${server.url} returned data with a hash mismatch`);
+          for (const w of list) w.reject(err);
+        }
+      }
+
+      for (const [hashHex, list] of waiters) {
+        if (!resolved.has(hashHex)) {
+          for (const w of list) w.resolve(null);
+        }
+      }
+    } catch (error) {
+      const err = error instanceof Error ? error : new Error(String(error));
+      for (const list of waiters.values()) {
+        for (const w of list) w.reject(err);
+      }
+    }
+  }
+
+  private getFromBatchEndpoint(
     server: BlossomServer,
     hashHex: string,
     signal: AbortSignal
   ): Promise<Uint8Array | null> {
-    const response = await fetch(`${server.url}/blob/batch`, {
-      method: 'POST',
-      credentials: 'omit',
-      headers: {
-        'Accept': BLOB_BATCH_DOWNLOAD_CONTENT_TYPE,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ hashes: [hashHex] }),
-      signal,
+    if (signal.aborted) {
+      return Promise.reject(
+        signal.reason instanceof Error ? signal.reason : new Error('Blossom batch read aborted'),
+      );
+    }
+
+    return new Promise<Uint8Array | null>((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        reject(signal.reason instanceof Error ? signal.reason : new Error('Blossom batch read aborted'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      const waiter = {
+        resolve: (data: Uint8Array | null) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          resolve(data);
+        },
+        reject: (error: Error) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          reject(error);
+        },
+      };
+
+      let group = this.pendingBatchReads.get(server.url);
+      if (!group) {
+        group = { server, hashes: [], waiters: new Map() };
+        this.pendingBatchReads.set(server.url, group);
+        const scheduledGroup = group;
+        queueMicrotask(() => {
+          if (this.pendingBatchReads.get(server.url) === scheduledGroup) {
+            this.pendingBatchReads.delete(server.url);
+            void this.fetchBatchGroup(scheduledGroup);
+          }
+        });
+      }
+
+      let list = group.waiters.get(hashHex);
+      if (!list) {
+        list = [];
+        group.waiters.set(hashHex, list);
+        group.hashes.push(hashHex);
+      }
+      list.push(waiter);
+
+      if (group.hashes.length >= MAX_COALESCED_BATCH_HASHES) {
+        this.pendingBatchReads.delete(server.url);
+        void this.fetchBatchGroup(group);
+      }
     });
-    if (!response.ok) {
-      if (response.status === 404) return null;
-      throw new Error(`Blossom batch endpoint ${server.url} returned HTTP ${response.status}`);
-    }
-
-    const bytes = await readResponseBytesBounded(response, MAX_BLOSSOM_BATCH_BYTES);
-    if (bytes.length < 12) {
-      throw new Error(`Blossom batch endpoint ${server.url} returned a short response`);
-    }
-    for (let i = 0; i < BLOB_BATCH_DOWNLOAD_MAGIC.length; i += 1) {
-      if (bytes[i] !== BLOB_BATCH_DOWNLOAD_MAGIC[i]) {
-        throw new Error(`Blossom batch endpoint ${server.url} returned invalid framing`);
-      }
-    }
-
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const count = view.getUint32(8, false);
-    let offset = 12;
-    for (let i = 0; i < count; i += 1) {
-      if (bytes.length - offset < 40) {
-        throw new Error(`Blossom batch endpoint ${server.url} returned a truncated entry`);
-      }
-      const entryHash = bytes.slice(offset, offset + 32);
-      offset += 32;
-      const len = Number(view.getBigUint64(offset, false));
-      offset += 8;
-      if (!Number.isSafeInteger(len) || bytes.length - offset < len) {
-        throw new Error(`Blossom batch endpoint ${server.url} returned an invalid entry length`);
-      }
-      const data = bytes.slice(offset, offset + len);
-      offset += len;
-      if (toHex(entryHash) !== hashHex) {
-        continue;
-      }
-      const computed = await sha256(data);
-      if (toHex(computed) === hashHex) {
-        return data;
-      }
-      throw new Error(`Blossom batch endpoint ${server.url} returned data with a hash mismatch`);
-    }
-
-    return null;
   }
 
   private async getRawBlobResponse(
@@ -541,7 +649,7 @@ export class BlossomStore implements StoreWithMeta {
             if (toHex(computed) === hashHex) {
               this.log({ operation: 'get', server: server.url, hash: hashHex, success: true, bytes: data.length });
               this.recordReadSuccess(server.url, elapsedMs);
-              return { serverUrl: server.url, data };
+              return { serverUrl: server.url, data: markVerifiedBlobData(hashHex, data) };
             }
             this.log({ operation: 'get', server: server.url, hash: hashHex, success: false, error: 'Hash mismatch' });
             this.recordReadFailure(server.url);

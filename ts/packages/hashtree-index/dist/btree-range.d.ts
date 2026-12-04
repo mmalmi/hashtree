@@ -12,6 +12,7 @@ export interface BTreeRangeOptions {
 }
 export interface BTreeRangeScanContext {
     tree: HashTree;
+    listDirectory?: (node: CID, signal?: AbortSignal) => Promise<TreeEntry[]>;
     entryType: LinkType;
     isLeafNode: (entries: TreeEntry[]) => boolean;
     sortEntries: (entries: TreeEntry[]) => TreeEntry[];

@@ -506,4 +506,60 @@ describe('BlossomStore', () => {
     await expect(store.put(hash, DATA)).resolves.toBe(false);
     expect(uploadEvents).toEqual(['skipped']);
   });
+
+  it('coalesces concurrent reads into one POST /blob/batch request and handles partial misses', async () => {
+    const items = await Promise.all(
+      Array.from({ length: 12 }, async (_, i) => {
+        const data = new Uint8Array([i + 1, i + 2, i + 3, i + 4]);
+        const hash = await makeHashFor(data);
+        return { hash, hashHex: toHex(hash), data };
+      }),
+    );
+    const missingData = new Uint8Array([99, 98, 97]);
+    const missingHash = await makeHashFor(missingData);
+    const byHex = new Map(items.map((item) => [item.hashHex, item]));
+
+    const batchCalls: string[][] = [];
+    const fetchMock = vi.fn(async (input: string | URL | RequestInfo, init?: RequestInit) => {
+      const url = String(input);
+      if (url === 'https://batch.example/blob/batch' && init?.method === 'POST') {
+        const parsed = JSON.parse(String(init.body)) as { hashes: string[] };
+        batchCalls.push(parsed.hashes);
+        const found = parsed.hashes
+          .map((h) => byHex.get(h))
+          .filter((item): item is (typeof items)[number] => item !== undefined);
+        const total = 12 + found.reduce((sum, item) => sum + 40 + item.data.length, 0);
+        const body = new Uint8Array(total);
+        body.set(new Uint8Array([72, 84, 66, 68, 86, 49, 0, 0]), 0);
+        const view = new DataView(body.buffer);
+        view.setUint32(8, found.length, false);
+        let offset = 12;
+        for (const item of found) {
+          body.set(item.hash, offset);
+          offset += 32;
+          view.setBigUint64(offset, BigInt(item.data.length), false);
+          offset += 8;
+          body.set(item.data, offset);
+          offset += item.data.length;
+        }
+        return makeResponse(200, body);
+      }
+      return makeResponse(404);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const store = new BlossomStore({
+      servers: [{ url: 'https://batch.example', read: true, preferBatchReads: true }],
+    });
+
+    const results = await Promise.all([
+      ...items.map((item) => store.get(item.hash)),
+      store.get(missingHash),
+    ]);
+
+    expect(results.slice(0, items.length)).toEqual(items.map((item) => item.data));
+    expect(results[items.length]).toBeNull();
+    expect(batchCalls).toHaveLength(1);
+    expect(batchCalls[0]).toHaveLength(items.length + 1);
+  });
 });
