@@ -87,15 +87,6 @@ async function* streamRangeParallel(
   maxParallel: number,
 ): AsyncGenerator<[string, TreeEntry]> {
   const localAbort = new AbortController();
-  const onOuterAbort = () => {
-    localAbort.abort(signal?.reason ?? new DOMException('The B-tree range scan was aborted', 'AbortError'));
-  };
-  if (signal?.aborted) {
-    onOuterAbort();
-  } else {
-    signal?.addEventListener('abort', onOuterAbort, { once: true });
-  }
-
   const frontier: FrontierNode[] = [{ kind: 'pending', cid: root, inFlight: false }];
   let inFlightCount = 0;
   let readyLeaves = 0;
@@ -107,6 +98,16 @@ async function* streamRangeParallel(
     wakeWaiter = null;
     wake?.();
   };
+
+  const onOuterAbort = () => {
+    localAbort.abort(signal?.reason ?? new DOMException('The B-tree range scan was aborted', 'AbortError'));
+    notify();
+  };
+  if (signal?.aborted) {
+    onOuterAbort();
+  } else {
+    signal?.addEventListener('abort', onOuterAbort, { once: true });
+  }
 
   const targetParallel = (): number => {
     if (leavesConsumed === 0) {
@@ -207,6 +208,7 @@ async function* streamRangeParallel(
           node.inFlight = false;
           inFlightCount -= 1;
           if (localAbort.signal.aborted) {
+            notify();
             return;
           }
           node.resolved = entries;
@@ -256,6 +258,7 @@ async function* streamRangeParallel(
       if (head.error !== undefined) {
         throw head.error;
       }
+      signal?.throwIfAborted();
       await new Promise<void>((resolve) => {
         wakeWaiter = resolve;
       });

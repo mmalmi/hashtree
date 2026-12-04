@@ -1247,4 +1247,36 @@ it('supports parallel in-order rangeLinks and range scans while staying narrow o
       // should abort immediately
     }
   })()).rejects.toThrow('cancelled');
+
+  // Aborting while a Store.get is in flight wakes the scanner immediately without hanging.
+  let releaseGet!: () => void;
+  const blockedGet = new Promise<void>((resolve) => {
+    releaseGet = resolve;
+  });
+  let startedGet = false;
+  const blockingStore: Store = {
+    async get(hash) {
+      startedGet = true;
+      await blockedGet;
+      return await backing.get(hash);
+    },
+    has: (hash) => backing.has(hash),
+    put: (hash, data) => backing.put(hash, data),
+    delete: (hash) => backing.delete(hash),
+  };
+  const blockingReader = new BTree(blockingStore, { order: 4 });
+  const inFlightAbort = new AbortController();
+  const inFlightScan = (async () => {
+    for await (const _entry of blockingReader.rangeLinks(linkRoot!, 'k:0000', 'k:0064', {
+      maxParallel: 8,
+      signal: inFlightAbort.signal,
+    })) {
+      // aborted before first leaf arrives
+    }
+  })();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(startedGet).toBe(true);
+  inFlightAbort.abort(new Error('in-flight cancel'));
+  await expect(inFlightScan).rejects.toThrow('in-flight cancel');
+  releaseGet();
 });
