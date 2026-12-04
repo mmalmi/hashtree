@@ -33,9 +33,21 @@ export class P2PBridge {
         if (peerId)
             message.peerId = peerId;
         return new Promise((resolve, reject) => {
+            let sent = false;
             const pending = { resolve, reject, signal };
             if (signal) {
-                pending.abort = () => this.rejectFetch(requestId, new Error('P2P blob request was cancelled'));
+                pending.abort = () => {
+                    const hadPending = this.fetches.has(requestId);
+                    this.rejectFetch(requestId, new Error('P2P blob request was cancelled'));
+                    if (sent && hadPending) {
+                        try {
+                            this.respond({ type: 'p2pFetchCancel', requestId });
+                        }
+                        catch {
+                            // Ignore cancel notification errors on closed channels.
+                        }
+                    }
+                };
                 signal.addEventListener('abort', pending.abort, { once: true });
             }
             if (this.fetchTimeoutMs && this.fetchTimeoutMs > 0) {
@@ -49,9 +61,11 @@ export class P2PBridge {
                 return;
             }
             try {
+                sent = true;
                 this.respond(message);
             }
             catch (error) {
+                sent = false;
                 this.rejectFetch(requestId, error instanceof Error ? error : new Error(String(error)));
             }
         });

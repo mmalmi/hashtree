@@ -333,7 +333,7 @@ describe('HashtreeWorkerClient timeouts', () => {
     });
 
     await vi.waitFor(() => {
-      expect(handler).toHaveBeenCalledWith(expect.any(String), undefined, 4);
+      expect(handler).toHaveBeenCalledWith(expect.any(String), undefined, 4, expect.any(AbortSignal));
       expect(worker.postedMessages.some(({ message }) => (
         message.type === 'p2pFetchResult' && message.data?.byteLength === 0
       ))).toBe(true);
@@ -401,7 +401,7 @@ describe('HashtreeWorkerClient timeouts', () => {
         type: 'init', p2pProviderEnabled: true, p2pPeerListSupported: false,
       });
       worker.emitMessage({ type: 'p2pFetch', requestId: 'aggregate', hashHex: 'ab'.repeat(32), htl: 4 });
-      await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith('ab'.repeat(32), undefined, 4));
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith('ab'.repeat(32), undefined, 4, expect.any(AbortSignal)));
     } finally {
       await client.close();
     }

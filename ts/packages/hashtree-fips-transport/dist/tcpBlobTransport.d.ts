@@ -26,8 +26,13 @@ export declare class TcpBlobTransport {
     private readonly options;
     private readonly tcp;
     private readonly timeoutMs;
-    private readonly timer;
-    private pumping;
+    private fallbackTimer?;
+    private acceptScheduled;
+    private accepting;
+    private polling;
+    private readonly peerActivitySeq;
+    private readonly waitersByPeer;
+    private waiterCount;
     private readonly lifetime;
     private readonly outgoing;
     private closing?;
@@ -44,9 +49,17 @@ export declare class TcpBlobTransport {
     /** A valid authenticated response proves the peer implements the blob service. */
     probe(peerId: string): Promise<boolean>;
     private fetchFromPeer;
-    private pump;
+    private onPeerActivity;
+    private wakePeerWaiters;
+    private wakeWaiters;
+    private hasActiveWork;
+    private ensureFallbackTimer;
+    private scheduleAccept;
+    private drainAccept;
+    private pollTick;
     private serve;
     private verifiedGet;
+    private waitForPeerActivity;
     private waitEstablished;
     private writeAll;
     private readExact;

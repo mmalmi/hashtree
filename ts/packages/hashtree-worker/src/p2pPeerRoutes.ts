@@ -11,6 +11,7 @@ import type { P2PBridge } from './p2pBridge.js';
 const DEFAULT_PEER_LIST_CACHE_MS = 1_500;
 const MAX_P2P_PEERS = 32;
 const P2P_ROUTE_TIMEOUT_MS = 20_000;
+const P2P_PEER_HEDGE_DELAY_MS = 400;
 
 /** One route over listed peers, or an aggregate provider that owns peer discovery. */
 export class P2PPeerRoutes implements BlobRoute {
@@ -30,6 +31,7 @@ export class P2PPeerRoutes implements BlobRoute {
     this.router = new BlobRouter([], {
       id: 'p2p-peers',
       requestTimeoutMs: P2P_ROUTE_TIMEOUT_MS,
+      hedgeDelayMs: P2P_PEER_HEDGE_DELAY_MS,
       maxRoutes: MAX_P2P_PEERS,
       maxRouteAttempts: MAX_P2P_PEERS,
     });
@@ -54,7 +56,12 @@ export class P2PPeerRoutes implements BlobRoute {
     const peerIds = await this.peerList();
     if (context?.signal?.aborted) throw new Error('P2P blob request was cancelled');
     if (peerIds.length === 0) return BLOB_NO_RESULT;
-    return this.router.read(request, context);
+    return this.router.read(
+      request,
+      context
+        ? { ...context, attemptBudget: Math.max(context.attemptBudget ?? 0, peerIds.length) }
+        : undefined,
+    );
   }
 
   async peerList(): Promise<string[]> {

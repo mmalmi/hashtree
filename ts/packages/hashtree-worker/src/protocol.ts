@@ -142,6 +142,7 @@ export type WorkerResponse =
   | { type: 'error'; id?: string; error: string }
   | { type: 'diagnostic'; event: WorkerDiagnosticEvent }
   | { type: 'p2pFetch'; requestId: string; hashHex: string; htl: number; peerId?: string }
+  | { type: 'p2pFetchCancel'; requestId: string }
   | { type: 'p2pPeerList'; requestId: string }
   | { type: 'blobStreamStarted'; id: string; streamId: string }
   | { type: 'blobStored'; id: string; hashHex: string; nhash: string }

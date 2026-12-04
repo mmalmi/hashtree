@@ -17,7 +17,7 @@ export interface FipsCapabilityAdvertisement {
 }
 export type FipsBlobRouteSource = (() => readonly FipsBlobRoute[] | Promise<readonly FipsBlobRoute[]>) | readonly FipsBlobRoute[];
 export interface HashtreeWorkerP2PProvider {
-    fetch(hashHex: string, peerId?: string, htl?: number): Promise<Uint8Array | null>;
+    fetch(hashHex: string, peerId?: string, htl?: number, signal?: AbortSignal): Promise<Uint8Array | null>;
     listPeerIds(): string[] | Promise<string[]>;
 }
 export type FipsWorkerNode = FipsDatagramEndpoint;
@@ -32,6 +32,8 @@ export interface FipsWorkerP2PProviderOptions {
     providerRoutes?: FipsBlobRouteSource;
     /** Authenticated adjacent identities to probe before admitting as blob providers. */
     candidatePeerIds?: () => readonly string[];
+    /** HTL assigned to discovered candidate peers; defaults to 0 (local-only). */
+    discoveredHtl?: number;
     /** Authorize an authenticated FIPS identity before serving local blobs. */
     allowIncomingPeer?: (peerId: string) => boolean | Promise<boolean>;
 }
@@ -46,8 +48,9 @@ export declare class FipsWorkerP2PProvider implements HashtreeWorkerP2PProvider 
     private closed;
     private readonly probed;
     private discovery;
+    private readonly discoveredHtl;
     constructor(options: FipsWorkerP2PProviderOptions);
-    fetch(hashHex: string, peerId?: string, htl?: number): Promise<Uint8Array | null>;
+    fetch(hashHex: string, peerId?: string, htl?: number, signal?: AbortSignal): Promise<Uint8Array | null>;
     private fetchHash;
     listPeerIds(): Promise<string[]>;
     close(): void;

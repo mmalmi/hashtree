@@ -220,6 +220,9 @@ export type WorkerResponse = {
     htl: number;
     peerId?: string;
 } | {
+    type: 'p2pFetchCancel';
+    requestId: string;
+} | {
     type: 'p2pPeerList';
     requestId: string;
 } | {

@@ -6,6 +6,7 @@ export class RelayWorkerClient {
     worker = null;
     workerReady = false;
     p2pProvider = null;
+    activeP2PFetches = new Map();
     p2pProviderEnabledAtInit = false;
     p2pPeerListSupportedAtInit = false;
     initPromise = null;
@@ -112,6 +113,10 @@ export class RelayWorkerClient {
                 void this.handleP2PFetch(message.requestId, message.hashHex, message.htl, message.peerId);
                 return;
             }
+            if (message.type === 'p2pFetchCancel') {
+                this.cancelP2PFetch(message.requestId);
+                return;
+            }
             if (message.type === 'p2pPeerList') {
                 void this.handleP2PPeerList(message.requestId);
                 return;
@@ -147,11 +152,15 @@ export class RelayWorkerClient {
         if (!this.worker)
             return;
         const id = this.nextRequestId('p2p_fetch_result');
+        const controller = new AbortController();
+        this.activeP2PFetches.set(requestId, controller);
         try {
             if (!this.p2pProvider) {
                 throw new Error('P2P provider is not configured');
             }
-            const data = await this.p2pProvider.fetch(hashHex, peerId, htl);
+            const data = await this.p2pProvider.fetch(hashHex, peerId, htl, controller.signal);
+            if (controller.signal.aborted || !this.worker)
+                return;
             if (data !== null) {
                 const transferableData = data.slice();
                 this.worker.postMessage({
@@ -165,6 +174,8 @@ export class RelayWorkerClient {
             this.worker.postMessage({ type: 'p2pFetchResult', id, requestId });
         }
         catch (error) {
+            if (controller.signal.aborted || !this.worker)
+                return;
             this.worker.postMessage({
                 type: 'p2pFetchResult',
                 id,
@@ -172,6 +183,21 @@ export class RelayWorkerClient {
                 error: error instanceof Error ? error.message : String(error),
             });
         }
+        finally {
+            this.activeP2PFetches.delete(requestId);
+        }
+    }
+    cancelP2PFetch(requestId) {
+        const controller = this.activeP2PFetches.get(requestId);
+        if (!controller)
+            return;
+        this.activeP2PFetches.delete(requestId);
+        controller.abort(new Error('P2P blob request was cancelled'));
+    }
+    cancelAllP2PFetches(reason) {
+        for (const controller of this.activeP2PFetches.values())
+            controller.abort(reason);
+        this.activeP2PFetches.clear();
     }
     async handleP2PPeerList(requestId) {
         if (!this.worker)
@@ -440,6 +466,7 @@ export class RelayWorkerClient {
         }
     }
     setP2PProvider(provider) {
+        this.cancelAllP2PFetches(new Error('P2P provider changed'));
         this.p2pProvider = provider;
         this.notifyP2PProviderState();
     }
@@ -529,6 +556,7 @@ export class RelayWorkerClient {
         }
         this.blossomBandwidthListeners.clear();
         this.treeRootListeners.clear();
+        this.cancelAllP2PFetches(new Error('Worker closed'));
         this.p2pProvider = null;
         this.worker?.terminate();
         this.worker = null;

@@ -13,6 +13,7 @@ export declare class RelayWorkerClient {
     private worker;
     private workerReady;
     private p2pProvider;
+    private activeP2PFetches;
     private p2pProviderEnabledAtInit;
     private p2pPeerListSupportedAtInit;
     private initPromise;
@@ -27,6 +28,8 @@ export declare class RelayWorkerClient {
     init(): Promise<void>;
     private spawnWorker;
     private handleP2PFetch;
+    private cancelP2PFetch;
+    private cancelAllP2PFetches;
     private handleP2PPeerList;
     private getNostrExtension;
     private handleSignRequest;

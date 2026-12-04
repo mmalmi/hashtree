@@ -85,4 +85,24 @@ describe('P2PPeerRoutes', () => {
     bridge.resolvePeerList(requests[0].requestId, undefined, 'provider unavailable');
     await expect(pending).rejects.toThrow('provider unavailable');
   });
+
+  it('searches beyond a smaller outer attemptBudget when more peers are connected', async () => {
+    const { bridge, requests, routes } = createRoutes();
+    const data = new Uint8Array([10, 20, 30, 40]);
+    const peerIds = Array.from({ length: 8 }, (_, index) => `peer-${index}`);
+    const pendingFetch = routes.read(createBlobRequest(await sha256(data)), { attemptBudget: 4 });
+    bridge.resolvePeerList(requests[0].requestId, peerIds);
+
+    for (let index = 0; index < 7; index += 1) {
+      await vi.waitFor(() => expect(requests.length).toBeGreaterThanOrEqual(index + 2));
+      const req = requests[index + 1];
+      expect(req).toMatchObject({ type: 'p2pFetch', peerId: peerIds[index] });
+      bridge.resolveFetch(req.requestId);
+    }
+
+    await vi.waitFor(() => expect(requests.length).toBeGreaterThanOrEqual(9));
+    expect(requests[8]).toMatchObject({ type: 'p2pFetch', peerId: peerIds[7] });
+    bridge.resolveFetch(requests[8].requestId, data);
+    await expect(pendingFetch).resolves.toEqual({ type: 'data', data });
+  });
 });

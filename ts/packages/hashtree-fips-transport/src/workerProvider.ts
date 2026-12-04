@@ -29,7 +29,7 @@ export type FipsBlobRouteSource = (
 ) | readonly FipsBlobRoute[];
 
 export interface HashtreeWorkerP2PProvider {
-  fetch(hashHex: string, peerId?: string, htl?: number): Promise<Uint8Array | null>;
+  fetch(hashHex: string, peerId?: string, htl?: number, signal?: AbortSignal): Promise<Uint8Array | null>;
   listPeerIds(): string[] | Promise<string[]>;
 }
 
@@ -46,6 +46,8 @@ export interface FipsWorkerP2PProviderOptions {
   providerRoutes?: FipsBlobRouteSource;
   /** Authenticated adjacent identities to probe before admitting as blob providers. */
   candidatePeerIds?: () => readonly string[];
+  /** HTL assigned to discovered candidate peers; defaults to 0 (local-only). */
+  discoveredHtl?: number;
   /** Authorize an authenticated FIPS identity before serving local blobs. */
   allowIncomingPeer?: (peerId: string) => boolean | Promise<boolean>;
 }
@@ -61,7 +63,14 @@ export class FipsWorkerP2PProvider implements HashtreeWorkerP2PProvider {
   private readonly probed = new Map<string, { available: boolean; retryAt: number }>();
   private discovery: Promise<void> | null = null;
 
+  private readonly discoveredHtl: number;
+
   constructor(private readonly options: FipsWorkerP2PProviderOptions) {
+    const discoveredHtl = options.discoveredHtl ?? 0;
+    if (!Number.isInteger(discoveredHtl) || discoveredHtl < 0 || discoveredHtl > TCP_BLOB_MAX_HTL) {
+      throw new Error('TCP/FIPS blob HTL is invalid');
+    }
+    this.discoveredHtl = discoveredHtl;
     this.transport = new TcpBlobTransport({
       endpoint: options.node,
       localStore: options.localStore,
@@ -72,26 +81,27 @@ export class FipsWorkerP2PProvider implements HashtreeWorkerP2PProvider {
     });
   }
 
-  fetch(hashHex: string, peerId?: string, htl?: number): Promise<Uint8Array | null> {
+  fetch(hashHex: string, peerId?: string, htl?: number, signal?: AbortSignal): Promise<Uint8Array | null> {
     if (this.closed) return Promise.reject(new Error('FIPS worker P2P provider is closed'));
     if (htl !== undefined && (!Number.isInteger(htl) || htl < 0 || htl > TCP_BLOB_MAX_HTL)) {
       throw new Error('TCP/FIPS blob HTL is invalid');
     }
     const hash = parseHash(hashHex);
-    return this.fetchHash(hash, peerId, htl);
+    return this.fetchHash(hash, peerId, htl, signal);
   }
 
   private async fetchHash(
     hash: Hash,
     peerId?: string,
     requestedHtl?: number,
+    signal?: AbortSignal,
   ): Promise<Uint8Array | null> {
     const routes = await this.routes();
     if (peerId) {
       const known = routes.find((route) => route.peerId === peerId);
-      return this.transport.get(hash, [peerId], effectiveHtl(known, requestedHtl));
+      return this.transport.get(hash, [peerId], effectiveHtl(known, requestedHtl), signal);
     }
-    return this.fetchRoutes(hash, routes, requestedHtl);
+    return this.fetchRoutes(hash, routes, requestedHtl, signal);
   }
 
   async listPeerIds(): Promise<string[]> {
@@ -114,7 +124,7 @@ export class FipsWorkerP2PProvider implements HashtreeWorkerP2PProvider {
     // A service probe adds providers; it must not replace an explicit route policy.
     const configured = new Set(explicit.map(({ peerId }) => peerId.trim()));
     const discovered = [...this.probed].filter(([peerId, status]) => status.available && !configured.has(peerId))
-      .map(([peerId]) => ({ peerId, htl: 0 }));
+      .map(([peerId]) => ({ peerId, htl: this.discoveredHtl }));
     return normalizeRoutes([...explicit, ...discovered]);
   }
 
@@ -144,6 +154,7 @@ export class FipsWorkerP2PProvider implements HashtreeWorkerP2PProvider {
     hash: Hash,
     routes: readonly FipsBlobRoute[],
     requestedHtl?: number,
+    signal?: AbortSignal,
   ): Promise<Uint8Array | null> {
     const groups = new Map<number, string[]>();
     for (const route of routes) {
@@ -152,29 +163,43 @@ export class FipsWorkerP2PProvider implements HashtreeWorkerP2PProvider {
       peers.push(route.peerId);
       groups.set(htl, peers);
     }
-    if (groups.size === 0) return this.transport.get(hash, []);
-    const attempts = [...groups].map(async ([htl, peers]) => {
-      try {
-        return { kind: 'result' as const, data: await this.transport.get(hash, peers, htl) };
-      } catch (error) {
-        return { kind: 'failed' as const, error };
+    if (groups.size === 0) return this.transport.get(hash, [], undefined, signal);
+    const raceAbort = new AbortController();
+    const onAbort = () => {
+      if (!raceAbort.signal.aborted) raceAbort.abort(signal?.reason);
+    };
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      const attempts = [...groups].map(async ([htl, peers]) => {
+        try {
+          return { kind: 'result' as const, data: await this.transport.get(hash, peers, htl, raceAbort.signal) };
+        } catch (error) {
+          return { kind: 'failed' as const, error };
+        }
+      });
+      const pending = new Map(attempts.map((attempt, index) => [
+        index,
+        attempt.then((result) => [index, result] as const),
+      ]));
+      const failures: unknown[] = [];
+      let misses = 0;
+      while (pending.size > 0) {
+        const [index, result] = await Promise.race(pending.values());
+        pending.delete(index);
+        if (result.kind === 'result' && result.data) {
+          if (!raceAbort.signal.aborted) raceAbort.abort(new Error('TCP/FIPS blob satisfied by another route'));
+          return result.data;
+        }
+        if (result.kind === 'result') misses += 1;
+        else failures.push(result.error);
       }
-    });
-    const pending = new Map(attempts.map((attempt, index) => [
-      index,
-      attempt.then((result) => [index, result] as const),
-    ]));
-    const failures: unknown[] = [];
-    let misses = 0;
-    while (pending.size > 0) {
-      const [index, result] = await Promise.race(pending.values());
-      pending.delete(index);
-      if (result.kind === 'result' && result.data) return result.data;
-      if (result.kind === 'result') misses += 1;
-      else failures.push(result.error);
+      if (failures.length === 0 && misses === groups.size) return null;
+      throw new AggregateError(failures, 'TCP/FIPS blob availability is uncertain');
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+      if (!raceAbort.signal.aborted) raceAbort.abort(new Error('TCP/FIPS blob route race ended'));
     }
-    if (failures.length === 0 && misses === groups.size) return null;
-    throw new AggregateError(failures, 'TCP/FIPS blob availability is uncertain');
   }
 }
 

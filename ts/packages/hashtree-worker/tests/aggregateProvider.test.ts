@@ -53,13 +53,14 @@ describe('aggregate P2P providers', () => {
     expect(requests[0].type).toBe('p2pFetch');
     controller.abort();
     await rejection;
+    expect(requests[1]).toEqual({ type: 'p2pFetchCancel', requestId: requests[0].requestId });
     bridge.resolveFetch(requests[0].requestId, new Uint8Array([99]));
 
     const next = route.read(request);
     void next.catch(() => {});
-    expect(requests[1].type).toBe('p2pFetch');
-    expect(requests[1].requestId).not.toBe(requests[0].requestId);
-    bridge.resolveFetch(requests[1].requestId, data);
+    expect(requests[2].type).toBe('p2pFetch');
+    expect(requests[2].requestId).not.toBe(requests[0].requestId);
+    bridge.resolveFetch(requests[2].requestId, data);
     await expect(next).resolves.toEqual({ type: 'data', data });
   });
 

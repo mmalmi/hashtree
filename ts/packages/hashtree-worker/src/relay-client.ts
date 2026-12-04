@@ -63,6 +63,7 @@ export class RelayWorkerClient {
   private worker: Worker | null = null;
   private workerReady = false;
   private p2pProvider: WorkerP2PProvider | null = null;
+  private activeP2PFetches = new Map<string, AbortController>();
   private p2pProviderEnabledAtInit = false;
   private p2pPeerListSupportedAtInit = false;
   private initPromise: Promise<void> | null = null;
@@ -186,6 +187,11 @@ export class RelayWorkerClient {
         return;
       }
 
+      if (message.type === 'p2pFetchCancel') {
+        this.cancelP2PFetch(message.requestId);
+        return;
+      }
+
       if (message.type === 'p2pPeerList') {
         void this.handleP2PPeerList(message.requestId);
         return;
@@ -232,11 +238,14 @@ export class RelayWorkerClient {
   ): Promise<void> {
     if (!this.worker) return;
     const id = this.nextRequestId('p2p_fetch_result');
+    const controller = new AbortController();
+    this.activeP2PFetches.set(requestId, controller);
     try {
       if (!this.p2pProvider) {
         throw new Error('P2P provider is not configured');
       }
-      const data = await this.p2pProvider.fetch(hashHex, peerId, htl);
+      const data = await this.p2pProvider.fetch(hashHex, peerId, htl, controller.signal);
+      if (controller.signal.aborted || !this.worker) return;
       if (data !== null) {
         const transferableData = data.slice();
         this.worker.postMessage({
@@ -249,13 +258,28 @@ export class RelayWorkerClient {
       }
       this.worker.postMessage({ type: 'p2pFetchResult', id, requestId } satisfies RelayWorkerRequest);
     } catch (error) {
+      if (controller.signal.aborted || !this.worker) return;
       this.worker.postMessage({
         type: 'p2pFetchResult',
         id,
         requestId,
         error: error instanceof Error ? error.message : String(error),
       } satisfies RelayWorkerRequest);
+    } finally {
+      this.activeP2PFetches.delete(requestId);
     }
+  }
+
+  private cancelP2PFetch(requestId: string): void {
+    const controller = this.activeP2PFetches.get(requestId);
+    if (!controller) return;
+    this.activeP2PFetches.delete(requestId);
+    controller.abort(new Error('P2P blob request was cancelled'));
+  }
+
+  private cancelAllP2PFetches(reason: Error): void {
+    for (const controller of this.activeP2PFetches.values()) controller.abort(reason);
+    this.activeP2PFetches.clear();
   }
 
   private async handleP2PPeerList(requestId: string): Promise<void> {
@@ -529,6 +553,7 @@ export class RelayWorkerClient {
   }
 
   setP2PProvider(provider: WorkerP2PProvider | null): void {
+    this.cancelAllP2PFetches(new Error('P2P provider changed'));
     this.p2pProvider = provider;
     this.notifyP2PProviderState();
   }
@@ -626,6 +651,7 @@ export class RelayWorkerClient {
 
     this.blossomBandwidthListeners.clear();
     this.treeRootListeners.clear();
+    this.cancelAllP2PFetches(new Error('Worker closed'));
     this.p2pProvider = null;
     this.worker?.terminate();
     this.worker = null;

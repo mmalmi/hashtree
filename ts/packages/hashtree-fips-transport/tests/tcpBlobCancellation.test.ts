@@ -173,4 +173,20 @@ describe('TCP/FIPS transport cancellation', () => {
     await vi.advanceTimersByTimeAsync(6_000);
     expect(fetch).toHaveBeenCalledTimes(2);
   });
+
+  it('aborts slower sibling peer streams immediately when another peer answers', async () => {
+    const { transport } = fixture();
+    const bytes = new Uint8Array([4, 5, 6]);
+    const signals = new Map<string, AbortSignal | undefined>();
+    const fetch = vi.fn((peer: string, _h: Uint8Array, _t: number, _htl: number, sig?: AbortSignal) => {
+      signals.set(peer, sig);
+      if (peer === 'fast-peer') return Promise.resolve(bytes);
+      return new Promise<Uint8Array | null>(() => {});
+    });
+    (transport as unknown as { fetchFromPeer: typeof fetch }).fetchFromPeer = fetch;
+
+    const reply = await transport.get(hash, ['slow-peer', 'fast-peer'], 5);
+    expect(reply).toEqual(bytes);
+    expect(signals.get('slow-peer')?.aborted).toBe(true);
+  });
 });

@@ -1,7 +1,7 @@
 import { type CID } from '@hashtree/core';
 import type { BlossomBandwidthState, BlossomServerConfig, BlobSource, ConnectivityState, RawBlockInput, RootResolveOptions, StoredBlockResult, WorkerDiagnosticEvent, UploadProgressState, WorkerConfig } from './protocol.js';
 export type WorkerFactory = URL | string | (new () => Worker);
-export type P2PFetchHandler = (hashHex: string, peerId?: string, htl?: number) => Promise<Uint8Array | null>;
+export type P2PFetchHandler = (hashHex: string, peerId?: string, htl?: number, signal?: AbortSignal) => Promise<Uint8Array | null>;
 export type P2PPeerListHandler = () => string[] | Promise<string[]>;
 export interface WorkerP2PProvider {
     fetch: P2PFetchHandler;
@@ -25,6 +25,7 @@ export declare class HashtreeWorkerClient {
     private pendingRootWatchUpdates;
     private p2pFetchHandler;
     private p2pPeerListHandler;
+    private activeP2PFetches;
     constructor(workerFactory: WorkerFactory, config?: WorkerConfig);
     init(): Promise<void>;
     private spawnWorker;
@@ -34,6 +35,8 @@ export declare class HashtreeWorkerClient {
     private resolvePending;
     private rejectPending;
     private handleP2PFetch;
+    private cancelP2PFetch;
+    private cancelAllP2PFetches;
     private handleP2PPeerList;
     private request;
     private initIfNeeded;

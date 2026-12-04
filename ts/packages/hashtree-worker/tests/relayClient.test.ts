@@ -352,7 +352,35 @@ describe('RelayWorkerClient', () => {
         type: 'init', p2pProviderEnabled: true, p2pPeerListSupported: false,
       });
       worker.emit({ type: 'p2pFetch', requestId: 'aggregate', hashHex: 'ab'.repeat(32), htl: 4 });
-      await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith('ab'.repeat(32), undefined, 4));
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith('ab'.repeat(32), undefined, 4, expect.any(AbortSignal)));
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('aborts an in-flight p2p fetch on p2pFetchCancel and suppresses stale results', async () => {
+    const worker = new FakeRelayWorker();
+    const client = new RelayWorkerClient((class {
+      constructor() { return worker; }
+    }) as unknown as new () => Worker, { relays: [], pubkey: '11'.repeat(32) });
+    let capturedSignal: AbortSignal | undefined;
+    let finishFetch!: (value: Uint8Array | null) => void;
+    client.setP2PProvider({
+      fetch: (_hash, _peer, _htl, signal) => {
+        capturedSignal = signal;
+        return new Promise((resolve) => { finishFetch = resolve; });
+      },
+    });
+    try {
+      await client.init();
+      worker.emit({ type: 'p2pFetch', requestId: 'cancel-me', hashHex: 'cd'.repeat(32), htl: 4 });
+      await vi.waitFor(() => expect(capturedSignal).toBeDefined());
+      expect(capturedSignal?.aborted).toBe(false);
+      worker.emit({ type: 'p2pFetchCancel', requestId: 'cancel-me' });
+      expect(capturedSignal?.aborted).toBe(true);
+      finishFetch(new Uint8Array([1, 2, 3]));
+      await Promise.resolve();
+      expect(worker.messages.some((message) => message.type === 'p2pFetchResult')).toBe(false);
     } finally {
       await client.close();
     }

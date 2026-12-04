@@ -3,6 +3,7 @@ import { type Hash, type Store } from '@hashtree/core';
 import { FipsNode, type FipsIdentity, type Logger } from '@fips/core';
 import { WebRtcTransport, type WebRtcTransportConfig } from '@fips/transport-webrtc';
 import { WebSocketTransport } from '@fips/transport-websocket';
+import { P2PBlobRouter } from './p2pBlobRouter.js';
 import { type FipsBlobRouteSource, type HashtreeWorkerP2PProvider } from './workerProvider.js';
 export { openBrowserAnnouncements } from './browserAnnouncements.js';
 interface BrowserHashtreeFipsProviderBaseOptions {
@@ -25,6 +26,8 @@ interface BrowserHashtreeFipsProviderBaseOptions {
     getUploadLimitBytesPerSecond?: () => number | null;
     /** Authenticated capability routes or explicitly configured remote Hashtree peers. */
     providerRoutes?: FipsBlobRouteSource;
+    /** HTL assigned to discovered WebRTC peers; defaults to 4 when using the built-in blob router. */
+    discoveredHtl?: number;
     /** Reject unsolicited WebRTC offers before creating a peer connection or FIPS link. */
     allowIncomingPeer?: WebRtcTransportConfig['allowIncomingPeer'];
     forwarding?: boolean;
@@ -40,6 +43,8 @@ export type BrowserHashtreeFipsProviderOptions = BrowserHashtreeFipsProviderBase
 export interface BrowserHashtreeFipsProvider extends HashtreeWorkerP2PProvider {
     readonly node: FipsNode;
     readonly localPeerId: string;
+    readonly router: P2PBlobRouter;
+    observePeerHint(peerId: string | undefined): void;
     listConnectedPeerIds(): string[];
     readonly webRtcTransport: WebRtcTransport;
     readonly webSocketTransport?: WebSocketTransport;

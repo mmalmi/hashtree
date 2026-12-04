@@ -260,6 +260,7 @@ export type WorkerResponse =
 
   // FIPS-backed P2P provider requests (worker → main thread)
   | { type: 'p2pFetch'; requestId: string; hashHex: string; htl: number; peerId?: string }
+  | { type: 'p2pFetchCancel'; requestId: string }
   | { type: 'p2pPeerList'; requestId: string };
 
 export interface DirEntry {

@@ -64,4 +64,22 @@ describe('P2PBridge', () => {
     bridge.resolveFetch(requests[1].requestId as string, undefined, 'provider unreachable');
     await expect(failed).rejects.toThrow('provider unreachable');
   });
+
+  test('emits p2pFetchCancel when an in-flight fetch signal aborts', async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const bridge = new P2PBridge({
+      respond: (request) => requests.push(request),
+      fetchTimeoutMs: 1000,
+      peerListTimeoutMs: 1000,
+    });
+    bridge.setEnabled(true);
+
+    const controller = new AbortController();
+    const pending = bridge.fetch(createBlobRequest(fromHex('ef'.repeat(32))), 'peer-a', controller.signal);
+    expect(requests).toHaveLength(1);
+    const requestId = requests[0].requestId as string;
+    controller.abort(new Error('winner found'));
+    await expect(pending).rejects.toThrow('cancelled');
+    expect(requests[1]).toEqual({ type: 'p2pFetchCancel', requestId });
+  });
 });

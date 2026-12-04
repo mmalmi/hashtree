@@ -6,6 +6,9 @@ export type P2PBridgeRequest = {
     htl: number;
     peerId?: string;
 } | {
+    type: 'p2pFetchCancel';
+    requestId: string;
+} | {
     type: 'p2pPeerList';
     requestId: string;
 };

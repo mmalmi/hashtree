@@ -14,6 +14,7 @@ import {
   DEFAULT_FIPS_DISCOVERY_APP,
   DEFAULT_FIPS_WEBSOCKET_SEED_URLS,
 } from './constants.js';
+import { DEFAULT_P2P_BLOB_HTL, P2PBlobRouter } from './p2pBlobRouter.js';
 import {
   createFipsWorkerP2PProvider,
   type FipsBlobRouteSource,
@@ -22,8 +23,8 @@ import {
 
 export { openBrowserAnnouncements } from './browserAnnouncements.js';
 
-// One public feed per provider lifetime. Its wire interests never depend on an app route.
-const PUBLIC_FEED_KINDS = [0, 1, 3, 5, 6, 7, 16, 20, 1111, 30023, 30064];
+const ROOT_HINT_KINDS = [30064, 30078];
+const DEFAULT_NOSTR_MAX_HOPS = 6;
 
 const DEFAULT_STUN_SERVERS = [
   'stun:stun.l.google.com:19302',
@@ -50,6 +51,8 @@ interface BrowserHashtreeFipsProviderBaseOptions {
   getUploadLimitBytesPerSecond?: () => number | null;
   /** Authenticated capability routes or explicitly configured remote Hashtree peers. */
   providerRoutes?: FipsBlobRouteSource;
+  /** HTL assigned to discovered WebRTC peers; defaults to 4 when using the built-in blob router. */
+  discoveredHtl?: number;
   /** Reject unsolicited WebRTC offers before creating a peer connection or FIPS link. */
   allowIncomingPeer?: WebRtcTransportConfig['allowIncomingPeer'];
   forwarding?: boolean;
@@ -64,6 +67,8 @@ export type BrowserHashtreeFipsProviderOptions = BrowserHashtreeFipsProviderBase
 export interface BrowserHashtreeFipsProvider extends HashtreeWorkerP2PProvider {
   readonly node: FipsNode;
   readonly localPeerId: string;
+  readonly router: P2PBlobRouter;
+  observePeerHint(peerId: string | undefined): void;
   listConnectedPeerIds(): string[];
   readonly webRtcTransport: WebRtcTransport;
   readonly webSocketTransport?: WebSocketTransport;
@@ -139,13 +144,20 @@ async function createBrowserProvider(
     }
     return [...peers.values()];
   }
+  const router = new P2PBlobRouter({
+    localStore: options.localStore,
+    getConnectedPeerIds: () => provider.listPeerIds(),
+    fetchFromPeer: (hashHex, peerId, htl, signal) => provider.fetch(hashHex, peerId, htl, signal),
+  });
+  const useBuiltinRouter = options.serveBlob === undefined;
   const provider = createFipsWorkerP2PProvider({
     node,
-    localStore: options.localStore,
-    serveBlob: options.serveBlob,
+    localStore: useBuiltinRouter ? router.cachedStore : options.localStore,
+    serveBlob: options.serveBlob ?? ((hash, peerId, signal, htl) => router.serveBlob(hash, peerId, signal, htl)),
     getUploadLimitBytesPerSecond: options.getUploadLimitBytesPerSecond,
     requestTimeoutMs: options.requestTimeoutMs,
     providerRoutes: options.providerRoutes,
+    discoveredHtl: options.discoveredHtl ?? (useBuiltinRouter ? DEFAULT_P2P_BLOB_HTL : 0),
     allowIncomingPeer: options.allowIncomingPeer,
     candidatePeerIds: listConnectedPeerIds,
   });
@@ -164,6 +176,7 @@ async function createBrowserProvider(
     stopped = true;
     removePeerListener();
     paths.clear();
+    router.close();
     provider.close();
     await node.stop();
   };
@@ -174,10 +187,16 @@ async function createBrowserProvider(
     throw error;
   }
   return {
-    fetch: (hashHex, peerId, htl) => provider.fetch(hashHex, peerId, htl),
+    fetch: (hashHex, peerId, htl, signal) => (
+      useBuiltinRouter
+        ? router.fetch(hashHex, peerId, htl, signal)
+        : provider.fetch(hashHex, peerId, htl, signal)
+    ),
     listPeerIds: () => provider.listPeerIds(),
     node,
     localPeerId: toHex(identity.publicKey),
+    router,
+    observePeerHint: (peerId) => router.observePeerHint(peerId),
     listConnectedPeerIds,
     webRtcTransport,
     webSocketTransport,
@@ -252,7 +271,7 @@ export async function createBrowserHashtreeNostrProvider(
       peers: options.nostrPeers ?? (() => provider.listConnectedPeerIds()),
       retainedEventReader: announcements.retained,
       allowedKinds: options.allowedKinds ? [...new Set([...options.allowedKinds, 37195])] : undefined,
-      limits: { maxFiltersPerSubscription: 32, ...options.limits },
+      limits: { maxFiltersPerSubscription: 32, maxHops: DEFAULT_NOSTR_MAX_HOPS, ...options.limits },
       onError: options.onNostrError,
     }).start();
   } catch (error) {
@@ -262,10 +281,9 @@ export async function createBrowserHashtreeNostrProvider(
   const transport = new FipsNostrPubsubEventSource(client);
   // Discovery owns its fixed app namespace on the underlying transport.
   announcements.attach(transport);
-  const kinds = PUBLIC_FEED_KINDS.filter(kind => !options.allowedKinds || options.allowedKinds.includes(kind));
   let feed: Awaited<ReturnType<typeof openPublicPeerFeedSource>> | undefined;
   try {
-    if (kinds.length) feed = await openPublicPeerFeedSource(transport, { type: 'latest', kinds });
+    feed = await openDefaultPublicPeerFeed(transport, options.allowedKinds);
   } catch (error) {
     try { await announcements.close(); } finally {
       try { await client.stop(); } finally { await provider.stop(); }
@@ -273,6 +291,11 @@ export async function createBrowserHashtreeNostrProvider(
     throw error;
   }
   const nostrSource = feed ?? publicPeerSource(transport);
+  const hintSubscription = await nostrSource.subscribe?.([{ kinds: ROOT_HINT_KINDS }], (record) => {
+    if (record.source.kind === 'fips-endpoint' && record.source.id) {
+      provider.observePeerHint(record.source.id);
+    }
+  });
   let stopped = false;
   return {
     ...provider,
@@ -281,10 +304,36 @@ export async function createBrowserHashtreeNostrProvider(
     stop: async () => {
       if (stopped) return;
       stopped = true;
+      hintSubscription?.close();
       feed?.close();
       try { await announcements.close(); } finally {
         try { await client.stop(); } finally { await provider.stop(); }
       }
     },
   };
+}
+
+async function openDefaultPublicPeerFeed(
+  transport: FipsNostrPubsubEventSource,
+  allowedKinds?: readonly number[],
+): Promise<Awaited<ReturnType<typeof openPublicPeerFeedSource>> | undefined> {
+  if (allowedKinds) {
+    const publicKinds = [...new Set(allowedKinds.filter(isPublicFeedKind))];
+    return publicKinds.length > 0
+      ? openPublicPeerFeedSource(transport, { type: 'latest', kinds: publicKinds })
+      : undefined;
+  }
+  return openPublicPeerFeedSource(transport, { type: 'public' });
+}
+
+function isPublicFeedKind(kind: number): boolean {
+  return Number.isSafeInteger(kind)
+    && kind >= 0
+    && kind <= 65_535
+    && kind !== 4
+    && kind !== 13
+    && kind !== 14
+    && kind !== 1059
+    && kind !== 1060
+    && (kind < 20_000 || kind >= 30_000);
 }

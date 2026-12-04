@@ -25,6 +25,7 @@ export type P2PFetchHandler = (
   hashHex: string,
   peerId?: string,
   htl?: number,
+  signal?: AbortSignal,
 ) => Promise<Uint8Array | null>;
 export type P2PPeerListHandler = () => string[] | Promise<string[]>;
 export interface WorkerP2PProvider {
@@ -59,6 +60,7 @@ export class HashtreeWorkerClient {
   private pendingRootWatchUpdates = new Map<string, CID | null>();
   private p2pFetchHandler: P2PFetchHandler | null = null;
   private p2pPeerListHandler: P2PPeerListHandler | null = null;
+  private activeP2PFetches = new Map<string, AbortController>();
 
   constructor(workerFactory: WorkerFactory, config: WorkerConfig = {}) {
     this.workerFactory = workerFactory;
@@ -169,6 +171,11 @@ export class HashtreeWorkerClient {
         return;
       }
 
+      if (message.type === 'p2pFetchCancel') {
+        this.cancelP2PFetch(message.requestId);
+        return;
+      }
+
       if (message.type === 'p2pPeerList') {
         void this.handleP2PPeerList(message.requestId);
         return;
@@ -266,8 +273,11 @@ export class HashtreeWorkerClient {
       return;
     }
 
+    const controller = new AbortController();
+    this.activeP2PFetches.set(requestId, controller);
     try {
-      const data = await this.p2pFetchHandler(hashHex, peerId, htl);
+      const data = await this.p2pFetchHandler(hashHex, peerId, htl, controller.signal);
+      if (controller.signal.aborted || !this.worker) return;
       if (data !== null) {
         const transferableData = data.slice();
         this.worker.postMessage(
@@ -288,6 +298,7 @@ export class HashtreeWorkerClient {
         requestId,
       } as WorkerRequest);
     } catch (err) {
+      if (controller.signal.aborted || !this.worker) return;
       const error = err instanceof Error ? err.message : String(err);
       this.worker.postMessage({
         type: 'p2pFetchResult',
@@ -295,7 +306,21 @@ export class HashtreeWorkerClient {
         requestId,
         error,
       } as WorkerRequest);
+    } finally {
+      this.activeP2PFetches.delete(requestId);
     }
+  }
+
+  private cancelP2PFetch(requestId: string): void {
+    const controller = this.activeP2PFetches.get(requestId);
+    if (!controller) return;
+    this.activeP2PFetches.delete(requestId);
+    controller.abort(new Error('P2P blob request was cancelled'));
+  }
+
+  private cancelAllP2PFetches(reason: Error): void {
+    for (const controller of this.activeP2PFetches.values()) controller.abort(reason);
+    this.activeP2PFetches.clear();
   }
 
   private async handleP2PPeerList(requestId: string): Promise<void> {
@@ -700,8 +725,9 @@ export class HashtreeWorkerClient {
   }
 
   setP2PProvider(provider: WorkerP2PProvider | null): void {
+    this.cancelAllP2PFetches(new Error('P2P provider changed'));
     this.p2pFetchHandler = provider
-      ? (hashHex, peerId, htl) => provider.fetch(hashHex, peerId, htl)
+      ? (hashHex, peerId, htl, signal) => provider.fetch(hashHex, peerId, htl, signal)
       : null;
     this.p2pPeerListHandler = provider?.listPeerIds?.bind(provider) ?? null;
     this.notifyP2PProviderState();
@@ -727,6 +753,7 @@ export class HashtreeWorkerClient {
     } catch {
       // Ignore close errors.
     }
+    this.cancelAllP2PFetches(closeError);
     this.rootWatchListeners.clear();
     this.pendingRootWatchUpdates.clear();
     this.worker?.terminate();
