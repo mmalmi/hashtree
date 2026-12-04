@@ -1,5 +1,9 @@
 //! Hashtree-native Nostr event indexes.
 
+mod compact;
+pub use compact::{
+    NostrIndexCompactOptions, NostrIndexCompactReport, NostrIndexTreeCompactReport,
+};
 mod id_reconcile;
 pub use id_reconcile::NostrIdReconciliation;
 mod append_progress;

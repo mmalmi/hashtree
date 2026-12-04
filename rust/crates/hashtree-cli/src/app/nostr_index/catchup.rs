@@ -82,6 +82,11 @@ pub(crate) struct CatchupArgs {
     /// (0 disables; runtime tuning only, not resume policy).
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=4))]
     author_write_relays: u8,
+    /// Compact any archive index B-tree whose probed depth exceeds this threshold
+    /// (or has >= 2 consecutive unary internal nodes) before committing a batch
+    /// (0 disables; runtime tuning only, not resume policy).
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=64))]
+    compact_max_depth: u8,
     /// Log content-free append phase starts and batch counts to stderr.
     /// Diagnostic only; batch completion is not an author checkpoint.
     /// At most 40 rows per event batch, plus six rows per author.
@@ -323,6 +328,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
         })
         .collect();
     let author_commit_batch_size = usize::from(args.author_commit_batch_size);
+    let compact_max_depth = usize::from(args.compact_max_depth);
     let pipeline_result = pipeline::run(
         sources,
         state.next_author..end,
@@ -398,8 +404,8 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                 )
             }
         },
-        (root, state, PendingAuthorBatch::default()),
-        |(mut root, mut state, mut pending), ordinal, (fetched, supplement, fetch_ms, author_started)| {
+        (root, state, PendingAuthorBatch::default(), false),
+        |(mut root, mut state, mut pending, mut compacted_this_run), ordinal, (fetched, supplement, fetch_ms, author_started)| {
             let author = &authors[ordinal];
             let store = &store;
             let event_store = &event_store;
@@ -426,6 +432,19 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
 
                 if !force_single {
                     if !pending.is_empty() && pending.events.len() + events.len() > batch_limit {
+                        let did_compact = if !compacted_this_run && compact_max_depth > 0 {
+                            let (compacted_root, compacted) = compact_archive_before_commit(
+                                event_store,
+                                &root,
+                                compact_max_depth,
+                            )
+                            .await?;
+                            root = compacted_root;
+                            compacted_this_run = true;
+                            compacted
+                        } else {
+                            false
+                        };
                         (root, state) = flush_pending_author_batch(
                             root,
                             state,
@@ -438,6 +457,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                             author_count,
                             trace_append,
                             trace_budget,
+                            did_compact,
                         )
                         .await?;
                     }
@@ -455,6 +475,19 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                     if pending.authors.len() >= author_commit_batch_size
                         || pending.events.len() >= batch_limit
                     {
+                        let did_compact = if !compacted_this_run && compact_max_depth > 0 {
+                            let (compacted_root, compacted) = compact_archive_before_commit(
+                                event_store,
+                                &root,
+                                compact_max_depth,
+                            )
+                            .await?;
+                            root = compacted_root;
+                            compacted_this_run = true;
+                            compacted
+                        } else {
+                            false
+                        };
                         (root, state) = flush_pending_author_batch(
                             root,
                             state,
@@ -467,13 +500,27 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                             author_count,
                             trace_append,
                             trace_budget,
+                            did_compact,
                         )
                         .await?;
                     }
-                    return Ok((root, state, pending));
+                    return Ok((root, state, pending, compacted_this_run));
                 }
 
                 if !pending.is_empty() {
+                    let did_compact = if !compacted_this_run && compact_max_depth > 0 {
+                        let (compacted_root, compacted) = compact_archive_before_commit(
+                            event_store,
+                            &root,
+                            compact_max_depth,
+                        )
+                        .await?;
+                        root = compacted_root;
+                        compacted_this_run = true;
+                        compacted
+                    } else {
+                        false
+                    };
                     (root, state) = flush_pending_author_batch(
                         root,
                         state,
@@ -486,6 +533,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                         author_count,
                         trace_append,
                         trace_budget,
+                        did_compact,
                     )
                     .await?;
                 }
@@ -505,6 +553,16 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                     eprintln!("Nostr catchup resume: completed_events={}", cursor.next_event);
                     (cursor, 0, 0)
                 } else {
+                    if !compacted_this_run && compact_max_depth > 0 {
+                        let (compacted_root, _) = compact_archive_before_commit(
+                            event_store,
+                            &root,
+                            compact_max_depth,
+                        )
+                        .await?;
+                        root = compacted_root;
+                        compacted_this_run = true;
+                    }
                     trace.phase(progress::AuthorPhase::Reconcile, read_cache);
                     let reconciliation = event_store
                         .reconcile_author_note_ids_for_append(&root, author, &events)
@@ -587,7 +645,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                     write_calls,
                     submitted_write_bytes
                 );
-                Ok((next_root, state, pending))
+                Ok((next_root, state, pending, compacted_this_run))
             }
         },
     )
@@ -598,8 +656,16 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     if let Some(outbox) = outbox_session.as_ref() {
         outbox.log_summary();
     }
-    let (mut root, mut state, mut pending) = pipeline_result?;
+    let (mut root, mut state, mut pending, compacted_this_run) = pipeline_result?;
     if !pending.is_empty() {
+        let did_compact = if !compacted_this_run && compact_max_depth > 0 {
+            let (compacted_root, compacted) =
+                compact_archive_before_commit(&event_store, &root, compact_max_depth).await?;
+            root = compacted_root;
+            compacted
+        } else {
+            false
+        };
         (root, state) = flush_pending_author_batch(
             root,
             state,
@@ -612,6 +678,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
             authors.len(),
             trace_append,
             &trace_budget,
+            did_compact,
         )
         .await?;
     }
@@ -663,6 +730,54 @@ impl PendingAuthorBatch {
     }
 }
 
+async fn compact_archive_before_commit<S: hashtree_core::Store>(
+    event_store: &NostrEventStore<read_cache::CatchupReadCache<S>>,
+    root: &hashtree_core::Cid,
+    compact_max_depth: usize,
+) -> Result<(hashtree_core::Cid, bool)> {
+    if compact_max_depth == 0 {
+        return Ok((root.clone(), false));
+    }
+    let started = Instant::now();
+    let options = hashtree_nostr::NostrIndexCompactOptions {
+        max_depth: compact_max_depth,
+        ..Default::default()
+    };
+    let on_tree = |tree: &hashtree_nostr::NostrIndexTreeCompactReport| {
+        eprintln!(
+            "Nostr catchup compact: index={} compacted={} before_depth={} after_depth={} before_unary={} after_unary={} entries={} nodes_read={} kept_subtrees={} nodes_written={} opaque_verified={} elapsed_ms={}",
+            tree.index.name(),
+            tree.report.compacted,
+            tree.report.before_depth,
+            tree.report.after_depth,
+            tree.report.before_max_consecutive_unary,
+            tree.report.after_max_consecutive_unary,
+            tree.report.entry_count,
+            tree.report.nodes_read,
+            tree.report.kept_subtrees,
+            tree.report.nodes_written,
+            tree.report.opaque_verified_subtrees,
+            tree.elapsed_ms,
+        );
+    };
+    let report = event_store
+        .compact_index_trees_with_observer(root, options, Some(&on_tree))
+        .await
+        .context("compact imbalanced catch-up index B-trees")?;
+    if report.compacted_any {
+        eprintln!(
+            "Nostr catchup compact complete: compacted_trees={} total_elapsed_ms={}",
+            report
+                .trees
+                .iter()
+                .filter(|tree| tree.report.compacted)
+                .count(),
+            started.elapsed().as_millis(),
+        );
+    }
+    Ok((report.root, report.compacted_any))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn flush_pending_author_batch<S: hashtree_core::Store>(
     root: hashtree_core::Cid,
@@ -676,6 +791,7 @@ async fn flush_pending_author_batch<S: hashtree_core::Store>(
     author_count: usize,
     trace_append: bool,
     trace_budget: &progress::TraceBudget,
+    did_compact: bool,
 ) -> Result<(hashtree_core::Cid, CatchupState)> {
     let authors = std::mem::take(&mut pending.authors);
     let author_events = std::mem::take(&mut pending.author_events);
@@ -739,7 +855,7 @@ async fn flush_pending_author_batch<S: hashtree_core::Store>(
 
     trace.phase(progress::AuthorPhase::Sync, read_cache);
     let sync_started = Instant::now();
-    if total_received > 0 || ids_restored > 0 {
+    if total_received > 0 || ids_restored > 0 || did_compact {
         store.force_sync().context("force-sync catchup blocks")?;
     }
     let sync_ms = sync_started.elapsed().as_millis();
@@ -783,4 +899,169 @@ async fn flush_pending_author_batch<S: hashtree_core::Store>(
         submitted_write_bytes
     );
     Ok((next_root, next_state))
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+    use hashtree_core::{DirEntry, HashTree, HashTreeConfig, LinkType, MemoryStore};
+    use hashtree_index::{BTree, BTreeOptions};
+    use hashtree_nostr::stored_event_from_nostr_sdk_event;
+    use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
+
+    use super::*;
+    use crate::app::args::{Cli, Commands, NostrIndexCommands};
+
+    #[test]
+    fn compact_max_depth_flag_defaults_to_zero_and_validates_bounds() {
+        let base = vec![
+            "htree",
+            "nostr-index",
+            "catch-up",
+            "--root",
+            "nhash1example",
+            "--authors-file",
+            "/tmp/authors.txt",
+            "--since",
+            "1700000000",
+            "--relay",
+            "wss://relay.example",
+            "--kind",
+            "1",
+            "--kind",
+            "5",
+        ];
+        let cli = Cli::try_parse_from(&base).unwrap();
+        let Commands::NostrIndex { command } = cli.command else {
+            panic!("expected nostr-index command");
+        };
+        let NostrIndexCommands::CatchUp { options: args } = *command.0 else {
+            panic!("expected catch-up command");
+        };
+        assert_eq!(args.compact_max_depth, 0);
+
+        let mut with_flag = base.clone();
+        with_flag.extend(["--compact-max-depth", "8"]);
+        let cli = Cli::try_parse_from(&with_flag).unwrap();
+        let Commands::NostrIndex { command } = cli.command else {
+            panic!("expected nostr-index command");
+        };
+        let NostrIndexCommands::CatchUp { options: args } = *command.0 else {
+            panic!("expected catch-up command");
+        };
+        assert_eq!(args.compact_max_depth, 8);
+
+        let mut too_large = base;
+        too_large.extend(["--compact-max-depth", "65"]);
+        assert!(Cli::try_parse_from(&too_large).is_err());
+    }
+
+    #[tokio::test]
+    async fn compact_archive_before_commit_compacts_once_and_skips_healthy_archive() {
+        let backing = Arc::new(MemoryStore::new());
+        let read_cache = Arc::new(read_cache::CatchupReadCache::new(
+            Arc::clone(&backing),
+            16 * 1024 * 1024,
+        ));
+        let event_store = NostrEventStore::new(Arc::clone(&read_cache))
+            .with_index_read_concurrency(2)
+            .with_index_write_buffer_bytes(1024 * 1024);
+
+        let keys = Keys::generate();
+        let mut events = vec![
+            stored_event_from_nostr_sdk_event(
+                &EventBuilder::new(Kind::Metadata, r#"{"name":"alice"}"#)
+                    .custom_created_at(Timestamp::from(1_700_000_000))
+                    .sign_with_keys(&keys)
+                    .unwrap(),
+            ),
+            stored_event_from_nostr_sdk_event(
+                &EventBuilder::new(Kind::Custom(30023), "article")
+                    .tag(Tag::identifier("slug"))
+                    .custom_created_at(Timestamp::from(1_700_000_001))
+                    .sign_with_keys(&keys)
+                    .unwrap(),
+            ),
+        ];
+        for i in 0..16u64 {
+            events.push(stored_event_from_nostr_sdk_event(
+                &EventBuilder::text_note(format!("note {i}"))
+                    .tag(Tag::hashtag(format!("tag-{i}")))
+                    .custom_created_at(Timestamp::from(1_700_000_010 + i))
+                    .sign_with_keys(&keys)
+                    .unwrap(),
+            ));
+        }
+
+        let built = event_store.build(None, events).await.unwrap().unwrap();
+        let mut manifest = event_store.get_manifest(Some(&built)).await.unwrap();
+        let ht = HashTree::new(HashTreeConfig::new(Arc::clone(&read_cache)));
+        let btree = BTree::new(Arc::clone(&read_cache), BTreeOptions::default());
+        let orig_by_time = manifest.by_time.clone().unwrap();
+        let entries = btree.links_entries(Some(&orig_by_time)).await.unwrap();
+        let escaped = hashtree_index::escape_key(&entries[0].0);
+        let mut wrapped = orig_by_time;
+        for _ in 0..12 {
+            wrapped = ht
+                .put_directory(vec![DirEntry::from_cid(escaped.clone(), &wrapped)
+                    .with_size(entries.len() as u64)
+                    .with_link_type(LinkType::Dir)])
+                .await
+                .unwrap();
+        }
+        manifest.by_time = Some(wrapped);
+        let skewed = event_store
+            .write_bulk_index_manifest(&std::collections::BTreeMap::from([
+                (hashtree_nostr::NostrEventIndex::ById, manifest.by_id),
+                (
+                    hashtree_nostr::NostrEventIndex::ByAuthorTime,
+                    manifest.by_author_time,
+                ),
+                (
+                    hashtree_nostr::NostrEventIndex::ByAuthorKindTime,
+                    manifest.by_author_kind_time,
+                ),
+                (
+                    hashtree_nostr::NostrEventIndex::ByKindTime,
+                    manifest.by_kind_time,
+                ),
+                (
+                    hashtree_nostr::NostrEventIndex::ByKindTimeAuthor,
+                    manifest.by_kind_time_author,
+                ),
+                (hashtree_nostr::NostrEventIndex::ByTime, manifest.by_time),
+                (hashtree_nostr::NostrEventIndex::ByTag, manifest.by_tag),
+                (
+                    hashtree_nostr::NostrEventIndex::Replaceable,
+                    manifest.replaceable,
+                ),
+                (
+                    hashtree_nostr::NostrEventIndex::ParameterizedReplaceable,
+                    manifest.parameterized_replaceable,
+                ),
+            ]))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (compacted, did_compact) = compact_archive_before_commit(&event_store, &skewed, 8)
+            .await
+            .unwrap();
+        assert!(did_compact);
+        assert_ne!(compacted, skewed);
+        let after_manifest = event_store.get_manifest(Some(&compacted)).await.unwrap();
+        let probe = btree
+            .probe_link_tree_depth(after_manifest.by_time.as_ref().unwrap())
+            .await
+            .unwrap();
+        assert!(probe.max_depth <= 2, "got {probe:?}");
+        assert_eq!(probe.max_consecutive_unary, 0);
+
+        let (second, did_compact_again) =
+            compact_archive_before_commit(&event_store, &compacted, 8)
+                .await
+                .unwrap();
+        assert!(!did_compact_again);
+        assert_eq!(second, compacted);
+    }
 }

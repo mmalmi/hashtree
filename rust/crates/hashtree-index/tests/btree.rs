@@ -1612,3 +1612,178 @@ fn bulk_incremental_delete_and_legacy_unary_chains_never_retain_unary_internal_n
         btree32.validate_link_tree(Some(&healed_root)).await.unwrap();
     });
 }
+
+#[test]
+fn compact_links_rebalances_deep_unary_skewed_trees_and_verifies_equivalence() {
+    block_on(async {
+        use hashtree_index::{CompactLinksOptions, LinkComparisonLimits, LinkTreeVerifier};
+
+        let store = Arc::new(MemoryStore::new());
+        let ht = HashTree::new(HashTreeConfig::new(Arc::clone(&store)));
+        let btree = BTree::new(Arc::clone(&store), BTreeOptions { order: Some(8) })
+            .with_read_concurrency(4);
+
+        // Build 600 sorted items including percent-escaped characters (like Nostr tags).
+        let items: Vec<(String, Cid)> = (0..600usize)
+            .map(|i| (format!("t:tag/{i:04}%x"), cid_from_seed(i + 1)))
+            .collect();
+
+        // Build healthy subtrees, then artificially wrap them into a deeply imbalanced
+        // tree with long unary chains mirroring historical pre-fix by-time / by-tag trees.
+        let left_root = btree
+            .build_links(items[..120].to_vec())
+            .await
+            .unwrap()
+            .unwrap();
+        let mid_root = btree
+            .build_links(items[120..360].to_vec())
+            .await
+            .unwrap()
+            .unwrap();
+        let right_root = btree
+            .build_links(items[360..].to_vec())
+            .await
+            .unwrap()
+            .unwrap();
+
+        async fn wrap_unary(
+            ht: &HashTree<MemoryStore>,
+            mut cid: Cid,
+            first_key: &str,
+            count: u64,
+            layers: usize,
+        ) -> Cid {
+            let escaped = hashtree_index::escape_key(first_key);
+            for _ in 0..layers {
+                cid = ht
+                    .put_directory(vec![DirEntry::from_cid(escaped.clone(), &cid)
+                        .with_size(count)
+                        .with_link_type(LinkType::Dir)])
+                    .await
+                    .unwrap();
+            }
+            cid
+        }
+
+        // Make a 30-deep skewed tree with non-uniform unary chains on every branch.
+        let deep_left = wrap_unary(&ht, left_root, &items[0].0, 120, 26).await;
+        let deep_mid = wrap_unary(&ht, mid_root, &items[120].0, 240, 24).await;
+        let deep_right = wrap_unary(&ht, right_root, &items[360].0, 240, 28).await;
+
+        let skewed_root = ht
+            .put_directory(vec![
+                DirEntry::from_cid(hashtree_index::escape_key(&items[0].0), &deep_left)
+                    .with_size(120)
+                    .with_link_type(LinkType::Dir),
+                DirEntry::from_cid(hashtree_index::escape_key(&items[120].0), &deep_mid)
+                    .with_size(240)
+                    .with_link_type(LinkType::Dir),
+                DirEntry::from_cid(hashtree_index::escape_key(&items[360].0), &deep_right)
+                    .with_size(240)
+                    .with_link_type(LinkType::Dir),
+            ])
+            .await
+            .unwrap();
+
+        let probe_before = btree.probe_link_tree_depth(&skewed_root).await.unwrap();
+        assert!(probe_before.max_depth >= 28, "expected deep skewed tree, got {probe_before:?}");
+        assert!(probe_before.max_consecutive_unary >= 24);
+
+        // 1. Compact with preserve_height = 2 and target_order = 16 (parallel BFS).
+        let report_h2 = btree
+            .compact_links(
+                &skewed_root,
+                CompactLinksOptions {
+                    target_order: Some(16),
+                    min_depth_to_compact: 6,
+                    min_consecutive_unary_to_compact: 2,
+                    preserve_height: 2,
+                    verify: true,
+                    verify_max_depth: 128,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(report_h2.compacted);
+        assert_eq!(report_h2.entry_count, 600);
+        assert!(report_h2.after_depth <= 4, "got {report_h2:?}");
+        assert_eq!(report_h2.after_max_consecutive_unary, 0);
+        assert!(report_h2.opaque_verified_subtrees > 0);
+        assert_eq!(
+            btree.links_entries(Some(&report_h2.root)).await.unwrap(),
+            items
+        );
+        btree.validate_link_tree(Some(&report_h2.root)).await.unwrap();
+
+        // 2. Threshold check: running again on the compacted tree must be a no-op.
+        let noop = btree
+            .compact_links(
+                &report_h2.root,
+                CompactLinksOptions {
+                    target_order: Some(16),
+                    min_depth_to_compact: 6,
+                    min_consecutive_unary_to_compact: 2,
+                    preserve_height: 2,
+                    verify: true,
+                    verify_max_depth: 128,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!noop.compacted);
+        assert_eq!(noop.root, report_h2.root);
+        assert_eq!(noop.nodes_written, 0);
+
+        // 3. Compact with preserve_height = 1 and target_order = 64 -> depth 2, zero unary nodes.
+        let report_h1 = btree
+            .compact_links(
+                &skewed_root,
+                CompactLinksOptions {
+                    target_order: Some(64),
+                    min_depth_to_compact: 0,
+                    min_consecutive_unary_to_compact: 0,
+                    preserve_height: 1,
+                    verify: true,
+                    verify_max_depth: 128,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(report_h1.compacted);
+        assert_eq!(report_h1.entry_count, 600);
+        assert!(report_h1.after_depth <= 3, "got {report_h1:?}");
+        assert_eq!(
+            btree.links_entries(Some(&report_h1.root)).await.unwrap(),
+            items
+        );
+        btree.validate_link_tree(Some(&report_h1.root)).await.unwrap();
+
+        // Independent cross-check between h1 and h2 roots via LinkTreeVerifier.
+        let mut verifier = LinkTreeVerifier::new(
+            Arc::clone(&store),
+            LinkComparisonLimits::default(),
+        );
+        let cmp = verifier
+            .compare(&report_h1.root, &report_h2.root, None)
+            .await
+            .unwrap();
+        assert_eq!(cmp.before_count, 600);
+        assert_eq!(cmp.after_count, 600);
+
+        // 4. Single leaf wrapped in 20 unary nodes collapses to depth 1.
+        let tiny_leaf = btree
+            .build_links(items[..3].to_vec())
+            .await
+            .unwrap()
+            .unwrap();
+        let tiny_chain = wrap_unary(&ht, tiny_leaf.clone(), &items[0].0, 3, 20).await;
+        let tiny_report = btree
+            .compact_links(&tiny_chain, CompactLinksOptions::default())
+            .await
+            .unwrap();
+        assert!(tiny_report.compacted);
+        assert_eq!(tiny_report.root, tiny_leaf);
+        assert_eq!(tiny_report.after_depth, 1);
+        assert_eq!(tiny_report.after_max_consecutive_unary, 0);
+    });
+}
