@@ -1117,3 +1117,53 @@ it('matches the versioned Rust B-tree root and reads published legacy blocks', a
     expect(rows).toEqual(expected);
   }
 });
+
+it('never creates unary internal nodes and collapses pre-existing unary chains on merge', async () => {
+  const store = new MemoryStore();
+  const ht = new HashTree({ store });
+  const btree = new BTree(store, { order: 8 });
+
+  async function inspectShape(root: CID): Promise<{ maxDepth: number; unaryCount: number }> {
+    const stack: Array<{ cid: CID; depth: number }> = [{ cid: root, depth: 1 }];
+    let maxDepth = 0;
+    let unaryCount = 0;
+    while (stack.length > 0) {
+      const { cid, depth } = stack.pop()!;
+      if (depth > maxDepth) maxDepth = depth;
+      const entries = await ht.listDirectory(cid);
+      const isLeaf = entries.length === 0 || entries.some((entry) => entry.type !== LinkType.Dir);
+      if (isLeaf) continue;
+      if (entries.length === 1) unaryCount += 1;
+      for (const entry of entries) stack.push({ cid: entry.cid, depth: depth + 1 });
+    }
+    return { maxDepth, unaryCount };
+  }
+
+  // Bulk build & streaming build where leaves % maxKeys === 1 (50 items -> 8 leaves at maxKeys=7)
+  const items: Array<[string, string]> = Array.from({ length: 50 }, (_, i) => [
+    `k:${String(i).padStart(4, '0')}`,
+    `v:${i}`,
+  ]);
+  const bulkRoot = (await btree.build(items))!;
+  const sortedRoot = (await btree.buildSortedAsync(items))!;
+  expect(await inspectShape(bulkRoot)).toEqual(expect.objectContaining({ unaryCount: 0 }));
+  expect(await inspectShape(sortedRoot)).toEqual(expect.objectContaining({ unaryCount: 0 }));
+  expect(toHex(sortedRoot.hash)).toBe(toHex(bulkRoot.hash));
+
+  // Self-healing a pre-existing 10-deep unary chain via mergeLinks
+  const leafCid = (await ht.putDirectory([
+    { name: 'a', cid: { hash: new Uint8Array(32).fill(1) }, size: 0, type: LinkType.File },
+    { name: 'b', cid: { hash: new Uint8Array(32).fill(2) }, size: 0, type: LinkType.File },
+  ])).cid;
+  let chainCid = leafCid;
+  for (let i = 0; i < 10; i++) {
+    chainCid = (await ht.putDirectory([
+      { name: 'a', cid: chainCid, size: 2, type: LinkType.Dir },
+    ])).cid;
+  }
+  expect(await inspectShape(chainCid)).toEqual({ maxDepth: 11, unaryCount: 10 });
+
+  const delta = (await btree.buildLinks([['c', { hash: new Uint8Array(32).fill(3) }]]))!;
+  const healed = (await btree.mergeLinks(chainCid, delta, true))!;
+  expect(await inspectShape(healed)).toEqual({ maxDepth: 1, unaryCount: 0 });
+});

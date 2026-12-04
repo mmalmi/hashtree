@@ -384,6 +384,12 @@ export class BTree {
         return await this.createInternalNode(nodes);
       }
 
+      if (this.maxKeys >= 2 && nodes.length === 1) {
+        const single = nodes.pop()!;
+        await appendNode(level + 1, single);
+        continue;
+      }
+
       const children = nodes.splice(0);
       await appendNode(level + 1, {
         firstKey: children[0].firstKey,
@@ -442,11 +448,15 @@ export class BTree {
       const nextLevel: BuiltNode[] = [];
       for (let offset = 0; offset < internalChunks.length; offset += BUILD_CONCURRENCY) {
         const batch = internalChunks.slice(offset, offset + BUILD_CONCURRENCY);
-        const built = await Promise.all(batch.map(async (chunk): Promise<BuiltNode> => ({
-          firstKey: chunk[0].firstKey,
-          cid: await this.createInternalNode(chunk),
-          count: sumBuiltCounts(chunk),
-        })));
+        const built = await Promise.all(batch.map(async (chunk): Promise<BuiltNode> => (
+          this.maxKeys >= 2 && chunk.length === 1
+            ? chunk[0]
+            : {
+                firstKey: chunk[0].firstKey,
+                cid: await this.createInternalNode(chunk),
+                count: sumBuiltCounts(chunk),
+              }
+        )));
         nextLevel.push(...built);
       }
       level = nextLevel;
@@ -556,6 +566,12 @@ export class BTree {
         ),
       );
     } else {
+      if (this.maxKeys >= 2 && entries.length === 1) {
+        return {
+          cid: result.cid,
+          count: preserveCounts ? result.count : 0,
+        };
+      }
       newEntries.push(treeEntry(
         child.name,
         result.cid,
@@ -986,7 +1002,16 @@ export class BTree {
       return (await this.tree.putDirectory(remaining)).cid;
     }
 
-    if (newChild === child.cid || this.cidEquals(newChild, child.cid)) return root;
+    if (newChild === child.cid || this.cidEquals(newChild, child.cid)) {
+      if (this.maxKeys >= 2 && entries.length === 1 && entries[0].type === LinkType.Dir) {
+        return newChild;
+      }
+      return root;
+    }
+
+    if (this.maxKeys >= 2 && entries.length === 1) {
+      return newChild;
+    }
 
     const updated = entries.map((entry, i) =>
       i === childIndex ? treeEntry(child.name, newChild, 0, LinkType.Dir) : entry
@@ -1100,7 +1125,7 @@ export class BTree {
     ));
     const children = results.flat();
     if (
-      original.length > 0 &&
+      original.length >= 2 &&
       original.length <= this.maxKeys &&
       builtNodesEqual(original, children, this.cidEquals.bind(this))
     ) {
@@ -1196,7 +1221,7 @@ export class BTree {
     ));
     const children = results.flat();
     if (
-      original.length > 0 &&
+      original.length >= 2 &&
       original.length <= this.maxKeys &&
       builtNodesEqual(original, children, this.cidEquals.bind(this))
     ) {
@@ -1286,9 +1311,15 @@ export class BTree {
   }
 
   private async buildBalancedInternalLevel(children: BuiltNode[]): Promise<BuiltNode[]> {
+    if (this.maxKeys >= 2 && children.length <= 1) {
+      return children;
+    }
     const ranges = balancedChunkRanges(children.length, this.maxKeys);
     return Promise.all(ranges.map(async ([start, end]): Promise<BuiltNode> => {
       const chunk = children.slice(start, end);
+      if (this.maxKeys >= 2 && chunk.length === 1) {
+        return chunk[0];
+      }
       return {
         firstKey: chunk[0].firstKey,
         cid: await this.createInternalNode(chunk),

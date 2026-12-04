@@ -755,12 +755,16 @@ impl<S: Store> BTree<S> {
                                 let mut built =
                                     Vec::with_capacity(slice.len().div_ceil(self.max_keys));
                                 for chunk in slice.chunks(self.max_keys) {
-                                    let cid = self.create_internal_node(chunk).await?;
-                                    built.push(BuiltNode {
-                                        first_key: chunk[0].first_key.clone(),
-                                        cid,
-                                        count: chunk.iter().map(|child| child.count).sum(),
-                                    });
+                                    if self.max_keys >= 2 && chunk.len() == 1 {
+                                        built.push(chunk[0].clone());
+                                    } else {
+                                        let cid = self.create_internal_node(chunk).await?;
+                                        built.push(BuiltNode {
+                                            first_key: chunk[0].first_key.clone(),
+                                            cid,
+                                            count: chunk.iter().map(|child| child.count).sum(),
+                                        });
+                                    }
                                 }
                                 Ok::<_, BTreeError>(built)
                             })
@@ -781,12 +785,16 @@ impl<S: Store> BTree<S> {
 
         let mut next_level = Vec::with_capacity(chunk_count);
         for chunk in level.chunks(self.max_keys) {
-            let cid = self.create_internal_node(chunk).await?;
-            next_level.push(BuiltNode {
-                first_key: chunk[0].first_key.clone(),
-                cid,
-                count: chunk.iter().map(|child| child.count).sum(),
-            });
+            if self.max_keys >= 2 && chunk.len() == 1 {
+                next_level.push(chunk[0].clone());
+            } else {
+                let cid = self.create_internal_node(chunk).await?;
+                next_level.push(BuiltNode {
+                    first_key: chunk[0].first_key.clone(),
+                    cid,
+                    count: chunk.iter().map(|child| child.count).sum(),
+                });
+            }
         }
         Ok(next_level)
     }
@@ -887,7 +895,7 @@ impl<S: Store> BTree<S> {
                 children
             };
 
-            if !original.is_empty()
+            if original.len() >= 2
                 && original.len() <= self.max_keys
                 && Self::children_unchanged(&original, &children)
             {
@@ -1242,6 +1250,11 @@ impl<S: Store> BTreeLinkBulkBuilder<'_, S> {
             if lowest == highest && self.levels[lowest].len() == 1 {
                 return Ok(self.levels[lowest].pop().map(|node| node.cid));
             }
+            if self.index.max_keys >= 2 && self.levels[lowest].len() == 1 {
+                let single = self.levels[lowest].pop().expect("single node");
+                self.push_node(lowest + 1, single).await?;
+                continue;
+            }
             let parent = self.build_parent(&self.levels[lowest]).await?;
             self.levels[lowest].clear();
             self.push_node(lowest + 1, parent).await?;
@@ -1413,7 +1426,7 @@ impl<S: Store> BTree<S> {
                     update
                 };
 
-                let nodes = if !original.is_empty()
+                let nodes = if original.len() >= 2
                     && original.len() <= self.max_keys
                     && Self::children_unchanged(&original, &children_update.nodes)
                 {
@@ -1551,16 +1564,23 @@ impl<S: Store> BTree<S> {
         &self,
         children: Vec<BuiltNode>,
     ) -> Result<Vec<BuiltNode>, BTreeError> {
+        if self.max_keys >= 2 && children.len() <= 1 {
+            return Ok(children);
+        }
         let ranges = balanced_chunk_ranges(children.len(), self.max_keys);
         let mut nodes = Vec::with_capacity(ranges.len());
         for range in ranges {
             let chunk = &children[range];
-            let cid = self.create_internal_node(chunk).await?;
-            nodes.push(BuiltNode {
-                first_key: chunk[0].first_key.clone(),
-                cid,
-                count: chunk.iter().map(|child| child.count).sum(),
-            });
+            if self.max_keys >= 2 && chunk.len() == 1 {
+                nodes.push(chunk[0].clone());
+            } else {
+                let cid = self.create_internal_node(chunk).await?;
+                nodes.push(BuiltNode {
+                    first_key: chunk[0].first_key.clone(),
+                    cid,
+                    count: chunk.iter().map(|child| child.count).sum(),
+                });
+            }
         }
         Ok(nodes)
     }
@@ -1736,6 +1756,14 @@ impl<S: Store> BTree<S> {
                     meta: None,
                 });
             } else {
+                if self.max_keys >= 2 && entries.len() == 1 {
+                    return Ok(InsertResult {
+                        cid: result.cid,
+                        count: result.count,
+                        split: None,
+                        unchanged: false,
+                    });
+                }
                 let child = &mut entries[child_idx];
                 child.hash = result.cid.hash;
                 child.key = result.cid.key;
@@ -1943,6 +1971,14 @@ impl<S: Store> BTree<S> {
             };
 
             if cid_equals(&new_child, &child_cid) {
+                if self.max_keys >= 2 && entries.len() == 1 && entries[0].link_type == LinkType::Dir
+                {
+                    return Ok(DeleteResult {
+                        cid: Some(new_child),
+                        count: child_result.count.or_else(|| stored_link_subtree_count(&entries[0])),
+                        unchanged: false,
+                    });
+                }
                 return Ok(DeleteResult::unchanged(root));
             }
 
@@ -1957,6 +1993,13 @@ impl<S: Store> BTree<S> {
                     .await?
                 }
             };
+            if self.max_keys >= 2 && entries.len() == 1 {
+                return Ok(DeleteResult {
+                    cid: Some(new_child),
+                    count: Some(child_count),
+                    unchanged: false,
+                });
+            }
             let child = &mut entries[child_idx];
             child.hash = new_child.hash;
             child.key = new_child.key;

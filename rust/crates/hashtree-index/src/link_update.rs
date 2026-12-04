@@ -245,7 +245,7 @@ impl<S: Store> BTree<S> {
                     update.nodes.extend(result.nodes);
                     update.superseded_nodes.extend(result.superseded_nodes);
                 }
-                update.nodes = if !original.is_empty()
+                update.nodes = if original.len() >= 2
                     && original.len() <= self.max_keys
                     && Self::children_unchanged(&original, &update.nodes)
                 {

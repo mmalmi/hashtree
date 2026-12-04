@@ -1476,3 +1476,139 @@ fn merge_links_and_merge_match_map_semantics_and_short_circuit_equal_roots() {
         }
     });
 }
+
+#[test]
+fn bulk_incremental_delete_and_legacy_unary_chains_never_retain_unary_internal_nodes() {
+    block_on(async {
+        async fn inspect_shape<S: Store>(
+            tree: &HashTree<S>,
+            node: &Cid,
+        ) -> (usize, usize) {
+            // Returns (max_depth, unary_internal_node_count)
+            let mut stack = vec![(node.clone(), 1usize)];
+            let mut max_depth = 0usize;
+            let mut unary_count = 0usize;
+            while let Some((cid, depth)) = stack.pop() {
+                max_depth = max_depth.max(depth);
+                let entries = tree.list_directory(&cid).await.unwrap();
+                let is_leaf = entries.is_empty()
+                    || entries.iter().any(|entry| entry.link_type != LinkType::Dir);
+                if is_leaf {
+                    continue;
+                }
+                if entries.len() == 1 {
+                    unary_count += 1;
+                }
+                for entry in entries {
+                    stack.push((
+                        Cid {
+                            hash: entry.hash,
+                            key: entry.key,
+                        },
+                        depth + 1,
+                    ));
+                }
+            }
+            (max_depth, unary_count)
+        }
+
+        let store = Arc::new(MemoryStore::new());
+        let ht = HashTree::new(HashTreeConfig::new(Arc::clone(&store)));
+        let btree = BTree::new(Arc::clone(&store), BTreeOptions { order: Some(8) });
+
+        // 1. Bulk build & streaming sorted build where leaves % max_keys == 1 (50 = 7*7 + 1 leaves = 8 leaves; 8 % 7 == 1)
+        let items: Vec<(String, Cid)> = (0..50usize)
+            .map(|i| (format!("k:{i:04}"), cid_from_seed(i)))
+            .collect();
+        let bulk_root = btree.build_links(items.clone()).await.unwrap().unwrap();
+        let sorted_root = btree.build_sorted_links(items.clone()).await.unwrap().unwrap();
+        assert_eq!(bulk_root, sorted_root);
+        let (_, unary) = inspect_shape(&ht, &bulk_root).await;
+        assert_eq!(unary, 0, "bulk builds must not create unary internal nodes");
+        btree.validate_link_tree(Some(&bulk_root)).await.unwrap();
+
+        // 2. Reverse-chronological / left-edge incremental batches (like by-time catch-up)
+        let btree32 = BTree::new(Arc::clone(&store), BTreeOptions { order: Some(32) });
+        let mut root: Option<Cid> = None;
+        for batch in 0..80usize {
+            let start = (80 - batch) * 32;
+            let changes = (0..32usize).map(|j| {
+                let seq = start - j;
+                (format!("{seq:08}:evt"), Some(cid_from_seed(seq)))
+            });
+            root = btree32.update_links(root.as_ref(), changes).await.unwrap();
+        }
+        let rev_root = root.unwrap();
+        let (max_depth, unary) = inspect_shape(&ht, &rev_root).await;
+        assert_eq!(unary, 0, "left-edge batch inserts must never create unary nodes");
+        assert!(
+            max_depth <= 4,
+            "2,560 keys at order 32 should stay logarithmic, got depth {max_depth}"
+        );
+        btree32.validate_link_tree(Some(&rev_root)).await.unwrap();
+
+        // 3. Heavy deletions collapsing almost entire subtrees via update_links
+        let deletes = (1..2540usize).map(|seq| (format!("{seq:08}:evt"), None));
+        let shrunk = btree32
+            .update_links(Some(&rev_root), deletes)
+            .await
+            .unwrap()
+            .unwrap();
+        let (shrunk_depth, shrunk_unary) = inspect_shape(&ht, &shrunk).await;
+        assert_eq!(shrunk_unary, 0, "batch deletes must collapse unary internal nodes");
+        assert!(shrunk_depth <= 2, "shrunk tree should collapse depth, got {shrunk_depth}");
+        btree32.validate_link_tree(Some(&shrunk)).await.unwrap();
+
+        // 4. Self-healing a pre-existing 15-deep chain of unary internal nodes
+        let leaf = ht
+            .put_directory(vec![
+                DirEntry::from_cid("a", &cid_from_seed(1)).with_link_type(LinkType::File),
+                DirEntry::from_cid("b", &cid_from_seed(2)).with_link_type(LinkType::File),
+            ])
+            .await
+            .unwrap();
+        let mut chain_cid = leaf.clone();
+        let mut unary_cids = Vec::new();
+        for _ in 0..15 {
+            chain_cid = ht
+                .put_directory(vec![
+                    DirEntry::from_cid("a", &chain_cid)
+                        .with_size(2)
+                        .with_link_type(LinkType::Dir),
+                ])
+                .await
+                .unwrap();
+            unary_cids.push(chain_cid.clone());
+        }
+        let (before_depth, before_unary) = inspect_shape(&ht, &chain_cid).await;
+        assert_eq!(before_depth, 16);
+        assert_eq!(before_unary, 15);
+
+        let healed = btree32
+            .update_links_with_superseded(
+                Some(&chain_cid),
+                vec![("c".to_string(), Some(cid_from_seed(3)))],
+            )
+            .await
+            .unwrap();
+        let healed_root = healed.root.unwrap();
+        let (after_depth, after_unary) = inspect_shape(&ht, &healed_root).await;
+        assert_eq!(after_depth, 1, "entire 15-node unary chain must collapse to leaf");
+        assert_eq!(after_unary, 0);
+        for old_unary in &unary_cids {
+            assert!(
+                healed.superseded_nodes.contains(old_unary),
+                "collapsed unary node must be reported as superseded"
+            );
+        }
+        assert_eq!(
+            btree32.links_entries(Some(&healed_root)).await.unwrap(),
+            vec![
+                ("a".to_string(), cid_from_seed(1)),
+                ("b".to_string(), cid_from_seed(2)),
+                ("c".to_string(), cid_from_seed(3)),
+            ]
+        );
+        btree32.validate_link_tree(Some(&healed_root)).await.unwrap();
+    });
+}
