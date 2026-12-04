@@ -1890,3 +1890,124 @@ fn compact_links_reads_each_bfs_wave_in_ascending_content_hash_order() {
         );
     });
 }
+
+#[test]
+fn compact_links_verification_reuses_bfs_reads_without_rereading_store() {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    struct RecordingStore {
+        inner: MemoryStore,
+        reads: Mutex<Vec<[u8; 32]>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Store for RecordingStore {
+        async fn put(
+            &self,
+            hash: hashtree_core::Hash,
+            data: Vec<u8>,
+        ) -> Result<bool, hashtree_core::StoreError> {
+            self.inner.put(hash, data).await
+        }
+        async fn get(
+            &self,
+            hash: &hashtree_core::Hash,
+        ) -> Result<Option<Vec<u8>>, hashtree_core::StoreError> {
+            self.reads.lock().unwrap().push(*hash);
+            self.inner.get(hash).await
+        }
+        async fn has(&self, hash: &hashtree_core::Hash) -> Result<bool, hashtree_core::StoreError> {
+            self.inner.has(hash).await
+        }
+        async fn delete(
+            &self,
+            hash: &hashtree_core::Hash,
+        ) -> Result<bool, hashtree_core::StoreError> {
+            self.inner.delete(hash).await
+        }
+    }
+
+    block_on(async {
+        use hashtree_index::CompactLinksOptions;
+
+        let store = Arc::new(RecordingStore {
+            inner: MemoryStore::new(),
+            reads: Mutex::new(Vec::new()),
+        });
+        let btree = BTree::new(Arc::clone(&store), BTreeOptions { order: Some(8) })
+            .with_read_concurrency(4);
+        let ht = HashTree::new(HashTreeConfig::new(Arc::clone(&store)));
+
+        // Build a 3-level tree wrapped in 8 unary internal nodes.
+        let items: Vec<(String, Cid)> = (0..250usize)
+            .map(|i| (format!("k:{i:04}"), cid_from_seed(i + 50)))
+            .collect();
+        let base_root = btree.build_links(items.clone()).await.unwrap().unwrap();
+        let mut skewed_root = base_root.clone();
+        for _ in 0..8 {
+            skewed_root = ht
+                .put_directory(vec![DirEntry::from_cid(&items[0].0, &skewed_root)
+                    .with_size(items.len() as u64)
+                    .with_link_type(LinkType::Dir)])
+                .await
+                .unwrap();
+        }
+
+        // First compact without verification to record exact baseline old-tree reads.
+        store.reads.lock().unwrap().clear();
+        let unverified = btree
+            .compact_links(
+                &skewed_root,
+                CompactLinksOptions {
+                    target_order: Some(16),
+                    min_depth_to_compact: 0,
+                    min_consecutive_unary_to_compact: 0,
+                    preserve_height: 2,
+                    verify: false,
+                    verify_max_depth: 64,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(unverified.compacted);
+        let baseline_reads = store.reads.lock().unwrap().clone();
+        let old_hashes: HashSet<[u8; 32]> = baseline_reads.iter().copied().collect();
+
+        // Compact again with verification enabled; LinkTreeVerifier must hit
+        // CompactVerifyCache for every old-tree node read during BFS instead of
+        // re-reading those nodes from the backing store.
+        store.reads.lock().unwrap().clear();
+        let verified = btree
+            .compact_links(
+                &skewed_root,
+                CompactLinksOptions {
+                    target_order: Some(16),
+                    min_depth_to_compact: 0,
+                    min_consecutive_unary_to_compact: 0,
+                    preserve_height: 2,
+                    verify: true,
+                    verify_max_depth: 64,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(verified.compacted);
+        assert_eq!(verified.root, unverified.root);
+        assert!(verified.opaque_verified_subtrees > 0);
+        let verified_old_reads: Vec<[u8; 32]> = store
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|h| old_hashes.contains(h))
+            .collect();
+        assert_eq!(
+            verified_old_reads.len(),
+            baseline_reads.len(),
+            "LinkTreeVerifier re-read {} extra old-tree nodes from backing store",
+            verified_old_reads.len().saturating_sub(baseline_reads.len())
+        );
+    });
+}

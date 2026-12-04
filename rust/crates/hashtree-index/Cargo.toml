@@ -9,6 +9,7 @@ authors.workspace = true
 description = "Content-addressed B-tree indexes for hashtree"
 
 [dependencies]
+async-trait.workspace = true
 hashtree-core.workspace = true
 futures.workspace = true
 thiserror.workspace = true
@@ -17,6 +18,3 @@ serde.workspace = true
 serde_json.workspace = true
 unicode-normalization = "0.1"
 regex = { version = "1", default-features = false, features = ["std", "perf-cache", "unicode-gencat", "unicode-perl", "unicode-case"] }
-
-[dev-dependencies]
-async-trait.workspace = true

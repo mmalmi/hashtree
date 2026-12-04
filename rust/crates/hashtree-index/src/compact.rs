@@ -5,15 +5,105 @@
 //! millions of cold leaves) and proving exact logical equivalence with
 //! [`LinkTreeVerifier`] before returning.
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
 
-use hashtree_core::{Hash, ObjectKey};
+use async_trait::async_trait;
+use hashtree_core::{Hash, ObjectKey, StoreError};
 
 use super::*;
 
 const MAX_COMPACT_DEPTH: usize = 512;
 const PROBE_QUANTILES: usize = 16;
-const WAVE_READ_CHUNK: usize = 65_536;
+const WAVE_READ_CHUNK: usize = 524_288;
+const VERIFY_CACHE_SHARDS: usize = 64;
+const VERIFY_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
+const VERIFY_CACHE_ENTRY_OVERHEAD_BYTES: usize = 64;
+
+/// Scoped, sharded read cache retained only for the duration of one tree's
+/// compaction + [`LinkTreeVerifier`] pass so verification reuses every old-tree
+/// node blob already fetched during BFS without hitting cold disk again.
+struct CompactVerifyCache<S: Store> {
+    base: Arc<S>,
+    shards: [Mutex<HashMap<Hash, Box<[u8]>>>; VERIFY_CACHE_SHARDS],
+    bytes: AtomicUsize,
+    max_bytes: usize,
+    recording: AtomicBool,
+}
+
+impl<S: Store> CompactVerifyCache<S> {
+    fn new(base: Arc<S>, max_bytes: usize) -> Self {
+        Self {
+            base,
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            bytes: AtomicUsize::new(0),
+            max_bytes,
+            recording: AtomicBool::new(true),
+        }
+    }
+
+    fn stop_recording(&self) {
+        self.recording.store(false, AtomicOrdering::Relaxed);
+    }
+
+    fn shard_for(&self, hash: &Hash) -> &Mutex<HashMap<Hash, Box<[u8]>>> {
+        &self.shards[(hash[0] as usize) & (VERIFY_CACHE_SHARDS - 1)]
+    }
+}
+
+#[async_trait]
+impl<S: Store> Store for CompactVerifyCache<S> {
+    async fn put(&self, hash: Hash, data: Vec<u8>) -> Result<bool, StoreError> {
+        self.base.put(hash, data).await
+    }
+
+    async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        {
+            let shard = self.shard_for(hash).lock().unwrap();
+            if let Some(bytes) = shard.get(hash) {
+                return Ok(Some(bytes.to_vec()));
+            }
+        }
+        let result = self.base.get(hash).await?;
+        if let Some(bytes) = &result {
+            if self.recording.load(AtomicOrdering::Relaxed) {
+                let entry_bytes = bytes.len().saturating_add(VERIFY_CACHE_ENTRY_OVERHEAD_BYTES);
+                let prev = self.bytes.load(AtomicOrdering::Relaxed);
+                if prev.saturating_add(entry_bytes) <= self.max_bytes {
+                    let mut shard = self.shard_for(hash).lock().unwrap();
+                    if !shard.contains_key(hash) {
+                        shard.insert(*hash, bytes.as_slice().into());
+                        self.bytes.fetch_add(entry_bytes, AtomicOrdering::Relaxed);
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
+        {
+            let shard = self.shard_for(hash).lock().unwrap();
+            if shard.contains_key(hash) {
+                return Ok(true);
+            }
+        }
+        self.base.has(hash).await
+    }
+
+    async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {
+        {
+            let mut shard = self.shard_for(hash).lock().unwrap();
+            if let Some(removed) = shard.remove(hash) {
+                let entry_bytes = removed
+                    .len()
+                    .saturating_add(VERIFY_CACHE_ENTRY_OVERHEAD_BYTES);
+                self.bytes.fetch_sub(entry_bytes, AtomicOrdering::Relaxed);
+            }
+        }
+        self.base.delete(hash).await
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactLinksOptions {
@@ -233,8 +323,9 @@ impl<S: Store> BTree<S> {
         Ok(entries)
     }
 
-    async fn read_expand_batch(
+    async fn read_expand_batch_from_tree<R: Store>(
         &self,
+        tree: &HashTree<R>,
         batch: &[(BuiltNode, usize)],
     ) -> Result<Vec<Vec<TreeEntry>>, BTreeError> {
         if batch.is_empty() {
@@ -250,11 +341,7 @@ impl<S: Store> BTree<S> {
         if self.read_child_concurrency <= 1 || batch.len() == 1 {
             let mut by_pos: Vec<Option<Vec<TreeEntry>>> = vec![None; batch.len()];
             for pos in order {
-                let entries = sort_entries(
-                    self.tree
-                        .list_directory_required(&batch[pos].0.cid)
-                        .await?,
-                );
+                let entries = sort_entries(tree.list_directory_required(&batch[pos].0.cid).await?);
                 validate_required_link_node(&entries)?;
                 by_pos[pos] = Some(entries);
             }
@@ -277,7 +364,7 @@ impl<S: Store> BTree<S> {
                             order.get(next_idx.fetch_add(1, AtomicOrdering::Relaxed))
                         {
                             let entries = sort_entries(futures::executor::block_on(
-                                self.tree.list_directory_required(&batch[pos].0.cid),
+                                tree.list_directory_required(&batch[pos].0.cid),
                             )?);
                             validate_required_link_node(&entries)?;
                             local.push((pos, entries));
@@ -365,6 +452,12 @@ impl<S: Store> BTree<S> {
 
         let preserve_height = options.preserve_height.max(1);
         let stop_level = probe.max_depth.saturating_sub(preserve_height).max(1);
+        let verify_cache = options
+            .verify
+            .then(|| Arc::new(CompactVerifyCache::new(self.tree.get_store(), VERIFY_CACHE_MAX_BYTES)));
+        let verify_read_tree = verify_cache
+            .as_ref()
+            .map(|store| HashTree::new(HashTreeConfig::new(Arc::clone(store))));
 
         let mut frontier = vec![FrontierItem::Expand {
             node: BuiltNode {
@@ -480,7 +573,10 @@ impl<S: Store> BTree<S> {
                         batch.push((node, level));
                         pending.push(PendingStep::BatchSlot(slot));
                         if batch.len() >= WAVE_READ_CHUNK {
-                            let fetched = self.read_expand_batch(&batch).await?;
+                            let fetched = match verify_read_tree.as_ref() {
+                                Some(tree) => self.read_expand_batch_from_tree(tree, &batch).await?,
+                                None => self.read_expand_batch_from_tree(&self.tree, &batch).await?,
+                            };
                             nodes_read += fetched.len();
                             flush_chunk(&mut batch, &mut pending, fetched, &mut next_frontier)?;
                         }
@@ -488,7 +584,10 @@ impl<S: Store> BTree<S> {
                 }
             }
             if !batch.is_empty() {
-                let fetched = self.read_expand_batch(&batch).await?;
+                let fetched = match verify_read_tree.as_ref() {
+                    Some(tree) => self.read_expand_batch_from_tree(tree, &batch).await?,
+                    None => self.read_expand_batch_from_tree(&self.tree, &batch).await?,
+                };
                 nodes_read += fetched.len();
                 flush_chunk(&mut batch, &mut pending, fetched, &mut next_frontier)?;
             }
@@ -552,9 +651,12 @@ impl<S: Store> BTree<S> {
         }
         let new_root = kept.pop().expect("nonempty compacted frontier").cid;
 
+        drop(verify_read_tree);
         let opaque_verified_subtrees = if options.verify {
+            let verify_store = verify_cache.expect("verify cache initialized when verify enabled");
+            verify_store.stop_recording();
             let mut verifier = LinkTreeVerifier::new(
-                self.tree.get_store(),
+                verify_store,
                 LinkComparisonLimits {
                     nodes: usize::MAX,
                     bytes: usize::MAX,
