@@ -1787,3 +1787,106 @@ fn compact_links_rebalances_deep_unary_skewed_trees_and_verifies_equivalence() {
         assert_eq!(tiny_report.after_max_consecutive_unary, 0);
     });
 }
+
+#[test]
+fn compact_links_reads_each_bfs_wave_in_ascending_content_hash_order() {
+    use std::sync::Mutex;
+
+    struct RecordingStore {
+        inner: MemoryStore,
+        reads: Mutex<Vec<[u8; 32]>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Store for RecordingStore {
+        async fn put(
+            &self,
+            hash: hashtree_core::Hash,
+            data: Vec<u8>,
+        ) -> Result<bool, hashtree_core::StoreError> {
+            self.inner.put(hash, data).await
+        }
+        async fn get(
+            &self,
+            hash: &hashtree_core::Hash,
+        ) -> Result<Option<Vec<u8>>, hashtree_core::StoreError> {
+            self.reads.lock().unwrap().push(*hash);
+            self.inner.get(hash).await
+        }
+        async fn has(&self, hash: &hashtree_core::Hash) -> Result<bool, hashtree_core::StoreError> {
+            self.inner.has(hash).await
+        }
+        async fn delete(
+            &self,
+            hash: &hashtree_core::Hash,
+        ) -> Result<bool, hashtree_core::StoreError> {
+            self.inner.delete(hash).await
+        }
+    }
+
+    block_on(async {
+        use hashtree_index::CompactLinksOptions;
+
+        let store = Arc::new(RecordingStore {
+            inner: MemoryStore::new(),
+            reads: Mutex::new(Vec::new()),
+        });
+        let btree = BTree::new(Arc::clone(&store), BTreeOptions { order: Some(8) });
+
+        // Build a 3-level tree (root -> 6 internal nodes -> ~36 leaves).
+        let items: Vec<(String, Cid)> = (0..250usize)
+            .map(|i| (format!("k:{i:04}"), cid_from_seed(i + 10)))
+            .collect();
+        let root = btree.build_links(items.clone()).await.unwrap().unwrap();
+        let ht = HashTree::new(HashTreeConfig::new(Arc::clone(&store)));
+        let root_children = ht.list_directory_required(&root).await.unwrap();
+        let mut expected_wave2_hashes: Vec<[u8; 32]> =
+            root_children.iter().map(|entry| entry.hash).collect();
+        assert!(expected_wave2_hashes.len() >= 3);
+        let original_unsorted = expected_wave2_hashes.clone();
+        expected_wave2_hashes.sort_unstable();
+        // Sanity check that key order is not already hash-sorted (almost certain for >=3 SHA-256 hashes).
+        assert_ne!(original_unsorted, expected_wave2_hashes);
+
+        store.reads.lock().unwrap().clear();
+        let report = btree
+            .compact_links(
+                &root,
+                CompactLinksOptions {
+                    target_order: Some(16),
+                    min_depth_to_compact: 0,
+                    min_consecutive_unary_to_compact: 0,
+                    preserve_height: 1,
+                    verify: false,
+                    verify_max_depth: 64,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(report.compacted);
+        let reads = store.reads.lock().unwrap().clone();
+        assert_eq!(
+            btree.links_entries(Some(&report.root)).await.unwrap(),
+            items
+        );
+        // Find the contiguous wave-2 read slice (first occurrence after wave-1 root read).
+        let wave1_root_pos = reads
+            .iter()
+            .rposition(|seen| *seen == root.hash)
+            .expect("wave-1 root read must be recorded");
+        let wave2_slice = &reads[wave1_root_pos + 1..];
+        let wave2_positions: Vec<usize> = expected_wave2_hashes
+            .iter()
+            .map(|h| {
+                wave2_slice
+                    .iter()
+                    .position(|seen| seen == h)
+                    .expect("wave-2 child hash must be read during compaction")
+            })
+            .collect();
+        assert!(
+            wave2_positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "wave-2 reads must be issued in ascending content-hash order, got positions {wave2_positions:?}"
+        );
+    });
+}

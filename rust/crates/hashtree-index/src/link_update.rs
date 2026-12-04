@@ -110,16 +110,21 @@ impl<S: Store> BTree<S> {
                     let entries = sort_entries(self.tree.list_directory_required(&node.cid).await?);
                     vec![(index, node, start, end, entries)]
                 } else {
+                    // Dispatch wave reads in ascending content-hash order for LMDB locality,
+                    // while placing decoded entries back at their original wave positions.
+                    let mut order: Vec<usize> = (0..expand.len()).collect();
+                    order.sort_unstable_by_key(|&pos| expand[pos].1.cid.hash);
                     let next_expand = AtomicUsize::new(0);
                     let fetched = std::thread::scope(|scope| {
                         let handles = (0..self.update_child_concurrency.min(expand.len()))
                             .map(|_| {
                                 let next_expand = &next_expand;
                                 let expand = &expand;
+                                let order = &order;
                                 scope.spawn(move || {
                                     let mut local = Vec::new();
-                                    while let Some(pos) = Some(next_expand.fetch_add(1, Ordering::Relaxed))
-                                        .filter(|&p| p < expand.len())
+                                    while let Some(&pos) =
+                                        order.get(next_expand.fetch_add(1, Ordering::Relaxed))
                                     {
                                         let entries = sort_entries(futures::executor::block_on(
                                             self.tree.list_directory_required(&expand[pos].1.cid),
@@ -187,8 +192,11 @@ impl<S: Store> BTree<S> {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        // Start largest subtrees first so small tasks fill the tail cleanly.
-        jobs.sort_unstable_by_key(|&(_, _, start, end)| std::cmp::Reverse(end - start));
+        // Start largest subtrees first so small tasks fill the tail cleanly,
+        // and sweep equal-size subtrees in ascending content-hash order for LMDB locality.
+        jobs.sort_unstable_by_key(|(_, cid, start, end)| {
+            (std::cmp::Reverse(end - start), cid.hash)
+        });
         let next = AtomicUsize::new(0);
         let results = std::thread::scope(|scope| {
             let handles = (0..self.update_child_concurrency.min(jobs.len()))

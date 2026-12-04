@@ -13,7 +13,7 @@ use super::*;
 
 const MAX_COMPACT_DEPTH: usize = 512;
 const PROBE_QUANTILES: usize = 16;
-const WAVE_READ_CHUNK: usize = 4096;
+const WAVE_READ_CHUNK: usize = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactLinksOptions {
@@ -240,14 +240,28 @@ impl<S: Store> BTree<S> {
         if batch.is_empty() {
             return Ok(Vec::new());
         }
+        // Sort lookups by 32-byte content hash so LMDB/key-ordered blob stores
+        // walk leaf pages monotonically instead of seeking randomly per node,
+        // while preserving original B-tree key order in the returned vector.
+        let mut order: Vec<usize> = (0..batch.len()).collect();
+        if order.len() > 1 {
+            order.sort_unstable_by_key(|&pos| batch[pos].0.cid.hash);
+        }
         if self.read_child_concurrency <= 1 || batch.len() == 1 {
-            let mut results = Vec::with_capacity(batch.len());
-            for (node, _) in batch {
-                let entries = sort_entries(self.tree.list_directory_required(&node.cid).await?);
+            let mut by_pos: Vec<Option<Vec<TreeEntry>>> = vec![None; batch.len()];
+            for pos in order {
+                let entries = sort_entries(
+                    self.tree
+                        .list_directory_required(&batch[pos].0.cid)
+                        .await?,
+                );
                 validate_required_link_node(&entries)?;
-                results.push(entries);
+                by_pos[pos] = Some(entries);
             }
-            return Ok(results);
+            return Ok(by_pos
+                .into_iter()
+                .map(|entries| entries.expect("expanded batch entries"))
+                .collect());
         }
 
         let next_idx = AtomicUsize::new(0);
@@ -256,10 +270,11 @@ impl<S: Store> BTree<S> {
             let handles = (0..workers)
                 .map(|_| {
                     let next_idx = &next_idx;
+                    let order = &order;
                     scope.spawn(move || {
                         let mut local = Vec::new();
-                        while let Some(pos) = Some(next_idx.fetch_add(1, AtomicOrdering::Relaxed))
-                            .filter(|&p| p < batch.len())
+                        while let Some(&pos) =
+                            order.get(next_idx.fetch_add(1, AtomicOrdering::Relaxed))
                         {
                             let entries = sort_entries(futures::executor::block_on(
                                 self.tree.list_directory_required(&batch[pos].0.cid),

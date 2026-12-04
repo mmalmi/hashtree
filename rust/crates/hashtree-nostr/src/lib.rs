@@ -1795,6 +1795,7 @@ impl<S: Store> NostrEventStore<S> {
                 if existing_cids_to_load.is_empty() {
                     Vec::new()
                 } else {
+                    existing_cids_to_load.sort_unstable_by_key(|(_, cid)| cid.hash);
                     let mut results: Vec<Option<Result<StoredNostrEvent, NostrEventStoreError>>> =
                         std::iter::repeat_with(|| None)
                             .take(pending_existing.len())

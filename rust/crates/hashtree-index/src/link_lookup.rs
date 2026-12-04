@@ -123,6 +123,8 @@ impl<S: Store> BTree<S> {
                     self.lookup_step(cid, &keys[*start..*end], required).await?,
                 )]
             } else {
+                // Walk key-ordered stores (e.g. LMDB) monotonically by content hash.
+                expand.sort_unstable_by_key(|(cid, _, _)| cid.hash);
                 let next_expand = AtomicUsize::new(0);
                 std::thread::scope(|scope| {
                     let handles = (0..self.read_child_concurrency.min(expand.len()))
@@ -171,8 +173,9 @@ impl<S: Store> BTree<S> {
                 }
             }
         }
-        // Dispatch largest remaining subtrees first so tiny leaves fill the tail.
-        work.sort_unstable_by_key(|&(_, start, end)| std::cmp::Reverse(end - start));
+        // Dispatch largest remaining subtrees first so tiny leaves fill the tail,
+        // and order equal-size subtrees by content hash for LMDB locality.
+        work.sort_unstable_by_key(|(cid, start, end)| (std::cmp::Reverse(end - start), cid.hash));
         // Local Store futures perform blocking reads. Scoped OS workers overlap
         // those reads; async-only fanout on one executor cannot. Queue only
         // relevant branches and disable recursive fanout inside each worker.
