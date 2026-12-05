@@ -2060,7 +2060,10 @@ impl NostrClient {
                     .and_then(crate::helper::repo_metadata::normalize_description)
             })
         {
-            tags.push(Tag::custom(TagKind::custom("description"), vec![description]));
+            tags.push(Tag::custom(
+                TagKind::custom("description"),
+                vec![description],
+            ));
         }
 
         if let Some(image) = options

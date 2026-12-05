@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.5.17 - 2026-12-05
+
+- **Batched BFS B-tree reads & 64k pool commit coalescing (`hashtree-core 0.3.5`, `hashtree-index 0.3.7`, `hashtree-collection 0.3.7`, `hashtree-lmdb 0.3.8`, `hashtree-cli 0.5.17`):** Add `Store::supports_batch_get` and `HashTree::list_directories_batch`, batch BFS B-tree node lookups and updates via elevator-sorted `get_many` across LMDB/read-only pool stores and catch-up read caches, and coalesce 64k pool commits.
+- **NIP-34 repository metadata on push (`git-remote-htree 0.4.11`, `hashtree-cli 0.5.17`):** Extract and emit repository `description`, `topics`, `image`, and `homepage` metadata on NIP-34 announcements during Git pushes while preserving existing fields.
+- **Workspace crates (`hashtree-blossom 0.3.5`, `hashtree-buckets 0.1.2`, `hashtree-network 0.4.3`, `hashtree-resolver 0.3.4`, `hashtree-s3 0.3.3`, `hashtree-fuse 0.3.3`, `hashtree-ffi 0.3.5`, `hashtree-fips-transport 0.5.6`, `hashtree-paid-retrieval 0.1.5`, `hashtree-updater 0.3.6`, `hashtree-nostr 0.4.7`, `hashtree-bittorrent 0.2.4`, `tauri-plugin-hashtree-updater 0.3.6`, `hashtree-fs 0.3.8`, `hashtree-nostr-pubsub 0.4.7`, `hashtree-client 0.2.8`, `hashtree-embedded 0.4.11`, `hashtree-embedded-ffi 0.3.8`):** Update dependent workspace crates for `hashtree-core 0.3.5` and the `0.5.17` release cohort.
+
 ## 0.5.16 - 2026-12-05
 
 - **FUSE caching, chunked write-back, and Merkle root diff (`hashtree-fuse 0.3.2`, `hashtree-cli 0.5.16`):** Add bounded content-addressed decrypted block/chunk and parsed tree-node caches with lock-free reads, chunked dirty write-back buffers with `put_many` batched commits, and O(changed) Merkle root diffing in `replace_root` so unchanged subtrees skip full re-indexing and preserve warm caches.

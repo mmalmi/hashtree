@@ -219,9 +219,17 @@ fn test_public_push_publishes_metadata_from_manifest_and_project_toml() {
     )
     .expect("write project.toml");
 
-    let add = run_git(&["add", "package.json", ".hashtree/project.toml"], repo.path(), &env_vars);
+    let add = run_git(
+        &["add", "package.json", ".hashtree/project.toml"],
+        repo.path(),
+        &env_vars,
+    );
     assert_git_success(&["add"], &add);
-    let commit = run_git(&["commit", "-m", "Add project metadata"], repo.path(), &env_vars);
+    let commit = run_git(
+        &["commit", "-m", "Add project metadata"],
+        repo.path(),
+        &env_vars,
+    );
     assert_git_success(&["commit"], &commit);
 
     let add_remote = run_git(

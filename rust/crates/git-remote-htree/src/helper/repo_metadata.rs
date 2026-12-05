@@ -184,8 +184,8 @@ fn read_git_config_value(key: &str) -> Option<String> {
 }
 
 fn read_git_config_metadata() -> ParsedMetaFields {
-    let description = read_git_config_value("htree.description")
-        .and_then(|value| normalize_description(&value));
+    let description =
+        read_git_config_value("htree.description").and_then(|value| normalize_description(&value));
     let topics = read_git_config_value("htree.topics")
         .map(|raw| {
             normalize_topics(
@@ -197,8 +197,8 @@ fn read_git_config_metadata() -> ParsedMetaFields {
     let image = read_git_config_value("htree.image")
         .or_else(|| read_git_config_value("htree.icon"))
         .and_then(|value| sanitize_http_url(&value));
-    let homepage = read_git_config_value("htree.homepage")
-        .and_then(|value| sanitize_http_url(&value));
+    let homepage =
+        read_git_config_value("htree.homepage").and_then(|value| sanitize_http_url(&value));
     ParsedMetaFields {
         description,
         topics,
@@ -309,7 +309,9 @@ where
         if cleaned.is_empty()
             || cleaned == "personal-fork"
             || cleaned.len() > MAX_TOPIC_LEN
-            || cleaned.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+            || cleaned
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
         {
             continue;
         }
@@ -547,7 +549,9 @@ fn extract_readme_description(content: &str) -> Option<String> {
             || trimmed.starts_with('|')
             || trimmed.starts_with("- ")
             || trimmed.starts_with("* ")
-            || trimmed.chars().all(|c| matches!(c, '=' | '-' | '_' | '*' | ' '))
+            || trimmed
+                .chars()
+                .all(|c| matches!(c, '=' | '-' | '_' | '*' | ' '))
         {
             if !paragraph_lines.is_empty() {
                 break;
@@ -681,8 +685,14 @@ topics = [
 ]
 "#,
         );
-        assert_eq!(project.description.as_deref(), Some("Decentralized Git host"));
-        assert_eq!(project.image.as_deref(), Some("https://git.iris.to/icon.png"));
+        assert_eq!(
+            project.description.as_deref(),
+            Some("Decentralized Git host")
+        );
+        assert_eq!(
+            project.image.as_deref(),
+            Some("https://git.iris.to/icon.png")
+        );
         assert_eq!(project.homepage.as_deref(), Some("https://git.iris.to"));
         assert_eq!(project.topics, vec!["nostr", "git"]);
 
@@ -728,6 +738,9 @@ More details.
     fn rejects_unsafe_urls() {
         assert_eq!(sanitize_http_url("javascript:alert(1)"), None);
         assert_eq!(sanitize_http_url("data:image/png;base64,abc"), None);
-        assert_eq!(sanitize_http_url("https://example.com/icon.png"), Some("https://example.com/icon.png".to_string()));
+        assert_eq!(
+            sanitize_http_url("https://example.com/icon.png"),
+            Some("https://example.com/icon.png".to_string())
+        );
     }
 }

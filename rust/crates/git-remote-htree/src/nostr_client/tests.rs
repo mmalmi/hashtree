@@ -557,10 +557,7 @@ fn test_resolve_repo_announcement_preserves_existing_over_inferred_and_prefers_e
                 TagKind::custom("web"),
                 vec!["https://example.com".to_string()],
             ),
-            Tag::custom(
-                TagKind::custom("maintainers"),
-                vec!["a".repeat(64)],
-            ),
+            Tag::custom(TagKind::custom("maintainers"), vec!["a".repeat(64)],),
         ],
     )
     .sign_with_keys(&keys)
@@ -578,7 +575,10 @@ fn test_resolve_repo_announcement_preserves_existing_over_inferred_and_prefers_e
         Some("https://git.iris.to/#/npub1owner/demo"),
     );
     assert_eq!(kept.description.as_deref(), Some("Edited in Iris Git"));
-    assert_eq!(kept.image.as_deref(), Some("https://example.com/custom.png"));
+    assert_eq!(
+        kept.image.as_deref(),
+        Some("https://example.com/custom.png")
+    );
     assert_eq!(kept.topics, vec!["nostr"]);
     assert_eq!(kept.extra_web_urls, vec!["https://example.com"]);
     assert_eq!(kept.maintainers, vec!["a".repeat(64)]);
