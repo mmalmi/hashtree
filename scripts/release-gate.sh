@@ -137,19 +137,22 @@ run_pool_migration_systemd_gate() {
       cargo test --locked -p hashtree-cli --bin htree --no-run --message-format=json \
         | python3 -c '
 import json, sys
+found = None
 for line in sys.stdin:
     try:
         artifact = json.loads(line)
     except json.JSONDecodeError:
         continue
     if (
-        artifact.get("reason") == "compiler-artifact"
+        found is None
+        and artifact.get("reason") == "compiler-artifact"
         and artifact.get("target", {}).get("name") == "htree"
         and artifact.get("profile", {}).get("test") is True
         and artifact.get("executable")
     ):
-        print(artifact["executable"])
-        break
+        found = artifact["executable"]
+if found:
+    print(found)
 '
     )"
     HTREE_POOL_CONTROLLER_FIXTURE_BIN="$controller_fixture_bin" \
@@ -232,18 +235,21 @@ run_rust_peripheral_gate() {
         cargo build --locked -p hashtree-cashu-cli --bin htree-cashu --message-format=json \
           | python3 -c '
 import json, sys
+found = None
 for line in sys.stdin:
     try:
         artifact = json.loads(line)
     except json.JSONDecodeError:
         continue
     if (
-        artifact.get("reason") == "compiler-artifact"
+        found is None
+        and artifact.get("reason") == "compiler-artifact"
         and artifact.get("target", {}).get("name") == "htree-cashu"
         and artifact.get("executable")
     ):
-        print(artifact["executable"])
-        break
+        found = artifact["executable"]
+if found:
+    print(found)
 '
       )" || exit $?
       cargo nextest run --locked \
