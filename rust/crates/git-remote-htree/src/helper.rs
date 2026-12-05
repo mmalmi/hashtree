@@ -22,6 +22,7 @@ mod git_objects;
 mod local_rebuild;
 mod progress;
 mod push;
+pub(crate) mod repo_metadata;
 mod storage_support;
 
 use storage_support::get_hashtree_data_dir;

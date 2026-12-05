@@ -1537,11 +1537,21 @@ impl RemoteHelper {
             Some(source) => (true, Some(source.canonical_url)),
             None => (false, None),
         };
+        let metadata = super::repo_metadata::extract_repo_metadata_for_commit(sha);
 
         Some(RepoAnnouncementOptions {
             earliest_unique_commit,
             personal_fork,
             forked_from,
+            description: metadata.description,
+            topics: metadata.topics,
+            image: metadata.image,
+            homepage: metadata.homepage,
+            inferred_description: metadata.inferred_description,
+            inferred_topics: metadata.inferred_topics,
+            inferred_homepage: metadata.inferred_homepage,
+            extra_web_urls: Vec::new(),
+            maintainers: Vec::new(),
         })
     }
 

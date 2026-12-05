@@ -4,9 +4,10 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use super::{
-    hashtree_root_kinds, Event, KIND_REPO_ANNOUNCEMENT, KIND_STATUS_APPLIED, LABEL_GIT,
-    LABEL_HASHTREE,
+    hashtree_root_kinds, Event, RepoAnnouncementOptions, KIND_REPO_ANNOUNCEMENT,
+    KIND_STATUS_APPLIED, LABEL_GIT, LABEL_HASHTREE,
 };
+use crate::helper::repo_metadata::{normalize_description, normalize_topics, sanitize_http_url};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct GitRepoAnnouncement {
@@ -154,17 +155,174 @@ pub(super) async fn latest_repo_event_created_at(
     pick_latest_repo_event(events.iter(), repo_name).map(|event| event.created_at)
 }
 
-pub(super) async fn latest_repo_announcement_created_at(
+pub(super) async fn latest_repo_announcement(
     client: &Client,
     author: PublicKey,
     repo_name: &str,
     timeout: Duration,
-) -> Option<Timestamp> {
+) -> Option<Event> {
     let events = client
         .fetch_events(build_repo_announcement_filter(author, repo_name), timeout)
         .await
         .ok()?;
-    pick_latest_event(events.iter()).map(|event| event.created_at)
+    pick_latest_event(events.iter()).cloned()
+}
+
+fn existing_tag_value(event: &Event, tag_names: &[&str]) -> Option<String> {
+    for target in tag_names {
+        for tag in event.tags.iter() {
+            let slice = tag.as_slice();
+            if slice.len() >= 2 && slice[0].as_str() == *target {
+                let value = slice[1].as_str().trim();
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn existing_topics(event: &Event) -> Vec<String> {
+    normalize_topics(event.tags.iter().filter_map(|tag| {
+        let slice = tag.as_slice();
+        if slice.len() >= 2 && slice[0].as_str() == "t" {
+            Some(slice[1].as_str().to_string())
+        } else {
+            None
+        }
+    }))
+}
+
+fn existing_extra_web_urls(event: &Event, iris_git_web_url: Option<&str>) -> Vec<String> {
+    let mut urls = Vec::new();
+    for tag in event.tags.iter() {
+        let slice = tag.as_slice();
+        if slice.len() < 2 || slice[0].as_str() != "web" {
+            continue;
+        }
+        for value in &slice[1..] {
+            let Some(clean) = sanitize_http_url(value.as_str()) else {
+                continue;
+            };
+            if iris_git_web_url.is_some_and(|iris_url| iris_url == clean) {
+                continue;
+            }
+            if !urls.contains(&clean) {
+                urls.push(clean);
+            }
+        }
+    }
+    urls
+}
+
+fn existing_maintainers(event: &Event) -> Vec<String> {
+    let mut maintainers = Vec::new();
+    for tag in event.tags.iter() {
+        let slice = tag.as_slice();
+        if slice.len() < 2 || slice[0].as_str() != "maintainers" {
+            continue;
+        }
+        for value in &slice[1..] {
+            let pk = value.as_str().trim().to_ascii_lowercase();
+            if pk.len() == 64
+                && pk.bytes().all(|b| b.is_ascii_hexdigit())
+                && !maintainers.contains(&pk)
+            {
+                maintainers.push(pk);
+            }
+        }
+    }
+    maintainers
+}
+
+/// Resolve final repo announcement metadata with precedence:
+/// explicit repo/config metadata > existing published 30617 > inferred manifest/README metadata.
+pub(super) fn resolve_repo_announcement_options(
+    options: &RepoAnnouncementOptions,
+    existing: Option<&Event>,
+    iris_git_web_url: Option<&str>,
+) -> RepoAnnouncementOptions {
+    let existing_desc = existing
+        .and_then(|event| existing_tag_value(event, &["description"]))
+        .and_then(|value| normalize_description(&value));
+    let existing_image = existing
+        .and_then(|event| existing_tag_value(event, &["icon", "image", "picture", "thumb", "logo"]))
+        .and_then(|value| sanitize_http_url(&value));
+    let existing_topics_list = existing.map(existing_topics).unwrap_or_default();
+    let existing_webs = existing
+        .map(|event| existing_extra_web_urls(event, iris_git_web_url))
+        .unwrap_or_default();
+    let existing_maintainers_list = existing.map(existing_maintainers).unwrap_or_default();
+
+    let description = options
+        .description
+        .as_deref()
+        .and_then(normalize_description)
+        .or(existing_desc)
+        .or_else(|| {
+            options
+                .inferred_description
+                .as_deref()
+                .and_then(normalize_description)
+        });
+
+    let explicit_topics = normalize_topics(&options.topics);
+    let topics = if !explicit_topics.is_empty() {
+        explicit_topics
+    } else if !existing_topics_list.is_empty() {
+        existing_topics_list
+    } else {
+        normalize_topics(&options.inferred_topics)
+    };
+
+    let image = options
+        .image
+        .as_deref()
+        .and_then(sanitize_http_url)
+        .or(existing_image);
+
+    let explicit_homepage = options.homepage.as_deref().and_then(sanitize_http_url);
+    let inferred_homepage = options
+        .inferred_homepage
+        .as_deref()
+        .and_then(sanitize_http_url);
+    let mut extra_web_urls = Vec::new();
+    if let Some(url) = explicit_homepage {
+        extra_web_urls.push(url);
+    } else if !existing_webs.is_empty() {
+        extra_web_urls.extend(existing_webs);
+    } else if let Some(url) = inferred_homepage {
+        extra_web_urls.push(url);
+    }
+    for url in &options.extra_web_urls {
+        if let Some(clean) = sanitize_http_url(url) {
+            if !extra_web_urls.contains(&clean) {
+                extra_web_urls.push(clean);
+            }
+        }
+    }
+
+    let maintainers = if !options.maintainers.is_empty() {
+        options.maintainers.clone()
+    } else {
+        existing_maintainers_list
+    };
+
+    RepoAnnouncementOptions {
+        earliest_unique_commit: options.earliest_unique_commit.clone(),
+        personal_fork: options.personal_fork,
+        forked_from: options.forked_from.clone(),
+        description,
+        topics,
+        image,
+        homepage: None,
+        inferred_description: None,
+        inferred_topics: Vec::new(),
+        inferred_homepage: None,
+        extra_web_urls,
+        maintainers,
+    }
 }
 
 pub(super) fn extract_repo_announcement_euc(event: &Event) -> Option<String> {

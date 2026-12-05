@@ -71,10 +71,10 @@ pub use nip34::{
 };
 use repo_metadata::{
     append_repo_discovery_labels, build_git_repo_list_filter, build_repo_announcement_filter,
-    build_repo_event_filter, extract_repo_announcement_euc, latest_repo_announcement_created_at,
+    build_repo_event_filter, extract_repo_announcement_euc, latest_repo_announcement,
     latest_repo_event_created_at, latest_trusted_pr_status_kinds, list_git_repo_announcements,
     next_replaceable_created_at, pick_latest_event, pick_latest_repo_event,
-    validate_repo_publish_relays,
+    resolve_repo_announcement_options, validate_repo_publish_relays,
 };
 
 /// Event kind for hashtree roots.
@@ -408,6 +408,24 @@ pub struct RepoAnnouncementOptions {
     pub personal_fork: bool,
     /// Iris/htree extension for showing the exact htree source URL.
     pub forked_from: Option<String>,
+    /// Explicit description from `.hashtree/project.toml` or `git config htree.description`.
+    pub description: Option<String>,
+    /// Explicit topics from `.hashtree/project.toml` or `git config htree.topics`.
+    pub topics: Vec<String>,
+    /// Explicit icon/image URL from `.hashtree/project.toml` or `git config htree.image`.
+    pub image: Option<String>,
+    /// Explicit homepage URL from `.hashtree/project.toml` or `git config htree.homepage`.
+    pub homepage: Option<String>,
+    /// Auto-inferred description fallback (package manifest, `.git/description`, or README).
+    pub inferred_description: Option<String>,
+    /// Auto-inferred topic fallback (manifest keywords).
+    pub inferred_topics: Vec<String>,
+    /// Auto-inferred homepage fallback (manifest homepage).
+    pub inferred_homepage: Option<String>,
+    /// Additional `web` URLs (e.g., preserved from a prior announcement).
+    pub extra_web_urls: Vec<String>,
+    /// Maintainer pubkeys (hex) preserved from a prior announcement.
+    pub maintainers: Vec<String>,
 }
 
 /// Result of uploading to blossom servers
@@ -2031,7 +2049,45 @@ impl NostrClient {
             Tag::custom(TagKind::custom("clone"), vec![clone_url.to_string()]),
         ];
 
+        if let Some(description) = options
+            .description
+            .as_deref()
+            .and_then(crate::helper::repo_metadata::normalize_description)
+            .or_else(|| {
+                options
+                    .inferred_description
+                    .as_deref()
+                    .and_then(crate::helper::repo_metadata::normalize_description)
+            })
+        {
+            tags.push(Tag::custom(TagKind::custom("description"), vec![description]));
+        }
+
+        if let Some(image) = options
+            .image
+            .as_deref()
+            .and_then(crate::helper::repo_metadata::sanitize_http_url)
+        {
+            tags.push(Tag::custom(TagKind::custom("image"), vec![image]));
+        }
+
+        let mut web_urls = Vec::new();
         if let Some(web_url) = Self::iris_git_web_url_for_htree_clone(clone_url) {
+            web_urls.push(web_url);
+        }
+        for candidate in options
+            .homepage
+            .iter()
+            .chain(options.extra_web_urls.iter())
+            .chain(options.inferred_homepage.iter())
+        {
+            if let Some(clean) = crate::helper::repo_metadata::sanitize_http_url(candidate) {
+                if !web_urls.contains(&clean) {
+                    web_urls.push(clean);
+                }
+            }
+        }
+        for web_url in web_urls {
             tags.push(Tag::custom(TagKind::custom("web"), vec![web_url]));
         }
 
@@ -2051,6 +2107,15 @@ impl NostrClient {
             ));
         }
 
+        let topics = if !options.topics.is_empty() {
+            crate::helper::repo_metadata::normalize_topics(&options.topics)
+        } else {
+            crate::helper::repo_metadata::normalize_topics(&options.inferred_topics)
+        };
+        for topic in topics {
+            tags.push(Tag::custom(TagKind::custom("t"), vec![topic]));
+        }
+
         if options.personal_fork {
             tags.push(Tag::custom(
                 TagKind::custom("t"),
@@ -2067,6 +2132,13 @@ impl NostrClient {
             tags.push(Tag::custom(
                 TagKind::custom("forked-from"),
                 vec![forked_from.to_string()],
+            ));
+        }
+
+        if !options.maintainers.is_empty() {
+            tags.push(Tag::custom(
+                TagKind::custom("maintainers"),
+                options.maintainers.clone(),
             ));
         }
 
@@ -2111,17 +2183,25 @@ impl NostrClient {
         clone_url: &str,
         options: &RepoAnnouncementOptions,
     ) -> Result<()> {
+        let existing =
+            latest_repo_announcement(client, keys.public_key(), repo_name, Duration::from_secs(2))
+                .await;
         let created_at = next_replaceable_created_at(
             Timestamp::now(),
-            latest_repo_announcement_created_at(
-                client,
-                keys.public_key(),
-                repo_name,
-                Duration::from_secs(2),
-            )
-            .await,
+            existing.as_ref().map(|event| event.created_at),
         );
-        let tags = Self::build_repo_announcement_tags(repo_name, clone_url, &self.relays, options);
+        let iris_git_web_url = Self::iris_git_web_url_for_htree_clone(clone_url);
+        let resolved_options = resolve_repo_announcement_options(
+            options,
+            existing.as_ref(),
+            iris_git_web_url.as_deref(),
+        );
+        let tags = Self::build_repo_announcement_tags(
+            repo_name,
+            clone_url,
+            &self.relays,
+            &resolved_options,
+        );
         let event = EventBuilder::new(Kind::Custom(KIND_REPO_ANNOUNCEMENT), "")
             .tags(tags)
             .custom_created_at(created_at)

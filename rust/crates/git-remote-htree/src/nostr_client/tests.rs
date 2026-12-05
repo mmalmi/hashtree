@@ -505,6 +505,109 @@ fn test_repo_announcement_tags_skip_web_url_for_non_npub_clone_url() {
 }
 
 #[test]
+fn test_repo_announcement_tags_include_description_image_topics_and_homepage() {
+    let tags = NostrClient::build_repo_announcement_tags(
+        "iris-git",
+        "htree://npub1owner/iris-git",
+        &[],
+        &RepoAnnouncementOptions {
+            description: Some("Git repositories on Nostr and hashtree".to_string()),
+            topics: vec!["#Nostr".to_string(), "git".to_string(), "nostr".to_string()],
+            image: Some("https://git.iris.to/icon.png".to_string()),
+            homepage: Some("https://git.iris.to/".to_string()),
+            ..RepoAnnouncementOptions::default()
+        },
+    );
+
+    assert!(tag_has_values(
+        &tags,
+        &["description", "Git repositories on Nostr and hashtree"]
+    ));
+    assert!(tag_has_values(
+        &tags,
+        &["image", "https://git.iris.to/icon.png"]
+    ));
+    assert!(tag_has_values(
+        &tags,
+        &["web", "https://git.iris.to/#/npub1owner/iris-git"]
+    ));
+    assert!(tag_has_values(&tags, &["web", "https://git.iris.to/"]));
+    assert!(tag_has_values(&tags, &["t", "nostr"]));
+    assert!(tag_has_values(&tags, &["t", "git"]));
+}
+
+#[test]
+fn test_resolve_repo_announcement_preserves_existing_over_inferred_and_prefers_explicit() {
+    let keys = Keys::generate();
+    let existing = event_builder!(
+        Kind::Custom(KIND_REPO_ANNOUNCEMENT),
+        "",
+        [
+            Tag::custom(TagKind::custom("d"), vec!["demo".to_string()]),
+            Tag::custom(
+                TagKind::custom("description"),
+                vec!["Edited in Iris Git".to_string()],
+            ),
+            Tag::custom(
+                TagKind::custom("image"),
+                vec!["https://example.com/custom.png".to_string()],
+            ),
+            Tag::custom(TagKind::custom("t"), vec!["nostr".to_string()]),
+            Tag::custom(
+                TagKind::custom("web"),
+                vec!["https://example.com".to_string()],
+            ),
+            Tag::custom(
+                TagKind::custom("maintainers"),
+                vec!["a".repeat(64)],
+            ),
+        ],
+    )
+    .sign_with_keys(&keys)
+    .unwrap();
+
+    // Inferred manifest values should not clobber existing published 30617 edits.
+    let kept = resolve_repo_announcement_options(
+        &RepoAnnouncementOptions {
+            inferred_description: Some("From package.json".to_string()),
+            inferred_topics: vec!["rust".to_string()],
+            inferred_homepage: Some("https://inferred.example".to_string()),
+            ..RepoAnnouncementOptions::default()
+        },
+        Some(&existing),
+        Some("https://git.iris.to/#/npub1owner/demo"),
+    );
+    assert_eq!(kept.description.as_deref(), Some("Edited in Iris Git"));
+    assert_eq!(kept.image.as_deref(), Some("https://example.com/custom.png"));
+    assert_eq!(kept.topics, vec!["nostr"]);
+    assert_eq!(kept.extra_web_urls, vec!["https://example.com"]);
+    assert_eq!(kept.maintainers, vec!["a".repeat(64)]);
+
+    // Explicit .hashtree/project.toml or git config values override existing 30617.
+    let overridden = resolve_repo_announcement_options(
+        &RepoAnnouncementOptions {
+            description: Some("Explicit project.toml".to_string()),
+            topics: vec!["hashtree".to_string()],
+            image: Some("https://example.com/new.png".to_string()),
+            homepage: Some("https://explicit.example".to_string()),
+            ..RepoAnnouncementOptions::default()
+        },
+        Some(&existing),
+        Some("https://git.iris.to/#/npub1owner/demo"),
+    );
+    assert_eq!(
+        overridden.description.as_deref(),
+        Some("Explicit project.toml")
+    );
+    assert_eq!(
+        overridden.image.as_deref(),
+        Some("https://example.com/new.png")
+    );
+    assert_eq!(overridden.topics, vec!["hashtree"]);
+    assert_eq!(overridden.extra_web_urls, vec!["https://explicit.example"]);
+}
+
+#[test]
 fn test_list_git_repo_announcements_filters_dedupes_and_sorts() {
     let keys = Keys::generate();
     let alpha_old = event_builder!(

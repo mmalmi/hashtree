@@ -188,6 +188,75 @@ fn test_public_push_publishes_nip34_repo_announcement() {
 }
 
 #[test]
+fn test_public_push_publishes_metadata_from_manifest_and_project_toml() {
+    if skip_if_no_binary() {
+        return;
+    }
+
+    let relay = TestRelay::new();
+    let server = match TestServer::new() {
+        Some(s) => s,
+        None => {
+            println!("SKIP: htree binary not found. Run `cargo build --bin htree` first.");
+            return;
+        }
+    };
+    let test_env = server.writer_env(&relay.url());
+    let env_vars: Vec<_> = test_env.env();
+    let repo = create_test_repo();
+    let repo_name = "nip34-rich-meta";
+
+    // Commit package.json + .hashtree/project.toml so git-remote-htree emits description, topics, image, and homepage.
+    std::fs::write(
+        repo.path().join("package.json"),
+        r#"{"name":"nip34-rich-meta","description":"Manifest fallback","keywords":["git","nostr"]}"#,
+    )
+    .expect("write package.json");
+    std::fs::create_dir_all(repo.path().join(".hashtree")).expect("mkdir .hashtree");
+    std::fs::write(
+        repo.path().join(".hashtree/project.toml"),
+        "[project]\nabout = \"Decentralized Git on Nostr\"\nicon = \"https://git.iris.to/icon.png\"\nhomepage = \"https://git.iris.to/\"\n",
+    )
+    .expect("write project.toml");
+
+    let add = run_git(&["add", "package.json", ".hashtree/project.toml"], repo.path(), &env_vars);
+    assert_git_success(&["add"], &add);
+    let commit = run_git(&["commit", "-m", "Add project metadata"], repo.path(), &env_vars);
+    assert_git_success(&["commit"], &commit);
+
+    let add_remote = run_git(
+        &[
+            "remote",
+            "add",
+            "htree",
+            &format!("htree://self/{repo_name}"),
+        ],
+        repo.path(),
+        &env_vars,
+    );
+    assert_git_success(&["remote", "add"], &add_remote);
+
+    let push = run_git(&["push", "htree", "master"], repo.path(), &env_vars);
+    assert_git_push_ok(&push);
+
+    let repo_announcement = wait_for_event_by_kind_and_d(&relay, 30617, repo_name);
+    assert!(event_has_tag(
+        &repo_announcement,
+        &["description", "Decentralized Git on Nostr"]
+    ));
+    assert!(event_has_tag(
+        &repo_announcement,
+        &["image", "https://git.iris.to/icon.png"]
+    ));
+    assert!(event_has_tag(
+        &repo_announcement,
+        &["web", "https://git.iris.to/"]
+    ));
+    assert!(event_has_tag(&repo_announcement, &["t", "git"]));
+    assert!(event_has_tag(&repo_announcement, &["t", "nostr"]));
+}
+
+#[test]
 fn test_public_push_from_cloned_htree_repo_announces_personal_fork() {
     if skip_if_no_binary() {
         return;
