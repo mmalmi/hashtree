@@ -1,3 +1,4 @@
+use crate::git::storage::LocalStore;
 use futures::stream::{self, StreamExt};
 use hashtree_blossom::BlossomStore;
 use hashtree_core::{Hash, Store, StoreError};
@@ -13,13 +14,13 @@ const PREFETCH_WRITE_BATCH_ITEMS: usize = 2048;
 const PREFETCH_WRITE_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) struct CachedStore {
-    local: Arc<dyn Store + Send + Sync>,
+    local: Arc<LocalStore>,
     blossom: BlossomStore,
     batch_supported: AtomicBool,
 }
 
 impl CachedStore {
-    pub(super) fn new(local: Arc<dyn Store + Send + Sync>, blossom: BlossomStore) -> Self {
+    pub(super) fn new(local: Arc<LocalStore>, blossom: BlossomStore) -> Self {
         Self {
             local,
             blossom,
@@ -176,7 +177,7 @@ impl CachedStore {
     }
 
     async fn flush_write_buf(
-        local: &Arc<dyn Store + Send + Sync>,
+        local: &Arc<LocalStore>,
         buf: &mut Vec<(Hash, Vec<u8>)>,
         bytes: &mut usize,
         force: bool,
@@ -191,33 +192,11 @@ impl CachedStore {
         *bytes = 0;
         let _ = local.put_many(items).await;
     }
-}
 
-#[async_trait::async_trait]
-impl Store for CachedStore {
-    async fn put(&self, hash: Hash, data: Vec<u8>) -> Result<bool, StoreError> {
-        self.local.put(hash, data).await
-    }
-
-    async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
-        if let Ok(Some(data)) = self.local.get(hash).await {
-            if Sha256::digest(&data)[..] == hash[..] {
-                return Ok(Some(data));
-            }
-            debug!(
-                "Ignoring corrupt local cache entry for {}",
-                hex::encode(hash)
-            );
-        }
-
-        let result = self.blossom.get(hash).await?;
-        if let Some(ref data) = result {
-            let _ = self.local.put(*hash, data.clone()).await;
-        }
-        Ok(result)
-    }
-
-    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+    pub(super) async fn get_many(
+        &self,
+        hashes: &[Hash],
+    ) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
         if hashes.is_empty() {
             return Ok(Vec::new());
         }
@@ -303,25 +282,37 @@ impl Store for CachedStore {
 
         Ok(results)
     }
+}
+
+#[async_trait::async_trait]
+impl Store for CachedStore {
+    async fn put(&self, hash: Hash, data: Vec<u8>) -> Result<bool, StoreError> {
+        self.local.put(hash, data).await
+    }
+
+    async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        if let Ok(Some(data)) = self.local.get(hash).await {
+            if Sha256::digest(&data)[..] == hash[..] {
+                return Ok(Some(data));
+            }
+            debug!(
+                "Ignoring corrupt local cache entry for {}",
+                hex::encode(hash)
+            );
+        }
+
+        let result = self.blossom.get(hash).await?;
+        if let Some(ref data) = result {
+            let _ = self.local.put(*hash, data.clone()).await;
+        }
+        Ok(result)
+    }
 
     async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
         if self.local.has(hash).await? {
             return Ok(true);
         }
         self.blossom.has(hash).await
-    }
-
-    async fn has_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
-        if hashes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut present = self.local.has_many(hashes).await?;
-        for (hash, is_present) in hashes.iter().zip(present.iter_mut()) {
-            if !*is_present && self.blossom.has(hash).await? {
-                *is_present = true;
-            }
-        }
-        Ok(present)
     }
 
     async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {

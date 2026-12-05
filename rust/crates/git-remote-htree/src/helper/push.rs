@@ -619,8 +619,8 @@ async fn archive_hashes(
     walk_result
 }
 
-async fn upload_archive_to_writer<S: Store>(
-    store: &S,
+async fn upload_archive_to_writer(
+    store: &super::cached_store::CachedStore,
     hashes: &HashSet<[u8; 32]>,
     root_hash: &str,
     blossom: &hashtree_blossom::BlossomClient,

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.5.14 - 2026-12-05
+
+- **LMDB lock-free open, faster eviction, and batched reads (`hashtree-lmdb 0.3.6`, `hashtree-fs 0.3.6`, `hashtree-client 0.2.6`, `hashtree-cli 0.5.14`, `hashtree-embedded 0.4.9`, `hashtree-embedded-ffi 0.3.6`):** Open existing LMDB databases in a `read_txn` fast path so read-only commands and reopens no longer block on active writers; switch LMDB existence checks to key-only probes without faulting blob overflow pages; add `LmdbBlobStore::has_many_sync` and sorted parallel `get_many_sync`; optimize `evict_to_target`, `delete_many_sync`, and `delete_blob_in_txn` with hash-sorted batches, parallel leaf-page prewarming before acquiring `write_txn`, metadata-first size lookup, short-circuited external checks, and coalesced once-per-commit `stats` updates.
+- **Fast cold-cache Git archive verification (`git-remote-htree 0.4.9`, `hashtree-cli 0.5.14`):** Replace sequential single-blob `archive_hashes` traversal (which issued one HTTP `GET` and one `F_FULLFSYNC` LMDB write transaction per evicted block) with bounded level-batched BFS using `POST /blob/batch` prefetching, 2,048-item / 16 MiB `put_many` cache writes, batched `LocalStore::has_many` / `get_many`, parallel SHA-256 verification and `WalkContext::decode`, sorted batched upload reads, and a silent-when-fast 5 s progress reporter.
+
 ## 0.5.13 - 2026-12-05
 
 - **Storage buckets & fixed-term paid storage leases (`hashtree-buckets 0.1.0`, `hashtree-cli 0.5.13`, `hashtree-cashu-cli 0.3.4`, `hashtree-paid-retrieval 0.1.3`, `hashtree-embedded 0.4.8`, `hashtree-embedded-ffi 0.3.5`):** Add named logical storage allocations (`cache`/`own`/`hosted`) sharing deduplicated verified ciphertext on physical stores (`PoolStore`/LMDB/FS), operator Blossom quota grants, fixed-term prepaid Cashu storage leases (`/storage/terms`, `/storage/quote`, `/storage/purchase`, `/storage/grants`) with reserved physical capacity and restore grace periods, durable request-keyed `htree-cashu` WAL (`retrieval` vs `storage-lease` purpose separation, fee-cap enforcement, receive reconciliation), bucket-scoped paid retrieval with zero-body-read size probes and bounded restart resync, `htree storage` / `htree status` CLI views, clean embedded daemon reload shutdown, 8 MiB CLI/daemon startup stack on all platforms, and full in-place backwards compatibility for existing installs.

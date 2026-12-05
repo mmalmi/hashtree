@@ -108,18 +108,6 @@ pub trait Store: Send + Sync {
     /// Returns data or None if not found
     async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError>;
 
-    /// Retrieve multiple blobs by hash, preserving input order.
-    ///
-    /// Persistent stores should override this to reuse read transactions and
-    /// preserve backend locality.
-    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
-        let mut blobs = Vec::with_capacity(hashes.len());
-        for hash in hashes {
-            blobs.push(self.get(hash).await?);
-        }
-        Ok(blobs)
-    }
-
     /// Retrieve a byte range from a blob by hash.
     ///
     /// `end_inclusive` is inclusive, matching HTTP range requests and the sync
@@ -147,18 +135,6 @@ pub trait Store: Send + Sync {
 
     /// Check if hash exists
     async fn has(&self, hash: &Hash) -> Result<bool, StoreError>;
-
-    /// Check if multiple hashes exist, preserving input order.
-    ///
-    /// Persistent stores should override this to batch presence checks without
-    /// opening one transaction per hash.
-    async fn has_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
-        let mut present = Vec::with_capacity(hashes.len());
-        for hash in hashes {
-            present.push(self.has(hash).await?);
-        }
-        Ok(present)
-    }
 
     /// Delete by hash
     /// Returns true if deleted, false if didn't exist
@@ -375,33 +351,6 @@ impl<S: Store> Store for BufferedStore<S> {
         self.base.get(hash).await
     }
 
-    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
-        if hashes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut results = vec![None; hashes.len()];
-        let mut missing_indices = Vec::new();
-        let mut missing_hashes = Vec::new();
-        {
-            let inner = self.inner.read().unwrap();
-            for (index, hash) in hashes.iter().enumerate() {
-                if let Some(data) = inner.pending.get(hash) {
-                    results[index] = Some(data.clone());
-                } else {
-                    missing_indices.push(index);
-                    missing_hashes.push(*hash);
-                }
-            }
-        }
-        if !missing_hashes.is_empty() {
-            let base_results = self.base.get_many(&missing_hashes).await?;
-            for (index, data) in missing_indices.into_iter().zip(base_results) {
-                results[index] = data;
-            }
-        }
-        Ok(results)
-    }
-
     async fn get_range(
         &self,
         hash: &Hash,
@@ -441,33 +390,6 @@ impl<S: Store> Store for BufferedStore<S> {
             return Ok(true);
         }
         self.base.has(hash).await
-    }
-
-    async fn has_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
-        if hashes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut results = vec![false; hashes.len()];
-        let mut missing_indices = Vec::new();
-        let mut missing_hashes = Vec::new();
-        {
-            let inner = self.inner.read().unwrap();
-            for (index, hash) in hashes.iter().enumerate() {
-                if inner.pending.contains_key(hash) {
-                    results[index] = true;
-                } else {
-                    missing_indices.push(index);
-                    missing_hashes.push(*hash);
-                }
-            }
-        }
-        if !missing_hashes.is_empty() {
-            let base_results = self.base.has_many(&missing_hashes).await?;
-            for (index, present) in missing_indices.into_iter().zip(base_results) {
-                results[index] = present;
-            }
-        }
-        Ok(results)
     }
 
     async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {

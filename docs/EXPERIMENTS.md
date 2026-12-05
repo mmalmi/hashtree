@@ -12,14 +12,13 @@ Root causes identified:
 - `LmdbBlobStore::evict_to_target` and `delete_many_sync` deleted in unsorted random hash order without parallel page prewarming, called `external_blob_path_in_txn` and `blobs.get` even when external blobs were disabled and `metadata` already held blob sizes, unconditionally touched `pins.delete`, and rewrote `stats` once per deleted blob.
 
 Changes applied:
-- **`hashtree-core` / `hashtree-lmdb` / `hashtree-cli`**:
-  - Added default `Store::has_many` and `Store::get_many` methods (implemented in `BufferedStore`, `LmdbBlobStore`, `LocalStore`, and `CachedStore`).
+- **`hashtree-lmdb` / `hashtree-cli`**:
   - Made `LmdbBlobStore` and `HashtreeStore` open existing named databases inside a `read_txn` fast path, acquiring a `write_txn` only when initializing missing databases.
-  - Switched `LmdbBlobStore::exists` and `mark_existing_hashes_in_db` to key-only `contains_raw_keys_without_data` probes, and implemented sorted parallel `get_many_sync`.
+  - Switched `LmdbBlobStore::exists` and `mark_existing_hashes_in_db` to key-only `contains_raw_keys_without_data` probes, and added `has_many_sync` and sorted parallel `get_many_sync`.
   - Optimized `LmdbBlobStore::evict_to_target`, `delete_many_sync`, and `delete_blob_in_txn`: short-circuited `external_blob_path_in_txn` when external blobs are disabled, read `metadata` before falling back to `blobs.get`, skipped `pins.delete` when unpinned, sorted batches by hash with parallel leaf-page prewarming before acquiring `write_txn`, deleted `eviction_order` in ascending order, and coalesced `stats` updates to once per transaction.
 - **`git-remote-htree`**:
-  - Replaced sequential DFS in `archive_hashes` with bounded level-batched BFS using `CachedStore::prefetch_missing` (`POST /blob/batch` + batched `put_many` with 2,048-item / 16 MiB write batches and batched `local.has_many` filtering), batched `get_many` with parallel SHA-256 verification and `WalkContext::decode`, plus a 5 s silent-when-fast progress reporter.
-  - Sorted unconfirmed upload hashes and read upload windows via `store.get_many`.
+  - Replaced sequential DFS in `archive_hashes` with bounded level-batched BFS using `CachedStore::prefetch_missing` (`POST /blob/batch` + batched `put_many` with 2,048-item / 16 MiB write batches and batched `LocalStore::has_many` filtering), batched `CachedStore::get_many` with parallel SHA-256 verification and `WalkContext::decode`, plus a 5 s silent-when-fast progress reporter.
+  - Sorted unconfirmed upload hashes and read upload windows via `CachedStore::get_many`.
 
 Before vs after (`--release`, macOS ARM64 APFS, loopback test Blossom server, single-threaded test runner):
 

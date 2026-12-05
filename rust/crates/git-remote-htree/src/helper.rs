@@ -705,8 +705,8 @@ impl RemoteHelper {
             blossom.read_servers()
         );
 
-        let local_store: std::sync::Arc<dyn Store + Send + Sync> = self.storage.store().clone();
-        let local_store_for_eviction = local_store.clone();
+        let local_store = self.storage.store().clone();
+        let local_store_for_eviction: std::sync::Arc<dyn Store + Send + Sync> = local_store.clone();
 
         // Reuse NostrClient's BlossomClient to keep HTTP/TLS connections warm
         // and avoid reloading config from disk on every tree fetch.

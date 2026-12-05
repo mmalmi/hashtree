@@ -197,6 +197,39 @@ impl LocalStore {
             LocalStore::Lmdb(store) => store.get_sync(hash),
         }
     }
+
+    /// Batched existence check, preserving input order.
+    pub async fn has_many(&self, hashes: &[Hash]) -> std::result::Result<Vec<bool>, StoreError> {
+        match self {
+            LocalStore::Fs(store) => {
+                let mut present = Vec::with_capacity(hashes.len());
+                for hash in hashes {
+                    present.push(store.has(hash).await?);
+                }
+                Ok(present)
+            }
+            #[cfg(feature = "lmdb")]
+            LocalStore::Lmdb(store) => store.has_many_sync(hashes),
+        }
+    }
+
+    /// Batched blob read, preserving input order.
+    pub async fn get_many(
+        &self,
+        hashes: &[Hash],
+    ) -> std::result::Result<Vec<Option<Vec<u8>>>, StoreError> {
+        match self {
+            LocalStore::Fs(store) => {
+                let mut values = Vec::with_capacity(hashes.len());
+                for hash in hashes {
+                    values.push(store.get(hash).await?);
+                }
+                Ok(values)
+            }
+            #[cfg(feature = "lmdb")]
+            LocalStore::Lmdb(store) => store.get_many_sync(hashes),
+        }
+    }
 }
 
 #[cfg(feature = "lmdb")]
@@ -236,17 +269,6 @@ impl Store for LocalStore {
         }
     }
 
-    async fn get_many(
-        &self,
-        hashes: &[Hash],
-    ) -> std::result::Result<Vec<Option<Vec<u8>>>, StoreError> {
-        match self {
-            LocalStore::Fs(store) => store.get_many(hashes).await,
-            #[cfg(feature = "lmdb")]
-            LocalStore::Lmdb(store) => store.get_many(hashes).await,
-        }
-    }
-
     async fn get_range(
         &self,
         hash: &Hash,
@@ -273,14 +295,6 @@ impl Store for LocalStore {
             LocalStore::Fs(store) => store.has(hash).await,
             #[cfg(feature = "lmdb")]
             LocalStore::Lmdb(store) => store.has(hash).await,
-        }
-    }
-
-    async fn has_many(&self, hashes: &[Hash]) -> std::result::Result<Vec<bool>, StoreError> {
-        match self {
-            LocalStore::Fs(store) => store.has_many(hashes).await,
-            #[cfg(feature = "lmdb")]
-            LocalStore::Lmdb(store) => store.has_many(hashes).await,
         }
     }
 

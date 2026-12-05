@@ -5305,10 +5305,6 @@ impl Store for LmdbBlobStore {
         self.get_sync(hash)
     }
 
-    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
-        self.get_many_sync(hashes)
-    }
-
     async fn get_range(
         &self,
         hash: &Hash,
@@ -5324,10 +5320,6 @@ impl Store for LmdbBlobStore {
 
     async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
         self.exists(hash)
-    }
-
-    async fn has_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
-        self.has_many_sync(hashes)
     }
 
     async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {
