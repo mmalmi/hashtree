@@ -198,6 +198,34 @@ impl Ledger {
         true
     }
 
+    /// Read-only check whether `charge` would deliver data without returning
+    /// a `Quote` (allows quoting by blob size before loading up to 16 MiB).
+    pub(crate) fn can_cover(
+        &self,
+        account: &AccountId,
+        peer: Option<&str>,
+        hash: &ContentHash,
+        price_msat: u64,
+        max_msat: u64,
+        now: Instant,
+    ) -> bool {
+        let window = self.config.redelivery_window;
+        if let Some(entry) = self.accounts.get(account) {
+            if entry.recent.iter().any(|recent| {
+                recent.hash == *hash && recent.left > 0 && now.duration_since(recent.at) <= window
+            }) {
+                return true;
+            }
+        }
+        if price_msat == 0 {
+            return true;
+        }
+        let balance_msat = self.balance(account);
+        let grace_msat = self.grace_for(account, peer);
+        price_msat <= max_msat
+            && i128::from(balance_msat) + i128::from(grace_msat) >= i128::from(price_msat)
+    }
+
     pub(crate) fn charge(
         &mut self,
         account: &AccountId,

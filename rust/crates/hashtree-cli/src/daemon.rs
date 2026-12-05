@@ -680,13 +680,27 @@ pub async fn start_embedded(opts: EmbeddedDaemonOptions) -> Result<EmbeddedDaemo
     )
     .await?
     .map(Arc::new);
-    let paid_retrieval = match crate::paid_retrieval::start_daemon_with_keys(
+    let buckets = if store.is_pool_audit_read_only() {
+        None
+    } else {
+        let manager = Arc::new(crate::storage_buckets::open_bucket_manager(
+            &opts.data_dir,
+            &config.storage,
+        )?);
+        let _ = crate::storage_buckets::run_bucket_expiry_sweep(
+            manager.as_ref(),
+            store.as_ref(),
+        )?;
+        Some(manager)
+    };
+    let paid_retrieval = match crate::paid_retrieval::start_daemon_with_keys_and_buckets(
         &config,
         &opts.data_dir,
         &opts.bind_address,
         fips_handle.as_deref(),
         &store,
         Some(&keys),
+        buckets.clone(),
     )
     .await
     {
@@ -715,19 +729,6 @@ pub async fn start_embedded(opts: EmbeddedDaemonOptions) -> Result<EmbeddedDaemo
     )
     .await?;
 
-    let buckets = if store.is_pool_audit_read_only() {
-        None
-    } else {
-        let manager = Arc::new(crate::storage_buckets::open_bucket_manager(
-            &opts.data_dir,
-            &config.storage,
-        )?);
-        let _ = crate::storage_buckets::run_bucket_expiry_sweep(
-            manager.as_ref(),
-            store.as_ref(),
-        )?;
-        Some(manager)
-    };
     let mut server = HashtreeServer::new(Arc::clone(&store), opts.bind_address.clone())
         .with_server_mode(config.server.mode)
         .with_hash_get_enabled(config.server.mode.hash_get_enabled())

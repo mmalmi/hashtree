@@ -2,13 +2,293 @@
 //! `htree-cashu` helper implements.
 
 use async_trait::async_trait;
-use cashu_service::CashuPaymentClient;
+use cashu_service::{
+    CashuMintBalance, CashuPaymentClient, CashuReceivedPayment, CashuSentPayment,
+};
+use hashtree_core::sha256;
 
+use crate::message::PaymentId;
 use crate::seller::{normalize_mint, PaymentReceiver, ReceiveError};
 use crate::wallet::{PaymentRequest, RetrievalWallet, WalletError, WalletPayment};
 
 fn failed(error: impl std::fmt::Display) -> WalletError {
     WalletError::Failed(error.to_string())
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Classify a Cashu wallet/mint error string as transient (`Unavailable`) vs
+/// permanent (`Rejected`).
+pub fn is_transient_cashu_error(err_text: &str) -> bool {
+    let lower = err_text.to_ascii_lowercase();
+    let permanent_markers = [
+        "already spent",
+        "token already",
+        "proof already",
+        "failed to parse cashu token",
+        "must contain exactly one mint",
+        "unsupported cashu token unit",
+        "invalid token",
+        "invalid proof",
+        "keyset",
+        "bad signature",
+        "invalid signature",
+        "unknown mint",
+        "insufficient",
+    ];
+    if permanent_markers.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+    let transient_markers = [
+        "timed out",
+        "timeout",
+        "connection refused",
+        "connection reset",
+        "connection closed",
+        "connect error",
+        "error sending request",
+        "dns",
+        "network",
+        "unreachable",
+        "temporarily unavailable",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "too many requests",
+        "rate limit",
+        "500",
+        "502",
+        "503",
+        "504",
+        "429",
+        "database is locked",
+        "sqlite_busy",
+        "hyper",
+        "reqwest",
+        "broken pipe",
+        "eof",
+    ];
+    transient_markers.iter().any(|m| lower.contains(m))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DurableSendError {
+    #[error("wallet balance is too low")]
+    InsufficientFunds,
+    #[error("mint send fee {send_fee_sat} sat exceeds max_fee_sat {max_fee_sat}")]
+    FeeExceeded { send_fee_sat: u64, max_fee_sat: u64 },
+    #[error("wallet/mint temporarily unavailable: {0}")]
+    Unavailable(String),
+    #[error("wallet send rejected: {0}")]
+    Rejected(String),
+}
+
+/// Request-keyed, crash-recoverable Cashu client boundary implemented by the
+/// durable `htree-cashu` helper commands (`send-request`, `recover-send`,
+/// `receive-reconcile`, `lookup-received`).
+#[async_trait]
+pub trait DurableCashuClient: Send + Sync {
+    async fn send_request(
+        &self,
+        request_id: &str,
+        mint_url: &str,
+        amount_sat: u64,
+        max_fee_sat: u64,
+        purpose: &str,
+    ) -> Result<CashuSentPayment, DurableSendError>;
+
+    async fn recover_send(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<CashuSentPayment>, DurableSendError>;
+
+    async fn revoke_payment(&self, mint_url: &str, operation_id: &str) -> Result<(), String>;
+
+    async fn mint_balance(&self, mint_url: &str) -> Result<CashuMintBalance, String>;
+
+    async fn receive_reconcile(
+        &self,
+        mint_url: &str,
+        token: &str,
+        purpose: &str,
+    ) -> Result<CashuReceivedPayment, ReceiveError>;
+
+    async fn lookup_received(
+        &self,
+        mint_url: &str,
+        token_hash_hex: &str,
+    ) -> Result<Option<u64>, ReceiveError>;
+}
+
+/// Crash-safe Cashu wallet using request-keyed sends, exact `max_fee_sat`
+/// enforcement, and durable `recover(payment_id)` for paid retrieval.
+pub struct DurableCashuWallet<C> {
+    client: C,
+    mints: Vec<String>,
+}
+
+impl<C> DurableCashuWallet<C> {
+    pub fn new(client: C, mints: Vec<String>) -> Self {
+        Self { client, mints }
+    }
+}
+
+#[async_trait]
+impl<C: DurableCashuClient> RetrievalWallet for DurableCashuWallet<C> {
+    async fn pay(&self, request: &PaymentRequest) -> Result<WalletPayment, WalletError> {
+        let request_id = format!("retrieval:{}", hex_encode(&request.payment_id));
+        if let Some(existing) = self
+            .client
+            .recover_send(&request_id)
+            .await
+            .map_err(failed)?
+        {
+            return Ok(WalletPayment {
+                mint_url: existing.mint_url,
+                token: existing.token,
+                amount_sat: existing.amount_sat,
+                fee_sat: existing.send_fee_sat,
+                reclaim_id: Some(existing.operation_id),
+            });
+        }
+
+        let accepted = |own: &&String| {
+            request
+                .mints
+                .iter()
+                .map(|mint| normalize_mint(mint))
+                .any(|mint| mint == normalize_mint(own))
+        };
+        let mut trusted = false;
+        let mut last_fee_err: Option<DurableSendError> = None;
+        for mint in self.mints.iter().filter(accepted) {
+            trusted = true;
+            let balance = self.client.mint_balance(mint).await.map_err(failed)?;
+            let needed_sat = request.amount_sat.saturating_add(request.max_fee_sat);
+            if balance.balance_sat < needed_sat {
+                continue;
+            }
+            match self
+                .client
+                .send_request(
+                    &request_id,
+                    mint,
+                    request.amount_sat,
+                    request.max_fee_sat,
+                    "retrieval",
+                )
+                .await
+            {
+                Ok(sent) => {
+                    return Ok(WalletPayment {
+                        mint_url: sent.mint_url,
+                        token: sent.token,
+                        amount_sat: sent.amount_sat,
+                        fee_sat: sent.send_fee_sat,
+                        reclaim_id: Some(sent.operation_id),
+                    });
+                }
+                Err(DurableSendError::InsufficientFunds) => continue,
+                Err(err @ DurableSendError::FeeExceeded { .. }) => {
+                    last_fee_err = Some(err);
+                    continue;
+                }
+                Err(err) => return Err(failed(err)),
+            }
+        }
+        if let Some(err) = last_fee_err {
+            return Err(failed(err));
+        }
+        Err(match trusted {
+            true => WalletError::InsufficientFunds,
+            false => WalletError::NoAcceptedMint,
+        })
+    }
+
+    async fn recover(&self, payment_id: &PaymentId) -> Result<Option<WalletPayment>, WalletError> {
+        let request_id = format!("retrieval:{}", hex_encode(payment_id));
+        let found = self
+            .client
+            .recover_send(&request_id)
+            .await
+            .map_err(failed)?;
+        Ok(found.map(|sent| WalletPayment {
+            mint_url: sent.mint_url,
+            token: sent.token,
+            amount_sat: sent.amount_sat,
+            fee_sat: sent.send_fee_sat,
+            reclaim_id: Some(sent.operation_id),
+        }))
+    }
+
+    async fn balance_sat(&self) -> Result<u64, WalletError> {
+        let mut total = 0u64;
+        for mint in &self.mints {
+            let balance = self.client.mint_balance(mint).await.map_err(failed)?;
+            total = total.saturating_add(balance.balance_sat);
+        }
+        Ok(total)
+    }
+
+    async fn reclaim(&self, payment: &WalletPayment) -> Result<(), WalletError> {
+        let operation = payment
+            .reclaim_id
+            .as_deref()
+            .ok_or_else(|| failed("payment has no reclaim id"))?;
+        self.client
+            .revoke_payment(&payment.mint_url, operation)
+            .await
+            .map_err(failed)
+    }
+}
+
+/// Crash-safe Cashu receiver that validates token mint/unit before touching the
+/// wallet, preserves `Unavailable` vs `Rejected`, and reconciles already-received
+/// tokens after a crash via `already_received`.
+pub struct DurableCashuReceiver<C> {
+    client: C,
+}
+
+impl<C> DurableCashuReceiver<C> {
+    pub fn new(client: C) -> Self {
+        Self { client }
+    }
+}
+
+#[async_trait]
+impl<C: DurableCashuClient> PaymentReceiver for DurableCashuReceiver<C> {
+    async fn receive(&self, mint_url: &str, token: &str) -> Result<u64, ReceiveError> {
+        validate_cashu_token_mint(token, mint_url)?;
+        let received = self
+            .client
+            .receive_reconcile(mint_url, token, "retrieval")
+            .await?;
+        if received.unit != "sat" || normalize_mint(&received.mint_url) != normalize_mint(mint_url)
+        {
+            return Err(ReceiveError::Rejected(
+                "token belongs to another mint or unit".into(),
+            ));
+        }
+        Ok(received.amount_sat)
+    }
+
+    async fn already_received(
+        &self,
+        mint_url: &str,
+        token: &str,
+    ) -> Result<Option<u64>, ReceiveError> {
+        validate_cashu_token_mint(token, mint_url)?;
+        let token_hash = hex_encode(&sha256(token.trim().as_bytes()));
+        self.client.lookup_received(mint_url, &token_hash).await
+    }
 }
 
 /// Pays providers from a Cashu wallet, using only the mints it was given.
@@ -51,6 +331,16 @@ impl<C: CashuPaymentClient> RetrievalWallet for CashuWallet<C> {
                 .send_payment(mint, request.amount_sat)
                 .await
                 .map_err(failed)?;
+            if sent.send_fee_sat > request.max_fee_sat {
+                let _ = self
+                    .client
+                    .revoke_payment(&sent.mint_url, &sent.operation_id)
+                    .await;
+                return Err(failed(format!(
+                    "mint send fee {} sat exceeds max_fee_sat {}",
+                    sent.send_fee_sat, request.max_fee_sat
+                )));
+            }
             return Ok(WalletPayment {
                 mint_url: sent.mint_url,
                 token: sent.token,
@@ -109,7 +399,14 @@ impl<C: CashuPaymentClient> PaymentReceiver for CashuReceiver<C> {
             .client
             .receive_payment(token)
             .await
-            .map_err(|_| ReceiveError::Rejected("payment token was rejected".into()))?;
+            .map_err(|err| {
+                let detail = err.to_string();
+                if is_transient_cashu_error(&detail) {
+                    ReceiveError::Unavailable(detail)
+                } else {
+                    ReceiveError::Rejected("payment token was rejected".into())
+                }
+            })?;
         if received.unit != "sat" || normalize_mint(&received.mint_url) != normalize_mint(mint_url)
         {
             return Err(ReceiveError::Rejected(
@@ -122,7 +419,7 @@ impl<C: CashuPaymentClient> PaymentReceiver for CashuReceiver<C> {
 
 const MAX_DECODED_TOKEN_BYTES: usize = 64 * 1024;
 
-fn validate_cashu_token_mint(token: &str, expected_mint: &str) -> Result<(), ReceiveError> {
+pub fn validate_cashu_token_mint(token: &str, expected_mint: &str) -> Result<(), ReceiveError> {
     let token = token.trim();
     let expected = normalize_mint(expected_mint);
     if let Some(payload) = token.strip_prefix("cashuB") {
@@ -616,6 +913,111 @@ mod tests {
         let token = format!("cashuB{}", encode_base64url(&cbor));
         assert!(validate_cashu_token_mint(&token, "https://mint.example").is_err());
         assert!(validate_cashu_token_mint(&token, "https://evil.test").is_ok());
+    }
+
+    struct StubClient {
+        fee_sat: u64,
+        receive_err: Option<&'static str>,
+        revoked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl CashuPaymentClient for StubClient {
+        async fn send_payment(
+            &self,
+            mint_url: &str,
+            amount_sat: u64,
+        ) -> anyhow::Result<CashuSentPayment> {
+            Ok(CashuSentPayment {
+                mint_url: mint_url.to_string(),
+                unit: "sat".to_string(),
+                amount_sat,
+                send_fee_sat: self.fee_sat,
+                operation_id: "op-stub".to_string(),
+                token: "cashuBstub".to_string(),
+            })
+        }
+
+        async fn receive_payment(
+            &self,
+            _encoded_token: &str,
+        ) -> anyhow::Result<CashuReceivedPayment> {
+            if let Some(msg) = self.receive_err {
+                anyhow::bail!("{msg}");
+            }
+            Ok(CashuReceivedPayment {
+                mint_url: "https://mint.example".to_string(),
+                unit: "sat".to_string(),
+                amount_sat: 5,
+            })
+        }
+
+        async fn revoke_payment(&self, _mint_url: &str, _operation_id: &str) -> anyhow::Result<()> {
+            self.revoked
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn mint_balance(&self, mint_url: &str) -> anyhow::Result<CashuMintBalance> {
+            Ok(CashuMintBalance {
+                mint_url: mint_url.to_string(),
+                unit: "sat".to_string(),
+                balance_sat: 100,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cashu_wallet_revokes_and_fails_when_send_fee_exceeds_max_fee_sat() {
+        let revoked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wallet = CashuWallet::new(
+            StubClient {
+                fee_sat: 5,
+                receive_err: None,
+                revoked: revoked.clone(),
+            },
+            vec!["https://mint.example".into()],
+        );
+        let req = PaymentRequest {
+            provider: "p".into(),
+            mints: vec!["https://mint.example".into()],
+            amount_sat: 10,
+            max_fee_sat: 1,
+            lock: None,
+            payment_id: [1u8; 16],
+        };
+        let err = wallet.pay(&req).await.unwrap_err();
+        assert!(err.to_string().contains("exceeds max_fee_sat"));
+        assert_eq!(revoked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cashu_receiver_preserves_unavailable_for_transient_errors() {
+        let raw = r#"{"token":[{"mint":"https://mint.example","proofs":[]}],"unit":"sat"}"#;
+        let token = format!("cashuA{}", encode_base64url(raw.as_bytes()));
+        let transient_receiver = CashuReceiver::new(StubClient {
+            fee_sat: 0,
+            receive_err: Some("error sending request: 503 Service Unavailable"),
+            revoked: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        assert!(matches!(
+            transient_receiver
+                .receive("https://mint.example", &token)
+                .await,
+            Err(ReceiveError::Unavailable(_))
+        ));
+
+        let permanent_receiver = CashuReceiver::new(StubClient {
+            fee_sat: 0,
+            receive_err: Some("Token already spent"),
+            revoked: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        assert!(matches!(
+            permanent_receiver
+                .receive("https://mint.example", &token)
+                .await,
+            Err(ReceiveError::Rejected(_))
+        ));
     }
 
     fn encode_base64url(bytes: &[u8]) -> String {

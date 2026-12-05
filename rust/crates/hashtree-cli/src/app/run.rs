@@ -641,13 +641,27 @@ fn run_command(
                 fips_peer_ids,
             )
             .await?;
-            let paid_retrieval = match hashtree_cli::paid_retrieval::start_daemon_with_keys(
+            let buckets = if pool_audit_read_only {
+                None
+            } else {
+                let manager = Arc::new(hashtree_cli::storage_buckets::open_bucket_manager(
+                    &data_dir,
+                    &config.storage,
+                )?);
+                let _ = hashtree_cli::storage_buckets::run_bucket_expiry_sweep(
+                    manager.as_ref(),
+                    store.as_ref(),
+                )?;
+                Some(manager)
+            };
+            let paid_retrieval = match hashtree_cli::paid_retrieval::start_daemon_with_keys_and_buckets(
                 &config,
                 &data_dir,
                 &bind_address,
                 fips_handle.as_ref(),
                 &store,
                 Some(&keys),
+                buckets.clone(),
             )
             .await
             {
@@ -683,20 +697,6 @@ fn run_command(
                 nostr_cache,
             )
             .await?;
-
-            let buckets = if pool_audit_read_only {
-                None
-            } else {
-                let manager = Arc::new(hashtree_cli::storage_buckets::open_bucket_manager(
-                    &data_dir,
-                    &config.storage,
-                )?);
-                let _ = hashtree_cli::storage_buckets::run_bucket_expiry_sweep(
-                    manager.as_ref(),
-                    store.as_ref(),
-                )?;
-                Some(manager)
-            };
 
             // Set up server with allowed pubkeys for blossom write access
             let mut server = HashtreeServer::new(Arc::clone(&store), bind_address.clone())

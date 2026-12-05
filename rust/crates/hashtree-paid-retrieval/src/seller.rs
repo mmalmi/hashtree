@@ -275,6 +275,27 @@ impl PaidSeller {
         self.inner.books.flush()
     }
 
+    /// Read-only check whether `account` can currently cover a blob of `size`
+    /// bytes (via balance, grace, or redelivery window) before loading the body.
+    pub fn can_cover(
+        &self,
+        account: &AccountId,
+        peer: Option<&str>,
+        content: &ContentHash,
+        size: u64,
+        max_msat: u64,
+    ) -> bool {
+        let price_msat = self.inner.config.tariff.price_msat(size);
+        self.inner.books.ledger().can_cover(
+            account,
+            peer,
+            content,
+            price_msat,
+            max_msat,
+            Instant::now(),
+        )
+    }
+
     /// Charge `account` for one unit of `size` bytes named by `content`, or
     /// say what it would take. Call it before sending the unit and send only
     /// on [`Sale::Charged`]. `peer` is the transport-authenticated identity of

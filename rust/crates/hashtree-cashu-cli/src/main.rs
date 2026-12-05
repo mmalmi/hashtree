@@ -1,4 +1,5 @@
 mod cashu_cli;
+mod durable;
 
 use anyhow::Result;
 use cashu_cli::{
@@ -123,6 +124,49 @@ enum InternalCommands {
         #[arg(long)]
         operation_id: String,
     },
+    /// Durable request-keyed send with exact max_fee_sat enforcement and purpose tagging.
+    SendRequest {
+        #[arg(long)]
+        request_id: String,
+        #[arg(long)]
+        mint: String,
+        #[arg(long)]
+        amount_sat: u64,
+        #[arg(long, default_value_t = 0)]
+        max_fee_sat: u64,
+        #[arg(long, default_value = "retrieval")]
+        purpose: String,
+    },
+    /// Recover a previously sent token by stable request_id after a crash.
+    RecoverSend {
+        #[arg(long)]
+        request_id: String,
+    },
+    /// Revoke an unredeemed token created by send-request.
+    RevokeRequest {
+        #[arg(long)]
+        request_id: String,
+    },
+    /// Durable token redemption with fingerprint deduplication and rejected/unavailable classification.
+    ReceiveReconcile {
+        #[arg(long)]
+        mint: String,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        token_stdin: bool,
+        #[arg(long, default_value = "retrieval")]
+        purpose: String,
+    },
+    /// Look up whether a token hash was durably received by this wallet.
+    LookupReceived {
+        #[arg(long)]
+        mint: String,
+        #[arg(long)]
+        token_hash: String,
+    },
+    /// Summarize durable wallet sends and receives grouped by purpose.
+    PurposeSummary,
     MintAdd {
         url: String,
         #[arg(long = "default")]
@@ -243,6 +287,57 @@ async fn main() -> Result<()> {
             InternalCommands::Revoke { mint, operation_id } => {
                 let revoked_sat = revoke_pending_payment(&data_dir, &mint, &operation_id).await?;
                 println!("{}", json!({ "revoked_sat": revoked_sat }));
+            }
+            InternalCommands::SendRequest {
+                request_id,
+                mint,
+                amount_sat,
+                max_fee_sat,
+                purpose,
+            } => {
+                let result = durable::send_request(
+                    &data_dir,
+                    &request_id,
+                    &mint,
+                    amount_sat,
+                    max_fee_sat,
+                    &purpose,
+                )
+                .await?;
+                println!("{}", serde_json::to_string(&result)?);
+            }
+            InternalCommands::RecoverSend { request_id } => {
+                let result = durable::recover_send(&data_dir, &request_id)?;
+                println!("{}", serde_json::to_string(&result)?);
+            }
+            InternalCommands::RevokeRequest { request_id } => {
+                let result = durable::revoke_request(&data_dir, &request_id).await?;
+                println!("{}", serde_json::to_string(&result)?);
+            }
+            InternalCommands::ReceiveReconcile {
+                mint,
+                token,
+                token_stdin,
+                purpose,
+            } => {
+                let token = if token_stdin {
+                    let mut buf = String::new();
+                    tokio::io::stdin().read_to_string(&mut buf).await?;
+                    buf.trim().to_string()
+                } else {
+                    token.ok_or_else(|| anyhow::anyhow!("missing --token or --token-stdin"))?
+                };
+                let result =
+                    durable::receive_reconcile(&data_dir, &mint, &token, &purpose).await?;
+                println!("{}", serde_json::to_string(&result)?);
+            }
+            InternalCommands::LookupReceived { mint, token_hash } => {
+                let result = durable::lookup_received(&data_dir, &mint, &token_hash)?;
+                println!("{}", serde_json::to_string(&result)?);
+            }
+            InternalCommands::PurposeSummary => {
+                let result = durable::purpose_summary(&data_dir)?;
+                println!("{}", serde_json::to_string(&result)?);
             }
             InternalCommands::MintAdd { url, make_default } => {
                 add_mint(&mut config, &url, make_default)?;

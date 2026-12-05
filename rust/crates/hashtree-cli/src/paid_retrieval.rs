@@ -7,6 +7,8 @@
 
 #[cfg(test)]
 mod command_tests;
+#[cfg(test)]
+mod durable_tests;
 mod commands;
 mod config;
 pub mod credit;
@@ -24,13 +26,13 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 use anyhow::{bail, Context, Result};
-use cashu_service::CashuHelperClient;
+use hashtree_buckets::{BucketManager, ReadEndpoint};
 use hashtree_core::{BlobReply, BlobRequest, BlobRoute, Store, StoreBlobRoute, StoreError};
 use hashtree_network::{BlobRouteCost, BlobRouteEntry, BlobRouter, BlobRouterConfig};
 use hashtree_paid_retrieval::{
-    CashuReceiver, CashuWallet, FileAccountStore, FileLedgerStore, FipsPaidBlobService,
-    FipsPaidConfig, LimitedWallet, PaidBlobProvider, PaidBlobRoute, PaidBlobTransport,
-    PaymentReceiver, RetrievalWallet, SpendingLimit,
+    DurableCashuReceiver, DurableCashuWallet, FileAccountStore, FileLedgerStore,
+    FipsPaidBlobService, FipsPaidConfig, LimitedWallet, PaidBlobProvider, PaidBlobRoute,
+    PaidBlobTransport, PaymentReceiver, RetrievalWallet, SpendingLimit,
 };
 
 pub use commands::{clear_block, ensure_accounts_free, offline_status, settle, ClearedBlock};
@@ -45,9 +47,11 @@ pub use http::{paid_blob_endpoint, HttpPaidTransport, PAID_BLOB_HTTP_PATH};
 pub use spend_store::FileSpendStore;
 pub use status::format_paid_status;
 
+use crate::cashu_helper::DurableCashuHelperClient;
 use crate::config::Config;
 use crate::fips_transport::{BlockingStoreRoute, DaemonFipsHandle};
 use crate::storage::HashtreeStore;
+use crate::storage_buckets::BucketScopedRoute;
 
 /// Same-host priority of the paid capability, as for the free blob service.
 const SAME_HOST_PROVIDER_PRIORITY: i16 = 100;
@@ -238,7 +242,21 @@ pub async fn start_daemon_with_keys(
     store: &Arc<HashtreeStore>,
     keys: Option<&nostr::Keys>,
 ) -> Result<Option<Arc<DaemonPaidRetrieval>>> {
-    let cashu = start_daemon_cashu(config, data_dir, bind_address, fips, store).await?;
+    start_daemon_with_keys_and_buckets(config, data_dir, bind_address, fips, store, keys, None)
+        .await
+}
+
+pub async fn start_daemon_with_keys_and_buckets(
+    config: &Config,
+    data_dir: &Path,
+    bind_address: &str,
+    fips: Option<&DaemonFipsHandle>,
+    store: &Arc<HashtreeStore>,
+    keys: Option<&nostr::Keys>,
+    buckets: Option<Arc<BucketManager>>,
+) -> Result<Option<Arc<DaemonPaidRetrieval>>> {
+    let cashu =
+        start_daemon_cashu(config, data_dir, bind_address, fips, store, buckets).await?;
     let Some(credit) = &config.paid_retrieval.credit else {
         return Ok(cashu);
     };
@@ -273,6 +291,7 @@ async fn start_daemon_cashu(
     bind_address: &str,
     fips: Option<&DaemonFipsHandle>,
     store: &Arc<HashtreeStore>,
+    buckets: Option<Arc<BucketManager>>,
 ) -> Result<Option<Arc<DaemonPaidRetrieval>>> {
     let wallet_mints = &config.cashu.accepted_mints;
     let settings =
@@ -281,17 +300,19 @@ async fn start_daemon_cashu(
     let Some(settings) = settings else {
         return Ok(None);
     };
-    let helper = CashuHelperClient::discover(data_dir)
+    let helper = DurableCashuHelperClient::discover(data_dir)
         .context("Paid retrieval needs the htree-cashu wallet helper")?;
     let trusted_mints = settings.client.as_ref().map(|client| &client.policy.mints);
-    let wallet = CashuWallet::new(helper.clone(), trusted_mints.cloned().unwrap_or_default());
-    let started = start_paid_retrieval(
+    let wallet =
+        DurableCashuWallet::new(helper.clone(), trusted_mints.cloned().unwrap_or_default());
+    let started = start_paid_retrieval_with_buckets(
         settings,
         bind_address,
         fips,
         store,
+        buckets,
         Arc::new(wallet),
-        Arc::new(CashuReceiver::new(helper)),
+        Arc::new(DurableCashuReceiver::new(helper)),
     )
     .await
     .context("Paid retrieval is configured but cannot start")?;
@@ -304,6 +325,19 @@ pub(crate) async fn start_paid_retrieval(
     bind_address: &str,
     fips: Option<&DaemonFipsHandle>,
     store: &Arc<HashtreeStore>,
+    wallet: Arc<dyn RetrievalWallet>,
+    receiver: Arc<dyn PaymentReceiver>,
+) -> Result<Arc<DaemonPaidRetrieval>> {
+    start_paid_retrieval_with_buckets(settings, bind_address, fips, store, None, wallet, receiver)
+        .await
+}
+
+pub(crate) async fn start_paid_retrieval_with_buckets(
+    settings: PaidRetrievalSettings,
+    bind_address: &str,
+    fips: Option<&DaemonFipsHandle>,
+    store: &Arc<HashtreeStore>,
+    buckets: Option<Arc<BucketManager>>,
     wallet: Arc<dyn RetrievalWallet>,
     receiver: Arc<dyn PaymentReceiver>,
 ) -> Result<Arc<DaemonPaidRetrieval>> {
@@ -336,7 +370,7 @@ pub(crate) async fn start_paid_retrieval(
         providers.any(|peer| matches!(peer.place, ProviderPlace::Fips { .. }))
     });
     let selling = match settings.provider {
-        Some(provider) => Some(open_provider(provider, store, receiver)?),
+        Some(provider) => Some(open_provider(provider, store, buckets, receiver)?),
         None => None,
     };
     let carrier = FipsPaidConfig::default();
@@ -400,22 +434,44 @@ pub(crate) async fn start_paid_retrieval(
 fn open_provider(
     settings: ProviderSettings,
     store: &Arc<HashtreeStore>,
+    buckets: Option<Arc<BucketManager>>,
     receiver: Arc<dyn PaymentReceiver>,
 ) -> Result<SellingSide> {
     fs::create_dir_all(&settings.ledger_dir).context("Failed to create the paid ledger")?;
     keep_private(&settings.ledger_dir)?;
     let ledger = FileLedgerStore::open(&settings.ledger_dir)
         .context("Failed to open the paid ledger (is another daemon using it?)")?;
-    // Only what this node stores is sold; a sale never searches the mesh.
+    // Only what this node stores AND allows on PaidRetrieval is sold;
+    // private/owner-only blobs are never quoted or read.
     let local = StoreBlobRoute::new(store.store_arc());
-    let source: Arc<dyn BlobRoute> = Arc::new(BlockingStoreRoute(Arc::new(local)));
+    let base_source: Arc<dyn BlobRoute> = Arc::new(BlockingStoreRoute(Arc::new(local)));
+    let source: Arc<dyn BlobRoute> = match buckets.clone() {
+        Some(mgr) => Arc::new(BucketScopedRoute::new(
+            base_source,
+            mgr,
+            ReadEndpoint::PaidRetrieval,
+            None,
+        )),
+        None => base_source,
+    };
+    let probe_store = Arc::clone(store);
+    let probe_buckets = buckets;
+    let size_probe: hashtree_paid_retrieval::BlobSizeProbe = Arc::new(move |hash| {
+        if let Some(mgr) = probe_buckets.as_deref() {
+            if !mgr.allows_read(hash, None, ReadEndpoint::PaidRetrieval) {
+                return None;
+            }
+        }
+        probe_store.blob_size(hash).ok().flatten()
+    });
     let provider = PaidBlobProvider::open(
         source.clone(),
         receiver.clone(),
         settings.config.clone(),
         Arc::new(ledger),
     )
-    .context("Failed to read the paid ledger")?;
+    .context("Failed to read the paid ledger")?
+    .with_size_probe(size_probe.clone());
     let http_provider = if settings.http {
         let http_ledger_dir = settings.ledger_dir.join("http");
         fs::create_dir_all(&http_ledger_dir).context("Failed to create the HTTP paid ledger")?;
@@ -424,7 +480,8 @@ fn open_provider(
             .context("Failed to open the HTTP paid ledger")?;
         Some(
             PaidBlobProvider::open(source, receiver, settings.config, Arc::new(http_ledger))
-                .context("Failed to read the HTTP paid ledger")?,
+                .context("Failed to read the HTTP paid ledger")?
+                .with_size_probe(size_probe),
         )
     } else {
         None

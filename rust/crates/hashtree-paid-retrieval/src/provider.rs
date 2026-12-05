@@ -4,12 +4,17 @@ use std::collections::HashSet;
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use hashtree_core::{sha256, BlobReply, BlobRequest, BlobRoute, BLOB_MAX_BYTES};
+use hashtree_core::{sha256, BlobReply, BlobRequest, BlobRoute, Hash, BLOB_MAX_BYTES};
 
 use crate::ledger::AccountBalance;
 use crate::message::{AccountId, ContentHash, Credit, ErrorCode, Payment, Quote, Reply, Request};
 use crate::seller::{account_for_peer, PaidSeller, PaymentReceiver, ProviderConfig, Sale};
 use crate::store::LedgerStore;
+
+/// Optional metadata probe returning the authorized byte size of a blob before
+/// loading its body bytes (so unfunded probes quote without reading 16 MiB and
+/// private blobs return `NoResult` without touching the backing store).
+pub type BlobSizeProbe = Arc<dyn Fn(&Hash) -> Option<u64> + Send + Sync>;
 
 /// Answers paid-retrieval requests for Hashtree blobs. Cheap to clone.
 ///
@@ -21,6 +26,7 @@ pub struct PaidBlobProvider {
     /// Accounts bound to transport-authenticated peers; unauthenticated
     /// requests may never reference them by explicit bearer id.
     peer_accounts: Arc<Mutex<HashSet<AccountId>>>,
+    size_probe: Option<BlobSizeProbe>,
 }
 
 impl PaidBlobProvider {
@@ -34,6 +40,7 @@ impl PaidBlobProvider {
             source,
             seller: PaidSeller::new(receiver, config),
             peer_accounts: Arc::new(Mutex::new(HashSet::new())),
+            size_probe: None,
         }
     }
 
@@ -49,7 +56,15 @@ impl PaidBlobProvider {
             source,
             seller: PaidSeller::open(receiver, config, store)?,
             peer_accounts: Arc::new(Mutex::new(HashSet::new())),
+            size_probe: None,
         })
+    }
+
+    /// Attach a metadata size probe so missing/unauthorized hashes return
+    /// `NoResult` and unfunded probes return `Quote` without reading the blob body.
+    pub fn with_size_probe(mut self, probe: BlobSizeProbe) -> Self {
+        self.size_probe = Some(probe);
+        self
     }
 
     /// The accounts and payment handling behind this provider.
@@ -149,6 +164,27 @@ impl PaidBlobProvider {
         let Some(hash) = content.sha256() else {
             return Reply::NoResult { hash: content };
         };
+        if let Some(probe) = &self.size_probe {
+            let Some(size) = probe(&hash) else {
+                return Reply::NoResult { hash: content };
+            };
+            if size as usize > BLOB_MAX_BYTES {
+                return Reply::NoResult { hash: content };
+            }
+            if payment.is_none()
+                && !self
+                    .seller
+                    .can_cover(&account, peer, &content, size, max_msat)
+            {
+                return match self.seller.charge(&account, peer, content, size, max_msat) {
+                    Sale::Quote(quote) => Reply::Quote(quote),
+                    Sale::Full => Reply::error(ErrorCode::Full, "no room for another account"),
+                    Sale::Charged { .. } => {
+                        unreachable!("can_cover was false")
+                    }
+                };
+            }
+        }
         let data = match self.source.route(BlobRequest { hash, htl }).await {
             Ok(BlobReply::Data(data)) if data.len() <= BLOB_MAX_BYTES => data,
             Ok(_) => return Reply::NoResult { hash: content },

@@ -45,7 +45,10 @@ pub use account::{
 pub use account_store::FileAccountStore;
 pub use buyer::{InFlight, PaidBuyer};
 #[cfg(feature = "cashu")]
-pub use cashu::{CashuReceiver, CashuWallet};
+pub use cashu::{
+    is_transient_cashu_error, validate_cashu_token_mint, CashuReceiver, CashuWallet,
+    DurableCashuClient, DurableCashuReceiver, DurableCashuWallet, DurableSendError,
+};
 pub use client::PaidBlobRoute;
 #[cfg(feature = "fips")]
 pub use fips::{
@@ -60,7 +63,7 @@ pub use message::{
     METHOD_CASHU, PROTOCOL,
 };
 pub use price::{BytePrice, Tariff};
-pub use provider::PaidBlobProvider;
+pub use provider::{BlobSizeProbe, PaidBlobProvider};
 pub use seller::{
     account_for_peer, PaidSeller, PaymentReceiver, ProviderConfig, ReceiveError, Sale,
 };

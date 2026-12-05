@@ -17,6 +17,13 @@ cashu-service = { workspace = true, default-features = false, features = ["walle
 hashtree-config.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+hex.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[dev-dependencies]
+cashu-service = { workspace = true, default-features = false, features = ["wallet", "simulation"] }
+tempfile.workspace = true
