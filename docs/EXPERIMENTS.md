@@ -2,6 +2,37 @@
 
 This file records performance and behavior experiments without identifying data. Do not store pubkeys, secrets, IP addresses, private hostnames, exact private repo names, or raw content hashes here unless explicitly requested.
 
+## 2026-12-05 — Historical Nostr archive catch-up (`htree nostr-index catch-up`) end-to-end throughput on mirrored HDD
+
+Iteratively profiled and optimized the durable historical Nostr archive catch-up pipeline (~28.4M indexed events, ~83.9M `by-tag` entries, 9 B-tree projections, mirrored HDD RAID1 with strict `HTREE_LMDB_NO_SYNC=0` / `HTREE_LMDB_NO_META_SYNC=0` durability and 8 GiB / 12 GiB memory bounds) across three production-verified iterations:
+
+Root causes identified:
+- **Relay fetch head-of-line blocking**: querying one author across all relays stalled on slow/rate-limited relays instead of pipelining batches per relay.
+- **Double catalog commit & redundant `last_accessed` B-tree writes**: `PoolStore` committed `Pending` then `Stored` across two catalog `fdatasync()` barriers, and optimistic bulk puts wrote a cold ~19 GB `last_accessed` B-tree even when physical space eviction did not use it.
+- **Repeated cold B-tree & pack reads**: `ReadPreviousEvents` re-read committed non-replaceable blobs from packs; `ExternalBlobConfig` reopened pack files on every blob read; `BTree` lookups and updates issued uncoordinated single-key `Store::get` calls across 64 workers instead of pack-elevator-sorted batch sweeps; `CollectionWriter` updated 9 trees serially or contended across trees on large batches.
+- **Small commit granularity**: committing every 64 authors / 1,024 events amplified upper-branch dirty LMDB pages and `fdatasync()` barriers per author; 32,768-blob pool chunking split 256-author flushes across two commits.
+
+Changes applied (`81f0fce9`, `0c9acdb0`, `95cac801`, `c4a27b68`, plus 256-author publication batching):
+- **Iteration 1 (`81f0fce9`)**: member-first single catalog commit, 4 MiB chunked pack writes, `Store::has_committed_many` skipping pack reads for committed non-replaceables, write-through `CatchupReadCache`, concurrent 9-tree compaction probe, per-relay batched multi-author prefetch (`--relay-fetch-batch-size 16`), overlapped pubsub+outbox discovery.
+- **Iteration 2A (`0c9acdb0`)**: `skip_last_accessed_on_optimistic_put` when physical space is tracked (stopping growth on the 19 GB `last_accessed` table), bounded 256-entry `PackFdCache`, parallel 9-tree `CollectionWriter` updates for small batches, parallel `persist_bytes_batch` coverage fsyncs, tighter outbox timeouts + connection prewarm.
+- **Iteration 2B**: raised recurring publication & author commit batch size `64 → 256` and `index_commit_batch_size` `1,024 → 16,384` (1 single index commit per 256 authors).
+- **Iteration 3 (`95cac801`, `c4a27b68`)**: added `Store::supports_batch_get` / `Store::get_many` and `HashTree::list_directories_batch`, wired `BTree` bulk lookups and updates to pure level-by-level BFS waves (up to 8,192 nodes/wave) backed by globally `(pack_name, offset)` elevator-sorted `LmdbBlobStore::get_many_sync`, `PoolStore::get_many_sync`, `ReadOnlyPoolStore::get_many_sync`, `PoolStoreWithFallbacks::get_many_sync`, and `CatchupReadCache::get_many`; raised `POOL_PUT_MANY_COMMIT_CHUNK` `32,768 → 65,536` (~530 MiB worst-case dirty LMDB pages) and aligned `--index-write-buffer-mib` up to `512` MiB across both `catch-up` and `append-forward`.
+
+Before vs after (live production archive catch-up runs on mirrored HDD, full durability enabled):
+
+| Stage | Batch authors / events / tag changes | Pre-flush reads (`Reconcile` + `Lookup` + `UpdateIndex`) | `FlushCommit` (new blobs) | Forward drain (32 evts) | Historical throughput |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Baseline (64 authors, 1,024-evt commits) | 64 / ~1,500 | `compact` 70s, `ReadPrev` 80–452s | Multi-commit | 264s | ~134 authors/hr (~3,160 events/hr) |
+| Iter 1 (`81f0fce9`, 64 authors) | 128 / 3,924 (2 batches) | `compact` 7–16s, `ReadPrev` 0.2–2.1s | Single-catalog | 93s | 183 authors/hr (5,620 events/hr) |
+| Iter 2A (`0c9acdb0`, 64 authors, heavy) | 64 / 4,917 | Fetch 26.7s, checkpoint 0.78s | 1 commit | — | 231 authors/hr (17,740 events/hr) |
+| Iter 2B (256 authors, heavy) | 256 / 11,843 / 17,529 tags | 742s (12m 22s, 111–140 cold nodes/s) | 2,738s (60.5k blobs, 2 chunks)* | 87s | 234 authors/hr (10,840 events/hr) |
+| Iter 2B (256 authors, typical) | 256 / 6,755 / 11,852 tags | 433s (7m 13s) | 958s (42.4k blobs, 2 chunks) | ~90s | 630 authors/hr (16,635 events/hr) |
+| Iter 3 (`95cac801`, 256 authors, heavy tags) | 256 / 5,574 / 18,913 tags | **285s (4m 45s; `by-tag` 214 cold nodes/s)** | **924s (43.1k blobs, 1 chunk)** | **72.4s** | **746 authors/hr (16,230 events/hr)** |
+
+\* Heavy Iter 2B flush also overlapped with ~21 MB/s background sequential host read load on the same mirrored disk.
+
+Observed physical ceiling: during the single-chunk Iteration 3 `FlushCommit`, `iostat` showed `0–1 r/s` and `~329 w/s` (4.4 KiB/op random 4 KiB LMDB B-tree page writes) at `100.0%` disk utilization. Further material speedups require either larger author batches (amortizing LMDB upper-branch writes across more authors) or placing hot LMDB metadata (`primary-catalog` / active member `data.mdb`) on SSD while keeping external blob packs on HDD.
+
 ## 2026-12-05 — FUSE filesystem (`hashtree-fuse`) caching, chunked write-back, Merkle root diff, and batched commits
 
 Profiled `hashtree-fuse` across read, write, truncate, directory traversal, negative lookup, rename, and remote `replace_root` workloads on macOS ARM64, Linux x86_64 (including real unprivileged `/dev/fuse` mounts), and Windows 11 x86_64 (default non-FUSE core).
