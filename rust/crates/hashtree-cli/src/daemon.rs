@@ -777,6 +777,13 @@ pub async fn start_embedded(opts: EmbeddedDaemonOptions) -> Result<EmbeddedDaemo
     }
     if let Some(buckets) = &buckets {
         server = server.with_buckets(Arc::clone(buckets));
+        if let Some(offer) = config.storage.leases.clone() {
+            let helper = crate::cashu_helper::DurableCashuHelperClient::discover(&opts.data_dir)
+                .context("Storage lease sales require the htree-cashu wallet helper")?;
+            let receiver: Arc<dyn hashtree_buckets::LeasePaymentReceiver> =
+                Arc::new(crate::cashu_helper::CashuLeaseReceiver::new(helper));
+            server = server.with_lease_sales(Arc::new(offer), receiver);
+        }
     }
 
     if let Some(extra) = opts.extra_routes {

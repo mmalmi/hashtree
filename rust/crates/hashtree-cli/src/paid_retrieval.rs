@@ -8,7 +8,7 @@
 #[cfg(test)]
 mod command_tests;
 #[cfg(test)]
-mod durable_tests;
+pub(crate) mod durable_tests;
 mod commands;
 mod config;
 pub mod credit;
@@ -320,6 +320,7 @@ async fn start_daemon_cashu(
 }
 
 /// [`start_daemon_paid_retrieval`] with the wallet and the receiver supplied.
+#[cfg(test)]
 pub(crate) async fn start_paid_retrieval(
     settings: PaidRetrievalSettings,
     bind_address: &str,

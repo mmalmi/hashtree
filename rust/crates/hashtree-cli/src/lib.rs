@@ -20,6 +20,7 @@ pub mod runtime_config;
 pub mod server;
 pub mod storage;
 pub mod storage_buckets;
+pub mod storage_lease_client;
 pub mod sync;
 
 pub mod root_events;

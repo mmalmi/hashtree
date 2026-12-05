@@ -168,15 +168,26 @@ pub(super) async fn daemon_status(
             "total": status_counts_json(http_status.lifetime),
         }
     });
+    let leases = state.lease_offer.as_deref().map(|offer| {
+        json!({
+            "enabled": true,
+            "provider_id": offer.provider_id,
+            "accepted_mints": offer.accepted_mints,
+            "quote_ttl_secs": offer.quote_ttl_secs,
+            "plans": offer.plans,
+        })
+    });
     #[cfg(feature = "lmdb")]
     let storage = json!({
         "pool_read_fallback": state.store.pool_read_fallback_status(),
         "buckets": state.buckets.as_deref().map(crate::storage_buckets::buckets_status_json),
+        "leases": leases,
     });
     #[cfg(not(feature = "lmdb"))]
     let storage = json!({
         "pool_read_fallback": Value::Null,
         "buckets": state.buckets.as_deref().map(crate::storage_buckets::buckets_status_json),
+        "leases": leases,
     });
 
     Json(json!({

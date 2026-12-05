@@ -252,6 +252,8 @@ fn test_app_state(store: Arc<HashtreeStore>, upstream_blossom: Vec<String>) -> A
     AppState {
         store,
         buckets: None,
+        lease_offer: None,
+        lease_receiver: None,
         auth: None,
         daemon_started_at: 1_700_000_000,
         peer_mode: crate::config::ServerMode::Normal,

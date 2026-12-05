@@ -37,7 +37,7 @@ use super::ingest_filter::{
 use super::mime::get_mime_type;
 
 /// Blossom authorization event kind (NIP-98 style)
-const BLOSSOM_AUTH_KIND: u16 = 24242;
+pub(crate) const BLOSSOM_AUTH_KIND: u16 = 24242;
 
 /// Cache-Control header for immutable content-addressed data (1 year)
 const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
@@ -2959,6 +2959,8 @@ mod tests {
         AppState {
             store,
             buckets: None,
+            lease_offer: None,
+            lease_receiver: None,
             auth: None,
             daemon_started_at: 1_700_000_000,
             peer_mode: crate::config::ServerMode::Normal,

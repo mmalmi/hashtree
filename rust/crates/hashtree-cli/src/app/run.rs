@@ -23,9 +23,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::add::{run_add, AddOptions};
 use super::args::{
-    Cli, Commands, GrantCommands, IssueCommands, MirrorCommands, NostrIndexCommands, PoolCommands,
-    PoolMigrationControllerArgs, PrCommands, PwaCommands, ReleaseCommands, SocialGraphCommands,
-    SocialGraphIndexArgs, StorageCommands,
+    Cli, Commands, GrantCommands, IssueCommands, LeaseCommands, MirrorCommands, NostrIndexCommands,
+    PoolCommands, PoolMigrationControllerArgs, PrCommands, PwaCommands, ReleaseCommands,
+    SocialGraphCommands, SocialGraphIndexArgs, StorageCommands,
 };
 use super::blossom::push_to_blossom;
 use super::cashu_delegate::run_cashu_helper;
@@ -750,6 +750,14 @@ fn run_command(
             }
             if let Some(buckets) = &buckets {
                 server = server.with_buckets(Arc::clone(buckets));
+                if let Some(offer) = config.storage.leases.clone() {
+                    let helper =
+                        hashtree_cli::cashu_helper::DurableCashuHelperClient::discover(&data_dir)
+                            .context("Storage lease sales require the htree-cashu wallet helper")?;
+                    let receiver: Arc<dyn hashtree_buckets::LeasePaymentReceiver> =
+                        Arc::new(hashtree_cli::cashu_helper::CashuLeaseReceiver::new(helper));
+                    server = server.with_lease_sales(Arc::new(offer), receiver);
+                }
             }
 
             let background_services_controller = match (graph_store, social_graph_store.as_ref()) {
@@ -2609,6 +2617,135 @@ fn run_command(
                                 report.released_owner_hashes.len(),
                                 report.unclaimed_hashes.len(),
                             );
+                        }
+                    }
+                }
+                StorageCommands::Lease { command } => {
+                    let lease_client =
+                        hashtree_cli::storage_lease_client::StorageLeaseClient::new(&data_dir);
+                    match command {
+                        LeaseCommands::Terms { server, json } => {
+                            let terms = lease_client.fetch_terms(&server).await?;
+                            if json {
+                                println!("{}", serde_json::to_string_pretty(&terms)?);
+                            } else {
+                                println!("Provider: {}", terms.provider_id);
+                                println!("Accepted mints: {}", terms.accepted_mints.join(", "));
+                                println!("Quote TTL: {}s", terms.quote_ttl_secs);
+                                for plan in &terms.plans {
+                                    println!(
+                                        "  {} ({}) bucket={} quota={}B term={}s price={} sat grace={}s avail={}B",
+                                        plan.plan_id,
+                                        plan.label,
+                                        plan.bucket,
+                                        plan.quota_bytes,
+                                        plan.term_secs,
+                                        plan.price_sat,
+                                        plan.restore_terms.grace_secs,
+                                        plan.available_bytes,
+                                    );
+                                }
+                            }
+                        }
+                        LeaseCommands::Buy {
+                            server,
+                            plan,
+                            mint,
+                            max_fee_sat,
+                            purchase_id,
+                        } => {
+                            let (keys, _) = ensure_keys()?;
+                            let cashu =
+                                hashtree_cli::cashu_helper::DurableCashuHelperClient::discover(
+                                    &data_dir,
+                                )?;
+                            let receipt = lease_client
+                                .buy_or_renew(
+                                    &server,
+                                    &keys,
+                                    &cashu,
+                                    &plan,
+                                    None,
+                                    mint.as_deref(),
+                                    max_fee_sat,
+                                    purchase_id,
+                                )
+                                .await?;
+                            println!("{}", serde_json::to_string_pretty(&receipt)?);
+                        }
+                        LeaseCommands::Renew {
+                            server,
+                            grant_id,
+                            plan,
+                            mint,
+                            max_fee_sat,
+                            purchase_id,
+                        } => {
+                            let (keys, _) = ensure_keys()?;
+                            let cashu =
+                                hashtree_cli::cashu_helper::DurableCashuHelperClient::discover(
+                                    &data_dir,
+                                )?;
+                            let receipt = lease_client
+                                .buy_or_renew(
+                                    &server,
+                                    &keys,
+                                    &cashu,
+                                    &plan,
+                                    Some(grant_id),
+                                    mint.as_deref(),
+                                    max_fee_sat,
+                                    purchase_id,
+                                )
+                                .await?;
+                            println!("{}", serde_json::to_string_pretty(&receipt)?);
+                        }
+                        LeaseCommands::Status { server, json } => {
+                            let local =
+                                hashtree_cli::storage_lease_client::load_local_purchases(&data_dir)?;
+                            let remote = if let Some(ref srv) = server {
+                                let (keys, _) = ensure_keys()?;
+                                Some(lease_client.fetch_grants(srv, &keys).await?)
+                            } else {
+                                None
+                            };
+                            if json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&serde_json::json!({
+                                        "local_purchases": local.values().collect::<Vec<_>>(),
+                                        "remote_grants": remote,
+                                    }))?
+                                );
+                            } else {
+                                println!("Local lease purchases: {}", local.len());
+                                for rec in local.values() {
+                                    println!(
+                                        "  {} plan={} status={:?} price={} sat grant={:?} expires={:?}",
+                                        rec.purchase_id,
+                                        rec.plan_id,
+                                        rec.status,
+                                        rec.price_sat,
+                                        rec.grant_id,
+                                        rec.expires_at,
+                                    );
+                                }
+                                if let Some(grants) = remote {
+                                    println!("Remote grants: {}", grants.len());
+                                    for g in grants {
+                                        println!(
+                                            "  {} bucket={} state={:?} used={}/{}B expires={:?} grace_until={:?}",
+                                            g.grant_id,
+                                            g.bucket,
+                                            g.state,
+                                            g.used_bytes,
+                                            g.quota_bytes,
+                                            g.expires_at,
+                                            g.grace_until,
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }

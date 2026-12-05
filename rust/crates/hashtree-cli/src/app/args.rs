@@ -1020,6 +1020,69 @@ pub(crate) enum StorageCommands {
         #[command(subcommand)]
         command: GrantCommands,
     },
+    /// Query, purchase, renew, and audit fixed-term prepaid storage leases
+    Lease {
+        #[command(subcommand)]
+        command: LeaseCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum LeaseCommands {
+    /// Fetch advertised fixed-term storage lease plans and restore/grace terms from a node
+    Terms {
+        /// Storage provider HTTP URL
+        server: String,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Purchase a new fixed-term storage lease from a node using Cashu
+    Buy {
+        /// Storage provider HTTP URL
+        server: String,
+        /// Plan ID from `htree storage lease terms`
+        #[arg(long)]
+        plan: String,
+        /// Optional Cashu mint URL (defaults to provider's first accepted mint)
+        #[arg(long)]
+        mint: Option<String>,
+        /// Maximum Cashu send fee in sats (default: 1)
+        #[arg(long, default_value_t = 1)]
+        max_fee_sat: u64,
+        /// Optional explicit idempotency purchase ID (for resuming/retrying)
+        #[arg(long)]
+        purchase_id: Option<String>,
+    },
+    /// Renew an existing fixed-term storage lease
+    Renew {
+        /// Storage provider HTTP URL
+        server: String,
+        /// Existing grant ID to renew
+        #[arg(long)]
+        grant_id: String,
+        /// Plan ID to renew under
+        #[arg(long)]
+        plan: String,
+        /// Optional Cashu mint URL
+        #[arg(long)]
+        mint: Option<String>,
+        /// Maximum Cashu send fee in sats (default: 1)
+        #[arg(long, default_value_t = 1)]
+        max_fee_sat: u64,
+        /// Optional explicit idempotency purchase ID
+        #[arg(long)]
+        purchase_id: Option<String>,
+    },
+    /// Inspect your storage grants on a node and local lease purchase history
+    Status {
+        /// Optional storage provider HTTP URL to query live grant status
+        #[arg(long)]
+        server: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]

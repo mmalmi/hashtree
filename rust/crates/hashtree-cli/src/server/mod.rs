@@ -16,6 +16,9 @@ mod pooled_store;
 mod request_paths;
 mod root_read_relays;
 mod status_metrics;
+pub mod storage_leases;
+#[cfg(test)]
+mod storage_lease_tests;
 mod ui;
 pub mod ws_relay;
 
@@ -242,6 +245,8 @@ impl HashtreeServer {
             state: AppState {
                 store,
                 buckets: None,
+                lease_offer: None,
+                lease_receiver: None,
                 auth: None,
                 daemon_started_at: current_unix_secs(),
                 peer_mode: crate::config::ServerMode::Normal,
@@ -372,6 +377,16 @@ impl HashtreeServer {
 
     pub fn with_buckets(mut self, buckets: Arc<hashtree_buckets::BucketManager>) -> Self {
         self.state.buckets = Some(buckets);
+        self
+    }
+
+    pub fn with_lease_sales(
+        mut self,
+        offer: Arc<hashtree_buckets::LeaseOfferConfig>,
+        receiver: Arc<dyn hashtree_buckets::LeasePaymentReceiver>,
+    ) -> Self {
+        self.state.lease_offer = Some(offer);
+        self.state.lease_receiver = Some(receiver);
         self
     }
 
@@ -614,6 +629,23 @@ impl HashtreeServer {
             .route(
                 "/paid-blob",
                 post(paid_blob::paid_blob_exchange).options(blossom::cors_preflight),
+            )
+            // Fixed-term prepaid storage lease endpoints (standard Blossom handles blob traffic).
+            .route(
+                "/storage/terms",
+                get(storage_leases::get_storage_terms).options(blossom::cors_preflight),
+            )
+            .route(
+                "/storage/quote",
+                post(storage_leases::post_storage_quote).options(blossom::cors_preflight),
+            )
+            .route(
+                "/storage/purchase",
+                post(storage_leases::post_storage_purchase).options(blossom::cors_preflight),
+            )
+            .route(
+                "/storage/grants",
+                get(storage_leases::get_storage_grants).options(blossom::cors_preflight),
             )
             .route(
                 "/list/:pubkey",

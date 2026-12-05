@@ -244,6 +244,10 @@ pub struct AppState {
     pub store: Arc<HashtreeStore>,
     /// Reusable bucket, quota grant, and fixed-term storage lease manager.
     pub buckets: Option<Arc<hashtree_buckets::BucketManager>>,
+    /// Advertised fixed-term storage lease offer, when selling quota.
+    pub lease_offer: Option<Arc<hashtree_buckets::LeaseOfferConfig>>,
+    /// Dedicated Cashu receiver for storage lease settlement (separate from retrieval).
+    pub lease_receiver: Option<Arc<dyn hashtree_buckets::LeasePaymentReceiver>>,
     pub auth: Option<Arc<AuthCredentials>>,
     /// Unix timestamp when this daemon state was created.
     pub daemon_started_at: u64,
