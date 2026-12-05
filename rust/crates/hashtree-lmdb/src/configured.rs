@@ -46,6 +46,14 @@ impl ConfiguredLmdbBlobStore {
         }
     }
 
+    pub fn get_many_sync(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        match self {
+            Self::Single(store) => store.get_many_sync(hashes),
+            Self::Pool(store) => store.get_many_sync(hashes),
+            Self::ReadOnlyPool(store) => store.get_many_sync(hashes),
+        }
+    }
+
     pub fn get_range_sync(
         &self,
         hash: &Hash,
@@ -124,6 +132,14 @@ impl Store for ConfiguredLmdbBlobStore {
 
     async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
         self.get_sync(hash)
+    }
+
+    fn supports_batch_get(&self) -> bool {
+        true
+    }
+
+    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        self.get_many_sync(hashes)
     }
 
     async fn get_range(

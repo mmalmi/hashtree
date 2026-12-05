@@ -489,3 +489,153 @@ fn small_batch_lookup_and_update_overlap_reads_and_preserve_escaped_key_parity()
         );
     });
 }
+
+#[derive(Default)]
+struct BatchLocalStore {
+    inner: MemoryStore,
+    batch_calls: AtomicUsize,
+    single_gets: AtomicUsize,
+}
+
+#[async_trait]
+impl Store for BatchLocalStore {
+    async fn put(&self, hash: Hash, bytes: Vec<u8>) -> Result<bool, StoreError> {
+        self.inner.put(hash, bytes).await
+    }
+    async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        self.single_gets.fetch_add(1, Ordering::SeqCst);
+        self.inner.get(hash).await
+    }
+    fn supports_batch_get(&self) -> bool {
+        true
+    }
+    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        self.batch_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.get_many(hashes).await
+    }
+    async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
+        self.inner.has(hash).await
+    }
+    async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {
+        self.inner.delete(hash).await
+    }
+}
+
+#[test]
+fn batch_get_bfs_lookup_and_update_match_serial_and_batch_per_level() {
+    block_on(async {
+        let serial_store = Arc::new(LocalStore::default());
+        let batch_store = Arc::new(BatchLocalStore::default());
+
+        let initial_entries: Vec<(String, Cid)> = (0..2048usize)
+            .map(|n| {
+                let key = if n % 29 == 0 {
+                    format!("k/{n:05}%25\0tag")
+                } else {
+                    format!("k{n:05}")
+                };
+                (key, target(n))
+            })
+            .collect();
+
+        let serial = BTree::new(serial_store.clone(), BTreeOptions { order: Some(8) })
+            .with_read_concurrency(1)
+            .with_update_concurrency(1);
+        let batch = BTree::new(batch_store.clone(), BTreeOptions { order: Some(8) })
+            .with_read_concurrency(8)
+            .with_update_concurrency(8);
+
+        let root_serial = serial
+            .build_links(initial_entries.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let root_batch = batch.build_links(initial_entries).await.unwrap().unwrap();
+        assert_eq!(root_serial, root_batch);
+
+        // Bulk required and optional lookups must use get_many per BFS level and match serial.
+        let keys: Vec<String> = (0..2048usize)
+            .step_by(5)
+            .map(|n| {
+                if n % 29 == 0 {
+                    format!("k/{n:05}%25\0tag")
+                } else {
+                    format!("k{n:05}")
+                }
+            })
+            .chain(["missing-a".into(), "missing-z".into()])
+            .collect();
+        let expected_req = serial
+            .get_links_required(&root_serial, keys.clone())
+            .await
+            .unwrap();
+        batch_store.batch_calls.store(0, Ordering::SeqCst);
+        batch_store.single_gets.store(0, Ordering::SeqCst);
+        let actual_req = batch
+            .get_links_required(&root_batch, keys.clone())
+            .await
+            .unwrap();
+        assert_eq!(actual_req, expected_req);
+        let req_batches = batch_store.batch_calls.load(Ordering::SeqCst);
+        assert!(
+            (2..=12).contains(&req_batches),
+            "expected one get_many wave per tree level, got {req_batches}"
+        );
+        // Only the root check may use single_get; all internal BFS levels use get_many.
+        assert!(
+            batch_store.single_gets.load(Ordering::SeqCst) <= 1,
+            "unexpected single gets during batch BFS lookup: {}",
+            batch_store.single_gets.load(Ordering::SeqCst)
+        );
+
+        let expected_opt = serial
+            .get_links(Some(&root_serial), keys.clone())
+            .await
+            .unwrap();
+        batch_store.batch_calls.store(0, Ordering::SeqCst);
+        let actual_opt = batch.get_links(Some(&root_batch), keys).await.unwrap();
+        assert_eq!(actual_opt, expected_opt);
+        assert!(batch_store.batch_calls.load(Ordering::SeqCst) >= 2);
+
+        // Bulk update (inserts, overwrites, deletes, unchanged) must match serial root & superseded_nodes.
+        let mut changes = Vec::new();
+        for n in (0..2048usize).step_by(9) {
+            let key = if n % 29 == 0 {
+                format!("k/{n:05}%25\0tag")
+            } else {
+                format!("k{n:05}")
+            };
+            let value = match n % 4 {
+                0 => None,
+                1 => Some(target(n)), // unchanged
+                _ => Some(target(n + 90_000)),
+            };
+            changes.push((key, value));
+        }
+        for n in 0..128usize {
+            changes.push((format!("k{n:05}:inserted"), Some(target(200_000 + n))));
+        }
+        let expected_upd = serial
+            .update_links_with_superseded(Some(&root_serial), changes.clone())
+            .await
+            .unwrap();
+        batch_store.batch_calls.store(0, Ordering::SeqCst);
+        batch_store.single_gets.store(0, Ordering::SeqCst);
+        let actual_upd = batch
+            .update_links_with_superseded(Some(&root_batch), changes)
+            .await
+            .unwrap();
+        assert_eq!(actual_upd.root, expected_upd.root);
+        assert_eq!(actual_upd.superseded_nodes, expected_upd.superseded_nodes);
+        let upd_batches = batch_store.batch_calls.load(Ordering::SeqCst);
+        assert!(
+            (2..=12).contains(&upd_batches),
+            "expected one get_many wave per tree level during update, got {upd_batches}"
+        );
+        assert!(
+            batch_store.single_gets.load(Ordering::SeqCst) <= 1,
+            "unexpected single gets during batch BFS update: {}",
+            batch_store.single_gets.load(Ordering::SeqCst)
+        );
+    });
+}

@@ -85,10 +85,15 @@ impl<S: Store> BTree<S> {
             .into_iter()
             .map(|(node, start, end)| Some(plan(node, start, end)))
             .collect::<Vec<_>>();
-        let target = changes
-            .len()
-            .div_ceil(self.update_child_concurrency.saturating_mul(4))
-            .max(1);
+        let batch_get = self.tree.supports_batch_get();
+        let target = if batch_get {
+            0
+        } else {
+            changes
+                .len()
+                .div_ceil(self.update_child_concurrency.saturating_mul(4))
+                .max(1)
+        };
         // Expand oversized ranges in parallel waves, remembering their original
         // boundaries so rebuilding preserves exact nodes, roots and superseded-node order.
         loop {
@@ -109,6 +114,25 @@ impl<S: Store> BTree<S> {
                     let (index, node, start, end) = expand.pop().unwrap();
                     let entries = sort_entries(self.tree.list_directory_required(&node.cid).await?);
                     vec![(index, node, start, end, entries)]
+                } else if batch_get {
+                    const MAX_BATCH_WAVE_NODES: usize = 8192;
+                    let mut out = Vec::with_capacity(expand.len());
+                    let mut iter = expand.into_iter();
+                    loop {
+                        let chunk: Vec<_> = iter.by_ref().take(MAX_BATCH_WAVE_NODES).collect();
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        let cids: Vec<Cid> = chunk
+                            .iter()
+                            .map(|(_, node, _, _)| node.cid.clone())
+                            .collect();
+                        let fetched = self.tree.list_directories_batch(&cids, true).await?;
+                        for ((index, node, start, end), entries) in chunk.into_iter().zip(fetched) {
+                            out.push((index, node, start, end, sort_entries(entries)));
+                        }
+                    }
+                    out
                 } else {
                     // Dispatch wave reads in ascending content-hash order for LMDB locality,
                     // while placing decoded entries back at their original wave positions.
@@ -159,16 +183,10 @@ impl<S: Store> BTree<S> {
                         })
                         .collect()
                 };
+            let mut leaf_tasks = Vec::new();
             for (index, node, start, end, entries) in wave_entries {
                 if is_leaf_node(&entries) {
-                    let mut result = LinkNodeUpdate {
-                        nodes: self
-                            .update_link_leaf(&node.cid, entries, &changes[start..end])
-                            .await?,
-                        superseded_nodes: Vec::new(),
-                    };
-                    Self::record_replaced_link_node(node.cid, &mut result);
-                    plans[index] = Some(UpdatePlan::Ready(result));
+                    leaf_tasks.push((index, node, start, end, entries));
                 } else {
                     let child_work = Self::link_child_work(entries, &changes[start..end]);
                     let mut original = Vec::with_capacity(child_work.len());
@@ -179,6 +197,70 @@ impl<S: Store> BTree<S> {
                         plans.push(Some(plan(child, start + begin, start + finish)));
                     }
                     plans[index] = Some(UpdatePlan::Branch(node.cid, original, children));
+                }
+            }
+            if leaf_tasks.len() >= 16 && self.update_child_concurrency > 1 {
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(self.update_child_concurrency)
+                    .min(leaf_tasks.len())
+                    .max(2);
+                let next_leaf = AtomicUsize::new(0);
+                let leaf_results: Vec<Result<Vec<(usize, LinkNodeUpdate)>, BTreeError>> =
+                    std::thread::scope(|scope| {
+                        let next_leaf = &next_leaf;
+                        let leaf_tasks = &leaf_tasks;
+                        let handles = (0..workers)
+                            .map(|_| {
+                                scope.spawn(move || {
+                                    let mut local = Vec::new();
+                                    while let Some((index, node, start, end, entries)) =
+                                        leaf_tasks.get(next_leaf.fetch_add(1, Ordering::Relaxed))
+                                    {
+                                        let mut result = LinkNodeUpdate {
+                                            nodes: futures::executor::block_on(
+                                                self.update_link_leaf(
+                                                    &node.cid,
+                                                    entries.clone(),
+                                                    &changes[*start..*end],
+                                                ),
+                                            )?,
+                                            superseded_nodes: Vec::new(),
+                                        };
+                                        Self::record_replaced_link_node(
+                                            node.cid.clone(),
+                                            &mut result,
+                                        );
+                                        local.push((*index, result));
+                                    }
+                                    Ok(local)
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        handles
+                            .into_iter()
+                            .map(|h| {
+                                h.join()
+                                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                            })
+                            .collect()
+                    });
+                for part in leaf_results {
+                    for (index, result) in part? {
+                        plans[index] = Some(UpdatePlan::Ready(result));
+                    }
+                }
+            } else {
+                for (index, node, start, end, entries) in leaf_tasks {
+                    let mut result = LinkNodeUpdate {
+                        nodes: self
+                            .update_link_leaf(&node.cid, entries, &changes[start..end])
+                            .await?,
+                        superseded_nodes: Vec::new(),
+                    };
+                    Self::record_replaced_link_node(node.cid, &mut result);
+                    plans[index] = Some(UpdatePlan::Ready(result));
                 }
             }
         }
@@ -192,46 +274,48 @@ impl<S: Store> BTree<S> {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        // Start largest subtrees first so small tasks fill the tail cleanly,
-        // and sweep equal-size subtrees in ascending content-hash order for LMDB locality.
-        jobs.sort_unstable_by_key(|(_, cid, start, end)| {
-            (std::cmp::Reverse(end - start), cid.hash)
-        });
-        let next = AtomicUsize::new(0);
-        let results = std::thread::scope(|scope| {
-            let handles = (0..self.update_child_concurrency.min(jobs.len()))
-                .map(|_| {
-                    let jobs = &jobs;
-                    let next = &next;
-                    scope.spawn(move || {
-                        let mut results = Vec::new();
-                        while let Some((index, node, start, end)) =
-                            jobs.get(next.fetch_add(1, Ordering::Relaxed))
-                        {
-                            let result = futures::executor::block_on(self.update_link_node(
-                                node.clone(),
-                                &changes[*start..*end],
-                                false,
-                            ))?;
-                            results.push((*index, result));
-                        }
-                        Ok::<_, BTreeError>(results)
+        if !jobs.is_empty() {
+            // Start largest subtrees first so small tasks fill the tail cleanly,
+            // and sweep equal-size subtrees in ascending content-hash order for LMDB locality.
+            jobs.sort_unstable_by_key(|(_, cid, start, end)| {
+                (std::cmp::Reverse(end - start), cid.hash)
+            });
+            let next = AtomicUsize::new(0);
+            let results = std::thread::scope(|scope| {
+                let handles = (0..self.update_child_concurrency.min(jobs.len()))
+                    .map(|_| {
+                        let jobs = &jobs;
+                        let next = &next;
+                        scope.spawn(move || {
+                            let mut results = Vec::new();
+                            while let Some((index, node, start, end)) =
+                                jobs.get(next.fetch_add(1, Ordering::Relaxed))
+                            {
+                                let result = futures::executor::block_on(self.update_link_node(
+                                    node.clone(),
+                                    &changes[*start..*end],
+                                    false,
+                                ))?;
+                                results.push((*index, result));
+                            }
+                            Ok::<_, BTreeError>(results)
+                        })
                     })
-                })
-                .collect::<Vec<_>>();
-            // Join every worker even on a missing node or other error.
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                })
-                .collect::<Vec<_>>()
-        });
-        for result in results {
-            for (index, update) in result? {
-                plans[index] = Some(UpdatePlan::Ready(update));
+                    .collect::<Vec<_>>();
+                // Join every worker even on a missing node or other error.
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for result in results {
+                for (index, update) in result? {
+                    plans[index] = Some(UpdatePlan::Ready(update));
+                }
             }
         }
         fn take_ready(plan: &mut Option<UpdatePlan>) -> LinkNodeUpdate {

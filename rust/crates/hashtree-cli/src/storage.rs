@@ -364,6 +364,66 @@ impl PoolStoreWithFallbacks {
         }
     }
 
+    fn get_many_sync(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let has_fallbacks = !self.fallbacks.is_empty() || self.pool_read_fallback.is_some();
+        let mut results = match self.primary.get_many_sync(hashes) {
+            Ok(values) => values,
+            Err(err) => {
+                if !has_fallbacks {
+                    return Err(err);
+                }
+                return hashes.iter().map(|h| self.get_sync(h)).collect();
+            }
+        };
+        if !has_fallbacks || results.iter().all(Option::is_some) {
+            return Ok(results);
+        }
+        for fallback in &self.fallbacks {
+            let missing: Vec<(usize, Hash)> = results
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, val)| val.is_none().then_some((idx, hashes[idx])))
+                .collect();
+            if missing.is_empty() {
+                return Ok(results);
+            }
+            let missing_hashes: Vec<Hash> = missing.iter().map(|(_, h)| *h).collect();
+            let fetched = match fallback.get_many_sync(&missing_hashes) {
+                Ok(values) => values,
+                Err(_) => return hashes.iter().map(|h| self.get_sync(h)).collect(),
+            };
+            for ((idx, hash), data_opt) in missing.into_iter().zip(fetched) {
+                if let Some(data) = data_opt {
+                    if sha256(&data) == hash {
+                        results[idx] = Some(data);
+                    } else {
+                        return hashes.iter().map(|h| self.get_sync(h)).collect();
+                    }
+                }
+            }
+        }
+        if let Some(fallback) = &self.pool_read_fallback {
+            let missing: Vec<(usize, Hash)> = results
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, val)| val.is_none().then_some((idx, hashes[idx])))
+                .collect();
+            if !missing.is_empty() {
+                let missing_hashes: Vec<Hash> = missing.iter().map(|(_, h)| *h).collect();
+                let fetched = fallback.store.get_many_sync(&missing_hashes)?;
+                for ((idx, _), data_opt) in missing.into_iter().zip(fetched) {
+                    if data_opt.is_some() {
+                        results[idx] = data_opt;
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+
     fn get_range_sync(
         &self,
         hash: &Hash,
@@ -685,6 +745,58 @@ impl ReadOnlyPoolStoreWithFallbacks {
             Some(error) => Err(error),
             None => Ok(None),
         }
+    }
+
+    fn get_many_sync(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let has_fallbacks = !self.fallbacks.is_empty() || self.pool_read_fallback.is_some();
+        let mut results = self.primary.get_many_sync(hashes)?;
+        if !has_fallbacks || results.iter().all(Option::is_some) {
+            return Ok(results);
+        }
+        for fallback in &self.fallbacks {
+            let missing: Vec<(usize, Hash)> = results
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, val)| val.is_none().then_some((idx, hashes[idx])))
+                .collect();
+            if missing.is_empty() {
+                return Ok(results);
+            }
+            let missing_hashes: Vec<Hash> = missing.iter().map(|(_, h)| *h).collect();
+            let fetched = match fallback.get_many_sync(&missing_hashes) {
+                Ok(values) => values,
+                Err(_) => return hashes.iter().map(|h| self.get_sync(h)).collect(),
+            };
+            for ((idx, hash), data_opt) in missing.into_iter().zip(fetched) {
+                if let Some(data) = data_opt {
+                    if sha256(&data) == hash {
+                        results[idx] = Some(data);
+                    } else {
+                        return hashes.iter().map(|h| self.get_sync(h)).collect();
+                    }
+                }
+            }
+        }
+        if let Some(fallback) = &self.pool_read_fallback {
+            let missing: Vec<(usize, Hash)> = results
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, val)| val.is_none().then_some((idx, hashes[idx])))
+                .collect();
+            if !missing.is_empty() {
+                let missing_hashes: Vec<Hash> = missing.iter().map(|(_, h)| *h).collect();
+                let fetched = fallback.store.get_many_sync(&missing_hashes)?;
+                for ((idx, _), data_opt) in missing.into_iter().zip(fetched) {
+                    if data_opt.is_some() {
+                        results[idx] = data_opt;
+                    }
+                }
+            }
+        }
+        Ok(results)
     }
 
     fn get_range_sync(
@@ -1289,6 +1401,26 @@ impl LocalStore {
         }
     }
 
+    pub fn supports_batch_get(&self) -> bool {
+        match self {
+            LocalStore::Fs(_) => false,
+            #[cfg(feature = "lmdb")]
+            LocalStore::Lmdb(_) | LocalStore::Pool(_) | LocalStore::ReadOnlyPool(_) => true,
+        }
+    }
+
+    pub fn get_many_sync(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        match self {
+            LocalStore::Fs(store) => hashes.iter().map(|h| store.get_sync(h)).collect(),
+            #[cfg(feature = "lmdb")]
+            LocalStore::Lmdb(store) => store.get_many_sync(hashes),
+            #[cfg(feature = "lmdb")]
+            LocalStore::Pool(store) => store.get_many_sync(hashes),
+            #[cfg(feature = "lmdb")]
+            LocalStore::ReadOnlyPool(store) => store.get_many_sync(hashes),
+        }
+    }
+
     pub fn get_range_sync(
         &self,
         hash: &Hash,
@@ -1706,6 +1838,14 @@ impl Store for LocalStore {
 
     async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
         self.get_sync(hash)
+    }
+
+    fn supports_batch_get(&self) -> bool {
+        LocalStore::supports_batch_get(self)
+    }
+
+    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        self.get_many_sync(hashes)
     }
 
     async fn get_range(
@@ -2297,6 +2437,21 @@ impl StorageRouter {
         self.local.many_last_accessed_at_sync(hashes)
     }
 
+    /// Batch get - tries local store in one sorted batch, falling back to S3 on misses.
+    pub fn get_many_sync(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        #[cfg_attr(not(feature = "s3"), allow(unused_mut))]
+        let mut results = self.local.get_many_sync(hashes)?;
+        #[cfg(feature = "s3")]
+        if self.s3_client.is_some() && self.s3_bucket.is_some() {
+            for (idx, value) in results.iter_mut().enumerate() {
+                if value.is_none() {
+                    *value = self.get_sync(&hashes[idx])?;
+                }
+            }
+        }
+        Ok(results)
+    }
+
     /// Batch check committed residency without loading payload bytes.
     pub fn has_committed_many_sync(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
         #[cfg_attr(not(feature = "s3"), allow(unused_mut))]
@@ -2522,6 +2677,20 @@ impl Store for AccessRecordingStore {
         Ok(data)
     }
 
+    fn supports_batch_get(&self) -> bool {
+        self.inner.supports_batch_get()
+    }
+
+    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        let values = self.inner.get_many(hashes).await?;
+        for (hash, data) in hashes.iter().zip(&values) {
+            if data.is_some() {
+                self.record_access(hash);
+            }
+        }
+        Ok(values)
+    }
+
     async fn get_range(
         &self,
         hash: &Hash,
@@ -2574,6 +2743,18 @@ impl Store for StorageRouter {
 
     async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
         self.get_sync(hash)
+    }
+
+    fn supports_batch_get(&self) -> bool {
+        #[cfg(feature = "s3")]
+        if self.s3_client.is_some() && self.s3_bucket.is_some() {
+            return false;
+        }
+        self.local.supports_batch_get()
+    }
+
+    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        self.get_many_sync(hashes)
     }
 
     async fn get_range(
@@ -4794,6 +4975,19 @@ mod tests {
             .with_pool_read_fallback(Some(fallback));
 
         assert_eq!(store.get_sync(&source_hash)?, Some(source_data.clone()));
+        let primary_only_data = b"primary-only bytes for get_many".to_vec();
+        let primary_only_hash = sha256(&primary_only_data);
+        let missing_hash = sha256(b"missing-in-both-pools");
+        primary.put_sync(primary_only_hash, &primary_only_data)?;
+        assert_eq!(
+            store.get_many_sync(&[primary_only_hash, source_hash, missing_hash, source_hash])?,
+            vec![
+                Some(primary_only_data.clone()),
+                Some(source_data.clone()),
+                None,
+                Some(source_data.clone()),
+            ]
+        );
         assert_eq!(
             store.blob_size_sync(&source_hash)?,
             Some(source_data.len() as u64)

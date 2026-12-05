@@ -388,9 +388,15 @@ impl<S: Store, T: Clone> CollectionWriter<S, T> {
             ));
         }
 
+        let max_changes = index_jobs
+            .iter()
+            .map(|(_, _, c)| c.len())
+            .max()
+            .unwrap_or(0);
         let parallel_indexes = self.index.read_concurrency() > 1
             && self.index.update_concurrency() > 1
-            && index_jobs.len() > 1;
+            && index_jobs.len() > 1
+            && (!self.store.supports_batch_get() || max_changes < 256);
         if parallel_indexes {
             for (index_ordinal, _, changes) in &index_jobs {
                 observe(CollectionBatchPhase::UpdateIndex {

@@ -163,6 +163,64 @@ impl<S: Store> Store for CatchupReadCache<S> {
         }
         Ok(result)
     }
+    fn supports_batch_get(&self) -> bool {
+        self.base.supports_batch_get()
+    }
+    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results: Vec<Option<Vec<u8>>> = vec![None; hashes.len()];
+        let mut missing_indices = Vec::new();
+        let mut missing_hashes = Vec::new();
+        if self.maximum_bytes > 0 {
+            let mut cache = self.cache.lock().unwrap();
+            let mut hit_count = 0usize;
+            for (idx, hash) in hashes.iter().enumerate() {
+                if let Some(bytes) = cache.entries.get(hash) {
+                    results[idx] = Some(bytes.clone());
+                    hit_count += 1;
+                } else {
+                    missing_indices.push(idx);
+                    missing_hashes.push(*hash);
+                }
+            }
+            if hit_count > 0 {
+                self.hits.fetch_add(hit_count as u64, Ordering::Relaxed);
+            }
+        } else {
+            missing_indices.extend(0..hashes.len());
+            missing_hashes.extend_from_slice(hashes);
+        }
+        if !missing_hashes.is_empty() {
+            self.misses
+                .fetch_add(missing_hashes.len() as u64, Ordering::Relaxed);
+            let fetched = self.base.get_many(&missing_hashes).await?;
+            let mut to_cache = Vec::new();
+            for ((idx, hash), bytes_opt) in missing_indices
+                .into_iter()
+                .zip(missing_hashes.into_iter())
+                .zip(fetched)
+            {
+                if let Some(bytes) = &bytes_opt {
+                    if self.maximum_bytes > 0
+                        && bytes.len() <= self.maximum_bytes
+                        && verify(&hash, bytes)
+                    {
+                        to_cache.push((hash, bytes.clone()));
+                    }
+                }
+                results[idx] = bytes_opt;
+            }
+            if !to_cache.is_empty() {
+                let mut cache = self.cache.lock().unwrap();
+                for (hash, bytes) in to_cache {
+                    Self::insert_verified_locked(&mut cache, self.maximum_bytes, hash, bytes);
+                }
+            }
+        }
+        Ok(results)
+    }
     async fn put(&self, hash: Hash, data: Vec<u8>) -> Result<bool, StoreError> {
         self.record_write(data.len());
         let cached = if self.maximum_bytes > 0

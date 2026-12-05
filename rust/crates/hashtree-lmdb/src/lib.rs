@@ -1104,6 +1104,10 @@ impl LmdbBlobReader {
         self.store.get_sync(hash)
     }
 
+    pub fn get_many_sync(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        self.store.get_many_sync(hashes)
+    }
+
     pub fn blob_size_sync(&self, hash: &Hash) -> Result<Option<u64>, StoreError> {
         self.store.blob_size_sync(hash)
     }
@@ -3264,80 +3268,79 @@ impl LmdbBlobStore {
             }
         }
 
-        let read_slice = |slice: &[Hash]| -> Result<Vec<Option<Vec<u8>>>, StoreError> {
-            let mut out = Vec::with_capacity(slice.len());
-            let mut external_pending: Vec<(usize, Hash, Option<u64>)> = Vec::new();
-            let mut pack_pending = Vec::new();
-            {
-                let rtxn = self
-                    .env
-                    .read_txn()
-                    .map_err(|e| StoreError::Other(e.to_string()))?;
-                for (local_idx, hash) in slice.iter().enumerate() {
-                    let Some(blob) = self
-                        .blobs
-                        .get(&rtxn, hash)
+        type Phase1Chunk = (
+            Vec<(usize, Vec<u8>)>,
+            Vec<(usize, Hash, Option<u64>)>,
+            Vec<(usize, ExternalPackRef)>,
+        );
+        let lookup_slice = |rtxn: &heed::RoTxn<'_>,
+                            start: usize,
+                            slice: &[Hash]|
+         -> Result<Phase1Chunk, StoreError> {
+            let mut inline = Vec::new();
+            let mut external = Vec::new();
+            let mut packed = Vec::new();
+            for (local_idx, hash) in slice.iter().enumerate() {
+                let global_idx = start + local_idx;
+                let Some(blob) = self
+                    .blobs
+                    .get(rtxn, hash)
+                    .map_err(|e| StoreError::Other(e.to_string()))?
+                else {
+                    continue;
+                };
+                if self.is_external_blob_ref(hash, blob) {
+                    let expected_size = self
+                        .metadata
+                        .get(rtxn, hash)
                         .map_err(|e| StoreError::Other(e.to_string()))?
-                    else {
-                        out.push(None);
-                        continue;
-                    };
-                    if self.is_external_blob_ref(hash, blob) {
-                        let expected_size = self
-                            .metadata
-                            .get(&rtxn, hash)
-                            .map_err(|e| StoreError::Other(e.to_string()))?
-                            .map(Self::decode_blob_meta)
-                            .transpose()?
-                            .map(|meta| meta.size);
-                        out.push(None);
-                        external_pending.push((local_idx, *hash, expected_size));
-                    } else if let Some(pack_ref) = Self::decode_external_pack_ref(blob)? {
-                        out.push(None);
-                        pack_pending.push((local_idx, pack_ref));
-                    } else {
-                        out.push(Some(blob.to_vec()));
-                    }
+                        .map(Self::decode_blob_meta)
+                        .transpose()?
+                        .map(|meta| meta.size);
+                    external.push((global_idx, *hash, expected_size));
+                } else if let Some(pack_ref) = Self::decode_external_pack_ref(blob)? {
+                    packed.push((global_idx, pack_ref));
+                } else {
+                    inline.push((global_idx, blob.to_vec()));
                 }
             }
-            for (local_idx, hash, expected_size) in external_pending {
-                out[local_idx] = Some(self.read_external_blob(&hash, expected_size)?);
-            }
-            for (local_idx, pack_ref) in pack_pending {
-                out[local_idx] = Some(self.read_external_pack_blob(&pack_ref)?);
-            }
-            Ok(out)
+            Ok((inline, external, packed))
         };
 
-        let mut unique_values: Vec<Option<Vec<u8>>> = if unique_hashes.len() >= 64 {
-            type IndexedBlobBatch = Vec<(usize, Option<Vec<u8>>)>;
-            const GET_MANY_SLICE_LEN: usize = 32;
-            let max_workers = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .clamp(2, 16);
-            let workers = (unique_hashes.len() / GET_MANY_SLICE_LEN).clamp(2, max_workers);
+        let mut unique_values: Vec<Option<Vec<u8>>> = vec![None; unique_hashes.len()];
+        let mut external_pending: Vec<(usize, Hash, Option<u64>)> = Vec::new();
+        let mut pack_pending: Vec<(usize, ExternalPackRef)> = Vec::new();
+
+        if unique_hashes.len() >= 32 {
+            const GET_MANY_SLICE_LEN: usize = 16;
+            let workers = (unique_hashes.len() / GET_MANY_SLICE_LEN).clamp(2, 64);
             let next = AtomicUsize::new(0);
-            let mut combined = vec![None; unique_hashes.len()];
-            let parts = std::thread::scope(|scope| -> Result<Vec<IndexedBlobBatch>, StoreError> {
+            let parts = std::thread::scope(|scope| -> Result<Vec<Phase1Chunk>, StoreError> {
                 let next = &next;
                 let unique_hashes = &unique_hashes;
                 let handles = (0..workers)
                     .map(|_| {
-                        scope.spawn(move || -> Result<IndexedBlobBatch, StoreError> {
-                            let mut local = Vec::new();
+                        scope.spawn(move || -> Result<Phase1Chunk, StoreError> {
+                            let rtxn = self
+                                .env
+                                .read_txn()
+                                .map_err(|e| StoreError::Other(e.to_string()))?;
+                            let mut local_inline = Vec::new();
+                            let mut local_ext = Vec::new();
+                            let mut local_pack = Vec::new();
                             loop {
                                 let start = next.fetch_add(GET_MANY_SLICE_LEN, Ordering::Relaxed);
                                 if start >= unique_hashes.len() {
                                     break;
                                 }
                                 let end = (start + GET_MANY_SLICE_LEN).min(unique_hashes.len());
-                                let values = read_slice(&unique_hashes[start..end])?;
-                                for (offset, value) in values.into_iter().enumerate() {
-                                    local.push((start + offset, value));
-                                }
+                                let (inl, ext, pck) =
+                                    lookup_slice(&rtxn, start, &unique_hashes[start..end])?;
+                                local_inline.extend(inl);
+                                local_ext.extend(ext);
+                                local_pack.extend(pck);
                             }
-                            Ok(local)
+                            Ok((local_inline, local_ext, local_pack))
                         })
                     })
                     .collect::<Vec<_>>();
@@ -3351,15 +3354,133 @@ impl LmdbBlobStore {
                 }
                 Ok(all)
             })?;
+            for (inl, ext, pck) in parts {
+                for (idx, data) in inl {
+                    unique_values[idx] = Some(data);
+                }
+                external_pending.extend(ext);
+                pack_pending.extend(pck);
+            }
+        } else {
+            let rtxn = self
+                .env
+                .read_txn()
+                .map_err(|e| StoreError::Other(e.to_string()))?;
+            let (inl, ext, pck) = lookup_slice(&rtxn, 0, &unique_hashes)?;
+            for (idx, data) in inl {
+                unique_values[idx] = Some(data);
+            }
+            external_pending = ext;
+            pack_pending = pck;
+        }
+
+        // Phase 2a: read loose external blobs (parallel when batch is large).
+        if external_pending.len() >= 16 {
+            let workers = external_pending.len().min(64);
+            let next = AtomicUsize::new(0);
+            let parts =
+                std::thread::scope(|scope| -> Result<Vec<Vec<(usize, Vec<u8>)>>, StoreError> {
+                    let next = &next;
+                    let external_pending = &external_pending;
+                    let handles = (0..workers)
+                        .map(|_| {
+                            scope.spawn(move || -> Result<Vec<(usize, Vec<u8>)>, StoreError> {
+                                let mut local = Vec::new();
+                                loop {
+                                    let pos = next.fetch_add(1, Ordering::Relaxed);
+                                    let Some(&(idx, hash, expected_size)) =
+                                        external_pending.get(pos)
+                                    else {
+                                        break;
+                                    };
+                                    local.push((
+                                        idx,
+                                        self.read_external_blob(&hash, expected_size)?,
+                                    ));
+                                }
+                                Ok(local)
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    let mut all = Vec::with_capacity(handles.len());
+                    for handle in handles {
+                        all.push(
+                            handle
+                                .join()
+                                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
+                        );
+                    }
+                    Ok(all)
+                })?;
             for part in parts {
-                for (idx, value) in part {
-                    combined[idx] = value;
+                for (idx, data) in part {
+                    unique_values[idx] = Some(data);
                 }
             }
-            combined
         } else {
-            read_slice(&unique_hashes)?
-        };
+            for (idx, hash, expected_size) in external_pending {
+                unique_values[idx] = Some(self.read_external_blob(&hash, expected_size)?);
+            }
+        }
+
+        // Phase 2b: sort all external pack reads globally by (pack_name, offset)
+        // so HDD reads sweep each pack monotonically in ascending offset order.
+        if !pack_pending.is_empty() {
+            pack_pending.sort_unstable_by(|(_, a), (_, b)| {
+                a.name.cmp(&b.name).then_with(|| a.offset.cmp(&b.offset))
+            });
+            if pack_pending.len() >= 16 {
+                const PACK_SLICE_LEN: usize = 8;
+                let workers = (pack_pending.len() / PACK_SLICE_LEN).clamp(2, 64);
+                let next = AtomicUsize::new(0);
+                let parts = std::thread::scope(
+                    |scope| -> Result<Vec<Vec<(usize, Vec<u8>)>>, StoreError> {
+                        let next = &next;
+                        let pack_pending = &pack_pending;
+                        let handles = (0..workers)
+                            .map(|_| {
+                                scope.spawn(move || -> Result<Vec<(usize, Vec<u8>)>, StoreError> {
+                                    let mut local = Vec::new();
+                                    loop {
+                                        let start =
+                                            next.fetch_add(PACK_SLICE_LEN, Ordering::Relaxed);
+                                        if start >= pack_pending.len() {
+                                            break;
+                                        }
+                                        let end = (start + PACK_SLICE_LEN).min(pack_pending.len());
+                                        for (idx, pack_ref) in &pack_pending[start..end] {
+                                            local.push((
+                                                *idx,
+                                                self.read_external_pack_blob(pack_ref)?,
+                                            ));
+                                        }
+                                    }
+                                    Ok(local)
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        let mut all = Vec::with_capacity(handles.len());
+                        for handle in handles {
+                            all.push(
+                                handle
+                                    .join()
+                                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
+                            );
+                        }
+                        Ok(all)
+                    },
+                )?;
+                for part in parts {
+                    for (idx, data) in part {
+                        unique_values[idx] = Some(data);
+                    }
+                }
+            } else {
+                for (idx, pack_ref) in pack_pending {
+                    unique_values[idx] = Some(self.read_external_pack_blob(&pack_ref)?);
+                }
+            }
+        }
 
         let mut results = vec![None; hashes.len()];
         let mut i = 0usize;
@@ -5512,6 +5633,14 @@ impl Store for LmdbBlobStore {
         self.get_sync(hash)
     }
 
+    fn supports_batch_get(&self) -> bool {
+        true
+    }
+
+    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        self.get_many_sync(hashes)
+    }
+
     async fn get_range(
         &self,
         hash: &Hash,
@@ -7634,6 +7763,86 @@ mod tests {
         assert_eq!(big_got[95].as_deref(), Some(items[0].1.as_slice()));
         assert_eq!(big_got[96], None);
         assert_eq!(big_got[97].as_deref(), Some(items[5].1.as_slice()));
+    }
+
+    #[test]
+    fn get_many_sync_reads_external_packs_inline_and_loose_across_workers() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("blobs");
+        let ext_dir = dir.path().join("ext");
+        let ext_opts = ExternalBlobOptions {
+            base_path: ext_dir.clone(),
+            min_bytes: 32,
+            sync: false,
+            pack_target_bytes: Some(2048),
+        };
+        let store = LmdbBlobStore::with_map_size_and_external_blob_options(
+            &db_path,
+            16 * 1024 * 1024,
+            Some(ext_opts.clone()),
+        )
+        .expect("create packed store");
+
+        // Write 80 packed blobs spanning multiple packs + 16 inline blobs + 20 loose external blobs.
+        let mut packed_items = Vec::new();
+        for i in 0..80u32 {
+            let mut bytes = vec![(i % 251) as u8; 192];
+            bytes[..4].copy_from_slice(&i.to_le_bytes());
+            packed_items.push((sha256(&bytes), bytes));
+        }
+        assert_eq!(store.put_many_sync(&packed_items).expect("put packed"), 80);
+
+        let mut inline_items = Vec::new();
+        for i in 0..16u32 {
+            let bytes = format!("tiny-{i:04}").into_bytes();
+            inline_items.push((sha256(&bytes), bytes));
+        }
+        assert_eq!(store.put_many_sync(&inline_items).expect("put inline"), 16);
+
+        let mut loose_items = Vec::new();
+        for i in 0..20u32 {
+            let mut bytes = vec![((i + 7) % 251) as u8; 96];
+            bytes[..4].copy_from_slice(&(10_000 + i).to_le_bytes());
+            let hash = sha256(&bytes);
+            store.put_sync(hash, &bytes).expect("put loose");
+            loose_items.push((hash, bytes));
+        }
+        store.force_sync().expect("sync store");
+
+        let missing = sha256(b"missing-packed-query");
+        let mut query = Vec::new();
+        let mut expected = Vec::new();
+        for item in packed_items.iter().rev() {
+            query.push(item.0);
+            expected.push(Some(item.1.clone()));
+        }
+        query.push(missing);
+        expected.push(None);
+        for item in &inline_items {
+            query.push(item.0);
+            expected.push(Some(item.1.clone()));
+        }
+        for item in loose_items.iter().rev() {
+            query.push(item.0);
+            expected.push(Some(item.1.clone()));
+        }
+        // Duplicates across storage tiers.
+        query.push(packed_items[0].0);
+        expected.push(Some(packed_items[0].1.clone()));
+        query.push(loose_items[3].0);
+        expected.push(Some(loose_items[3].1.clone()));
+
+        assert_eq!(
+            store.get_many_sync(&query).expect("store get_many"),
+            expected
+        );
+        drop(store);
+
+        let reader = LmdbBlobReader::open(&db_path, Some(ext_opts)).expect("open reader");
+        assert_eq!(
+            reader.get_many_sync(&query).expect("reader get_many"),
+            expected
+        );
     }
 
     #[test]

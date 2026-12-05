@@ -1296,6 +1296,95 @@ impl<S: Store> HashTree<S> {
         Ok(entries)
     }
 
+    /// Whether the underlying store supports native sorted/batched `get_many`.
+    pub fn supports_batch_get(&self) -> bool {
+        self.store.supports_batch_get()
+    }
+
+    /// Batch-list multiple directory CIDs using a single `Store::get_many` call.
+    ///
+    /// Preserves caller order and falls back to `list_directory` /
+    /// `list_directory_required` for chunked or internal-fanout directories.
+    pub async fn list_directories_batch(
+        &self,
+        cids: &[Cid],
+        required: bool,
+    ) -> Result<Vec<Vec<TreeEntry>>, HashTreeError> {
+        if cids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if cids.len() == 1 {
+            let entries = if required {
+                self.list_directory_required(&cids[0]).await?
+            } else {
+                self.list_directory(&cids[0]).await?
+            };
+            return Ok(vec![entries]);
+        }
+
+        let hashes: Vec<Hash> = cids.iter().map(|cid| cid.hash).collect();
+        let raw_blobs = self
+            .store
+            .get_many(&hashes)
+            .await
+            .map_err(|e| HashTreeError::Store(e.to_string()))?;
+        if raw_blobs.len() != cids.len() {
+            return Err(HashTreeError::Store(format!(
+                "store get_many returned {} entries for {} requested hashes",
+                raw_blobs.len(),
+                cids.len()
+            )));
+        }
+
+        let mut out = Vec::with_capacity(cids.len());
+        for (cid, raw_opt) in cids.iter().zip(raw_blobs) {
+            let Some(raw) = raw_opt else {
+                if required {
+                    return Err(HashTreeError::MissingChunk(to_hex(&cid.hash)));
+                }
+                out.push(Vec::new());
+                continue;
+            };
+            let decrypted = decrypt_cid_root_bytes(cid, raw)?;
+            if !is_tree_node(&decrypted) {
+                if required {
+                    return Err(HashTreeError::MissingChunk(to_hex(&cid.hash)));
+                }
+                out.push(Vec::new());
+                continue;
+            }
+            let node = decode_tree_node(&decrypted)?;
+            if node.node_type == LinkType::File
+                || node
+                    .links
+                    .iter()
+                    .any(|link| is_internal_directory_link(&node, link))
+            {
+                let entries = if required {
+                    self.list_directory_required(cid).await?
+                } else {
+                    self.list_directory(cid).await?
+                };
+                out.push(entries);
+                continue;
+            }
+            let entries = node
+                .links
+                .into_iter()
+                .map(|link| TreeEntry {
+                    name: link.name.unwrap_or_else(|| to_hex(&link.hash)),
+                    hash: link.hash,
+                    size: link.size,
+                    link_type: link.link_type,
+                    key: link.key,
+                    meta: link.meta,
+                })
+                .collect();
+            out.push(entries);
+        }
+        Ok(out)
+    }
+
     /// Resolve a path within a tree (returns Cid with key if encrypted)
     pub async fn resolve(&self, cid: &Cid, path: &str) -> Result<Option<Cid>, HashTreeError> {
         let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();

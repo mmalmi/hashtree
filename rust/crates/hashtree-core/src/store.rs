@@ -108,6 +108,24 @@ pub trait Store: Send + Sync {
     /// Returns data or None if not found
     async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError>;
 
+    /// Whether this store provides a native batched/sorted `get_many`
+    /// implementation that outperforms parallel single-key `get` calls.
+    fn supports_batch_get(&self) -> bool {
+        false
+    }
+
+    /// Retrieve multiple blobs by hash, preserving caller order.
+    ///
+    /// Local storage backends should override this to resolve metadata in
+    /// sorted key order and read pack ranges sequentially.
+    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        let mut results = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            results.push(self.get(hash).await?);
+        }
+        Ok(results)
+    }
+
     /// Retrieve a byte range from a blob by hash.
     ///
     /// `end_inclusive` is inclusive, matching HTTP range requests and the sync
@@ -363,6 +381,37 @@ impl<S: Store> Store for BufferedStore<S> {
             return Ok(Some(data));
         }
         self.base.get(hash).await
+    }
+
+    fn supports_batch_get(&self) -> bool {
+        self.base.supports_batch_get()
+    }
+
+    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results: Vec<Option<Vec<u8>>> = vec![None; hashes.len()];
+        let mut missing_indices = Vec::new();
+        let mut missing_hashes = Vec::new();
+        {
+            let inner = self.inner.read().unwrap();
+            for (idx, hash) in hashes.iter().enumerate() {
+                if let Some(data) = inner.pending.get(hash) {
+                    results[idx] = Some(data.clone());
+                } else {
+                    missing_indices.push(idx);
+                    missing_hashes.push(*hash);
+                }
+            }
+        }
+        if !missing_hashes.is_empty() {
+            let base_results = self.base.get_many(&missing_hashes).await?;
+            for (idx, value) in missing_indices.into_iter().zip(base_results) {
+                results[idx] = value;
+            }
+        }
+        Ok(results)
     }
 
     async fn get_range(
@@ -664,6 +713,14 @@ impl Store for MemoryStore {
         Ok(hashes
             .iter()
             .map(|hash| inner.data.contains_key(&to_hex(hash)))
+            .collect())
+    }
+
+    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        let inner = self.inner.read().unwrap();
+        Ok(hashes
+            .iter()
+            .map(|hash| inner.data.get(&to_hex(hash)).map(|e| e.data.clone()))
             .collect())
     }
 

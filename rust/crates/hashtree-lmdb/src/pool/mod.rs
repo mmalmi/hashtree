@@ -966,10 +966,10 @@ impl PoolStore {
         items: &[(Hash, Vec<u8>)],
         verify_existing: bool,
     ) -> Result<PutManyReport, StoreError> {
-        // Coalesce up to 32,768 sorted blobs per member+catalog commit so one
-        // index flush sweeps each B-tree monotonically once (instead of 6x
-        // chunked commits) while keeping dirty LMDB pages bounded (~500 MiB).
-        const POOL_PUT_MANY_COMMIT_CHUNK: usize = 32_768;
+        // Coalesce up to 65,536 sorted blobs per member+catalog commit so one
+        // 256-author index flush sweeps each B-tree monotonically once without
+        // splitting across commits while keeping dirty LMDB pages bounded (~530 MiB).
+        const POOL_PUT_MANY_COMMIT_CHUNK: usize = 65_536;
         self.put_many_report_sync_with_chunk_size(
             items,
             verify_existing,
@@ -1617,7 +1617,7 @@ impl PoolStore {
         &self,
         sorted_hashes: &[Hash],
     ) -> Result<Vec<Option<LocationRecord>>, StoreError> {
-        if sorted_hashes.len() >= 128 {
+        if sorted_hashes.len() >= 32 {
             type LocationChunk = Result<Vec<(usize, Option<LocationRecord>)>, StoreError>;
             const LOOKUP_SLICE_LEN: usize = 16;
             let workers = (sorted_hashes.len() / LOOKUP_SLICE_LEN).clamp(2, 64);
@@ -1943,7 +1943,7 @@ impl PoolStore {
         &self,
         sorted_hashes: &[Hash],
     ) -> Result<Vec<bool>, StoreError> {
-        if sorted_hashes.len() >= 128 {
+        if sorted_hashes.len() >= 32 {
             const LOOKUP_SLICE_LEN: usize = 16;
             let workers = (sorted_hashes.len() / LOOKUP_SLICE_LEN).clamp(2, 64);
             let next = std::sync::atomic::AtomicUsize::new(0);
@@ -3580,6 +3580,14 @@ impl Store for PoolStore {
 
     async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
         self.get_sync(hash)
+    }
+
+    fn supports_batch_get(&self) -> bool {
+        true
+    }
+
+    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        self.get_many_sync(hashes)
     }
 
     async fn get_range(

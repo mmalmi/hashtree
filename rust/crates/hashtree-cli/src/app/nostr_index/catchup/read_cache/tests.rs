@@ -232,3 +232,99 @@ async fn repeated_archive_appends_reuse_reads_without_changing_roots_or_history(
         "must avoid at least one third of backing reads"
     );
 }
+
+#[derive(Default)]
+struct BatchCountedStore {
+    store: MemoryStore,
+    batch_calls: AtomicUsize,
+    batch_items: AtomicUsize,
+    corrupt_hash: Mutex<Option<Hash>>,
+}
+
+#[async_trait]
+impl Store for BatchCountedStore {
+    async fn put(&self, hash: Hash, data: Vec<u8>) -> Result<bool, StoreError> {
+        self.store.put(hash, data).await
+    }
+    async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        self.store.get(hash).await
+    }
+    fn supports_batch_get(&self) -> bool {
+        true
+    }
+    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        self.batch_calls.fetch_add(1, Ordering::Relaxed);
+        self.batch_items.fetch_add(hashes.len(), Ordering::Relaxed);
+        let corrupt = *self.corrupt_hash.lock().unwrap();
+        let mut out = self.store.get_many(hashes).await?;
+        for (h, slot) in hashes.iter().zip(&mut out) {
+            if Some(*h) == corrupt {
+                *slot = Some(vec![0xDE, 0xAD]);
+            }
+        }
+        Ok(out)
+    }
+    async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
+        self.store.has(hash).await
+    }
+    async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {
+        self.store.delete(hash).await
+    }
+}
+
+#[tokio::test]
+async fn get_many_batches_only_cache_misses_and_caches_verified_results() {
+    let base = Arc::new(BatchCountedStore::default());
+    let cache = CatchupReadCache::new(base.clone(), 4096);
+    assert!(cache.supports_batch_get());
+
+    let b1 = b"alpha".to_vec();
+    let b2 = b"beta".to_vec();
+    let b3 = b"gamma".to_vec();
+    let h1 = sha256(&b1);
+    let h2 = sha256(&b2);
+    let h3 = sha256(&b3);
+    let missing = sha256(b"absent");
+
+    base.put(h1, b1.clone()).await.unwrap();
+    base.put(h2, b2.clone()).await.unwrap();
+    base.put(h3, b3.clone()).await.unwrap();
+
+    // Seed h1 via single get so it is already cached.
+    assert_eq!(cache.get(&h1).await.unwrap(), Some(b1.clone()));
+    *base.corrupt_hash.lock().unwrap() = Some(h3);
+
+    // Mixed query: h1 (hit), missing (miss), h2 (miss->cache), h3 (corrupt->not cached), h1 (hit).
+    let got = cache.get_many(&[h1, missing, h2, h3, h1]).await.unwrap();
+    assert_eq!(
+        got,
+        vec![
+            Some(b1.clone()),
+            None,
+            Some(b2.clone()),
+            Some(vec![0xDE, 0xAD]),
+            Some(b1.clone()),
+        ]
+    );
+    assert_eq!(base.batch_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        base.batch_items.load(Ordering::Relaxed),
+        3,
+        "only the 3 misses should hit base.get_many"
+    );
+    let (hits, misses, _, entries) = cache.read_stats();
+    assert_eq!(hits, 2);
+    assert_eq!(misses, 4); // 1 initial h1 + 3 batch misses
+    assert_eq!(entries, 2, "corrupt h3 must not enter cache");
+
+    // Second batch: h1 and h2 must serve purely from cache with zero base calls.
+    *base.corrupt_hash.lock().unwrap() = None;
+    let cached_only = cache.get_many(&[h2, h1]).await.unwrap();
+    assert_eq!(cached_only, vec![Some(b2.clone()), Some(b1.clone())]);
+    assert_eq!(base.batch_calls.load(Ordering::Relaxed), 1);
+
+    // Querying h3 again now fetches the valid bytes from base and caches them.
+    let repaired = cache.get_many(&[h3]).await.unwrap();
+    assert_eq!(repaired, vec![Some(b3)]);
+    assert_eq!(base.batch_calls.load(Ordering::Relaxed), 2);
+}

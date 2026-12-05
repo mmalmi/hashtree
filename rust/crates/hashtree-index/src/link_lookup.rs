@@ -94,6 +94,31 @@ impl<S: Store> BTree<S> {
         keys: &[String],
         required: bool,
     ) -> Result<BTreeMap<String, Cid>, BTreeError> {
+        if self.tree.supports_batch_get() {
+            const MAX_BATCH_WAVE_NODES: usize = 8192;
+            let mut found = BTreeMap::new();
+            while !work.is_empty() {
+                let wave = std::mem::take(&mut work);
+                for chunk in wave.chunks(MAX_BATCH_WAVE_NODES) {
+                    let cids: Vec<Cid> = chunk.iter().map(|(cid, _, _)| cid.clone()).collect();
+                    let batch_entries = self.tree.list_directories_batch(&cids, required).await?;
+                    for ((_, start, end), raw_entries) in chunk.iter().zip(batch_entries) {
+                        let entries = sort_entries(raw_entries);
+                        if is_leaf_node(&entries) {
+                            collect_leaf_links(&entries, &keys[*start..*end], &mut found);
+                        } else {
+                            for (child_cid, begin, finish) in
+                                partition_lookup_children(&entries, &keys[*start..*end])
+                            {
+                                work.push((child_cid, start + begin, start + finish));
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(found);
+        }
+
         // Split oversized ranges in parallel waves before assigning workers so
         // skewed subtrees (e.g. a two-child root) saturate all workers without
         // tail stragglers. Each expanded node is removed so none is read twice.

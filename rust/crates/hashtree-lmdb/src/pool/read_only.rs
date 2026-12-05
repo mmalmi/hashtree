@@ -11,7 +11,7 @@ use hashtree_core::{sha256, to_hex, types::Hash};
 use heed::types::Bytes;
 use heed::{Database, EnvFlags};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -547,6 +547,293 @@ impl ReadOnlyPoolStore {
         }
     }
 
+    /// Sync batched get preserving caller order with sorted catalog lookup,
+    /// per-member batched reads, and parallel SHA-256 verification.
+    pub fn get_many_sync(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if hashes.len() == 1 {
+            return Ok(vec![self.get_sync(&hashes[0])?]);
+        }
+
+        let mut indexed: Vec<(Hash, usize)> = hashes
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(idx, hash)| (hash, idx))
+            .collect();
+        indexed.sort_unstable_by_key(|(hash, _)| *hash);
+        let mut unique: Vec<Hash> = Vec::with_capacity(indexed.len());
+        for (hash, _) in &indexed {
+            if unique.last() != Some(hash) {
+                unique.push(*hash);
+            }
+        }
+
+        let locations: Vec<Option<LocationRecord>> = if unique.len() >= 32 {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            const LOOKUP_SLICE_LEN: usize = 16;
+            let workers = (unique.len() / LOOKUP_SLICE_LEN).clamp(2, 64);
+            let next = AtomicUsize::new(0);
+            type LocChunk = Result<Vec<(usize, Option<LocationRecord>)>, StoreError>;
+            let chunks: Vec<LocChunk> = std::thread::scope(|scope| {
+                let next = &next;
+                let unique = &unique;
+                let handles = (0..workers)
+                    .map(|_| {
+                        scope.spawn(move || {
+                            let rtxn = self.inner._env.read_txn().map_err(map_heed)?;
+                            let manifest = self
+                                .inner
+                                .manifest
+                                .get(&rtxn, MANIFEST_KEY)
+                                .map_err(map_heed)?
+                                .ok_or_else(|| {
+                                    StoreError::Other("pool manifest is missing".into())
+                                })?;
+                            require_opened_manifest(
+                                manifest,
+                                &self.inner.opened_manifest_bytes,
+                                &self.inner.opened_manifest_sha256,
+                            )?;
+                            let mut local = Vec::new();
+                            loop {
+                                let start = next.fetch_add(LOOKUP_SLICE_LEN, Ordering::Relaxed);
+                                if start >= unique.len() {
+                                    break;
+                                }
+                                let end = (start + LOOKUP_SLICE_LEN).min(unique.len());
+                                for (offset, hash) in unique[start..end].iter().enumerate() {
+                                    let loc = self
+                                        .inner
+                                        .locations
+                                        .get(&rtxn, hash)
+                                        .map_err(map_heed)?
+                                        .map(LocationRecord::decode)
+                                        .transpose()?;
+                                    local.push((start + offset, loc));
+                                }
+                            }
+                            Ok(local)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect()
+            });
+            let mut out = vec![None; unique.len()];
+            for chunk in chunks {
+                for (idx, loc) in chunk? {
+                    out[idx] = loc;
+                }
+            }
+            out
+        } else {
+            let rtxn = self.inner._env.read_txn().map_err(map_heed)?;
+            let manifest = self
+                .inner
+                .manifest
+                .get(&rtxn, MANIFEST_KEY)
+                .map_err(map_heed)?
+                .ok_or_else(|| StoreError::Other("pool manifest is missing".into()))?;
+            require_opened_manifest(
+                manifest,
+                &self.inner.opened_manifest_bytes,
+                &self.inner.opened_manifest_sha256,
+            )?;
+            unique
+                .iter()
+                .map(|hash| {
+                    self.inner
+                        .locations
+                        .get(&rtxn, hash)
+                        .map_err(map_heed)?
+                        .map(LocationRecord::decode)
+                        .transpose()
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut by_member: BTreeMap<PoolMemberId, Vec<(usize, Hash, u64)>> = BTreeMap::new();
+        for (u_idx, (&hash, location)) in unique.iter().zip(&locations).enumerate() {
+            let Some(location) = *location else {
+                continue;
+            };
+            match location {
+                LocationRecord::Stored { member, size } => {
+                    by_member
+                        .entry(member)
+                        .or_default()
+                        .push((u_idx, hash, size));
+                }
+                LocationRecord::Pending { .. } => {
+                    return Err(StoreError::Other(format!(
+                        "read-only terminal verification rejected pending pool location {}",
+                        to_hex(&hash)
+                    )));
+                }
+                LocationRecord::Moving { .. } => {
+                    return Err(StoreError::Other(format!(
+                        "read-only terminal verification rejected moving pool location {}",
+                        to_hex(&hash)
+                    )));
+                }
+            }
+        }
+
+        let read_member = |member_id: PoolMemberId,
+                           items: Vec<(usize, Hash, u64)>|
+         -> Result<Vec<(usize, Vec<u8>)>, StoreError> {
+            let member = self.inner.members.get(&member_id).ok_or_else(|| {
+                StoreError::Other(format!(
+                    "pool location references unknown member {member_id}"
+                ))
+            })?;
+            let member_hashes: Vec<Hash> = items.iter().map(|(_, h, _)| *h).collect();
+            let raw_values = member.get_many_sync(&member_hashes)?;
+            if items.len() >= 16 {
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(items.len())
+                    .max(2);
+                let chunk_len = items.len().div_ceil(workers);
+                let zipped: Vec<(usize, Hash, u64, Option<Vec<u8>>)> = items
+                    .into_iter()
+                    .zip(raw_values)
+                    .map(|((u_idx, hash, size), data)| (u_idx, hash, size, data))
+                    .collect();
+                let parts: Vec<Result<Vec<(usize, Vec<u8>)>, StoreError>> = std::thread::scope(
+                    |scope| {
+                        let handles = zipped
+                            .chunks(chunk_len)
+                            .map(|chunk| {
+                                scope.spawn(move || {
+                                    let mut local = Vec::with_capacity(chunk.len());
+                                    for (u_idx, hash, expected_size, data) in chunk {
+                                        match data {
+                                            Some(bytes)
+                                                if bytes.len() as u64 == *expected_size
+                                                    && sha256(bytes) == *hash =>
+                                            {
+                                                local.push((*u_idx, bytes.clone()));
+                                            }
+                                            Some(_) => {
+                                                return Err(StoreError::Other(format!(
+                                                    "read-only pool member {member_id} returned corrupt or size-mismatched bytes"
+                                                )));
+                                            }
+                                            None => {
+                                                return Err(StoreError::Other(format!(
+                                                    "pool catalog location {} references missing bytes on member {member_id}",
+                                                    to_hex(hash)
+                                                )));
+                                            }
+                                        }
+                                    }
+                                    Ok(local)
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        handles
+                            .into_iter()
+                            .map(|h| {
+                                h.join()
+                                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                            })
+                            .collect()
+                    },
+                );
+                let mut verified = Vec::new();
+                for part in parts {
+                    verified.extend(part?);
+                }
+                Ok(verified)
+            } else {
+                let mut verified = Vec::with_capacity(items.len());
+                for ((u_idx, hash, expected_size), data) in items.into_iter().zip(raw_values) {
+                    match data {
+                        Some(bytes)
+                            if bytes.len() as u64 == expected_size && sha256(&bytes) == hash =>
+                        {
+                            verified.push((u_idx, bytes));
+                        }
+                        Some(_) => {
+                            return Err(StoreError::Other(format!(
+                                "read-only pool member {member_id} returned corrupt or size-mismatched bytes"
+                            )));
+                        }
+                        None => {
+                            return Err(StoreError::Other(format!(
+                                "pool catalog location {} references missing bytes on member {member_id}",
+                                to_hex(&hash)
+                            )));
+                        }
+                    }
+                }
+                Ok(verified)
+            }
+        };
+
+        let mut unique_values: Vec<Option<Vec<u8>>> = vec![None; unique.len()];
+        if by_member.len() <= 1 {
+            for (member_id, items) in by_member {
+                for (u_idx, bytes) in read_member(member_id, items)? {
+                    unique_values[u_idx] = Some(bytes);
+                }
+            }
+        } else {
+            let parts: Vec<Result<Vec<(usize, Vec<u8>)>, StoreError>> =
+                std::thread::scope(|scope| {
+                    let handles = by_member
+                        .into_iter()
+                        .map(|(member_id, items)| {
+                            scope.spawn(move || read_member(member_id, items))
+                        })
+                        .collect::<Vec<_>>();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join()
+                                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                        })
+                        .collect()
+                });
+            for part in parts {
+                for (u_idx, bytes) in part? {
+                    unique_values[u_idx] = Some(bytes);
+                }
+            }
+        }
+
+        let mut results = vec![None; hashes.len()];
+        let mut i = 0usize;
+        let mut u_idx = 0usize;
+        while i < indexed.len() {
+            let hash = indexed[i].0;
+            while unique[u_idx] != hash {
+                u_idx += 1;
+            }
+            let mut j = i + 1;
+            while j < indexed.len() && indexed[j].0 == hash {
+                j += 1;
+            }
+            let value = unique_values[u_idx].take();
+            for &(_, orig_idx) in &indexed[i..j - 1] {
+                results[orig_idx] = value.clone();
+            }
+            results[indexed[j - 1].1] = value;
+            i = j;
+        }
+        Ok(results)
+    }
+
     pub fn blob_size_sync(&self, hash: &Hash) -> Result<Option<u64>, StoreError> {
         let Some(location) = self.read_location(hash)? else {
             return Ok(None);
@@ -696,6 +983,14 @@ impl Store for ReadOnlyPoolStore {
 
     async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
         self.get_sync(hash)
+    }
+
+    fn supports_batch_get(&self) -> bool {
+        true
+    }
+
+    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        self.get_many_sync(hashes)
     }
 
     async fn get_range(
@@ -1353,6 +1648,100 @@ mod tests {
                 .members
                 .len(),
             2
+        );
+    }
+
+    #[test]
+    fn read_only_get_many_sync_reads_multi_member_packs_and_rejects_pending() {
+        let temp = TempDir::new().expect("temp dir");
+        let catalog = temp.path().join("catalog");
+        let member_a = temp.path().join("member-a");
+        let member_b = temp.path().join("member-b");
+        let pool = PoolStore::open(&catalog, pool_config()).expect("open pool");
+
+        let mut cfg_a = PoolMemberConfig::new(member_a.clone(), 16 * 1024 * 1024);
+        cfg_a.map_size_bytes = 32 * 1024 * 1024;
+        cfg_a.external_blob_dir = Some(temp.path().join("member-a-ext"));
+        cfg_a.external_blob_min_bytes = Some(1);
+        cfg_a.external_pack_target_bytes = Some(2048);
+        let id_a = pool.add_member(cfg_a).expect("add member a");
+
+        let mut items_a = Vec::new();
+        for i in 0..48u32 {
+            let mut data = vec![(i % 251) as u8; 160];
+            data[..4].copy_from_slice(&i.to_le_bytes());
+            items_a.push((sha256(&data), data));
+        }
+        assert_eq!(pool.put_many_sync(&items_a).expect("put a"), 48);
+
+        let mut cfg_b = PoolMemberConfig::new(member_b.clone(), 16 * 1024 * 1024);
+        cfg_b.map_size_bytes = 32 * 1024 * 1024;
+        let id_b = pool.add_member(cfg_b).expect("add member b");
+        pool.begin_drain(id_a).expect("drain a");
+
+        let mut items_b = Vec::new();
+        for i in 0..48u32 {
+            let data = format!("member-b-item-{i:04}").into_bytes();
+            items_b.push((sha256(&data), data));
+        }
+        assert_eq!(pool.put_many_sync(&items_b).expect("put b"), 48);
+        pool.force_sync().expect("sync pool");
+        drop(pool);
+
+        let missing = sha256(b"read-only-missing");
+        let mut query = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..48usize {
+            query.push(items_a[47 - i].0);
+            expected.push(Some(items_a[47 - i].1.clone()));
+            query.push(items_b[i].0);
+            expected.push(Some(items_b[i].1.clone()));
+            if i == 11 {
+                query.push(missing);
+                expected.push(None);
+                query.push(items_a[0].0);
+                expected.push(Some(items_a[0].1.clone()));
+            }
+        }
+
+        let reader = ReadOnlyPoolStore::open(&catalog).expect("open read-only pool");
+        assert!(Store::supports_batch_get(&reader));
+        assert_eq!(reader.get_many_sync(&query).expect("get_many"), expected);
+        assert_eq!(
+            reader.get_many_sync(&[missing]).expect("single missing"),
+            vec![None]
+        );
+        assert_eq!(
+            reader.get_many_sync(&[]).expect("empty"),
+            Vec::<Option<Vec<u8>>>::new()
+        );
+        drop(reader);
+
+        // Mark one blob Pending in catalog and confirm ReadOnlyPoolStore::get_many_sync rejects it.
+        let pool = PoolStore::open(&catalog, pool_config()).expect("reopen pool");
+        {
+            let mut wtxn = pool.env.write_txn().expect("catalog wtxn");
+            pool.set_location_txn(
+                &mut wtxn,
+                items_b[0].0,
+                Some(LocationRecord::Pending {
+                    member: id_b,
+                    size: items_b[0].1.len() as u64,
+                }),
+            )
+            .expect("set pending");
+            wtxn.commit().expect("commit pending");
+        }
+        pool.force_sync().expect("sync pending");
+        drop(pool);
+
+        let reader = ReadOnlyPoolStore::open(&catalog).expect("reopen read-only pool");
+        let err = reader
+            .get_many_sync(&[items_a[0].0, items_b[0].0])
+            .expect_err("pending location must be rejected");
+        assert!(
+            err.to_string().contains("rejected pending pool location"),
+            "unexpected error: {err}"
         );
     }
 }
