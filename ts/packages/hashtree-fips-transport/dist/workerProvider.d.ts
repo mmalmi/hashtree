@@ -58,6 +58,7 @@ export declare class FipsWorkerP2PProvider implements HashtreeWorkerP2PProvider 
     fetch(hashHex: string, peerId?: string, htl?: number, signal?: AbortSignal): Promise<Uint8Array | null>;
     private fetchHash;
     listPeerIds(): Promise<string[]>;
+    invalidatePeer(peerId: string): void;
     close(): void;
     private combineRoutes;
     private routes;

@@ -69,6 +69,7 @@ class V2ClientSession {
     established = false;
     confirmedV2 = false;
     closed = false;
+    lastFrameAt = Date.now();
     nextReqId = 1;
     pending = new Map();
     writeQueue = [];
@@ -102,6 +103,9 @@ class V2ClientSession {
             };
             const wasIdle = this.pending.size === 0;
             this.pending.set(reqId, req);
+            if (wasIdle) {
+                this.lastFrameAt = Date.now();
+            }
             if (wasIdle && this.established && this.connection !== undefined) {
                 this.host.trackOutgoing(this.connection);
                 this.host.ensureFallbackTimer();
@@ -160,7 +164,10 @@ class V2ClientSession {
             if (!this.pending.has(req.reqId))
                 return;
             const err = new Error(this.established ? 'TCP/FIPS read timed out' : 'TCP/FIPS connect timed out');
-            if (!this.established) {
+            // If the peer sent zero frames on this TCP stream for the full idle
+            // timeout (for example after a browser reload / peer restart), tear down
+            // the dead session so retries open a fresh connection instead of reusing it.
+            if (!this.established || Date.now() - this.lastFrameAt >= req.idleTimeoutMs) {
                 this.failSession(err, true);
                 return;
             }
@@ -219,6 +226,7 @@ class V2ClientSession {
                 const seq = this.host.getPeerActivitySeq(this.peerKey);
                 if (await this.host.tcp.state(id) === State.Established) {
                     this.established = true;
+                    this.lastFrameAt = Date.now();
                     return id;
                 }
                 await this.host.waitForPeerActivity(this.peerKey, seq, Math.min(POLL_INTERVAL_MS, Math.max(1, deadline - Date.now())), this.sessionAbort.signal);
@@ -300,6 +308,7 @@ class V2ClientSession {
             throw this.confirmedV2 ? new Error('invalid TCP/FIPS v2 blob response') : new V2UnsupportedError();
         }
         this.confirmedV2 = true;
+        this.lastFrameAt = Date.now();
         const type = header[2];
         const flags = header[3];
         const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
@@ -425,6 +434,16 @@ export class TcpBlobV2ClientPool {
     clearV1Only(peerKey) {
         this.v1OnlyUntil.delete(peerKey);
     }
+    closePeerSessions(peer, reason = new Error('TCP/FIPS peer session invalidated')) {
+        const peerKey = this.host.normalizePeerKey(peer);
+        const sessions = this.sessionsByPeer.get(peerKey);
+        if (!sessions || sessions.size === 0)
+            return;
+        this.sessionsByPeer.delete(peerKey);
+        for (const session of [...sessions]) {
+            session.close(reason, true);
+        }
+    }
     async fetch(peer, hash, idleTimeoutMs, htl, signal) {
         const peerKey = this.host.normalizePeerKey(peer);
         if (this.isV1Only(peerKey)) {
@@ -518,12 +537,12 @@ class V2ServerSession {
         }
         finally {
             this.readerDone = true;
-            this.notifyWriter();
-            await writerLoop;
             for (const controller of this.activeRequests.values()) {
                 controller.abort(new Error('TCP/FIPS v2 session closed'));
             }
             this.activeRequests.clear();
+            this.notifyWriter();
+            await writerLoop;
             if (!this.markedActive) {
                 // Restore count so serve()'s finally balances cleanly.
                 this.host.setServingActive(1);

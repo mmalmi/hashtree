@@ -33,6 +33,7 @@ export declare class TcpBlobV2ClientPool {
     isV1Only(peerKey: string): boolean;
     markV1Only(peerKey: string, ttlMs?: number): void;
     clearV1Only(peerKey: string): void;
+    closePeerSessions(peer: string, reason?: Error): void;
     fetch(peer: string, hash: Hash, idleTimeoutMs: number, htl: number, signal?: AbortSignal): Promise<Uint8Array | null>;
     close(): void;
     private pickSession;

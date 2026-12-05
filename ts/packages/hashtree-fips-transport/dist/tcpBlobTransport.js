@@ -127,6 +127,12 @@ export class TcpBlobTransport {
         }
         throw new AggregateError(failures.values(), 'TCP/FIPS blob availability is uncertain');
     }
+    invalidatePeer(peerId) {
+        if (this.closed)
+            return;
+        this.v2Pool.closePeerSessions(peerId);
+        this.v2Pool.clearV1Only(normalizePeerKey(peerId));
+    }
     close() {
         if (this.closing)
             return this.closing;

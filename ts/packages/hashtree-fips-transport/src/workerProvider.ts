@@ -124,6 +124,12 @@ export class FipsWorkerP2PProvider implements HashtreeWorkerP2PProvider {
     return (await this.routes(false, true, false)).map((route) => route.peerId);
   }
 
+  invalidatePeer(peerId: string): void {
+    if (this.closed) return;
+    this.transport.invalidatePeer(peerId);
+    this.probed.delete(peerId);
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;

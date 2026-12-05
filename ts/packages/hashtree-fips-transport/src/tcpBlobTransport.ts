@@ -160,6 +160,12 @@ export class TcpBlobTransport {
     throw new AggregateError(failures.values(), 'TCP/FIPS blob availability is uncertain');
   }
 
+  invalidatePeer(peerId: string): void {
+    if (this.closed) return;
+    this.v2Pool.closePeerSessions(peerId);
+    this.v2Pool.clearV1Only(normalizePeerKey(peerId));
+  }
+
   close(): Promise<void> {
     if (this.closing) return this.closing;
     const reason = new Error('TCP/FIPS transport is closed');

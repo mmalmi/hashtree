@@ -62,6 +62,12 @@ export class FipsWorkerP2PProvider {
             return [];
         return (await this.routes(false, true, false)).map((route) => route.peerId);
     }
+    invalidatePeer(peerId) {
+        if (this.closed)
+            return;
+        this.transport.invalidatePeer(peerId);
+        this.probed.delete(peerId);
+    }
     close() {
         if (this.closed)
             return;

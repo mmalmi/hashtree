@@ -49,6 +49,7 @@ export declare class TcpBlobTransport {
     private readonly v2Pool;
     constructor(options: TcpBlobTransportOptions);
     get(hash: Hash, peerIds: readonly string[], htl?: number, signal?: AbortSignal): Promise<Uint8Array | null>;
+    invalidatePeer(peerId: string): void;
     close(): Promise<void>;
     private selectPeers;
     private recordCorruptPeer;

@@ -100,10 +100,19 @@ async function createBrowserProvider(options, { relays, webSocketTransport }) {
         const event = data;
         const peerId = event.peerId ?? event.remotePubkey.slice(2).toLowerCase();
         const path = `${event.remoteAddr.transport}:${event.remoteAddr.addr}`;
-        if (event.state === 'connected')
+        if (event.state === 'connected') {
+            const hadPath = paths.get(path)?.peerId === peerId;
             paths.set(path, { peerId, address: event.remotePubkey });
-        else if (paths.get(path)?.peerId === peerId)
+            if (!hadPath) {
+                // A reconnecting or restarted peer has fresh TCP state; discard any
+                // cached v2 mux sessions or negative probe entries before re-probing.
+                provider.invalidatePeer?.(event.remotePubkey);
+            }
+        }
+        else if (paths.get(path)?.peerId === peerId) {
             paths.delete(path);
+            provider.invalidatePeer?.(event.remotePubkey);
+        }
         void provider.discoverProviders();
     });
     let stopped = false;

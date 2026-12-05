@@ -294,4 +294,57 @@ describe('TCP/FIPS v2 multiplexed blob transport', () => {
       await server.close();
     }
   });
+
+  it('recovers from a restarted peer via invalidatePeer and dead-session read timeout teardown', async () => {
+    const bus = createDirectBus();
+    const payload1 = new TextEncoder().encode('before-peer-reload');
+    const payload2 = new TextEncoder().encode('after-silent-peer-restart');
+    const payload3 = new TextEncoder().encode('after-invalidated-peer-reload');
+    const [hash1, hash2, hash3] = await Promise.all([
+      sha256(payload1) as Promise<Hash>,
+      sha256(payload2) as Promise<Hash>,
+      sha256(payload3) as Promise<Hash>,
+    ]);
+
+    const store1 = new MemoryStore();
+    await store1.put(hash1, payload1);
+    const server1 = new TcpBlobTransport({ endpoint: bus.endpointB, localStore: store1, timeoutMs: 2_000 });
+    const client = new TcpBlobTransport({
+      endpoint: bus.endpointA,
+      localStore: new MemoryStore(),
+      timeoutMs: 900,
+      skipLocalLookup: true,
+      skipLocalCacheWrite: true,
+    });
+    let server2: TcpBlobTransport | undefined;
+    let server3: TcpBlobTransport | undefined;
+    try {
+      await expect(client.get(hash1, [bus.peerB], 0)).resolves.toEqual(payload1);
+
+      // Simulate silent peer restart with the exact same peerId (stale half-open TCP session).
+      await server1.close();
+      const store2 = new MemoryStore();
+      await store2.put(hash2, payload2);
+      server2 = new TcpBlobTransport({ endpoint: bus.endpointB, localStore: store2, timeoutMs: 2_000 });
+      await expect(client.get(hash2, [bus.peerB], 0)).resolves.toEqual(payload2);
+
+      // Simulate browser peer disconnect/reconnect calling invalidatePeer(): recovers immediately without timeout.
+      await server2.close();
+      server2 = undefined;
+      client.invalidatePeer(bus.peerB);
+      const store3 = new MemoryStore();
+      await store3.put(hash3, payload3);
+      server3 = new TcpBlobTransport({ endpoint: bus.endpointB, localStore: store3, timeoutMs: 2_000 });
+      const started = Date.now();
+      await expect(client.get(hash3, [bus.peerB], 0)).resolves.toEqual(payload3);
+      expect(Date.now() - started).toBeLessThan(400);
+    } finally {
+      await Promise.all([
+        client.close(),
+        server1.close().catch(() => undefined),
+        server2?.close().catch(() => undefined),
+        server3?.close().catch(() => undefined),
+      ]);
+    }
+  });
 });
