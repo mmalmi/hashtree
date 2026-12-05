@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.5.7 - 2026-12-05
+
+- **Storage buckets & fixed-term paid storage leases (`hashtree-buckets 0.1.0`, `hashtree-cli 0.5.7`, `hashtree-cashu-cli 0.3.4`, `hashtree-paid-retrieval 0.1.3`, `hashtree-embedded 0.4.8`, `hashtree-embedded-ffi 0.3.5`):** Add named logical storage allocations (`cache`/`own`/`hosted`) sharing deduplicated verified ciphertext on physical stores (`PoolStore`/LMDB/FS), operator Blossom quota grants, fixed-term prepaid Cashu storage leases (`/storage/terms`, `/storage/quote`, `/storage/purchase`, `/storage/grants`) with reserved physical capacity and restore grace periods, durable request-keyed `htree-cashu` WAL (`retrieval` vs `storage-lease` purpose separation, fee-cap enforcement, receive reconciliation), bucket-scoped paid retrieval with zero-body-read size probes and bounded restart resync, `htree storage` / `htree status` CLI views, clean embedded daemon reload shutdown, and full in-place backwards compatibility for existing installs.
+- **Opt-in paid BitTorrent (`hashtree-bittorrent 0.2.2`, `hashtree-cli 0.5.7`):** Add opt-in BEP 10 `ht_pay` paid piece retrieval on libtorrent and expose it under `htree torrent` while preserving ordinary BitTorrent interoperability.
+- **Git & NIP-34 tooling (`git-remote-htree 0.4.8`, `hashtree-cli 0.5.7`, `hashtree-index 0.3.5`, `hashtree-lmdb 0.3.5`, `hashtree-fs 0.3.5`, `hashtree-collection 0.3.5`, `hashtree-nostr 0.4.5`, `hashtree-nostr-pubsub 0.4.5`, `hashtree-client 0.2.5`):** Add `htree issue` and `htree pr view/comment` commands, allow new-repo pushes when a third-party index is unreadable, and restore workspace `cargo fmt` compliance.
+
 ## 0.5.6 - 2026-12-04
 
 - **Latest FIPS, Nostr Pubsub, and Social Graph cohort (`hashtree-cli 0.5.6`, `hashtree-embedded 0.4.7`, `hashtree-fips-transport 0.5.4`, `hashtree-paid-retrieval 0.1.2`, `hashtree-fips-credit-link 0.1.1`, `hashtree-peer-payments 0.1.1`, `hashtree-nostr-social-graph-heed 0.2.1-hashtree.4`, `hashtree-nostr 0.4.4`, `hashtree-nostr-pubsub 0.4.4`, `hashtree-updater 0.3.4`, `git-remote-htree 0.4.7`, `tauri-plugin-hashtree-updater 0.3.4`):** Adopt `nvpn-fips-core 0.4.129`, `nvpn-fips-tcp 0.2.7`, `nvpn-fips-tcp-endpoint 0.2.63`, `nostr-pubsub 0.1.26`, `nostr-pubsub-fips 0.7.0`, `nostr-pubsub-relay 0.1.17`, `nostr-pubsub-reconcile 0.1.5`, `nostr-pubsub-social-graph 0.3.5`, and `nostr-social-graph 0.2.5`, updating `hashtree-cli` routed-peer configuration to binary/hex `PeerIdentity` APIs.
