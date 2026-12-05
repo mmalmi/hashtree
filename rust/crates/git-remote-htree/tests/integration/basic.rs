@@ -265,6 +265,69 @@ fn test_public_push_publishes_metadata_from_manifest_and_project_toml() {
 }
 
 #[test]
+fn test_refs_load_from_directories_split_over_fanout_nodes() {
+    if skip_if_no_binary() {
+        return;
+    }
+
+    let relay = TestRelay::new();
+    let server = match TestServer::new() {
+        Some(s) => s,
+        None => {
+            println!("SKIP: htree binary not found. Run `cargo build --bin htree` first.");
+            return;
+        }
+    };
+    let test_env = server.writer_env(&relay.url());
+    let env_vars: Vec<_> = test_env.env();
+    let repo = create_test_repo();
+    let repo_name = "wide-directories";
+
+    // More top-level files and tags than one directory node holds, so the
+    // published root and refs/tags are split over internal fanout nodes.
+    let entries = hashtree_core::DEFAULT_MAX_LINKS + 26;
+    for index in 0..entries {
+        std::fs::write(repo.path().join(format!("file-{index:03}.txt")), "x\n").unwrap();
+    }
+    assert_git_success(
+        &["add", "."],
+        &run_git(&["add", "."], repo.path(), &env_vars),
+    );
+    assert_git_success(
+        &["commit", "-m", "wide"],
+        &run_git(&["commit", "-m", "wide"], repo.path(), &env_vars),
+    );
+    for index in 0..entries {
+        let name = format!("v{index:03}");
+        assert_git_success(
+            &["tag", &name],
+            &run_git(&["tag", &name], repo.path(), &env_vars),
+        );
+    }
+
+    let remote = format!("htree://self/{repo_name}");
+    let push = run_git(
+        &["push", &remote, "master", "--tags"],
+        repo.path(),
+        &env_vars,
+    );
+    assert_git_push_ok(&push);
+
+    let ls_remote = run_git(&["ls-remote", &remote], repo.path(), &env_vars);
+    assert_git_success(&["ls-remote", &remote], &ls_remote);
+    let listed = String::from_utf8_lossy(&ls_remote.stdout);
+    let tags = listed
+        .lines()
+        .filter(|line| line.contains("\trefs/tags/"))
+        .count();
+    assert!(
+        listed.contains("\trefs/heads/master"),
+        "master missing from ls-remote:\n{listed}"
+    );
+    assert_eq!(tags, entries, "tags missing from ls-remote:\n{listed}");
+}
+
+#[test]
 fn test_public_push_from_cloned_htree_repo_announces_personal_fork() {
     if skip_if_no_binary() {
         return;

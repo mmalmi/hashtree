@@ -53,7 +53,8 @@ use anyhow::{Context, Result};
 use futures::{SinkExt, StreamExt};
 use hashtree_blossom::BlossomClient;
 use hashtree_core::{
-    decode_tree_node, decrypt_object, Cid, LinkKeyBytes, LinkType, ObjectKey, TreeNode,
+    decode_tree_node, decrypt_object, is_internal_directory_link, Cid, LinkKeyBytes, LinkType,
+    ObjectKey, TreeNode,
 };
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -1353,6 +1354,63 @@ impl NostrClient {
         decode_tree_node(data_to_decode).context("Failed to decode tree node")
     }
 
+    /// The entries of a directory node. A directory with more entries than
+    /// one node holds is split over internal fanout nodes, whose links have no
+    /// entry name; follow those so every entry is listed. `label` names the
+    /// directory in errors, matching the messages for its top node so that a
+    /// missing fanout node is treated like a missing root or .git directory.
+    async fn directory_entries(
+        &self,
+        label: &str,
+        node: TreeNode,
+        preloaded: &mut HashMap<[u8; 32], Vec<u8>>,
+        batch_supported: &mut bool,
+    ) -> Result<Vec<hashtree_core::Link>> {
+        let mut entries = Vec::new();
+        let mut level = vec![node];
+        while !level.is_empty() {
+            let mut internal = Vec::new();
+            for node in &level {
+                for link in &node.links {
+                    if is_internal_directory_link(node, link) {
+                        internal.push((link.hash, link.key));
+                    } else {
+                        entries.push(link.clone());
+                    }
+                }
+            }
+            let missing: Vec<[u8; 32]> = internal
+                .iter()
+                .map(|(hash, _)| *hash)
+                .filter(|hash| !preloaded.contains_key(hash))
+                .collect();
+            if !missing.is_empty() {
+                let fetched = self.download_blobs_batched(&missing, batch_supported).await;
+                preloaded.extend(fetched);
+            }
+            level = Vec::with_capacity(internal.len());
+            for (hash, key) in internal {
+                let hex_hash = hex::encode(hash);
+                let data = match preloaded.remove(&hash) {
+                    Some(data) => data,
+                    None => self.blossom.download(&hex_hash).await.map_err(|e| {
+                        anyhow::anyhow!(
+                            "Failed to download {label} fanout node ({}): {e}",
+                            &hex_hash[..12]
+                        )
+                    })?,
+                };
+                level.push(
+                    self.decrypt_and_decode(&data, key.as_ref())
+                        .with_context(|| {
+                            format!("Failed to decode {label} fanout node {}", &hex_hash[..12])
+                        })?,
+                );
+            }
+        }
+        Ok(entries)
+    }
+
     /// Fetch git refs from hashtree structure
     /// Structure: root -> .git/ -> refs/ -> heads/main -> <sha>
     pub(crate) async fn fetch_refs_from_hashtree(
@@ -1393,17 +1451,15 @@ impl NostrClient {
             })?;
         debug!("Decoded root node with {} links", root_node.links.len());
 
+        let mut batch_supported = true;
+        let mut preloaded: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
+        let root_entries = self
+            .directory_entries("root hash", root_node, &mut preloaded, &mut batch_supported)
+            .await?;
+
         // Find .git directory
-        debug!(
-            "Root links: {:?}",
-            root_node
-                .links
-                .iter()
-                .map(|l| l.name.as_deref())
-                .collect::<Vec<_>>()
-        );
-        let git_link = root_node
-            .links
+        debug!("Root has {} entries", root_entries.len());
+        let git_link = root_entries
             .iter()
             .find(|l| l.name.as_deref() == Some(".git"));
         let (git_hash, git_key) = match git_link {
@@ -1438,31 +1494,35 @@ impl NostrClient {
                     git_key.is_some()
                 )
             })?;
+        let git_entries = self
+            .directory_entries(
+                ".git directory",
+                git_node,
+                &mut preloaded,
+                &mut batch_supported,
+            )
+            .await?;
         debug!(
-            "Decoded .git node with {} links: {:?}",
-            git_node.links.len(),
-            git_node
-                .links
+            "Decoded .git directory with {} entries: {:?}",
+            git_entries.len(),
+            git_entries
                 .iter()
                 .map(|l| l.name.as_deref())
                 .collect::<Vec<_>>()
         );
 
         // Find refs and optional HEAD in .git directory and fetch them together.
-        let refs_link = git_node
-            .links
+        let refs_link = git_entries
             .iter()
             .find(|l| l.name.as_deref() == Some("refs"));
         let Some(refs_link) = refs_link else {
             debug!("No refs directory in .git");
             return Ok(refs);
         };
-        let head_link = git_node
-            .links
+        let head_link = git_entries
             .iter()
             .find(|l| l.name.as_deref() == Some("HEAD"));
 
-        let mut batch_supported = true;
         let mut initial_hashes = vec![refs_link.hash];
         if let Some(head) = head_link {
             initial_hashes.push(head.hash);
@@ -1499,7 +1559,7 @@ impl NostrClient {
         // subtrees and ref leaf blobs in parallel instead of serially.
         let mut dir_queue: Vec<(String, [u8; 32], Option<ObjectKey>)> =
             vec![("refs".to_string(), refs_link.hash, refs_link.key)];
-        let mut preloaded = initial_blobs;
+        preloaded.extend(initial_blobs);
 
         while !dir_queue.is_empty() {
             let missing_dirs: Vec<[u8; 32]> = dir_queue
@@ -1535,7 +1595,15 @@ impl NostrClient {
                         )
                     })?;
 
-                for link in dir_node.links {
+                let dir_entries = self
+                    .directory_entries(
+                        "refs subtree",
+                        dir_node,
+                        &mut preloaded,
+                        &mut batch_supported,
+                    )
+                    .await?;
+                for link in dir_entries {
                     let Some(name) = link.name else { continue };
                     if !is_safe_git_ref_segment(&name) {
                         anyhow::bail!("Invalid Git ref path segment: {:?}", name);

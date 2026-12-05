@@ -20,6 +20,7 @@ pub mod tree_walk;
 pub mod types;
 pub mod visibility;
 
+pub use directory::is_internal_directory_link;
 pub use encryption::{decrypt_object, encrypt_object, EncryptionMode, ObjectKey};
 
 // Re-exports for convenience

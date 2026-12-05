@@ -41,7 +41,9 @@ fn node_uses_legacy_directory_fanout(node: &TreeNode) -> bool {
         })
 }
 
-pub(crate) fn is_internal_directory_link(node: &TreeNode, link: &Link) -> bool {
+/// Whether `link` points to an internal fanout node of a directory that is
+/// split over several nodes, rather than to one of the directory's entries.
+pub fn is_internal_directory_link(node: &TreeNode, link: &Link) -> bool {
     if node.node_type == LinkType::Fanout {
         return matches!(link.link_type, LinkType::Dir | LinkType::Fanout);
     }
