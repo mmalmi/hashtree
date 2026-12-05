@@ -36,7 +36,30 @@ fn env_usize(name: &str) -> Option<usize> {
         .filter(|value| *value > 0)
 }
 
+#[cfg(windows)]
+const WINDOWS_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    {
+        // Windows defaults to a 1 MiB main-thread stack (vs 8 MiB on Unix),
+        // which debug builds of the CLI/daemon future tree can overflow.
+        let handle = std::thread::Builder::new()
+            .name("htree-main".to_string())
+            .stack_size(WINDOWS_STACK_SIZE_BYTES)
+            .spawn(run_main)?;
+        match handle.join() {
+            Ok(result) => result,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        run_main()
+    }
+}
+
+fn run_main() -> Result<()> {
     #[cfg(feature = "git-remote-wrapper")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__git-remote-htree")) {
         let args = std::iter::once(std::ffi::OsString::from("git-remote-htree"))
@@ -51,6 +74,9 @@ fn main() -> Result<()> {
 
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     runtime.enable_all();
+
+    #[cfg(windows)]
+    runtime.thread_stack_size(WINDOWS_STACK_SIZE_BYTES);
 
     if let Some(worker_threads) = env_usize(WORKER_THREADS_ENV) {
         runtime.worker_threads(worker_threads);

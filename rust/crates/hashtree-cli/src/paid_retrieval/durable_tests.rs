@@ -31,15 +31,22 @@ use crate::cashu_helper::DurableCashuHelperClient;
 use crate::storage_buckets::BucketScopedRoute;
 
 pub(crate) fn try_find_htree_cashu_binary() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let target_dir = exe.parent().and_then(|p| p.parent())?;
-    let candidate = target_dir.join(if cfg!(windows) {
+    let bin_name = if cfg!(windows) {
         "htree-cashu.exe"
     } else {
         "htree-cashu"
-    });
-    if candidate.is_file() {
-        return Some(candidate);
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(5) {
+            let candidate = ancestor.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            let debug_candidate = ancestor.join("debug").join(bin_name);
+            if debug_candidate.is_file() {
+                return Some(debug_candidate);
+            }
+        }
     }
     if let Ok(path) = std::env::var("CASHU_SERVICE_HELPER") {
         let p = PathBuf::from(path);
@@ -243,7 +250,11 @@ impl TestDurableCashuClient {
         if let Some(bin) = try_find_htree_cashu_binary() {
             Self::Helper(DurableCashuHelperClient::new(bin, data_dir))
         } else if std::env::var("REQUIRE_HTREE_CASHU_BIN").is_ok() {
-            panic!("REQUIRE_HTREE_CASHU_BIN is set but compiled htree-cashu binary was not found");
+            panic!(
+                "REQUIRE_HTREE_CASHU_BIN is set but compiled htree-cashu binary was not found (current_exe={:?}, CASHU_SERVICE_HELPER={:?})",
+                std::env::current_exe(),
+                std::env::var("CASHU_SERVICE_HELPER")
+            );
         } else {
             Self::InProcess(InProcessDurableCashuClient::new(data_dir))
         }

@@ -227,13 +227,31 @@ run_rust_peripheral_gate() {
         --no-run || exit $?
     else
       ensure_test_fd_limit || exit $?
-      cargo build --locked -p hashtree-cashu-cli --bin htree-cashu || exit $?
+      local htree_cashu_bin
+      htree_cashu_bin="$(
+        cargo build --locked -p hashtree-cashu-cli --bin htree-cashu --message-format=json \
+          | python3 -c '
+import json, sys
+for line in sys.stdin:
+    try:
+        artifact = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if (
+        artifact.get("reason") == "compiler-artifact"
+        and artifact.get("target", {}).get("name") == "htree-cashu"
+        and artifact.get("executable")
+    ):
+        print(artifact["executable"])
+        break
+'
+      )" || exit $?
       cargo nextest run --locked \
         -p hashtree-s3 \
         -p hashtree-ffi \
         -p hashtree-cashu-cli \
         -p tauri-plugin-hashtree-updater || exit $?
-      REQUIRE_HTREE_CASHU_BIN=1 cargo nextest run --locked \
+      CASHU_SERVICE_HELPER="$htree_cashu_bin" REQUIRE_HTREE_CASHU_BIN=1 cargo nextest run --locked \
         -p hashtree-cli \
         --features cashu-simulation \
         --lib \
