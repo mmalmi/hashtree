@@ -175,27 +175,55 @@ impl BlossomClient {
     ) -> Result<(HashSet<[u8; 32]>, usize), BlossomError> {
         let mut missing = requested.clone();
         let mut until = None;
+        // BUD-12 pages with `cursor`, the sha256 of the previous page's last
+        // row; `until` is deprecated there and some servers ignore it. Send
+        // both on the second page: a server that follows the cursor continues
+        // after it, while one that pages by time re-reads the boundary second
+        // and so repeats rows already seen.
+        let mut cursor: Option<String> = None;
+        let mut follows_cursor: Option<bool> = None;
+        let mut seen = HashSet::new();
         let mut initial_bucket = 0;
         let mut first_page_at = None;
         while !missing.is_empty() {
-            let page = self.owned_list_page(server, until).await?;
-            if preparing_writes && until.is_none() {
+            let page_until = if follows_cursor == Some(true) {
+                None
+            } else {
+                until
+            };
+            let page = self
+                .owned_list_page(server, page_until, cursor.as_deref())
+                .await?;
+            if preparing_writes && cursor.is_none() {
                 first_page_at = Some(std::time::Instant::now());
                 if let Some(newest) = page.iter().map(|row| row.uploaded).max() {
                     initial_bucket = page.iter().filter(|row| row.uploaded == newest).count();
                 }
             }
-            let mut oldest = None;
+            let mut hashes = Vec::with_capacity(page.len());
             for descriptor in &page {
-                if until.is_some_and(|until| descriptor.uploaded > until) {
+                let mut hash = [0; 32];
+                hex::decode_to_slice(&descriptor.sha256, &mut hash)
+                    .map_err(|_| BlossomError::UploadFailed("invalid hash in owner list".into()))?;
+                hashes.push(hash);
+            }
+            if cursor.is_some() && follows_cursor.is_none() {
+                follows_cursor = Some(!hashes.iter().any(|hash| seen.contains(hash)));
+            }
+            let cursor_paging = follows_cursor == Some(true);
+            let mut oldest = None;
+            for (descriptor, hash) in page.iter().zip(&hashes) {
+                if !cursor_paging && until.is_some_and(|until| descriptor.uploaded > until) {
                     return Err(BlossomError::UploadFailed(
                         "owner list ignored its time bound".into(),
                     ));
                 }
-                let mut hash = [0; 32];
-                hex::decode_to_slice(&descriptor.sha256, &mut hash)
-                    .map_err(|_| BlossomError::UploadFailed("invalid hash in owner list".into()))?;
-                missing.remove(&hash);
+                if !seen.insert(*hash) && cursor_paging {
+                    return Err(BlossomError::UploadFailed(
+                        "owner list repeated a row after its cursor".into(),
+                    ));
+                }
+                missing.remove(hash);
                 oldest = Some(oldest.map_or(descriptor.uploaded, |last: u64| {
                     last.min(descriptor.uploaded)
                 }));
@@ -205,6 +233,10 @@ impl BlossomClient {
                 || (preparing_writes && missing.len() <= OWNER_LIST_PAGE_SIZE - initial_bucket)
             {
                 break;
+            }
+            cursor = hashes.last().map(hex::encode);
+            if cursor_paging {
+                continue;
             }
             let oldest = oldest.expect("a full page is nonempty");
             // Re-read the boundary second to include any rows that fell over
@@ -231,6 +263,7 @@ impl BlossomClient {
         &self,
         server: &str,
         until: Option<u64>,
+        cursor: Option<&str>,
     ) -> Result<Vec<OwnedBlob>, BlossomError> {
         let mut url = Url::parse(&format!(
             "{}/list/{}",
@@ -243,6 +276,9 @@ impl BlossomClient {
         if let Some(until) = until {
             url.query_pairs_mut()
                 .append_pair("until", &until.to_string());
+        }
+        if let Some(cursor) = cursor {
+            url.query_pairs_mut().append_pair("cursor", cursor);
         }
         let expires = Timestamp::now().as_secs().saturating_add(60);
         let event = EventBuilder::new(Kind::Custom(24242), "List owned blobs")
@@ -309,7 +345,14 @@ mod tests {
         let boundary: Vec<_> = rows(1200..1500, 9).collect();
         // A later repeat finds all 500 requested rows among the latest page.
         let repeat: Vec<_> = rows(700..1200, 11).chain(rows(0..500, 10)).collect();
-        let pages = [("", first), ("&until=9", boundary), ("", repeat)];
+        // The second request also names the first page's last row as its
+        // cursor; this server pages by time and re-reads the boundary second.
+        let boundary_query = format!("&until=9&cursor={}", hex::encode(hash(1499)));
+        let pages = [
+            (String::new(), first),
+            (boundary_query, boundary),
+            (String::new(), repeat),
+        ];
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -349,6 +392,81 @@ mod tests {
         assert!(unknown.is_empty());
         assert_eq!(occupied, 500);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn owner_list_follows_cursor_on_servers_that_ignore_until() {
+        let client = BlossomClient::new_empty(Keys::generate());
+        let author = client.signer_public_key().to_hex();
+        // 2,500 rows uploaded in the same second: paging by time alone could
+        // never get past the first 1,000 of them.
+        let rows: Vec<[u8; 32]> = (0..2500).map(hash).collect();
+        let requested: HashSet<_> = rows.iter().copied().collect();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let expected_prefix = format!("GET /list/{author}?limit=1000");
+        let server = tokio::spawn(async move {
+            let mut queries = Vec::new();
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let target = line
+                    .strip_prefix(&expected_prefix)
+                    .and_then(|rest| rest.strip_suffix(" HTTP/1.1\r\n"))
+                    .unwrap_or_else(|| panic!("unexpected request {line:?}"))
+                    .to_string();
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                // Like route96: honour `cursor` and `limit`, ignore `until`.
+                let start = target
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("cursor="))
+                    .map(|cursor| {
+                        rows.iter()
+                            .position(|row| hex::encode(row) == cursor)
+                            .expect("cursor names a listed row")
+                            + 1
+                    })
+                    .unwrap_or(0);
+                let page: Vec<_> = rows[start..]
+                    .iter()
+                    .take(OWNER_LIST_PAGE_SIZE)
+                    .map(|row| serde_json::json!({"sha256": hex::encode(row), "uploaded": 10}))
+                    .collect();
+                queries.push(target);
+                let body = serde_json::to_vec(&page).unwrap();
+                let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                stream
+                    .get_mut()
+                    .write_all(headers.as_bytes())
+                    .await
+                    .unwrap();
+                stream.get_mut().write_all(&body).await.unwrap();
+            }
+            queries
+        });
+
+        let (missing, _) = client
+            .scan_owner_records(&url, &requested, false)
+            .await
+            .unwrap();
+        assert!(missing.is_empty(), "{} rows not found", missing.len());
+        let queries = server.await.unwrap();
+        assert_eq!(
+            queries,
+            vec![
+                String::new(),
+                format!("&until=10&cursor={}", hex::encode(hash(999))),
+                format!("&cursor={}", hex::encode(hash(1999))),
+            ]
+        );
     }
 
     #[tokio::test]
