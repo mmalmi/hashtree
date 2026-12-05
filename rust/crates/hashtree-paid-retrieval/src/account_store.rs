@@ -135,6 +135,9 @@ impl AccountState {
                 ]),
             ));
         }
+        if let Some(cap) = self.resync_cap_msat {
+            entries.push(("x", number(cap)));
+        }
         let mut out = Vec::new();
         bencode::encode(&dict(entries), &mut out);
         out
@@ -177,6 +180,10 @@ impl AccountState {
                 .map(payment_of)
                 .collect::<io::Result<_>>()?,
             blocked: fields.get("k").map(text_of).transpose()?,
+            resync_cap_msat: fields
+                .get("x")
+                .map(|_| fields.number("x"))
+                .transpose()?,
         })
     }
 }

@@ -113,6 +113,10 @@ pub struct AccountState {
     pub unresolved: Vec<PendingPayment>,
     /// Why this provider is no longer paid, if it is not.
     pub blocked: Option<String>,
+    /// Maximum unpersisted debit (in msat) that may be written off on restart.
+    /// `None` preserves legacy unbounded resync for accounts saved without a
+    /// bound; `Some(0)` means no reads were outstanding at the last checkpoint.
+    pub resync_cap_msat: Option<u64>,
 }
 
 impl AccountState {
@@ -127,6 +131,7 @@ impl AccountState {
             pending: None,
             unresolved: Vec::new(),
             blocked: None,
+            resync_cap_msat: None,
         }
     }
 

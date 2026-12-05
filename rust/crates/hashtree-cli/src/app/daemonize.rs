@@ -197,6 +197,59 @@ pub(crate) fn format_daemon_status(status: &serde_json::Value, include_header: b
         if let Some(bytes) = storage.get("total_bytes").and_then(|b| b.as_u64()) {
             lines.push(format!("  Total size: {}", format_bytes(bytes)));
         }
+        if let Some(buckets) = storage.get("buckets") {
+            let bucket_count = buckets
+                .get("buckets")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let grant_count = buckets
+                .get("grants")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            if bucket_count > 0 || grant_count > 0 {
+                lines.push(format!(
+                    "  Buckets: {} ({} grants)",
+                    bucket_count, grant_count
+                ));
+            }
+            if let Some(stores) = buckets.get("stores").and_then(|v| v.as_array()) {
+                for store in stores {
+                    let id = store
+                        .get("store_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("primary");
+                    let allocated = store
+                        .get("allocated_grant_bytes")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let available = store
+                        .get("available_sellable_bytes")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    lines.push(format!(
+                        "  Store {id}: {} allocated, {} sellable headroom",
+                        format_bytes(allocated),
+                        format_bytes(available)
+                    ));
+                }
+            }
+        }
+        if let Some(leases) = storage.get("leases").filter(|v| !v.is_null()) {
+            let plan_count = leases
+                .get("plans")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let provider_id = leases
+                .get("provider_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("default");
+            lines.push(format!(
+                "  Storage leases: enabled (provider {provider_id}, {plan_count} plans)"
+            ));
+        }
     }
 
     if let Some(queues) = status.get("queues") {

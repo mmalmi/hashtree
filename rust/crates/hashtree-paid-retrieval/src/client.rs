@@ -90,6 +90,12 @@ impl PaidBlobRoute {
         self.buyer.settle().await
     }
 
+    /// Persist current verified charges and outstanding debit bounds before
+    /// shutdown so a clean restart writes off zero unexplained balance loss.
+    pub fn checkpoint(&self) -> Result<(), StoreError> {
+        self.buyer.checkpoint()
+    }
+
     /// Pay this provider again after a block, writing off the recorded loss.
     pub fn clear_block(&self) -> Result<(), StoreError> {
         self.buyer.clear_block()

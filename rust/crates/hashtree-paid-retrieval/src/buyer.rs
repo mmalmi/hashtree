@@ -40,8 +40,15 @@ pub(crate) struct State {
     /// The account was restored from a store: charges made since its last
     /// save are unknown until the provider reports its balance.
     pub resync: bool,
+    /// Loaded cap for the one-time startup resync (kept separate from
+    /// `account.resync_cap_msat`, which tracks the bound for a future crash).
+    pub startup_resync_cap: Option<u64>,
     /// What the requests in flight authorised the provider to charge.
     pub in_flight_msat: u64,
+    /// `charged_msat` as of the most recent durable save.
+    pub persisted_charged_msat: u64,
+    /// `resync_cap_msat` as of the most recent durable save.
+    pub persisted_resync_cap_msat: Option<u64>,
     pub stats: PaidRouteStats,
 }
 
@@ -74,13 +81,37 @@ impl Inner {
 
     /// Save the account where a restart will find it.
     pub(crate) fn persist(&self) -> Result<(), StoreError> {
+        self.persist_with_cap(None)
+    }
+
+    /// Save the account with an explicit or automatically computed restart
+    /// resync cap. When `in_flight == 0`, the cap is `0` so a restart with no
+    /// outstanding read cannot write off missing balance.
+    pub(crate) fn persist_with_cap(&self, explicit_cap: Option<u64>) -> Result<(), StoreError> {
         let Some(store) = &self.store else {
             return Ok(());
         };
-        let account = self.state().account.clone();
+        let account = {
+            let mut state = self.state();
+            let cap = explicit_cap.unwrap_or_else(|| {
+                if state.in_flight == 0 {
+                    0
+                } else {
+                    state
+                        .in_flight_msat
+                        .saturating_add(self.policy.max_loss_msat)
+                }
+            });
+            state.account.resync_cap_msat = Some(cap);
+            state.account.clone()
+        };
         store.save(&account).map_err(|error| {
             StoreError::Other(format!("paid route cannot save its account: {error}"))
-        })
+        })?;
+        let mut state = self.state();
+        state.persisted_charged_msat = account.charged_msat;
+        state.persisted_resync_cap_msat = account.resync_cap_msat;
+        Ok(())
     }
 
     pub(crate) async fn exchange(
@@ -122,18 +153,27 @@ impl Inner {
         let loss_msat = state.account.loss_msat();
         if std::mem::take(&mut state.resync) {
             // Charges since the last save were never recorded here, so the
-            // first balance after a restart is the baseline. A provider may
-            // never use resync to invent unbounded debt: unauthenticated
-            // carriers cannot hold grace debt, and authenticated grace debt
-            // cannot exceed `max_prepaid_msat`.
+            // first balance after a restart may resync up to the persisted
+            // `resync_cap_msat` (bounded by outstanding authorizations when
+            // checkpointed). A provider may never use resync to invent
+            // unbounded debt or write off missing balance when no read was
+            // outstanding.
             let min_resync_balance = if self.transport.authenticates_peer() {
                 -i64::try_from(self.policy.max_prepaid_msat).unwrap_or(i64::MAX)
             } else {
                 0
             };
             if balance_msat >= min_resync_balance {
-                state.account.charged_msat = state.account.charged_msat.saturating_add(loss_msat);
-                state.stats.resynced_msat += loss_msat;
+                let cap = state.startup_resync_cap.take().unwrap_or(u64::MAX);
+                let writeoff = loss_msat.min(cap);
+                state.account.charged_msat = state.account.charged_msat.saturating_add(writeoff);
+                state.stats.resynced_msat += writeoff;
+                let remaining_loss = state.account.loss_msat();
+                if remaining_loss > self.policy.max_loss_msat {
+                    state.account.blocked = Some(format!(
+                        "provider balance is {remaining_loss} msat lower than verified deliveries explain"
+                    ));
+                }
                 return;
             }
         }
@@ -210,6 +250,9 @@ impl PaidBuyer {
         store: Option<Arc<dyn AccountStore>>,
     ) -> Self {
         let resync = account.has_history();
+        let startup_resync_cap = account.resync_cap_msat;
+        let persisted_charged_msat = account.charged_msat;
+        let persisted_resync_cap_msat = account.resync_cap_msat;
         Self {
             inner: Arc::new(Inner {
                 provider,
@@ -223,8 +266,11 @@ impl PaidBuyer {
                     counted: VecDeque::new(),
                     in_flight: 0,
                     in_flight_msat: 0,
+                    persisted_charged_msat,
+                    persisted_resync_cap_msat,
                     credits: 0,
                     resync,
+                    startup_resync_cap,
                     stats: PaidRouteStats::default(),
                 }),
                 paying: tokio::sync::Mutex::new(()),
@@ -361,16 +407,40 @@ impl PaidBuyer {
         self.inner.wire_account()
     }
 
+    /// Persist the current verified charges and exact outstanding debit
+    /// authorizations. Calling this before shutdown (when no reads are in
+    /// flight) sets `resync_cap_msat = Some(0)` so a restart cannot write off
+    /// missing balance.
+    pub fn checkpoint(&self) -> Result<(), StoreError> {
+        let cap = self.inner.state().in_flight_msat;
+        self.inner.persist_with_cap(Some(cap))
+    }
+
     /// Mark a request as outstanding until the returned guard is dropped.
     /// `authorised_msat` is the most the request lets the provider charge.
     pub fn begin(&self, authorised_msat: u64) -> InFlight {
-        let mut state = self.inner.state();
-        state.in_flight += 1;
-        state.in_flight_msat = state.in_flight_msat.saturating_add(authorised_msat);
+        let (credits, need_checkpoint) = {
+            let mut state = self.inner.state();
+            state.in_flight += 1;
+            state.in_flight_msat = state.in_flight_msat.saturating_add(authorised_msat);
+            let need_checkpoint = self.inner.store.is_some()
+                && state.account.has_history()
+                && state.persisted_resync_cap_msat.is_some_and(|cap| {
+                    let unpersisted = state
+                        .account
+                        .charged_msat
+                        .saturating_sub(state.persisted_charged_msat);
+                    unpersisted.saturating_add(state.in_flight_msat) > cap
+                });
+            (state.credits, need_checkpoint)
+        };
+        if need_checkpoint {
+            let _ = self.inner.persist();
+        }
         InFlight {
             inner: Arc::clone(&self.inner),
             authorised_msat,
-            credits: state.credits,
+            credits,
         }
     }
 

@@ -442,3 +442,276 @@ async fn end_to_end_paid_storage_leases_on_local_mint_with_crash_capacity_dedup_
 
     Ok(())
 }
+
+/// Live cross-repo binary interoperability test exercising the real compiled
+/// `idrive` CLI binary against a real `HashtreeServer`, real `htree-cashu`,
+/// and real SQLite-backed `LocalMint`.
+///
+/// Runs automatically when `IDRIVE_BIN=/path/to/idrive` is provided in the
+/// environment; skips cleanly in standalone `hashtree` test runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_repo_idrive_cli_purchases_syncs_audits_renews_and_cold_restores() -> Result<()> {
+    let Ok(idrive_bin) = std::env::var("IDRIVE_BIN") else {
+        return Ok(());
+    };
+    let idrive_bin = std::path::PathBuf::from(idrive_bin);
+    assert!(
+        idrive_bin.is_file(),
+        "IDRIVE_BIN does not exist: {}",
+        idrive_bin.display()
+    );
+
+    let helper_bin = find_htree_cashu_binary();
+    let temp = tempfile::tempdir()?;
+    let node_dir = temp.path().join("node");
+    let drive_cfg = temp.path().join("drive-cfg");
+    let fresh_restore_cfg = temp.path().join("fresh-restore-cfg");
+    let src_dir = temp.path().join("src-files");
+    let restored_dir = temp.path().join("restored-files");
+    std::fs::create_dir_all(src_dir.join("notes"))?;
+    std::fs::create_dir_all(src_dir.join("photos"))?;
+    let note_bytes = b"Encrypted Iris Drive backup restored cold from paid htree Blossom lease!\n";
+    let bin_bytes: Vec<u8> = (0..12_345).map(|i| ((i * 37 + 13) % 251) as u8).collect();
+    std::fs::write(src_dir.join("notes/hello.txt"), note_bytes)?;
+    std::fs::write(src_dir.join("photos/sample.bin"), &bin_bytes)?;
+
+    // Start real loopback LocalMint and fund Drive's wallet directory (`drive_cfg`).
+    let virtual_clock = Arc::new(VirtualClock::new(1_700_000_000));
+    let network = PaymentNetwork::new(203, 0, virtual_clock);
+    let mint = LocalMint::start(
+        temp.path(),
+        network.clone(),
+        "cross-repo-lease-mint",
+        IssuerMode::Withdrawable,
+    )
+    .await?;
+    fund_local_wallet(&drive_cfg, &mint, &network, 100).await;
+
+    let provider_cashu = DurableCashuHelperClient::new(&helper_bin, &node_dir);
+    let lease_receiver = Arc::new(CashuLeaseReceiver::new(provider_cashu.clone()));
+
+    let store = Arc::new(HashtreeStore::new(&node_dir)?);
+    let buckets = Arc::new(BucketManager::open(
+        node_dir.join("buckets"),
+        vec![PhysicalStoreConfig::new(DEFAULT_STORE_ID, 256 * 1024)
+            .with_reserved_non_hosted(64 * 1024)],
+        BucketConfig::default_buckets(),
+    )?);
+    let offer = LeaseOfferConfig {
+        provider_id: "xrepo-htree-node".into(),
+        accepted_mints: vec![mint.url().to_string()],
+        quote_ttl_secs: 300,
+        plans: vec![LeasePlan {
+            plan_id: "starter".into(),
+            label: "Starter 128 KiB / 1h".into(),
+            bucket: DEFAULT_BUCKET_HOSTED.into(),
+            quota_bytes: 128 * 1024,
+            term_secs: 3_600,
+            price_sat: 7,
+            restore_terms: RestoreTerms {
+                included_restore_bytes: None,
+                egress_msat_per_mib: 0,
+                grace_secs: 1_800,
+            },
+        }],
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server_url = format!("http://{addr}");
+    let server = HashtreeServer::new(store.clone(), addr.to_string())
+        .with_public_writes(false)
+        .with_buckets(buckets.clone())
+        .with_lease_sales(Arc::new(offer), lease_receiver);
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(server.run_with_listener_until(listener, async {
+        let _ = stopped.await;
+    }));
+
+    let run_idrive = |cfg: &std::path::Path, args: &[&str]| -> Result<serde_json::Value> {
+        let output = std::process::Command::new(&idrive_bin)
+            .arg("--config-dir")
+            .arg(cfg)
+            .args(args)
+            .env("CASHU_SERVICE_HELPER", &helper_bin)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        assert!(
+            output.status.success(),
+            "idrive {:?} failed ({}):\nstdout: {}\nstderr: {}",
+            args,
+            output.status,
+            stdout,
+            stderr
+        );
+        Ok(serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("idrive {:?} non-JSON stdout ({e}): {stdout}", args)))
+    };
+
+    // 1. Init Drive profile and import source files into local encrypted Drive tree.
+    let _init = run_idrive(&drive_cfg, &["init", "--label", "Cross-Repo Interop"])?;
+    let imported = run_idrive(
+        &drive_cfg,
+        &["import", src_dir.to_str().expect("utf8 src_dir")],
+    )?;
+    let root_cid = imported["root_cid"]
+        .as_str()
+        .expect("import returned root_cid")
+        .to_string();
+
+    // 2. Fetch lease terms from live htree server.
+    let terms = run_idrive(&drive_cfg, &["backups", "lease", "terms", &server_url])?;
+    assert_eq!(terms["provider_id"], "xrepo-htree-node");
+    assert_eq!(terms["plans"][0]["plan_id"], "starter");
+    assert_eq!(terms["plans"][0]["price_sat"], 7);
+    assert_eq!(terms["plans"][0]["available_bytes"], 192 * 1024);
+
+    // 3. Purchase lease with explicit purchase_id, then replay same purchase_id (1 debit only).
+    let bought = run_idrive(
+        &drive_cfg,
+        &[
+            "backups",
+            "lease",
+            "buy",
+            &server_url,
+            "--plan",
+            "starter",
+            "--mint",
+            mint.url(),
+            "--max-fee-sat",
+            "2",
+            "--purchase-id",
+            "xrepo-p1",
+        ],
+    )?;
+    assert_eq!(bought["paid_sat"], 7);
+    assert_eq!(bought["replayed"], false);
+    let grant_id = bought["grant"]["grant_id"]
+        .as_str()
+        .expect("grant_id")
+        .to_string();
+    let initial_expiry = bought["grant"]["expires_at"]
+        .as_u64()
+        .expect("expires_at");
+
+    let replayed = run_idrive(
+        &drive_cfg,
+        &[
+            "backups",
+            "lease",
+            "buy",
+            &server_url,
+            "--plan",
+            "starter",
+            "--mint",
+            mint.url(),
+            "--max-fee-sat",
+            "2",
+            "--purchase-id",
+            "xrepo-p1",
+        ],
+    )?;
+    assert_eq!(replayed["replayed"], true);
+    assert_eq!(replayed["grant"]["grant_id"], grant_id);
+
+    // 4. Sync encrypted Drive files to the auto-registered leased htree Blossom server.
+    let sync_out = run_idrive(&drive_cfg, &["backups", "sync", "--target", &server_url])?;
+    let sync_report = &sync_out["reports"][0];
+    assert_eq!(
+        sync_report["state"], "synced",
+        "unexpected sync report: {sync_out}"
+    );
+    assert!(
+        sync_report["upload"]["uploaded"].as_u64().unwrap_or(0) > 0,
+        "expected blobs uploaded: {sync_out}"
+    );
+
+    // 5. Audit presence AND positive Blossom ownership via POST /list/:pubkey/check.
+    let check_out = run_idrive(&drive_cfg, &["backups", "check", "--target", &server_url])?;
+    let check_report = &check_out["reports"][0];
+    assert_eq!(
+        check_report["state"], "verified",
+        "unexpected check report: {check_out}"
+    );
+    let sampled = check_report["check"]["sampled_hashes"]
+        .as_u64()
+        .unwrap_or(0);
+    assert!(sampled > 0, "expected sampled hashes: {check_out}");
+    assert_eq!(check_report["check"]["ownership_checked"], sampled);
+    assert_eq!(check_report["check"]["ownership_confirmed"], sampled);
+    assert_eq!(check_report["check"]["ownership_unconfirmed"], 0);
+
+    // 6. Inspect live lease status & renew grant for an additional term.
+    let status_out = run_idrive(
+        &drive_cfg,
+        &["backups", "lease", "status", "--server", &server_url],
+    )?;
+    let remote_grants = status_out["grants_by_server"][&server_url]
+        .as_array()
+        .expect("remote grants array");
+    assert_eq!(remote_grants.len(), 1);
+    assert_eq!(remote_grants[0]["grant_id"], grant_id);
+    assert_eq!(remote_grants[0]["state"], "active");
+    assert!(remote_grants[0]["used_bytes"].as_u64().unwrap_or(0) > 0);
+
+    let renewed = run_idrive(
+        &drive_cfg,
+        &[
+            "backups",
+            "lease",
+            "renew",
+            &server_url,
+            "--grant-id",
+            &grant_id,
+            "--plan",
+            "starter",
+            "--mint",
+            mint.url(),
+            "--max-fee-sat",
+            "2",
+        ],
+    )?;
+    assert_eq!(renewed["grant"]["grant_id"], grant_id);
+    assert!(renewed["grant"]["expires_at"].as_u64().unwrap_or(0) > initial_expiry);
+
+    // 7. Independent cold restore from completely fresh empty config dir (zero local cache).
+    let restored = run_idrive(
+        &fresh_restore_cfg,
+        &[
+            "backups",
+            "restore",
+            &server_url,
+            "--root-cid",
+            &root_cid,
+            "--dest",
+            restored_dir.to_str().expect("utf8 restored_dir"),
+        ],
+    )?;
+    assert_eq!(restored["files_restored"], 2);
+    assert_eq!(
+        std::fs::read(restored_dir.join("notes/hello.txt"))?,
+        note_bytes
+    );
+    assert_eq!(
+        std::fs::read(restored_dir.join("photos/sample.bin"))?,
+        bin_bytes
+    );
+
+    // 8. Verify Cashu purpose separation on Drive's wallet & htree's wallet.
+    let drive_cashu = DurableCashuHelperClient::new(&helper_bin, &drive_cfg);
+    let drive_summary = drive_cashu.purpose_summary().await?;
+    assert_eq!(drive_summary["sent"]["storage-lease"]["amount_sat"], 14);
+    assert!(drive_summary["sent"].get("retrieval").is_none());
+
+    let provider_summary = provider_cashu.purpose_summary().await?;
+    assert_eq!(
+        provider_summary["received"]["storage-lease"]["amount_sat"],
+        14
+    );
+    assert!(provider_summary["received"].get("retrieval").is_none());
+
+    let _ = stop.send(());
+    server_task.await??;
+    Ok(())
+}

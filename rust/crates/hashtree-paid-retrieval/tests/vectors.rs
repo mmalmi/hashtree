@@ -1346,6 +1346,7 @@ fn fresh_account() -> AccountState {
         pending: None,
         unresolved: Vec::new(),
         blocked: None,
+        resync_cap_msat: None,
     }
 }
 

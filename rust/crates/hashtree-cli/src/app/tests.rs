@@ -2995,3 +2995,126 @@ fn test_cli_parses_issue_and_pr_commands() {
         _ => panic!("expected pr comment"),
     }
 }
+
+#[test]
+fn test_cli_parses_storage_buckets_grants_and_leases() {
+    use super::args::{GrantCommands, LeaseCommands, StorageCommands};
+    let storage = |args: &[&str]| match Cli::parse_from(args.iter().copied()).command {
+        Commands::Storage { command } => command.0,
+        _ => panic!("expected a storage command"),
+    };
+    assert!(matches!(
+        storage(&["htree", "storage", "buckets", "--json"]),
+        StorageCommands::Buckets { json: true }
+    ));
+    match storage(&[
+        "htree",
+        "storage",
+        "grant",
+        "issue",
+        "--npub",
+        "0000000000000000000000000000000000000000000000000000000000000001",
+        "--quota-bytes",
+        "1048576",
+        "--bucket",
+        "hosted",
+        "--term-secs",
+        "3600",
+    ]) {
+        StorageCommands::Grant {
+            command:
+                GrantCommands::Issue {
+                    quota_bytes,
+                    bucket,
+                    term_secs,
+                    ..
+                },
+        } => {
+            assert_eq!(quota_bytes, 1_048_576);
+            assert_eq!(bucket, "hosted");
+            assert_eq!(term_secs, Some(3_600));
+        }
+        _ => panic!("expected storage grant issue"),
+    }
+    assert!(matches!(
+        storage(&["htree", "storage", "grant", "sweep"]),
+        StorageCommands::Grant {
+            command: GrantCommands::Sweep
+        }
+    ));
+    match storage(&[
+        "htree",
+        "storage",
+        "lease",
+        "buy",
+        "http://127.0.0.1:8080",
+        "--plan",
+        "starter",
+        "--max-fee-sat",
+        "2",
+    ]) {
+        StorageCommands::Lease {
+            command:
+                LeaseCommands::Buy {
+                    server,
+                    plan,
+                    max_fee_sat,
+                    ..
+                },
+        } => {
+            assert_eq!(server, "http://127.0.0.1:8080");
+            assert_eq!(plan, "starter");
+            assert_eq!(max_fee_sat, 2);
+        }
+        _ => panic!("expected storage lease buy"),
+    }
+    match storage(&[
+        "htree",
+        "storage",
+        "lease",
+        "renew",
+        "http://127.0.0.1:8080",
+        "--grant-id",
+        "grant-1",
+        "--plan",
+        "starter",
+    ]) {
+        StorageCommands::Lease {
+            command: LeaseCommands::Renew { grant_id, plan, .. },
+        } => {
+            assert_eq!(grant_id, "grant-1");
+            assert_eq!(plan, "starter");
+        }
+        _ => panic!("expected storage lease renew"),
+    }
+}
+
+#[test]
+fn test_format_daemon_status_includes_buckets_and_leases() {
+    let status = serde_json::json!({
+        "status": "running",
+        "storage": {
+            "total_dags": 4,
+            "pinned_dags": 1,
+            "total_bytes": 4096,
+            "buckets": {
+                "buckets": [{"name": "cache"}, {"name": "hosted"}],
+                "grants": [{"grant_id": "g1"}],
+                "stores": [{
+                    "store_id": "primary",
+                    "allocated_grant_bytes": 1048576,
+                    "available_sellable_bytes": 2097152
+                }]
+            },
+            "leases": {
+                "enabled": true,
+                "provider_id": "node-1",
+                "plans": [{"plan_id": "starter"}]
+            }
+        }
+    });
+    let rendered = format_daemon_status(&status, true);
+    assert!(rendered.contains("Buckets: 2 (1 grants)"));
+    assert!(rendered.contains("Store primary:"));
+    assert!(rendered.contains("Storage leases: enabled (provider node-1, 1 plans)"));
+}

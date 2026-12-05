@@ -462,3 +462,193 @@ async fn a_malicious_negative_balance_cannot_inflate_topup_or_bypass_loss_blocki
         "buyer must not overpay to cover a fabricated negative balance"
     );
 }
+
+#[tokio::test]
+async fn restart_with_no_outstanding_read_preserves_loss_accounting() {
+    let seller = Seller::new();
+    let (hash, _) = seller.add(1, 4_096).await;
+    let wallet = FakeWallet::funded(&seller.mint, 21);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("seller.account");
+
+    // Pre-fund and checkpoint cleanly with zero outstanding reads (resync_cap_msat = Some(0)).
+    let initial = PaidBlobRoute::with_store(
+        "seller",
+        DirectTransport::new(&seller.provider),
+        wallet.clone(),
+        policy(),
+        AccountState {
+            credited_msat: 5_000,
+            charged_msat: 0,
+            balance_msat: 5_000,
+            ..AccountState::new()
+        },
+        Arc::new(FileAccountStore::new(&file)),
+    );
+    initial.checkpoint().unwrap();
+    drop(initial);
+
+    let saved = FileAccountStore::new(&file)
+        .load()
+        .unwrap()
+        .expect("checkpointed account");
+    assert_eq!(saved.resync_cap_msat, Some(0));
+
+    // After restart, a cheating provider reports balance 0 (stole 5_000 msat > max_loss_msat 1_500).
+    let cheating_transport = DirectTransport::tampering(&seller.provider, |_request, reply| {
+        Some(match reply {
+            Reply::Quote(mut quote) => {
+                quote.balance_msat = 0;
+                Reply::Quote(quote)
+            }
+            other => other,
+        })
+    });
+    let restarted = PaidBlobRoute::with_store(
+        "seller",
+        cheating_transport,
+        wallet.clone(),
+        policy(),
+        saved,
+        Arc::new(FileAccountStore::new(&file)),
+    );
+    assert_eq!(read(&restarted, hash).await, Ok(BlobReply::NoResult));
+    let account = restarted.account_state();
+    assert_eq!(
+        restarted.stats().resynced_msat,
+        0,
+        "restart with no outstanding reads must write off zero missing balance"
+    );
+    assert_eq!(account.loss_msat(), 5_000);
+    assert!(
+        account.blocked.is_some(),
+        "missing balance after clean restart must trigger loss blocking"
+    );
+    assert_eq!(wallet.payments(), 0);
+}
+
+#[tokio::test]
+async fn restart_with_bounded_resync_cap_limits_writeoff_and_blocks_theft() {
+    let seller = Seller::new();
+    let (hash, _) = seller.add(2, 4_096).await;
+    let wallet = FakeWallet::funded(&seller.mint, 21);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("seller-bounded.account");
+
+    // Simulate a crash while a single 500 msat authorization was checkpointed.
+    let saved_state = AccountState {
+        credited_msat: 5_000,
+        charged_msat: 0,
+        balance_msat: 5_000,
+        resync_cap_msat: Some(500),
+        ..AccountState::new()
+    };
+    let encoded = saved_state.encode();
+    let decoded = AccountState::decode(&encoded).unwrap();
+    assert_eq!(decoded, saved_state);
+
+    let cheating_transport = DirectTransport::tampering(&seller.provider, |_request, reply| {
+        Some(match reply {
+            Reply::Quote(mut quote) => {
+                quote.balance_msat = 0;
+                Reply::Quote(quote)
+            }
+            other => other,
+        })
+    });
+    let restarted = PaidBlobRoute::with_store(
+        "seller",
+        cheating_transport,
+        wallet.clone(),
+        policy(),
+        decoded,
+        Arc::new(FileAccountStore::new(&file)),
+    );
+    assert_eq!(read(&restarted, hash).await, Ok(BlobReply::NoResult));
+    let account = restarted.account_state();
+    assert_eq!(
+        restarted.stats().resynced_msat,
+        500,
+        "resync writeoff must be bounded by persisted resync_cap_msat"
+    );
+    assert_eq!(account.loss_msat(), 4_500);
+    assert!(account.blocked.is_some());
+    assert_eq!(wallet.payments(), 0);
+}
+
+#[tokio::test]
+async fn funded_read_finishes_under_concurrent_quote_load_with_zero_quote_body_reads() {
+    use std::sync::atomic::AtomicUsize;
+    use hashtree_core::{sha256, BlobRoute, StoreError};
+    use hashtree_paid_retrieval::{PaidBlobProvider, ProviderConfig};
+
+    struct CountingSingleBlob {
+        hash: Hash,
+        data: Vec<u8>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobRoute for CountingSingleBlob {
+        async fn route(&self, request: BlobRequest) -> Result<BlobReply, StoreError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if request.hash == self.hash {
+                Ok(BlobReply::Data(self.data.clone()))
+            } else {
+                Ok(BlobReply::NoResult)
+            }
+        }
+    }
+
+    let data = vec![0x42u8; 4_096];
+    let hash = sha256(&data);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mint = Arc::new(FakeMint::default());
+    let receiver = FakeReceiver::new(&mint);
+    let source = Arc::new(CountingSingleBlob {
+        hash,
+        data: data.clone(),
+        reads: Arc::clone(&reads),
+    });
+    let size = data.len() as u64;
+    let provider = PaidBlobProvider::new(
+        source,
+        receiver,
+        ProviderConfig::new(TARIFF, vec![MINT.to_owned()]),
+    )
+    .with_size_probe(Arc::new(move |h| (*h == hash).then_some(size)));
+
+    let transport = DirectTransport::new(&provider);
+    let wallet = FakeWallet::funded(&mint, 21);
+    let funded = PaidBlobRoute::new("seller", transport.clone(), wallet, policy());
+    // Pre-fund via one initial read so funded client has balance.
+    assert_eq!(read(&funded, hash).await, Ok(BlobReply::Data(data.clone())));
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+    // Flood with 64 concurrent unfunded quote probes from distinct buyers alongside a funded read.
+    let mut quote_tasks = Vec::new();
+    for _ in 0..64 {
+        let p = provider.clone();
+        quote_tasks.push(tokio::spawn(async move {
+            let req = hashtree_paid_retrieval::Request::Get {
+                hash: hash.into(),
+                account: Some(rand::random()),
+                max_msat: 100_000,
+                htl: 0,
+                payment: None,
+            };
+            let reply = Reply::decode(&p.handle(None, &req.encode()).await).unwrap();
+            assert!(matches!(reply, Reply::Quote(_)));
+        }));
+    }
+    let funded_task = tokio::spawn({
+        let funded = funded.clone();
+        async move { read(&funded, hash).await }
+    });
+    for task in quote_tasks {
+        task.await.unwrap();
+    }
+    assert_eq!(funded_task.await.unwrap(), Ok(BlobReply::Data(data)));
+    // Only the 2 funded deliveries touched the backing store; all 64 quote probes read 0 body bytes.
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+}
