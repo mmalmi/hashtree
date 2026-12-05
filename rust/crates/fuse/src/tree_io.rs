@@ -153,8 +153,7 @@ impl<S: Store> HashtreeFuse<S> {
                 let (hash, bytes) = pending_puts.into_iter().next().unwrap();
                 block_on(store.put(hash, bytes)).map_err(|e| FsError::Tree(e.to_string()))?;
             } else {
-                block_on(store.put_many(pending_puts))
-                    .map_err(|e| FsError::Tree(e.to_string()))?;
+                block_on(store.put_many(pending_puts)).map_err(|e| FsError::Tree(e.to_string()))?;
             }
         }
         for (cid, dir) in pending_dirs {
@@ -189,7 +188,12 @@ impl<S: Store> HashtreeFuse<S> {
                         return Err(FsError::NotDir);
                     }
                     cur_cid = summary.cid.clone();
-                    dir_cids.push((*step_inode, seg_name.clone(), summary.cid, summary.link_type));
+                    dir_cids.push((
+                        *step_inode,
+                        seg_name.clone(),
+                        summary.cid,
+                        summary.link_type,
+                    ));
                     continue;
                 }
             }
@@ -199,7 +203,12 @@ impl<S: Store> HashtreeFuse<S> {
                 return Err(FsError::NotDir);
             }
             cur_cid = child.cid.clone();
-            dir_cids.push((*step_inode, seg_name.clone(), child.cid.clone(), child.link_type));
+            dir_cids.push((
+                *step_inode,
+                seg_name.clone(),
+                child.cid.clone(),
+                child.link_type,
+            ));
         }
 
         let target_old_cid = &dir_cids.last().unwrap().2;
@@ -529,8 +538,7 @@ impl<S: Store> HashtreeFuse<S> {
                             if s < e {
                                 out.extend_from_slice(&cached[s..e]);
                             }
-                        } else if link.key.is_none()
-                            && link.size > MAX_CACHEABLE_CHUNK_BYTES as u64
+                        } else if link.key.is_none() && link.size > MAX_CACHEABLE_CHUNK_BYTES as u64
                         {
                             let store = self.tree.get_store();
                             let slice =
@@ -548,7 +556,8 @@ impl<S: Store> HashtreeFuse<S> {
                             };
 
                             if let Some(child_tree) = decode_linked_file_node(link, &plain)? {
-                                let cached_sub = Arc::new(CachedFileNode::from_tree_node(child_tree));
+                                let cached_sub =
+                                    Arc::new(CachedFileNode::from_tree_node(child_tree));
                                 self.caches.put_file_node(link_cid.clone(), cached_sub);
                                 self.append_cached_range(&link_cid, rel_start, rel_end, out)?;
                             } else {

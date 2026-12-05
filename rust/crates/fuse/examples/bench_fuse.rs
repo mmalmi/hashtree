@@ -274,7 +274,13 @@ fn bench_seq_read(encrypted: bool) {
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(total_read, payload.len());
     let mib_s = (total_read as f64 / (1024.0 * 1024.0)) / (elapsed_ms / 1000.0);
-    report(label, elapsed_ms, store.snapshot(), 0, &format!("{mib_s:.1} MiB/s"));
+    report(
+        label,
+        elapsed_ms,
+        store.snapshot(),
+        0,
+        &format!("{mib_s:.1} MiB/s"),
+    );
 }
 
 fn bench_random_read_encrypted() {
@@ -317,7 +323,8 @@ fn bench_direct_write_chunks() {
     let tree = HashTree::new(HashTreeConfig::new(store.clone()));
     let root = block_on(tree.put_directory(Vec::new())).unwrap();
     let publisher = Arc::new(CountingPublisher::new());
-    let fs = HashtreeFuse::new_with_publisher(store.clone(), root, Some(publisher.clone())).unwrap();
+    let fs =
+        HashtreeFuse::new_with_publisher(store.clone(), root, Some(publisher.clone())).unwrap();
 
     let payload = deterministic_bytes(4 * 1024 * 1024, 3);
     let file = fs.create_file(ROOT_INODE, "upload.bin").unwrap();
@@ -327,7 +334,9 @@ fn bench_direct_write_chunks() {
     let start = Instant::now();
     let chunk = 128 * 1024usize;
     for (i, slice) in payload.chunks(chunk).enumerate() {
-        let written = fs.write_file(file.inode, (i * chunk) as u64, slice).unwrap();
+        let written = fs
+            .write_file(file.inode, (i * chunk) as u64, slice)
+            .unwrap();
         assert_eq!(written as usize, slice.len());
     }
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -407,15 +416,15 @@ fn bench_ls_stat_nested(file_count: usize, max_links: Option<usize>, label: &str
     }
     let c_cid = block_on(tree.put_directory(leaf_entries)).unwrap();
     let b_cid = block_on(tree.put_directory(vec![
-        TreeDirEntry::from_cid("c", &c_cid).with_link_type(LinkType::Dir)
+        TreeDirEntry::from_cid("c", &c_cid).with_link_type(LinkType::Dir),
     ]))
     .unwrap();
     let a_cid = block_on(tree.put_directory(vec![
-        TreeDirEntry::from_cid("b", &b_cid).with_link_type(LinkType::Dir)
+        TreeDirEntry::from_cid("b", &b_cid).with_link_type(LinkType::Dir),
     ]))
     .unwrap();
     let root = block_on(tree.put_directory(vec![
-        TreeDirEntry::from_cid("a", &a_cid).with_link_type(LinkType::Dir)
+        TreeDirEntry::from_cid("a", &a_cid).with_link_type(LinkType::Dir),
     ]))
     .unwrap();
 
@@ -525,15 +534,15 @@ fn bench_hot_small_file_reads() {
     .with_link_type(LinkType::Blob)]))
     .unwrap();
     let b_cid = block_on(tree.put_directory(vec![
-        TreeDirEntry::from_cid("c", &c_cid).with_link_type(LinkType::Dir)
+        TreeDirEntry::from_cid("c", &c_cid).with_link_type(LinkType::Dir),
     ]))
     .unwrap();
     let a_cid = block_on(tree.put_directory(vec![
-        TreeDirEntry::from_cid("b", &b_cid).with_link_type(LinkType::Dir)
+        TreeDirEntry::from_cid("b", &b_cid).with_link_type(LinkType::Dir),
     ]))
     .unwrap();
     let root = block_on(tree.put_directory(vec![
-        TreeDirEntry::from_cid("a", &a_cid).with_link_type(LinkType::Dir)
+        TreeDirEntry::from_cid("a", &a_cid).with_link_type(LinkType::Dir),
     ]))
     .unwrap();
 
@@ -628,15 +637,15 @@ fn bench_same_dir_rename() {
     }
     let c_cid = block_on(tree.put_directory(entries)).unwrap();
     let b_cid = block_on(tree.put_directory(vec![
-        TreeDirEntry::from_cid("c", &c_cid).with_link_type(LinkType::Dir)
+        TreeDirEntry::from_cid("c", &c_cid).with_link_type(LinkType::Dir),
     ]))
     .unwrap();
     let a_cid = block_on(tree.put_directory(vec![
-        TreeDirEntry::from_cid("b", &b_cid).with_link_type(LinkType::Dir)
+        TreeDirEntry::from_cid("b", &b_cid).with_link_type(LinkType::Dir),
     ]))
     .unwrap();
     let root = block_on(tree.put_directory(vec![
-        TreeDirEntry::from_cid("a", &a_cid).with_link_type(LinkType::Dir)
+        TreeDirEntry::from_cid("a", &a_cid).with_link_type(LinkType::Dir),
     ]))
     .unwrap();
 
@@ -668,15 +677,15 @@ fn bench_create_write_small() {
     let tree = HashTree::new(HashTreeConfig::new(store.clone()));
     let c_cid = block_on(tree.put_directory(Vec::new())).unwrap();
     let b_cid = block_on(tree.put_directory(vec![
-        TreeDirEntry::from_cid("c", &c_cid).with_link_type(LinkType::Dir)
+        TreeDirEntry::from_cid("c", &c_cid).with_link_type(LinkType::Dir),
     ]))
     .unwrap();
     let a_cid = block_on(tree.put_directory(vec![
-        TreeDirEntry::from_cid("b", &b_cid).with_link_type(LinkType::Dir)
+        TreeDirEntry::from_cid("b", &b_cid).with_link_type(LinkType::Dir),
     ]))
     .unwrap();
     let root = block_on(tree.put_directory(vec![
-        TreeDirEntry::from_cid("a", &a_cid).with_link_type(LinkType::Dir)
+        TreeDirEntry::from_cid("a", &a_cid).with_link_type(LinkType::Dir),
     ]))
     .unwrap();
 

@@ -122,10 +122,8 @@ fn real_mount_encrypted_large_file_pagination_and_cache_coherence() {
     }
 
     assert!(std::path::Path::new("/dev/fuse").exists());
-    let path = std::env::temp_dir().join(format!(
-        "hashtree-fuse-native-perf-{}",
-        std::process::id()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("hashtree-fuse-native-perf-{}", std::process::id()));
     let _ = fs::remove_dir(&path);
     fs::create_dir(&path).expect("create exclusive mount directory");
     let directory = MountDirectory(path);
@@ -190,7 +188,9 @@ fn real_mount_encrypted_large_file_pagination_and_cache_coherence() {
     let remote = HashtreeFuse::new(store.clone(), filesystem.current_root()).unwrap();
     let big_entry = remote.lookup_child(ROOT_INODE, "big.bin").unwrap();
     remote.truncate_file(big_entry.inode, 0).unwrap();
-    remote.write_file(big_entry.inode, 0, b"remote-fresh").unwrap();
+    remote
+        .write_file(big_entry.inode, 0, b"remote-fresh")
+        .unwrap();
     filesystem.replace_root(remote.current_root()).unwrap();
     assert_eq!(fs::read(&big_path).unwrap(), b"remote-fresh");
 

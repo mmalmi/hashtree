@@ -459,8 +459,9 @@ async fn test_fanout_directory_entry_behaves_as_directory() {
     }
     let fanout_dir = tree.put_directory(fanout_entries).await.unwrap();
     let root = tree
-        .put_directory(vec![hashtree_core::DirEntry::from_cid("big", &fanout_dir)
-            .with_link_type(LinkType::Fanout)])
+        .put_directory(vec![
+            hashtree_core::DirEntry::from_cid("big", &fanout_dir).with_link_type(LinkType::Fanout)
+        ])
         .await
         .unwrap();
     let fs = HashtreeFuse::new(store, root).unwrap();
@@ -566,7 +567,10 @@ async fn test_buffered_write_matches_hashtree_put_cid_for_encrypted_and_public()
 
             // Read-after-write before flush must see the full staged content and live size.
             assert_eq!(fs.get_attr(attr.inode).unwrap().size, size as u64);
-            assert_eq!(fs.lookup_child(ROOT_INODE, &name).unwrap().size, size as u64);
+            assert_eq!(
+                fs.lookup_child(ROOT_INODE, &name).unwrap().size,
+                size as u64
+            );
             if !payload.is_empty() {
                 let tail_off = size.saturating_sub(64) as u64;
                 assert_eq!(
@@ -609,7 +613,9 @@ async fn test_buffered_write_matches_hashtree_put_cid_for_encrypted_and_public()
             let mut cursor = 0usize;
             while cursor < payload.len() {
                 let step = (192 * 1024).min(payload.len() - cursor);
-                let got = fs.read_file(attr.inode, cursor as u64, step as u32).unwrap();
+                let got = fs
+                    .read_file(attr.inode, cursor as u64, step as u32)
+                    .unwrap();
                 assert_eq!(got, &payload[cursor..cursor + step]);
                 cursor += step;
             }
@@ -707,17 +713,11 @@ async fn test_replace_root_if_current_respects_unflushed_staged_writes() {
         .replace_root_if_current(&root, remote_root.clone())
         .unwrap();
     assert!(!replaced, "must not clobber uncommitted staged writes");
-    assert_eq!(
-        fs.read_file(doc.inode, 0, 32).unwrap(),
-        b"edited-locally"
-    );
+    assert_eq!(fs.read_file(doc.inode, 0, 32).unwrap(), b"edited-locally");
 
     fs.flush_dirty_inode(doc.inode).unwrap();
     fs.release_open_handle(doc.inode, fh).unwrap();
-    assert_eq!(
-        fs.read_file(doc.inode, 0, 32).unwrap(),
-        b"edited-locally"
-    );
+    assert_eq!(fs.read_file(doc.inode, 0, 32).unwrap(), b"edited-locally");
 }
 
 #[tokio::test]
@@ -943,7 +943,11 @@ impl Store for CountingStore {
         hash: hashtree_core::Hash,
         data: Vec<u8>,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<bool, hashtree_core::StoreError>> + Send + 'async_trait>,
+        Box<
+            dyn std::future::Future<Output = Result<bool, hashtree_core::StoreError>>
+                + Send
+                + 'async_trait,
+        >,
     >
     where
         'life0: 'async_trait,
@@ -960,7 +964,11 @@ impl Store for CountingStore {
         &'life0 self,
         items: Vec<(hashtree_core::Hash, Vec<u8>)>,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<usize, hashtree_core::StoreError>> + Send + 'async_trait>,
+        Box<
+            dyn std::future::Future<Output = Result<usize, hashtree_core::StoreError>>
+                + Send
+                + 'async_trait,
+        >,
     >
     where
         'life0: 'async_trait,
@@ -1004,7 +1012,11 @@ impl Store for CountingStore {
         &'life0 self,
         hash: &'life1 hashtree_core::Hash,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<bool, hashtree_core::StoreError>> + Send + 'async_trait>,
+        Box<
+            dyn std::future::Future<Output = Result<bool, hashtree_core::StoreError>>
+                + Send
+                + 'async_trait,
+        >,
     >
     where
         'life0: 'async_trait,
@@ -1018,7 +1030,11 @@ impl Store for CountingStore {
         &'life0 self,
         hash: &'life1 hashtree_core::Hash,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<bool, hashtree_core::StoreError>> + Send + 'async_trait>,
+        Box<
+            dyn std::future::Future<Output = Result<bool, hashtree_core::StoreError>>
+                + Send
+                + 'async_trait,
+        >,
     >
     where
         'life0: 'async_trait,
@@ -1039,9 +1055,11 @@ async fn test_perf_regression_store_io_bounds() {
     let payload = pattern_bytes(DEFAULT_CHUNK_SIZE * 3, 99);
     let (file_cid, size) = tree.put(&payload).await.unwrap();
     let root = tree
-        .put_directory(vec![hashtree_core::DirEntry::from_cid("big.bin", &file_cid)
-            .with_size(size)
-            .with_link_type(LinkType::File)])
+        .put_directory(vec![hashtree_core::DirEntry::from_cid(
+            "big.bin", &file_cid,
+        )
+        .with_size(size)
+        .with_link_type(LinkType::File)])
         .await
         .unwrap();
     let fs = HashtreeFuse::new(store.clone(), root).unwrap();
@@ -1091,7 +1109,9 @@ async fn test_perf_regression_store_io_bounds() {
             );
         }
         let sub = tree.put_directory(entries).await.unwrap();
-        top.push(hashtree_core::DirEntry::from_cid(format!("d-{d}"), &sub).with_link_type(LinkType::Dir));
+        top.push(
+            hashtree_core::DirEntry::from_cid(format!("d-{d}"), &sub).with_link_type(LinkType::Dir),
+        );
     }
     let multi_root = tree.put_directory(top).await.unwrap();
     let fs2 = HashtreeFuse::new(store.clone(), multi_root.clone()).unwrap();
@@ -1100,7 +1120,14 @@ async fn test_perf_regression_store_io_bounds() {
     }
     let (new_blob, new_sz) = tree.put(b"changed").await.unwrap();
     let updated_root = tree
-        .set_entry(&multi_root, &["d-3"], "f-4.txt", &new_blob, new_sz, LinkType::Blob)
+        .set_entry(
+            &multi_root,
+            &["d-3"],
+            "f-4.txt",
+            &new_blob,
+            new_sz,
+            LinkType::Blob,
+        )
         .await
         .unwrap();
 

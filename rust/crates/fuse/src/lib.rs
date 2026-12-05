@@ -718,7 +718,11 @@ impl<S: Store> HashtreeFuse<S> {
             Vec::new(),
         )?;
 
-        let removed = self.inodes.write().unwrap().remove_child_by_name(parent, name);
+        let removed = self
+            .inodes
+            .write()
+            .unwrap()
+            .remove_child_by_name(parent, name);
         self.discard_staged_inodes(&removed);
         Ok(())
     }
@@ -751,7 +755,11 @@ impl<S: Store> HashtreeFuse<S> {
             Vec::new(),
         )?;
 
-        let removed = self.inodes.write().unwrap().remove_child_by_name(parent, name);
+        let removed = self
+            .inodes
+            .write()
+            .unwrap()
+            .remove_child_by_name(parent, name);
         self.discard_staged_inodes(&removed);
         Ok(())
     }
@@ -1183,11 +1191,7 @@ impl<S: Store> HashtreeFuse<S> {
         self.commit_buffer_locked(inode, &mut buf)
     }
 
-    fn commit_buffer_locked(
-        &self,
-        inode: u64,
-        buf: &mut ChunkedFileBuffer,
-    ) -> Result<(), FsError> {
+    fn commit_buffer_locked(&self, inode: u64, buf: &mut ChunkedFileBuffer) -> Result<(), FsError> {
         let (parent_inode, name) = {
             let table = self.inodes.read().unwrap();
             let chain = table.ancestor_chain(inode)?;
@@ -1360,8 +1364,10 @@ impl<S: Store> HashtreeFuse<S> {
         }
         let (cid, _) = block_on(self.tree.put(&[]))?;
         self.caches.put_chunk(cid.clone(), Arc::new(Vec::new()));
-        self.caches
-            .put_file_node(cid.clone(), Arc::new(CachedFileNode::SingleBlob { size: 0 }));
+        self.caches.put_file_node(
+            cid.clone(),
+            Arc::new(CachedFileNode::SingleBlob { size: 0 }),
+        );
         self.caches.put_file_size(cid.clone(), 0);
         *self.empty_blob_cid.lock().unwrap() = Some(cid.clone());
         Ok(cid)

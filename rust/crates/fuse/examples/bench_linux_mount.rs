@@ -77,10 +77,8 @@ mod linux_bench {
 
     pub fn run() {
         assert!(Path::new("/dev/fuse").exists(), "/dev/fuse unavailable");
-        let mountpoint = std::env::temp_dir().join(format!(
-            "hashtree-fuse-bench-{}",
-            std::process::id()
-        ));
+        let mountpoint =
+            std::env::temp_dir().join(format!("hashtree-fuse-bench-{}", std::process::id()));
         let _ = fs::remove_dir(&mountpoint);
         fs::create_dir(&mountpoint).expect("create mountpoint");
 
@@ -213,7 +211,10 @@ mod linux_bench {
         }
         let ls_ms = t0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(count, 300);
-        println!("mount_ls_stat_300_depth3             | {:8.2} ms | 300 files", ls_ms);
+        println!(
+            "mount_ls_stat_300_depth3             | {:8.2} ms | 300 files",
+            ls_ms
+        );
 
         // 6. 300 negative lookups (ENOENT)
         let t0 = Instant::now();
@@ -221,7 +222,10 @@ mod linux_bench {
             assert!(fs::metadata(dir_c.join(format!("._missing-{i:04}"))).is_err());
         }
         let neg_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        println!("mount_negative_stat_300              | {:8.2} ms | 300 ENOENT", neg_ms);
+        println!(
+            "mount_negative_stat_300              | {:8.2} ms | 300 ENOENT",
+            neg_ms
+        );
 
         // 7. Populate 500 known inodes under /dirs, then apply remote replace_root (1 changed file)
         for d in 0..10 {
