@@ -21,6 +21,8 @@ pub(crate) enum TorrentCommand {
         output: Option<PathBuf>,
         #[command(flatten)]
         network: NetworkArgs,
+        #[command(flatten)]
+        paid: PaidSeedArgs,
     },
     /// Read a selected file or byte range from a .torrent or magnet
     Get {
@@ -37,6 +39,8 @@ pub(crate) enum TorrentCommand {
         output: Option<PathBuf>,
         #[command(flatten)]
         network: NetworkArgs,
+        #[command(flatten)]
+        paid: PaidClientArgs,
     },
     /// Import one file into normal encrypted hashtree storage and pin it
     Import {
@@ -47,6 +51,8 @@ pub(crate) enum TorrentCommand {
         unencrypted: bool,
         #[command(flatten)]
         network: NetworkArgs,
+        #[command(flatten)]
+        paid: PaidClientArgs,
     },
 }
 
@@ -121,4 +127,72 @@ impl NetworkArgs {
             download_limit: self.download_limit,
         }
     }
+}
+
+#[derive(Args, Default)]
+pub(crate) struct PaidSeedArgs {
+    /// Enable opt-in BEP 10 ht_pay paid seeding (zero grace for strangers)
+    #[arg(long)]
+    pub paid: bool,
+    /// Also serve ordinary BitTorrent peers without ht_pay for free
+    #[arg(long, requires = "paid")]
+    pub allow_free_peers: bool,
+    /// Accepted Cashu mint URL (repeatable; defaults to configured mints)
+    #[arg(long, requires = "paid")]
+    pub mint: Vec<String>,
+    /// Tariff numerator in msat (defaults to [paid_retrieval.provider] or 1)
+    #[arg(long, requires = "paid")]
+    pub price_msat: Option<u64>,
+    /// Tariff denominator in bytes (defaults to [paid_retrieval.provider] or 10240)
+    #[arg(long, requires = "paid")]
+    pub price_per_bytes: Option<u64>,
+    /// Minimum price per paid piece or block in msat
+    #[arg(long, requires = "paid")]
+    pub min_price_msat: Option<u64>,
+    /// Smallest Cashu top-up accepted, in sat
+    #[arg(long, requires = "paid")]
+    pub min_topup_sat: Option<u64>,
+    /// Private file storing the seller's static X25519 identity key
+    #[arg(long, requires = "paid")]
+    pub seller_key_file: Option<PathBuf>,
+    /// Directory for the paid BitTorrent seller ledger
+    #[arg(long, requires = "paid")]
+    pub ledger_dir: Option<PathBuf>,
+}
+
+#[derive(Args, Default)]
+pub(crate) struct PaidClientArgs {
+    /// Enable opt-in BEP 10 ht_pay purchasing when free peers do not supply data
+    #[arg(long)]
+    pub pay: bool,
+    /// Pin the seller's X25519 public key (64 hex chars) before authenticating
+    #[arg(long, requires = "pay")]
+    pub seller_key: Option<String>,
+    /// Trusted Cashu mint URL (repeatable; defaults to configured mints)
+    #[arg(long, requires = "pay")]
+    pub mint: Vec<String>,
+    /// Maximum accepted tariff numerator in msat
+    #[arg(long, requires = "pay")]
+    pub max_price_msat: Option<u64>,
+    /// Maximum accepted tariff denominator in bytes
+    #[arg(long, requires = "pay")]
+    pub max_price_per_bytes: Option<u64>,
+    /// Maximum accepted minimum price per paid piece or block in msat
+    #[arg(long, requires = "pay")]
+    pub max_min_price_msat: Option<u64>,
+    /// Cashu top-up size per funding request, in sat
+    #[arg(long, requires = "pay")]
+    pub topup_sat: Option<u64>,
+    /// Maximum prepaid balance held with one seller, in msat
+    #[arg(long, requires = "pay")]
+    pub max_prepaid_msat: Option<u64>,
+    /// Maximum unexplained loss with one seller before blocking, in msat
+    #[arg(long, requires = "pay")]
+    pub max_loss_msat: Option<u64>,
+    /// Cumulative lifetime spending limit for paid BitTorrent, in sat
+    #[arg(long, requires = "pay")]
+    pub spending_limit_sat: Option<u64>,
+    /// On hybrid torrents, buy verified 16 KiB BEP 52 v2 leaves instead of v1 pieces
+    #[arg(long, requires = "pay")]
+    pub prefer_v2_blocks: bool,
 }

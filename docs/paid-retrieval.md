@@ -302,7 +302,7 @@ one request and one reply:
   own TCP/FIPS service on port `39020` with the capability
   `hashtree.paid-blob/1`, beside the free blob service (`hashtree.blob/1`,
   port `39018`), which is untouched. See [Over FIPS](#over-fips).
-- **BitTorrent (proposed BEP 10 extension)**: advertise `ht_pay` in the extended handshake `m`
+- **BitTorrent (opt-in BEP 10 extension)**: advertise `ht_pay` in the extended handshake `m`
   dictionary; each message is the payload of one extended message, which
   already has the same length prefix. Two uses:
   - *Blob mode*: `get`/`data` carry any hash-named block. A BitTorrent v2
@@ -598,12 +598,14 @@ buyer with SHA-1 names and no `BlobRoute` at all.
 
 ### BitTorrent interoperability
 
-The optional libtorrent bridge already reads and seeds v1, v2 and hybrid
-torrents with ordinary clients. Its reference-client tests exercise real
-piece transfers. The payment crate's gate-mode test uses an in-process
-payment channel and synthetic SHA-1 piece names. Negotiating a paid
-transfer between two BitTorrent peers is still proposed. See the
-[adapter](torrent-bridge-plan.md), [reference-client tests](../rust/crates/hashtree-bittorrent/tests/interop.rs)
+The optional libtorrent bridge reads and seeds v1, v2 and hybrid torrents with
+ordinary clients and implements opt-in BEP 10 `ht_pay` gate mode on both the
+library API (`Seed::start_paid`, `Torrent::open_paid`, `Torrent::magnet_paid`)
+and `htree torrent` (`seed --paid`, `get --pay`, `import --pay`). See the
+[adapter](torrent-bridge-plan.md#paid-retrieval-bep-10-ht_pay),
+[reference-client tests](../rust/crates/hashtree-bittorrent/tests/interop.rs),
+[paid loopback tests](../rust/crates/hashtree-bittorrent/tests/paid.rs),
+[adversarial wire tests](../rust/crates/hashtree-bittorrent/src/paid/wire_tests.rs),
 and [gate-mode test](../rust/crates/hashtree-paid-retrieval/tests/gate_mode.rs).
 
 - Keep payment optional per peer. Advertise `ht_pay` through the BEP 10

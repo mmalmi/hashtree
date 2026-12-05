@@ -104,6 +104,117 @@ fn torrent_cli_requires_explicit_discovery_and_plaintext_export() {
     .is_err());
 }
 
+#[cfg(feature = "bittorrent")]
+#[test]
+fn torrent_paid_cli_args_are_opt_in_and_validated() {
+    use super::torrent_args::TorrentCommand;
+    // Free defaults leave paid flags off.
+    let cli = Cli::try_parse_from(["htree", "torrent", "get", "data.torrent", "0"]).unwrap();
+    let Commands::Torrent {
+        command: TorrentCommand::Get { paid, .. },
+    } = cli.command
+    else {
+        panic!("expected torrent get");
+    };
+    assert!(!paid.pay);
+    assert!(!paid.prefer_v2_blocks);
+
+    // Secondary paid flags require --paid / --pay.
+    assert!(Cli::try_parse_from([
+        "htree",
+        "torrent",
+        "seed",
+        "abc",
+        "--name",
+        "public",
+        "--allow-free-peers"
+    ])
+    .is_err());
+    assert!(Cli::try_parse_from([
+        "htree",
+        "torrent",
+        "get",
+        "data.torrent",
+        "0",
+        "--prefer-v2-blocks"
+    ])
+    .is_err());
+    assert!(Cli::try_parse_from([
+        "htree",
+        "torrent",
+        "import",
+        "data.torrent",
+        "0",
+        "--spending-limit-sat",
+        "10"
+    ])
+    .is_err());
+
+    // Opt-in paid seed & import parse cleanly with explicit mints, caps, and pinned seller key.
+    let seed_cli = Cli::try_parse_from([
+        "htree",
+        "torrent",
+        "seed",
+        "abc",
+        "--name",
+        "public",
+        "--paid",
+        "--allow-free-peers",
+        "--mint",
+        "https://mint.example",
+        "--price-msat",
+        "2",
+        "--price-per-bytes",
+        "16384",
+        "--min-price-msat",
+        "10",
+    ])
+    .unwrap();
+    let Commands::Torrent {
+        command: TorrentCommand::Seed { paid, .. },
+    } = seed_cli.command
+    else {
+        panic!("expected torrent seed");
+    };
+    assert!(paid.paid);
+    assert!(paid.allow_free_peers);
+    assert_eq!(paid.mint, vec!["https://mint.example"]);
+    assert_eq!(paid.price_msat, Some(2));
+    assert_eq!(paid.price_per_bytes, Some(16384));
+    assert_eq!(paid.min_price_msat, Some(10));
+
+    let seller_hex = "11".repeat(32);
+    let import_cli = Cli::try_parse_from([
+        "htree",
+        "torrent",
+        "import",
+        "data.torrent",
+        "0",
+        "--pay",
+        "--seller-key",
+        &seller_hex,
+        "--mint",
+        "https://mint.example",
+        "--topup-sat",
+        "5",
+        "--spending-limit-sat",
+        "100",
+        "--prefer-v2-blocks",
+    ])
+    .unwrap();
+    let Commands::Torrent {
+        command: TorrentCommand::Import { paid, .. },
+    } = import_cli.command
+    else {
+        panic!("expected torrent import");
+    };
+    assert!(paid.pay);
+    assert_eq!(paid.seller_key.as_deref(), Some(seller_hex.as_str()));
+    assert_eq!(paid.topup_sat, Some(5));
+    assert_eq!(paid.spending_limit_sat, Some(100));
+    assert!(paid.prefer_v2_blocks);
+}
+
 #[cfg(all(feature = "lmdb", unix))]
 #[test]
 fn pool_migration_cursor_replacement_is_synced_and_atomic() {

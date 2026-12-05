@@ -40,6 +40,8 @@ pub(crate) mod storage_stats;
 mod torrent;
 #[cfg(feature = "bittorrent")]
 mod torrent_args;
+#[cfg(feature = "bittorrent")]
+mod torrent_paid;
 pub(crate) mod update;
 pub(crate) mod user;
 pub(crate) mod util;

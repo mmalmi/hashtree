@@ -1,6 +1,9 @@
 use super::{
     run::format_cid_for_display,
-    torrent_args::{NetworkArgs, SnapshotArgs, TorrentCommand, TorrentFormat},
+    torrent_args::{NetworkArgs, PaidClientArgs, SnapshotArgs, TorrentCommand, TorrentFormat},
+    torrent_paid::{
+        build_client_config, build_seed_config, format_payment_summary, PaidClientHandle,
+    },
 };
 use anyhow::{bail, Context, Result};
 use hashtree_bittorrent::{Format, Metadata, Seed, Snapshot, Torrent, MAX_METADATA_BYTES};
@@ -33,9 +36,15 @@ pub(crate) async fn run(data_dir: PathBuf, command: TorrentCommand) -> Result<()
             snapshot,
             output,
             network,
+            paid,
         } => {
             let options = network.options();
             options.validate()?;
+            let paid_config = if paid.paid {
+                Some(build_seed_config(&data_dir, &paid)?)
+            } else {
+                None
+            };
             let (metadata, store, cid) = prepare(&data_dir, snapshot).await?;
             if let Some(output) = output {
                 write_new(&output, &metadata.torrent_bytes()?)?;
@@ -43,7 +52,11 @@ pub(crate) async fn run(data_dir: PathBuf, command: TorrentCommand) -> Result<()
             // Retain the verified snapshot across restarts. Existing pins are
             // preserved; stopping a seed never unpins user content.
             pin(&store, &cid)?;
-            let seed = Seed::start(metadata, options).await?;
+            let seed = if let Some(paid_cfg) = paid_config {
+                Seed::start_paid(metadata, options, paid_cfg).await?
+            } else {
+                Seed::start(metadata, options).await?
+            };
             let ready = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     let stats = seed.stats().await?;
@@ -56,15 +69,33 @@ pub(crate) async fn run(data_dir: PathBuf, command: TorrentCommand) -> Result<()
             .await
             .context("torrent listener did not become ready")??;
             println!("{}", seed.metadata().magnet()?);
-            eprintln!(
-                "Seeding on port {}. Snapshot pinned. Press Ctrl-C to stop.",
-                ready.port
-            );
+            if let Some(seller_key) = seed.seller_public_key() {
+                let mode = if paid.allow_free_peers {
+                    "mixed free + ht_pay"
+                } else {
+                    "ht_pay paying-only"
+                };
+                eprintln!("Seller key: {seller_key}");
+                eprintln!(
+                    "Seeding on port {} ({mode}). Snapshot pinned. Press Ctrl-C to stop.",
+                    ready.port
+                );
+            } else {
+                eprintln!(
+                    "Seeding on port {}. Snapshot pinned. Press Ctrl-C to stop.",
+                    ready.port
+                );
+            }
             let mut interval = tokio::time::interval(Duration::from_secs(2));
             loop {
                 tokio::select! {
                     signal = tokio::signal::ctrl_c() => { signal?; break; }
                     _ = interval.tick() => { seed.stats().await?; }
+                }
+            }
+            if let Some(seller) = seed.paid_seller() {
+                if let Err(err) = seller.flush() {
+                    eprintln!("Warning: failed to flush paid BitTorrent ledger: {err}");
                 }
             }
         }
@@ -75,8 +106,9 @@ pub(crate) async fn run(data_dir: PathBuf, command: TorrentCommand) -> Result<()
             length,
             output,
             network,
+            paid,
         } => {
-            let torrent = open(&source, network).await?;
+            let (torrent, _paid_guard) = open(&data_dir, &source, network, &paid).await?;
             let index = file_index(&torrent, &file)?;
             let size = torrent.metadata().file(index)?.size;
             let length = length.unwrap_or_else(|| size.saturating_sub(offset));
@@ -99,14 +131,18 @@ pub(crate) async fn run(data_dir: PathBuf, command: TorrentCommand) -> Result<()
                 copy(&torrent, index, offset, length, &mut stdout).await?;
                 stdout.flush()?;
             }
+            if let Some(summary) = format_payment_summary(&torrent.paid_stats()) {
+                eprintln!("{summary}");
+            }
         }
         TorrentCommand::Import {
             source,
             file,
             unencrypted,
             network,
+            paid,
         } => {
-            let torrent = open(&source, network).await?;
+            let (torrent, _paid_guard) = open(&data_dir, &source, network, &paid).await?;
             let index = file_index(&torrent, &file)?;
             let store = Arc::new(HashtreeStore::new(&data_dir)?);
             let mut config = HashTreeConfig::new(store.store_arc());
@@ -117,6 +153,9 @@ pub(crate) async fn run(data_dir: PathBuf, command: TorrentCommand) -> Result<()
             pin(&store, &cid)?;
             println!("{}", format_cid_for_display(&cid));
             eprintln!("Imported and pinned {size} bytes.");
+            if let Some(summary) = format_payment_summary(&torrent.paid_stats()) {
+                eprintln!("{summary}");
+            }
         }
     }
     Ok(())
@@ -192,12 +231,29 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
         .context("output already exists or could not be saved")?;
     Ok(())
 }
-async fn open(source: &str, network: NetworkArgs) -> Result<Torrent> {
+async fn open(
+    data_dir: &Path,
+    source: &str,
+    network: NetworkArgs,
+    paid: &PaidClientArgs,
+) -> Result<(Torrent, Option<PaidClientHandle>)> {
     let options = network.options();
-    if source.starts_with("magnet:?") {
-        Ok(Torrent::magnet(source, options).await?)
+    if paid.pay {
+        let handle = build_client_config(data_dir, paid)?;
+        let cfg = handle.config.clone();
+        let torrent = if source.starts_with("magnet:?") {
+            Torrent::magnet_paid(source, options, cfg).await?
+        } else {
+            Torrent::open_paid(read_metadata(Path::new(source))?, options, cfg).await?
+        };
+        Ok((torrent, Some(handle)))
     } else {
-        Ok(Torrent::open(read_metadata(Path::new(source))?, options).await?)
+        let torrent = if source.starts_with("magnet:?") {
+            Torrent::magnet(source, options).await?
+        } else {
+            Torrent::open(read_metadata(Path::new(source))?, options).await?
+        };
+        Ok((torrent, None))
     }
 }
 fn file_index(torrent: &Torrent, input: &str) -> Result<usize> {

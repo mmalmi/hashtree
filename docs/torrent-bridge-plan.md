@@ -71,13 +71,60 @@ On cache eviction, the adapter drains and replaces the torrent handle before dro
 
 The piece cache limit excludes libtorrent metadata/network buffers and the caller's returned range. Seeding reuses up to four 2 MiB plaintext windows to avoid re-reading/decrypting a large hashtree chunk for every 16 KiB peer request. Metadata and individual reads are limited to 16 MiB, piece sizes to 16 KiB–16 MiB, file count to 100,000 (including torrent padding), and piece count to 1,000,000. Symlink torrents and unsafe or non-UTF-8 paths are rejected. These limits are deliberate resource bounds.
 
+## Paid retrieval (BEP 10 `ht_pay`)
+
+Paid BitTorrent interoperability is opt-in on both the seeder and the downloader and reuses `PaidSeller`, `PaidBuyer`, spending caps (`ClientPolicy`, `SpendingLimit`/`LimitedWallet`), and the unmodified `hashtree-paid-retrieval` bencode payment messages (`Request`/`Reply`). Torrents, infohashes, and the free transfer path remain unchanged: ordinary v1, v2, and hybrid clients continue to interoperate without payment messages.
+
+### Wire behavior and security properties
+
+- **Opt-in BEP 10 negotiation**: Paid sessions advertise `m["ht_pay"]` in the BEP 10 extended handshake. Payment frames are sent only after the remote peer advertises `ht_pay`, using the extension id chosen by that peer. Free sessions do not advertise or send `ht_pay`.
+- **Protected payment channel**: Before any bearer `AccountId` or Cashu token crosses TCP, buyer and seller run a forward-secret, seller-authenticated X25519 (`ee + es`) + HKDF-SHA256 + AES-256-GCM handshake inside `ht_pay` extended messages. The transcript and AEAD associated data bind the channel to the torrent's canonical infohash(es) and the seller's static X25519 key (`SellerIdentity` / `SellerPublicKey`), with strictly monotonic per-direction sequence numbers.
+- **Zero grace for strangers**: BitTorrent peers are not authenticated by peer id alone. `PaidSeedConfig` rejects non-zero `grace_msat`, `PaidSeller::charge` is always invoked with `peer = None`, and `htree torrent seed --paid` always forces `grace_msat = 0` even if `[paid_retrieval.provider]` configures grace for authenticated FIPS peers.
+- **Per-unit gating after unchoking**: Paid seeders start with zero upload slots (`unchoke_slots_limit = 0`, `allowed_fast_set_size = 0`, local peer class unchoke-slot bypass disabled). By default (`paying_only = true`), unpaid and legacy peers stay choked. With `--allow-free-peers` (`with_paying_only(false)`), legacy peers without `ht_pay` are unchoked and served freely while `ht_pay` peers stay gated. Authorizing a purchased piece or block records its exact coordinates on that connection and unchokes the peer, yet the libtorrent plugin continues gating every incoming native `request` and rejects unpurchased pieces/blocks with BEP 6 `reject_request`.
+- **Native transfer and attribution**: Actual payload bytes travel in standard BitTorrent `request` and `piece` messages. Buyers try free peers with the piece first before spending.
+  - **v1 (and hybrid by default)**: Purchases one complete v1 piece from a single seller, verifies SHA-1 against the torrent metadata, and attributes the debit (or hash failure and loss blocking) unambiguously to that seller.
+  - **v2 (and hybrid with `--prefer-v2-blocks`)**: Purchases individual verified 16 KiB BEP 52 leaf blocks (or shorter final file tail blocks) verified by SHA-256. The expected leaf hash is authenticated *before paying* from the file's trusted `pieces root` (single-block files `<= 16 KiB`), verified `piece layers` (`piece_length == 16 KiB`), or an on-demand BEP 52 Merkle proof verified against `pieces root` (including `piece_length > 16 KiB` and v2 magnets without piece layers).
+- **Retry with one debit**: Lost `Paid` replies recover through `PaidBuyer` payment-id idempotency; lost `Allow` replies recover through `PaidSeller`'s redelivery window without a second debit.
+
+### Explicit supported formats and limitations
+
+- **Supported**: v1 whole-piece paid transfer, v2 16 KiB verified-leaf paid transfer (from `.torrent` files or v2 magnets), hybrid torrents (v1 whole-piece by default, or v2 verified-leaf via `--prefer-v2-blocks`), mixed swarms with ordinary free clients, seller key pinning (`--seller-key`), and persistent per-seller accounts/ledgers/spending limits.
+- **Limitations**:
+  - `ht_pay` implements gate-mode authorization for native BitTorrent `request`/`piece` transfers; it does not serve arbitrary non-torrent hashtree blobs over `ht_pay`.
+  - A paid v1 piece is bought as one whole piece from one seller rather than striped across sellers, so SHA-1 failure attributes cleanly.
+  - v2 verified-leaf purchases require an authenticated `pieces root` in torrent/magnet metadata and a `ht_pay` seller able to serve BEP 52 Merkle proofs when `piece_length > 16 KiB` or piece layers are absent.
+  - Paid BitTorrent state (`bittorrent-seller.key` mode `0600`, `bittorrent-ledger/`, `bittorrent-accounts/`, `bittorrent-spent`) is stored under `<data_dir>/paid-retrieval/` separately from the daemon's FIPS/HTTP paid-retrieval ledger and accounts; CLI invocations require the `htree-cashu` wallet helper (library callers may inject any `RetrievalWallet` / `PaymentReceiver`).
+
+### Paid CLI usage
+
+Seed a local snapshot for `ht_pay` buyers only (prints the magnet on stdout and `Seller key: <64-hex>` plus listening port on stderr):
+
+```sh
+htree torrent seed <nhash> --name collection --allow-plaintext --listen 127.0.0.1:6881 \
+  --paid --mint https://mint.example --price-msat 1 --price-per-bytes 10240 --min-price-msat 10
+```
+
+Add `--allow-free-peers` to serve ordinary non-`ht_pay` BitTorrent clients freely on the same seeder while `ht_pay` peers negotiate and pay.
+
+Download a range or import a file with opt-in payment, seller key pinning, and explicit spending caps:
+
+```sh
+htree torrent get collection.torrent 'collection/file.bin' --peer 127.0.0.1:6881 \
+  --offset 0 --length 65536 --output part.bin \
+  --pay --seller-key <64-hex-seller-key> --mint https://mint.example \
+  --topup-sat 10 --max-prepaid-msat 21000 --spending-limit-sat 100
+
+htree torrent import collection.torrent 'collection/file.bin' --peer 127.0.0.1:6881 \
+  --pay --seller-key <64-hex-seller-key> --prefer-v2-blocks
+```
+
+Without `--paid` or `--pay`, `htree torrent seed`, `get`, and `import` behave identically to the free adapter.
+
 ## Library integration
 
-The bridge exchanges standard torrent pieces with ordinary clients. The
-[paid retrieval design](paid-retrieval.md#bittorrent-interoperability) proposes
-an opt-in extension and a mixed-swarm test for paid piece delivery.
+The bridge exchanges standard torrent pieces with ordinary clients and implements the opt-in BEP 10 `ht_pay` extension described in the [paid retrieval design](paid-retrieval.md#bittorrent-interoperability).
 
-`hashtree-bittorrent` has no default features. Enable its `libtorrent` feature to use `Metadata`, `Torrent`, `Seed` and `TorrentRoute`. `Snapshot` validates hashtree content and plaintext-export permission independently of the native engine.
+`hashtree-bittorrent` has no default features. Enable its `libtorrent` feature to use `Metadata`, `Torrent`, `Seed`, `TorrentRoute`, and the paid entry points (`Seed::start_paid`, `Torrent::open_paid`, `Torrent::magnet_paid`, `PaidSeedConfig`, `PaidClientConfig`, `PaidPeerStats`, `SellerIdentity`, `SellerPublicKey`). `Snapshot` validates hashtree content and plaintext-export permission independently of the native engine.
 
 `TorrentRoute` implements the existing opaque `BlobRoute` interface. Applications explicitly supply `BlobMapping` entries from a hashtree hash to a torrent file/range and register the route alongside other providers. Every returned range must match the requested hashtree SHA-256, in addition to libtorrent's piece verification. Absent mappings return `NoResult`; network failures and expired deadlines return errors. No daemon route is registered automatically, and public HTTP behavior is unchanged.
 
@@ -90,3 +137,11 @@ The optional gate is `rust/scripts/test_bittorrent_adapter.sh`. It requires the 
 Tests use local peers and servers and cover all three torrent formats in both directions, nested directories, empty files, cross-piece/file boundaries, byte-range selectivity, bounded-cache eviction and re-fetching, magnets, normal encrypted hashtree materialization, SHA-256 rejection, timeout/cancellation recovery, encrypted-descendant consent, corrupted/missing source blobs, and feature-gated CLI parsing. Embedded tracker and web-seed URLs stay inactive by default; a positive control checks explicit tracker activation. The ordinary-client fixture uses libtorrent's filesystem storage independently of the adapter's custom storage.
 
 The command-line integration gate additionally exercises export, seed, range get and pinned import against fresh local stores. It verifies output-file preservation and rejection of accidental plaintext export. Default dependency-tree and command-parsing checks prove the adapter remains opt-in.
+
+Paid BitTorrent verification (`tests/paid.rs`, `src/paid/wire_tests.rs`, and CLI `torrent_paid` tests) runs real loopback swarms with a test mint/wallet (`FakeMint`/`FakeWallet`/`FakeReceiver`) covering:
+
+- Mixed loopback swarm: two `ht_pay` peers negotiate, transfer, and SHA-1 verify a paid v1 piece, drop a `Paid` reply over a live TCP proxy and recover with a single wallet debit, and a stock Python libtorrent client completes a free transfer concurrently without payment messages.
+- Paid-only seeding (`paying_only = true`) leaving legacy peers choked while paid buyers succeed.
+- Adversarial wire checks on live TCP sockets: zero `unchoke` before authorization, per-piece gating even after unchoking (unpurchased piece rejected with BEP 6 `reject_request`), mismatched hash binding rejected without charge, bearer `AccountId`/Cashu tokens never appearing in plaintext on TCP, corrupt paid bytes rejected and blocking the cheating seller, and forged v2 Merkle proofs rejected before paying.
+- v2 and hybrid verified-leaf 16 KiB block purchases (multi-block Merkle proofs, single-block `pieces root`, 16 KiB piece layer, v2 magnets without piece layers, hybrid v1 and `--prefer-v2-blocks` modes).
+- Zero-grace enforcement, seller key pinning, `max_tariff` and `SpendingLimit` caps, free-first peer preference, lost `Allow` reply redelivery with one debit, and `FileAccountStore` persistence across restarts.
