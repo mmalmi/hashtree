@@ -1,10 +1,10 @@
 //! Content-addressed key-value store interfaces and implementations
 
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
-use crate::types::{to_hex, Hash};
+use crate::types::Hash;
 
 /// Return a byte range from an in-memory blob.
 ///
@@ -356,13 +356,61 @@ impl<S: Store> Store for BufferedStore<S> {
     }
 
     async fn put_many(&self, items: Vec<(Hash, Vec<u8>)>) -> Result<usize, StoreError> {
-        let mut inserted = 0usize;
-        for (hash, data) in items {
-            if self.put(hash, data).await? {
+        if items.is_empty() {
+            return Ok(0);
+        }
+
+        if !self.options.check_base_on_put {
+            let mut inserted = 0usize;
+            let mut inner = self.inner.write().unwrap();
+            inner.pending.reserve(items.len());
+            inner.order.reserve(items.len());
+            for (hash, data) in items {
+                if inner.pending.contains_key(&hash) {
+                    continue;
+                }
+                inner.order.push(hash);
+                inner.pending_bytes += data.len();
+                inner.pending.insert(hash, data);
                 inserted += 1;
             }
+            return Ok(inserted);
+        }
+
+        // Deduplicate intra-batch and skip hashes already pending under one read lock.
+        let mut seen = HashSet::with_capacity(items.len());
+        let mut candidates: Vec<(Hash, Vec<u8>)> = Vec::with_capacity(items.len());
+        {
+            let inner = self.inner.read().unwrap();
+            for (hash, data) in items {
+                if seen.insert(hash) && !inner.pending.contains_key(&hash) {
+                    candidates.push((hash, data));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+
+        let candidate_hashes: Vec<Hash> = candidates.iter().map(|(h, _)| *h).collect();
+        let present = self.base.has_committed_many(&candidate_hashes).await?;
+
+        let mut inserted = 0usize;
+        let mut inner = self.inner.write().unwrap();
+        for ((hash, data), exists_in_base) in candidates.into_iter().zip(present) {
+            if exists_in_base || inner.pending.contains_key(&hash) {
+                continue;
+            }
+            inner.order.push(hash);
+            inner.pending_bytes += data.len();
+            inner.pending.insert(hash, data);
+            inserted += 1;
         }
         Ok(inserted)
+    }
+
+    async fn put_many_optimistic(&self, items: Vec<(Hash, Vec<u8>)>) -> Result<usize, StoreError> {
+        self.put_many(items).await
     }
 
     async fn flush_pending(&self) -> Result<usize, StoreError> {
@@ -490,27 +538,67 @@ impl<S: Store> Store for BufferedStore<S> {
                 inner.pending_bytes -= bytes.len();
                 inner.order.retain(|queued| queued != hash);
             }
-            removed.is_some()
+            removed
         };
 
-        if removed {
+        if removed.is_some() {
             return Ok(true);
         }
 
         self.base.delete(hash).await
     }
 
+    async fn delete_many(&self, hashes: Vec<Hash>) -> Result<usize, StoreError> {
+        if hashes.is_empty() {
+            return Ok(0);
+        }
+
+        let mut seen = HashSet::with_capacity(hashes.len());
+        let mut unique = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            if seen.insert(hash) {
+                unique.push(hash);
+            }
+        }
+
+        let (removed_pending_count, remaining_for_base, dropped) = {
+            let mut inner = self.inner.write().unwrap();
+            let mut removed_pending = HashSet::new();
+            let mut remaining = Vec::new();
+            let mut dropped = Vec::new();
+            for hash in unique {
+                if let Some(bytes) = inner.pending.remove(&hash) {
+                    inner.pending_bytes -= bytes.len();
+                    removed_pending.insert(hash);
+                    dropped.push(bytes);
+                } else {
+                    remaining.push(hash);
+                }
+            }
+            if !removed_pending.is_empty() {
+                inner
+                    .order
+                    .retain(|queued| !removed_pending.contains(queued));
+            }
+            (removed_pending.len(), remaining, dropped)
+        };
+        drop(dropped);
+
+        let base_deleted = if remaining_for_base.is_empty() {
+            0
+        } else {
+            self.base.delete_many(remaining_for_base).await?
+        };
+        Ok(removed_pending_count + base_deleted)
+    }
+
     async fn stats(&self) -> StoreStats {
         let mut stats = self.base.stats().await;
-        let pending_bytes = self
-            .inner
-            .read()
-            .unwrap()
-            .pending
-            .values()
-            .map(|data| data.len() as u64)
-            .sum::<u64>();
-        stats.count += self.inner.read().unwrap().pending.len() as u64;
+        let (pending_count, pending_bytes) = {
+            let inner = self.inner.read().unwrap();
+            (inner.pending.len() as u64, inner.pending_bytes as u64)
+        };
+        stats.count += pending_count;
         stats.bytes += pending_bytes;
         stats
     }
@@ -543,8 +631,9 @@ struct MemoryEntry {
 /// Internal state for MemoryStore
 #[derive(Debug, Default)]
 struct MemoryStoreInner {
-    data: HashMap<String, MemoryEntry>,
-    pins: HashMap<String, u32>,
+    data: HashMap<Hash, MemoryEntry>,
+    pins: HashMap<Hash, u32>,
+    total_bytes: u64,
     next_order: u64,
     max_bytes: Option<u64>,
 }
@@ -579,69 +668,62 @@ impl MemoryStore {
 
     /// Get total bytes stored
     pub fn total_bytes(&self) -> usize {
-        self.inner
-            .read()
-            .unwrap()
-            .data
-            .values()
-            .map(|e| e.data.len())
-            .sum()
+        self.inner.read().unwrap().total_bytes as usize
     }
 
     /// Clear all data (but not pins)
     pub fn clear(&self) {
-        self.inner.write().unwrap().data.clear();
+        let dropped = {
+            let mut inner = self.inner.write().unwrap();
+            inner.total_bytes = 0;
+            std::mem::take(&mut inner.data)
+        };
+        drop(dropped);
     }
 
     /// List all hashes
     pub fn keys(&self) -> Vec<Hash> {
-        self.inner
-            .read()
-            .unwrap()
-            .data
-            .keys()
-            .filter_map(|hex| {
-                let bytes = hex::decode(hex).ok()?;
-                if bytes.len() != 32 {
-                    return None;
-                }
-                let mut hash = [0u8; 32];
-                hash.copy_from_slice(&bytes);
-                Some(hash)
-            })
-            .collect()
+        self.inner.read().unwrap().data.keys().copied().collect()
     }
 
     /// Evict oldest unpinned entries until under target bytes
     fn evict_to_target(&self, target_bytes: u64) -> u64 {
-        let mut inner = self.inner.write().unwrap();
+        let (freed, dropped) = {
+            let mut inner = self.inner.write().unwrap();
 
-        let current_bytes: u64 = inner.data.values().map(|e| e.data.len() as u64).sum();
-        if current_bytes <= target_bytes {
-            return 0;
-        }
-
-        // Collect unpinned entries sorted by order (oldest first)
-        let mut unpinned: Vec<(String, u64, u64)> = inner
-            .data
-            .iter()
-            .filter(|(key, _)| inner.pins.get(*key).copied().unwrap_or(0) == 0)
-            .map(|(key, entry)| (key.clone(), entry.order, entry.data.len() as u64))
-            .collect();
-
-        unpinned.sort_by_key(|(_, order, _)| *order);
-
-        let mut freed = 0u64;
-        let to_free = current_bytes - target_bytes;
-
-        for (key, _, size) in unpinned {
-            if freed >= to_free {
-                break;
+            let current_bytes = inner.total_bytes;
+            if current_bytes <= target_bytes {
+                return 0;
             }
-            inner.data.remove(&key);
-            freed += size;
-        }
 
+            // Collect unpinned entries sorted by order (oldest first)
+            let mut unpinned: Vec<(Hash, u64, u64)> = inner
+                .data
+                .iter()
+                .filter(|(key, _)| inner.pins.get(*key).copied().unwrap_or(0) == 0)
+                .map(|(key, entry)| (*key, entry.order, entry.data.len() as u64))
+                .collect();
+
+            unpinned.sort_unstable_by_key(|(_, order, _)| *order);
+
+            let mut freed = 0u64;
+            let to_free = current_bytes - target_bytes;
+            let mut dropped = Vec::new();
+
+            for (key, _, size) in unpinned {
+                if freed >= to_free {
+                    break;
+                }
+                if let Some(entry) = inner.data.remove(&key) {
+                    inner.total_bytes = inner.total_bytes.saturating_sub(size);
+                    freed += size;
+                    dropped.push(entry);
+                }
+            }
+
+            (freed, dropped)
+        };
+        drop(dropped);
         freed
     }
 }
@@ -649,37 +731,44 @@ impl MemoryStore {
 #[async_trait]
 impl Store for MemoryStore {
     async fn put(&self, hash: Hash, data: Vec<u8>) -> Result<bool, StoreError> {
-        let key = to_hex(&hash);
         let mut inner = self.inner.write().unwrap();
-        if inner.data.contains_key(&key) {
+        if inner.data.contains_key(&hash) {
             return Ok(false);
         }
         let order = inner.next_order;
         inner.next_order += 1;
-        inner.data.insert(key, MemoryEntry { data, order });
+        inner.total_bytes += data.len() as u64;
+        inner.data.insert(hash, MemoryEntry { data, order });
         Ok(true)
     }
 
     async fn put_many(&self, items: Vec<(Hash, Vec<u8>)>) -> Result<usize, StoreError> {
+        if items.is_empty() {
+            return Ok(0);
+        }
         let mut inserted = 0usize;
         let mut inner = self.inner.write().unwrap();
+        inner.data.reserve(items.len());
         for (hash, data) in items {
-            let key = to_hex(&hash);
-            if inner.data.contains_key(&key) {
+            if inner.data.contains_key(&hash) {
                 continue;
             }
             let order = inner.next_order;
             inner.next_order += 1;
-            inner.data.insert(key, MemoryEntry { data, order });
+            inner.total_bytes += data.len() as u64;
+            inner.data.insert(hash, MemoryEntry { data, order });
             inserted += 1;
         }
         Ok(inserted)
     }
 
     async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
-        let key = to_hex(hash);
         let inner = self.inner.read().unwrap();
-        Ok(inner.data.get(&key).map(|e| e.data.clone()))
+        Ok(inner.data.get(hash).map(|e| e.data.clone()))
+    }
+
+    fn supports_batch_get(&self) -> bool {
+        true
     }
 
     async fn get_range(
@@ -688,31 +777,28 @@ impl Store for MemoryStore {
         start: u64,
         end_inclusive: u64,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        let key = to_hex(hash);
         let inner = self.inner.read().unwrap();
         inner
             .data
-            .get(&key)
+            .get(hash)
             .map(|entry| slice_blob_range(&entry.data, start, end_inclusive))
             .transpose()
     }
 
     async fn blob_size(&self, hash: &Hash) -> Result<Option<u64>, StoreError> {
-        let key = to_hex(hash);
         let inner = self.inner.read().unwrap();
-        Ok(inner.data.get(&key).map(|entry| entry.data.len() as u64))
+        Ok(inner.data.get(hash).map(|entry| entry.data.len() as u64))
     }
 
     async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
-        let key = to_hex(hash);
-        Ok(self.inner.read().unwrap().data.contains_key(&key))
+        Ok(self.inner.read().unwrap().data.contains_key(hash))
     }
 
     async fn has_committed_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
         let inner = self.inner.read().unwrap();
         Ok(hashes
             .iter()
-            .map(|hash| inner.data.contains_key(&to_hex(hash)))
+            .map(|hash| inner.data.contains_key(hash))
             .collect())
     }
 
@@ -720,16 +806,44 @@ impl Store for MemoryStore {
         let inner = self.inner.read().unwrap();
         Ok(hashes
             .iter()
-            .map(|hash| inner.data.get(&to_hex(hash)).map(|e| e.data.clone()))
+            .map(|hash| inner.data.get(hash).map(|e| e.data.clone()))
             .collect())
     }
 
     async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {
-        let key = to_hex(hash);
-        let mut inner = self.inner.write().unwrap();
-        // Also remove pin entry if exists
-        inner.pins.remove(&key);
-        Ok(inner.data.remove(&key).is_some())
+        let removed = {
+            let mut inner = self.inner.write().unwrap();
+            // Also remove pin entry if exists
+            inner.pins.remove(hash);
+            let removed = inner.data.remove(hash);
+            if let Some(entry) = &removed {
+                inner.total_bytes = inner.total_bytes.saturating_sub(entry.data.len() as u64);
+            }
+            removed
+        };
+        Ok(removed.is_some())
+    }
+
+    async fn delete_many(&self, hashes: Vec<Hash>) -> Result<usize, StoreError> {
+        if hashes.is_empty() {
+            return Ok(0);
+        }
+        let (deleted, dropped) = {
+            let mut inner = self.inner.write().unwrap();
+            let mut deleted = 0usize;
+            let mut dropped = Vec::with_capacity(hashes.len());
+            for hash in hashes {
+                inner.pins.remove(&hash);
+                if let Some(entry) = inner.data.remove(&hash) {
+                    inner.total_bytes = inner.total_bytes.saturating_sub(entry.data.len() as u64);
+                    deleted += 1;
+                    dropped.push(entry);
+                }
+            }
+            (deleted, dropped)
+        };
+        drop(dropped);
+        Ok(deleted)
     }
 
     fn set_max_bytes(&self, max: u64) {
@@ -742,17 +856,19 @@ impl Store for MemoryStore {
 
     async fn stats(&self) -> StoreStats {
         let inner = self.inner.read().unwrap();
-        let mut count = 0u64;
-        let mut bytes = 0u64;
+        let count = inner.data.len() as u64;
+        let bytes = inner.total_bytes;
         let mut pinned_count = 0u64;
         let mut pinned_bytes = 0u64;
 
-        for (key, entry) in &inner.data {
-            count += 1;
-            bytes += entry.data.len() as u64;
-            if inner.pins.get(key).copied().unwrap_or(0) > 0 {
-                pinned_count += 1;
-                pinned_bytes += entry.data.len() as u64;
+        if !inner.pins.is_empty() {
+            for (hash, &pin_count) in &inner.pins {
+                if pin_count > 0 {
+                    if let Some(entry) = inner.data.get(hash) {
+                        pinned_count += 1;
+                        pinned_bytes += entry.data.len() as u64;
+                    }
+                }
             }
         }
 
@@ -765,23 +881,16 @@ impl Store for MemoryStore {
     }
 
     async fn evict_if_needed(&self) -> Result<u64, StoreError> {
-        let max = match self.inner.read().unwrap().max_bytes {
-            Some(m) => m,
-            None => return Ok(0), // No limit set
+        let max = {
+            let inner = self.inner.read().unwrap();
+            let Some(max) = inner.max_bytes else {
+                return Ok(0);
+            };
+            if inner.total_bytes <= max {
+                return Ok(0);
+            }
+            max
         };
-
-        let current: u64 = self
-            .inner
-            .read()
-            .unwrap()
-            .data
-            .values()
-            .map(|e| e.data.len() as u64)
-            .sum();
-
-        if current <= max {
-            return Ok(0);
-        }
 
         // Evict to 90% of max to avoid frequent evictions
         let target = max * 9 / 10;
@@ -789,33 +898,30 @@ impl Store for MemoryStore {
     }
 
     async fn pin(&self, hash: &Hash) -> Result<(), StoreError> {
-        let key = to_hex(hash);
         let mut inner = self.inner.write().unwrap();
-        *inner.pins.entry(key).or_insert(0) += 1;
+        *inner.pins.entry(*hash).or_insert(0) += 1;
         Ok(())
     }
 
     async fn unpin(&self, hash: &Hash) -> Result<(), StoreError> {
-        let key = to_hex(hash);
         let mut inner = self.inner.write().unwrap();
-        if let Some(count) = inner.pins.get_mut(&key) {
+        if let Some(count) = inner.pins.get_mut(hash) {
             if *count > 0 {
                 *count -= 1;
             }
             if *count == 0 {
-                inner.pins.remove(&key);
+                inner.pins.remove(hash);
             }
         }
         Ok(())
     }
 
     fn pin_count(&self, hash: &Hash) -> u32 {
-        let key = to_hex(hash);
         self.inner
             .read()
             .unwrap()
             .pins
-            .get(&key)
+            .get(hash)
             .copied()
             .unwrap_or(0)
     }
@@ -825,6 +931,7 @@ impl Store for MemoryStore {
 mod tests {
     use super::*;
     use crate::hash::sha256;
+    use crate::types::to_hex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Default)]
@@ -1346,5 +1453,139 @@ mod tests {
         store.delete(&hash).await.unwrap();
         // Pin should be gone after delete
         assert_eq!(store.pin_count(&hash), 0);
+    }
+
+    #[tokio::test]
+    async fn test_memory_store_delete_many_tracks_bytes_and_pins() {
+        let store = MemoryStore::new();
+        let d1 = vec![1u8; 10];
+        let d2 = vec![2u8; 20];
+        let d3 = vec![3u8; 30];
+        let h1 = sha256(&d1);
+        let h2 = sha256(&d2);
+        let h3 = sha256(&d3);
+
+        assert!(store.supports_batch_get());
+        assert_eq!(
+            store
+                .put_many(vec![(h1, d1.clone()), (h2, d2.clone()), (h3, d3.clone())])
+                .await
+                .unwrap(),
+            3
+        );
+        assert_eq!(store.total_bytes(), 60);
+        store.pin(&h1).await.unwrap();
+        assert_eq!(store.stats().await.pinned_bytes, 10);
+
+        let deleted = store.delete_many(vec![h1, h1, h2]).await.unwrap();
+        assert_eq!(deleted, 2);
+        assert_eq!(store.total_bytes(), 30);
+        assert_eq!(store.pin_count(&h1), 0);
+        assert_eq!(store.stats().await.bytes, 30);
+        assert_eq!(
+            store.get_many(&[h1, h2, h3]).await.unwrap(),
+            vec![None, None, Some(d3)]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_buffered_store_batch_put_delete_and_stats() {
+        let base = Arc::new(MemoryStore::new());
+        let d0 = vec![0u8; 16];
+        let d1 = vec![1u8; 24];
+        let d2 = vec![2u8; 32];
+        let h0 = sha256(&d0);
+        let h1 = sha256(&d1);
+        let h2 = sha256(&d2);
+        base.put(h0, d0.clone()).await.unwrap();
+
+        let buf = BufferedStore::new(Arc::clone(&base));
+        // Duplicate in batch + existing in base should only insert h1 and h2
+        let inserted = buf
+            .put_many(vec![
+                (h0, d0.clone()),
+                (h1, d1.clone()),
+                (h1, d1.clone()),
+                (h2, d2.clone()),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(inserted, 2);
+        let st = buf.stats().await;
+        assert_eq!(st.count, 3);
+        assert_eq!(st.bytes, 16 + 24 + 32);
+
+        // Delete one pending (h1), one committed (h0), and a duplicate
+        let deleted = buf.delete_many(vec![h1, h0, h1]).await.unwrap();
+        assert_eq!(deleted, 2);
+        assert!(!buf.has(&h1).await.unwrap());
+        assert!(!base.has(&h0).await.unwrap());
+        assert_eq!(buf.stats().await.bytes, 32);
+        assert_eq!(buf.flush().await.unwrap(), 1);
+        assert_eq!(base.get(&h2).await.unwrap(), Some(d2));
+    }
+
+    #[tokio::test]
+    #[ignore = "benchmark for MemoryStore and BufferedStore hot paths"]
+    async fn bench_memory_and_buffered_store() {
+        let count = 20_000usize;
+        let items: Vec<(Hash, Vec<u8>)> = (0..count)
+            .map(|i| {
+                let mut data = vec![0u8; 256];
+                data[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                (sha256(&data), data)
+            })
+            .collect();
+        let hashes: Vec<Hash> = items.iter().map(|(h, _)| *h).collect();
+
+        let mem = MemoryStore::with_max_bytes((count as u64) * 256);
+        let t0 = std::time::Instant::now();
+        let inserted = mem.put_many(items.clone()).await.unwrap();
+        let mem_put_many_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(inserted, count);
+
+        let t1 = std::time::Instant::now();
+        let got = mem.get_many(&hashes).await.unwrap();
+        let mem_get_many_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(got.len(), count);
+
+        let t2 = std::time::Instant::now();
+        let mut total_acc = 0usize;
+        for _ in 0..200 {
+            total_acc += mem.total_bytes();
+            let _ = mem.stats().await;
+            let _ = mem.evict_if_needed().await.unwrap();
+        }
+        let mem_stats_evict_check_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        assert!(total_acc > 0);
+
+        let t3 = std::time::Instant::now();
+        let keys = mem.keys();
+        let mem_keys_ms = t3.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(keys.len(), count);
+
+        let t4 = std::time::Instant::now();
+        let deleted = mem.delete_many(hashes[..count / 2].to_vec()).await.unwrap();
+        let mem_delete_many_ms = t4.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(deleted, count / 2);
+
+        let base = Arc::new(MemoryStore::new());
+        let buf = BufferedStore::new(Arc::clone(&base));
+        let t5 = std::time::Instant::now();
+        let buf_ins = buf.put_many(items).await.unwrap();
+        let buf_put_many_ms = t5.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(buf_ins, count);
+
+        let t6 = std::time::Instant::now();
+        let buf_del = buf.delete_many(hashes[..2_000].to_vec()).await.unwrap();
+        let buf_delete_many_ms = t6.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(buf_del, 2_000);
+
+        println!(
+            "BENCH_CORE mem_put_many_ms={mem_put_many_ms:.2} mem_get_many_ms={mem_get_many_ms:.2} \
+             mem_stats_evict_200x_ms={mem_stats_evict_check_ms:.2} mem_keys_ms={mem_keys_ms:.2} \
+             mem_delete_many_10k_ms={mem_delete_many_ms:.2} buf_put_many_20k_ms={buf_put_many_ms:.2} \
+             buf_delete_many_2k_ms={buf_delete_many_ms:.2}"
+        );
     }
 }

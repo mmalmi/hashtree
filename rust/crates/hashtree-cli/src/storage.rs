@@ -1403,7 +1403,7 @@ impl LocalStore {
 
     pub fn supports_batch_get(&self) -> bool {
         match self {
-            LocalStore::Fs(_) => false,
+            LocalStore::Fs(_) => true,
             #[cfg(feature = "lmdb")]
             LocalStore::Lmdb(_) | LocalStore::Pool(_) | LocalStore::ReadOnlyPool(_) => true,
         }
@@ -1411,7 +1411,7 @@ impl LocalStore {
 
     pub fn get_many_sync(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
         match self {
-            LocalStore::Fs(store) => hashes.iter().map(|h| store.get_sync(h)).collect(),
+            LocalStore::Fs(store) => store.get_many_sync(hashes),
             #[cfg(feature = "lmdb")]
             LocalStore::Lmdb(store) => store.get_many_sync(hashes),
             #[cfg(feature = "lmdb")]
@@ -1464,27 +1464,31 @@ impl LocalStore {
                 .collect()),
             #[cfg(feature = "lmdb")]
             LocalStore::Pool(store) => store.verify_blobs_sync(hashes),
-            LocalStore::Fs(_) => {
-                let mut results = Vec::with_capacity(hashes.len());
-                for hash in hashes {
-                    let Some(size) = self.blob_size_sync(hash)? else {
-                        results.push(VerifiedLocalBlob::Missing);
-                        continue;
-                    };
-                    let Some(data) = self.get_sync(hash)? else {
-                        results.push(VerifiedLocalBlob::Missing);
-                        continue;
-                    };
-                    if data.len() as u64 != size || sha256(&data) != *hash {
-                        results.push(VerifiedLocalBlob::Corrupt);
-                    } else {
-                        results.push(VerifiedLocalBlob::Verified(size));
-                    }
-                }
-                Ok(results)
+            LocalStore::Fs(store) => {
+                let values = store.get_many_sync(hashes)?;
+                Ok(hashes
+                    .iter()
+                    .zip(values)
+                    .map(|(hash, data_opt)| match data_opt {
+                        None => VerifiedLocalBlob::Missing,
+                        Some(data) if sha256(&data) == *hash => {
+                            VerifiedLocalBlob::Verified(data.len() as u64)
+                        }
+                        Some(_) => VerifiedLocalBlob::Corrupt,
+                    })
+                    .collect())
             }
             #[cfg(feature = "lmdb")]
-            LocalStore::ReadOnlyPool(_) => {
+            LocalStore::ReadOnlyPool(store) => {
+                if let Ok(values) = store.get_many_sync(hashes) {
+                    return Ok(values
+                        .into_iter()
+                        .map(|data_opt| match data_opt {
+                            None => VerifiedLocalBlob::Missing,
+                            Some(data) => VerifiedLocalBlob::Verified(data.len() as u64),
+                        })
+                        .collect());
+                }
                 let mut results = Vec::with_capacity(hashes.len());
                 for hash in hashes {
                     let Some(size) = self.blob_size_sync(hash)? else {
@@ -2341,47 +2345,91 @@ impl StorageRouter {
 
         // Fall back to S3 if configured
         #[cfg(feature = "s3")]
-        if let (Some(ref client), Some(ref bucket)) = (&self.s3_client, &self.s3_bucket) {
-            let key = format!("{}{}.bin", self.s3_prefix, to_hex(hash));
-            let client = client.clone();
-            let bucket = bucket.clone();
+        if let Some(data) = self.fetch_from_s3_sync(hash) {
+            let _ = self.local.put_sync(*hash, &data);
+            return Ok(Some(data));
+        }
 
-            match Self::run_s3_future_sync(async move {
-                client.get_object().bucket(bucket).key(key).send().await
-            }) {
-                Ok(Ok(output)) => {
-                    match Self::run_s3_future_sync(async move { output.body.collect().await }) {
-                        Ok(Ok(body)) => {
-                            let data = body.into_bytes().to_vec();
-                            if hashtree_core::sha256(&data) != *hash {
-                                tracing::warn!("S3 content hash mismatch for {}", to_hex(hash));
-                                return Ok(None);
-                            }
-                            // Cache locally for future reads
-                            let _ = self.local.put_sync(*hash, &data);
-                            return Ok(Some(data));
-                        }
-                        Ok(Err(err)) => {
-                            tracing::warn!("S3 body collect failed: {}", err);
-                        }
-                        Err(err) => {
-                            tracing::warn!("S3 body collect runtime failed: {}", err);
+        Ok(None)
+    }
+
+    #[cfg(feature = "s3")]
+    fn has_s3(&self) -> bool {
+        self.s3_client.is_some() && self.s3_bucket.is_some()
+    }
+
+    #[cfg(feature = "s3")]
+    fn fetch_from_s3_sync(&self, hash: &Hash) -> Option<Vec<u8>> {
+        let (Some(ref client), Some(ref bucket)) = (&self.s3_client, &self.s3_bucket) else {
+            return None;
+        };
+        let key = format!("{}{}.bin", self.s3_prefix, to_hex(hash));
+        let client = client.clone();
+        let bucket = bucket.clone();
+        let expected = *hash;
+
+        match Self::run_s3_future_sync(async move {
+            let output = client.get_object().bucket(bucket).key(key).send().await;
+            match output {
+                Ok(output) => match output.body.collect().await {
+                    Ok(body) => {
+                        let data = body.into_bytes().to_vec();
+                        if hashtree_core::sha256(&data) != expected {
+                            tracing::warn!("S3 content hash mismatch for {}", to_hex(&expected));
+                            None
+                        } else {
+                            Some(data)
                         }
                     }
-                }
-                Ok(Err(err)) => {
+                    Err(err) => {
+                        tracing::warn!("S3 body collect failed: {}", err);
+                        None
+                    }
+                },
+                Err(err) => {
                     let service_err = err.into_service_error();
                     if !service_err.is_no_such_key() {
                         tracing::warn!("S3 get failed: {}", service_err);
                     }
-                }
-                Err(err) => {
-                    tracing::warn!("S3 get runtime failed: {}", err);
+                    None
                 }
             }
+        }) {
+            Ok(data) => data,
+            Err(err) => {
+                tracing::warn!("S3 get runtime failed: {}", err);
+                None
+            }
         }
+    }
 
-        Ok(None)
+    #[cfg(feature = "s3")]
+    fn head_size_from_s3_sync(&self, hash: &Hash) -> Option<u64> {
+        let (Some(ref client), Some(ref bucket)) = (&self.s3_client, &self.s3_bucket) else {
+            return None;
+        };
+        let key = format!("{}{}.bin", self.s3_prefix, to_hex(hash));
+        let client = client.clone();
+        let bucket = bucket.clone();
+
+        match Self::run_s3_future_sync(async move {
+            match client.head_object().bucket(bucket).key(&key).send().await {
+                Ok(output) => output.content_length().and_then(|n| u64::try_from(n).ok()),
+                Err(err) => {
+                    let service_err = err.into_service_error();
+                    if !service_err.is_not_found() {
+                        tracing::warn!("S3 head failed: {}", service_err);
+                    }
+                    None
+                }
+            }
+        }) {
+            Ok(size) => size,
+            Err(err) => {
+                tracing::warn!("S3 head runtime failed: {}", err);
+                None
+            }
+        }
     }
 
     pub fn get_range_sync(
@@ -2437,15 +2485,87 @@ impl StorageRouter {
         self.local.many_last_accessed_at_sync(hashes)
     }
 
-    /// Batch get - tries local store in one sorted batch, falling back to S3 on misses.
+    /// Batch get - tries local store in one sorted batch, falling back to concurrent S3 GETs on misses.
     pub fn get_many_sync(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
         #[cfg_attr(not(feature = "s3"), allow(unused_mut))]
         let mut results = self.local.get_many_sync(hashes)?;
         #[cfg(feature = "s3")]
-        if self.s3_client.is_some() && self.s3_bucket.is_some() {
-            for (idx, value) in results.iter_mut().enumerate() {
+        if let (Some(ref client), Some(ref bucket)) = (&self.s3_client, &self.s3_bucket) {
+            let mut missing_by_hash: std::collections::HashMap<Hash, Vec<usize>> =
+                std::collections::HashMap::new();
+            for (idx, (hash, value)) in hashes.iter().zip(&results).enumerate() {
                 if value.is_none() {
-                    *value = self.get_sync(&hashes[idx])?;
+                    missing_by_hash.entry(*hash).or_default().push(idx);
+                }
+            }
+            if !missing_by_hash.is_empty() {
+                let unique_missing: Vec<Hash> = missing_by_hash.keys().copied().collect();
+                let client = client.clone();
+                let bucket = bucket.clone();
+                let prefix = self.s3_prefix.clone();
+                let fetched = Self::run_s3_future_sync(async move {
+                    use futures::stream::{self, StreamExt};
+                    stream::iter(unique_missing.into_iter().map(|hash| {
+                        let client = client.clone();
+                        let bucket = bucket.clone();
+                        let key = format!("{prefix}{}.bin", to_hex(&hash));
+                        async move {
+                            let data =
+                                match client.get_object().bucket(&bucket).key(&key).send().await {
+                                    Ok(output) => match output.body.collect().await {
+                                        Ok(body) => {
+                                            let bytes = body.into_bytes().to_vec();
+                                            if hashtree_core::sha256(&bytes) == hash {
+                                                Some(bytes)
+                                            } else {
+                                                tracing::warn!(
+                                                    "S3 content hash mismatch for {}",
+                                                    to_hex(&hash)
+                                                );
+                                                None
+                                            }
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!("S3 body collect failed: {}", err);
+                                            None
+                                        }
+                                    },
+                                    Err(err) => {
+                                        let service_err = err.into_service_error();
+                                        if !service_err.is_no_such_key() {
+                                            tracing::warn!("S3 get failed: {}", service_err);
+                                        }
+                                        None
+                                    }
+                                };
+                            (hash, data)
+                        }
+                    }))
+                    .buffer_unordered(16)
+                    .collect::<Vec<_>>()
+                    .await
+                })
+                .unwrap_or_default();
+
+                let mut to_cache: Vec<(Hash, Vec<u8>)> = Vec::new();
+                for (hash, data_opt) in fetched {
+                    if let Some(data) = data_opt {
+                        to_cache.push((hash, data.clone()));
+                        if let Some(indices) = missing_by_hash.remove(&hash) {
+                            let mut it = indices.into_iter().peekable();
+                            while let Some(idx) = it.next() {
+                                if it.peek().is_none() {
+                                    results[idx] = Some(data);
+                                    break;
+                                } else {
+                                    results[idx] = Some(data.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                if !to_cache.is_empty() {
+                    let _ = self.local.put_many_sync(&to_cache);
                 }
             }
         }
@@ -2457,10 +2577,54 @@ impl StorageRouter {
         #[cfg_attr(not(feature = "s3"), allow(unused_mut))]
         let mut results = self.local.has_committed_many_sync(hashes)?;
         #[cfg(feature = "s3")]
-        if self.s3_client.is_some() && self.s3_bucket.is_some() {
-            for (idx, present) in results.iter_mut().enumerate() {
-                if !*present && self.exists(&hashes[idx])? {
-                    *present = true;
+        if let (Some(ref client), Some(ref bucket)) = (&self.s3_client, &self.s3_bucket) {
+            let mut missing_by_hash: std::collections::HashMap<Hash, Vec<usize>> =
+                std::collections::HashMap::new();
+            for (idx, (hash, &present)) in hashes.iter().zip(&results).enumerate() {
+                if !present {
+                    missing_by_hash.entry(*hash).or_default().push(idx);
+                }
+            }
+            if !missing_by_hash.is_empty() {
+                let unique_missing: Vec<Hash> = missing_by_hash.keys().copied().collect();
+                let client = client.clone();
+                let bucket = bucket.clone();
+                let prefix = self.s3_prefix.clone();
+                let checked = Self::run_s3_future_sync(async move {
+                    use futures::stream::{self, StreamExt};
+                    stream::iter(unique_missing.into_iter().map(|hash| {
+                        let client = client.clone();
+                        let bucket = bucket.clone();
+                        let key = format!("{prefix}{}.bin", to_hex(&hash));
+                        async move {
+                            let present =
+                                match client.head_object().bucket(&bucket).key(&key).send().await {
+                                    Ok(_) => true,
+                                    Err(err) => {
+                                        let service_err = err.into_service_error();
+                                        if !service_err.is_not_found() {
+                                            tracing::warn!("S3 head failed: {}", service_err);
+                                        }
+                                        false
+                                    }
+                                };
+                            (hash, present)
+                        }
+                    }))
+                    .buffer_unordered(16)
+                    .collect::<Vec<_>>()
+                    .await
+                })
+                .unwrap_or_default();
+
+                for (hash, present) in checked {
+                    if present {
+                        if let Some(indices) = missing_by_hash.get(&hash) {
+                            for &idx in indices {
+                                results[idx] = true;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2657,6 +2821,15 @@ impl AccessRecordingStore {
         };
         accessed.insert(*hash);
     }
+
+    fn record_accesses_batch<'a>(&self, hits: impl Iterator<Item = &'a Hash>) {
+        let Ok(mut accessed) = self.accessed.lock() else {
+            return;
+        };
+        for hash in hits {
+            accessed.insert(*hash);
+        }
+    }
 }
 
 #[async_trait]
@@ -2667,6 +2840,10 @@ impl Store for AccessRecordingStore {
 
     async fn put_many(&self, items: Vec<(Hash, Vec<u8>)>) -> Result<usize, StoreError> {
         self.inner.put_many(items).await
+    }
+
+    async fn put_many_optimistic(&self, items: Vec<(Hash, Vec<u8>)>) -> Result<usize, StoreError> {
+        self.inner.put_many_optimistic(items).await
     }
 
     async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
@@ -2683,11 +2860,12 @@ impl Store for AccessRecordingStore {
 
     async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
         let values = self.inner.get_many(hashes).await?;
-        for (hash, data) in hashes.iter().zip(&values) {
-            if data.is_some() {
-                self.record_access(hash);
-            }
-        }
+        self.record_accesses_batch(
+            hashes
+                .iter()
+                .zip(&values)
+                .filter_map(|(hash, data)| data.is_some().then_some(hash)),
+        );
         Ok(values)
     }
 
@@ -2746,10 +2924,6 @@ impl Store for StorageRouter {
     }
 
     fn supports_batch_get(&self) -> bool {
-        #[cfg(feature = "s3")]
-        if self.s3_client.is_some() && self.s3_bucket.is_some() {
-            return false;
-        }
         self.local.supports_batch_get()
     }
 
@@ -2766,17 +2940,25 @@ impl Store for StorageRouter {
         if let Some(data) = self.get_range_sync(hash, start, end_inclusive)? {
             return Ok(Some(data));
         }
-        let Some(data) = self.get_sync(hash)? else {
-            return Ok(None);
-        };
-        Ok(Some(slice_blob_range(&data, start, end_inclusive)?))
+        #[cfg(feature = "s3")]
+        if self.has_s3() {
+            if let Some(data) = self.fetch_from_s3_sync(hash) {
+                let _ = self.local.put_sync(*hash, &data);
+                return Ok(Some(slice_blob_range(&data, start, end_inclusive)?));
+            }
+        }
+        Ok(None)
     }
 
     async fn blob_size(&self, hash: &Hash) -> Result<Option<u64>, StoreError> {
         if let Some(size) = self.blob_size_sync(hash)? {
             return Ok(Some(size));
         }
-        Ok(self.get_sync(hash)?.map(|data| data.len() as u64))
+        #[cfg(feature = "s3")]
+        if self.has_s3() {
+            return Ok(self.head_size_from_s3_sync(hash));
+        }
+        Ok(None)
     }
 
     async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
@@ -5678,6 +5860,41 @@ mod tests {
             "S3-backed async store methods should not panic inside futures::block_on"
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "benchmark for LocalStore::Fs get_many_sync and verify_blobs_sync"]
+    async fn bench_cli_local_fs_batch() -> Result<()> {
+        let temp = tempfile::TempDir::new()?;
+        let local = LocalStore::new(temp.path().join("blobs"), &StorageBackend::Fs)?;
+        let n = 1024usize;
+        let items: Vec<(Hash, Vec<u8>)> = (0..n)
+            .map(|i| {
+                let mut data = vec![(i & 0xff) as u8; 8 * 1024];
+                data[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                (sha256(&data), data)
+            })
+            .collect();
+        let hashes: Vec<Hash> = items.iter().map(|(h, _)| *h).collect();
+        local.put_many_sync(&items)?;
+
+        let t0 = std::time::Instant::now();
+        let got = local.get_many_sync(&hashes)?;
+        let get_many_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(got.iter().filter(|v| v.is_some()).count(), n);
+
+        let t1 = std::time::Instant::now();
+        let verified = local.verify_blobs_sync(&hashes)?;
+        let verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert!(verified
+            .iter()
+            .all(|v| matches!(v, VerifiedLocalBlob::Verified(8192))));
+
+        println!(
+            "BENCH_CLI_FS supports_batch_get={} get_many_1024_ms={get_many_ms:.2} verify_1024_ms={verify_ms:.2}",
+            local.supports_batch_get()
+        );
         Ok(())
     }
 }

@@ -47,6 +47,7 @@ impl NostrRootResolver {
         // Register before REQ so even an immediate relay response is observed.
         let mut notifications = self.client.notifications();
         let mut latest: Option<(VerifiedEvent, Cid)> = None;
+        let mut seen_ids: std::collections::HashSet<EventId> = std::collections::HashSet::new();
         let observed: Result<Result<(), ResolverError>, _> = tokio::time::timeout(window, async {
             self.client
                 .subscribe_with_id(id.clone(), filter, None)
@@ -73,23 +74,28 @@ impl NostrRootResolver {
                 if subscription_id.as_ref() != &id {
                     continue;
                 }
-                let Ok(event) = VerifiedEvent::try_from(event.into_owned()) else {
-                    continue;
-                };
-                if event.as_event().pubkey != pubkey || !is_matching_tree_event(&event, &tree_name)
+                let raw_event = event.into_owned();
+                // Pre-filter duplicates, wrong pubkey/kind/d-tag/label, and stale
+                // timestamps before running Schnorr verify or NIP-44 decryption.
+                if !seen_ids.insert(raw_event.id)
+                    || !is_matching_raw_tree_event_for(&raw_event, pubkey, &tree_name)
                 {
                     continue;
                 }
+                if latest.as_ref().is_some_and(|(current, _)| {
+                    !is_newer_event(&raw_event, current.created_at(), Some(current.id()))
+                }) {
+                    continue;
+                }
+                let Ok(event) = VerifiedEvent::try_from(raw_event) else {
+                    continue;
+                };
                 let Some(cid) = self.cid_from_event(event.as_event()) else {
                     continue;
                 };
-                if latest.as_ref().is_none_or(|(current, _)| {
-                    is_newer_event(event.as_event(), current.created_at(), Some(current.id()))
-                }) {
-                    latest = Some((event, cid));
-                    if ready {
-                        return Ok(());
-                    }
+                latest = Some((event, cid));
+                if ready {
+                    return Ok(());
                 }
             }
         })

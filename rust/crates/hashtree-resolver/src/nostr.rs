@@ -175,6 +175,7 @@ impl AsRef<Event> for VerifiedEvent {
     }
 }
 
+#[cfg(test)]
 fn verify_events<I>(events: I) -> Vec<VerifiedEvent>
 where
     I: IntoIterator<Item = Event>,
@@ -197,11 +198,22 @@ where
     })
 }
 
-fn is_matching_tree_event(event: &VerifiedEvent, tree_name: &str) -> bool {
-    let event = event.as_event();
+fn is_matching_raw_tree_event(event: &Event, tree_name: &str) -> bool {
     is_hashtree_kind(event.kind)
         && event_identifier(event).as_deref() == Some(tree_name)
         && is_hashtree_event(event)
+}
+
+fn is_matching_raw_tree_event_for(
+    event: &Event,
+    expected_pubkey: PublicKey,
+    tree_name: &str,
+) -> bool {
+    event.pubkey == expected_pubkey && is_matching_raw_tree_event(event, tree_name)
+}
+
+fn is_matching_tree_event(event: &VerifiedEvent, tree_name: &str) -> bool {
+    is_matching_raw_tree_event(event.as_event(), tree_name)
 }
 
 fn is_matching_tree_event_for(
@@ -442,20 +454,31 @@ impl NostrRootResolver {
             events.insert(key.clone(), event.clone());
         }
 
-        let mut subscriptions = self.subscriptions.write().await;
-        if let Some(subscription) = subscriptions.get_mut(&key) {
-            if is_newer_event(
-                event.as_event(),
-                subscription.latest_created_at,
-                subscription.latest_event_id,
-            ) {
-                subscription.latest_created_at = event.created_at();
-                subscription.latest_event_id = Some(event.id());
-                if subscription.current_cid.as_ref() != Some(&cid) {
-                    subscription.current_cid = Some(cid.clone());
-                    let _ = subscription.tx.send(Some(cid)).await;
+        let notify = {
+            let mut subscriptions = self.subscriptions.write().await;
+            if let Some(subscription) = subscriptions.get_mut(&key) {
+                if is_newer_event(
+                    event.as_event(),
+                    subscription.latest_created_at,
+                    subscription.latest_event_id,
+                ) {
+                    subscription.latest_created_at = event.created_at();
+                    subscription.latest_event_id = Some(event.id());
+                    if subscription.current_cid.as_ref() != Some(&cid) {
+                        subscription.current_cid = Some(cid.clone());
+                        Some((subscription.tx.clone(), Some(cid)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
+            } else {
+                None
             }
+        };
+        if let Some((tx, cid)) = notify {
+            let _ = tx.send(cid).await;
         }
         Ok(true)
     }
@@ -521,6 +544,7 @@ impl NostrRootResolver {
         }
 
         let mut events_by_id: HashMap<EventId, VerifiedEvent> = HashMap::new();
+        let mut seen_invalid: std::collections::HashSet<EventId> = std::collections::HashSet::new();
         let mut successful_relays = 0usize;
         let mut errors = Vec::new();
         let mut soft_timeout_elapsed = false;
@@ -536,8 +560,21 @@ impl NostrRootResolver {
                     match joined {
                         Ok((relay, Ok(events))) => {
                             successful_relays += 1;
-                            for event in verify_events(events) {
-                                events_by_id.entry(event.id()).or_insert(event);
+                            // Deduplicate by event.id before running Schnorr verification so
+                            // duplicate copies across relays are verified only once.
+                            for event in events {
+                                let id = event.id;
+                                if events_by_id.contains_key(&id) || seen_invalid.contains(&id) {
+                                    continue;
+                                }
+                                match VerifiedEvent::try_from(event) {
+                                    Ok(verified) => {
+                                        events_by_id.insert(id, verified);
+                                    }
+                                    Err(_) => {
+                                        seen_invalid.insert(id);
+                                    }
+                                }
                             }
                             let _ = relay;
                         }
@@ -550,16 +587,16 @@ impl NostrRootResolver {
                     }
 
                     if successful_relays >= successful_relay_quorum && !events_by_id.is_empty() {
-                        return Ok(events_by_id.values().cloned().collect());
+                        return Ok(events_by_id.into_values().collect());
                     }
                     if soft_timeout_elapsed && successful_relays > 0 {
-                        return Ok(events_by_id.values().cloned().collect());
+                        return Ok(events_by_id.into_values().collect());
                     }
                 }
                 _ = &mut soft_timeout_sleep, if !soft_timeout_elapsed => {
                     soft_timeout_elapsed = true;
                     if successful_relays > 0 {
-                        return Ok(events_by_id.values().cloned().collect());
+                        return Ok(events_by_id.into_values().collect());
                     }
                 }
             }
@@ -791,14 +828,19 @@ impl NostrRootResolver {
         let output =
             await_publish_result(async move { client.send_event(&event_for_send).await }).await?;
 
-        {
+        let notify_tx = {
             let mut subs = self.subscriptions.write().await;
             if let Some(sub) = subs.get_mut(key) {
                 sub.current_cid = Some(cid.clone());
                 sub.latest_created_at = event.created_at;
                 sub.latest_event_id = Some(event.id);
-                let _ = sub.tx.send(Some(cid.clone())).await;
+                Some(sub.tx.clone())
+            } else {
+                None
             }
+        };
+        if let Some(tx) = notify_tx {
+            let _ = tx.send(Some(cid.clone())).await;
         }
 
         Ok(publish_succeeded(output.success.len()))
@@ -887,6 +929,7 @@ impl RootResolver for NostrRootResolver {
 
         // Spawn subscription handler
         let client = self.client.clone();
+        let task_tx = tx.clone();
         tokio::spawn(async move {
             let Ok(output) = client.subscribe(filter, None).await else {
                 return;
@@ -896,52 +939,103 @@ impl RootResolver for NostrRootResolver {
             // Handle incoming events via notifications
             let mut notifications = client.notifications();
 
-            while let Ok(notification) = notifications.recv().await {
-                if let RelayPoolNotification::Event {
-                    subscription_id,
-                    event,
-                    ..
-                } = notification
-                {
-                    if subscription_id != sub_id {
-                        continue;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = task_tx.closed() => {
+                        let mut subs = subscriptions.write().await;
+                        if subs.get(&key_clone).is_some_and(|s| s.tx.same_channel(&task_tx)) {
+                            subs.remove(&key_clone);
+                        }
+                        break;
                     }
-                    let Ok(event) = VerifiedEvent::try_from(*event) else {
-                        continue;
-                    };
+                    recv = notifications.recv() => {
+                        let Ok(notification) = recv else {
+                            break;
+                        };
+                        let RelayPoolNotification::Event {
+                            subscription_id,
+                            event,
+                            ..
+                        } = notification
+                        else {
+                            continue;
+                        };
+                        if subscription_id != sub_id {
+                            continue;
+                        }
+                        // Cheap metadata filter before Schnorr signature verification.
+                        if !is_matching_raw_tree_event_for(&event, pubkey, &tree_name_clone) {
+                            continue;
+                        }
+                        // Skip stale events before Schnorr verify / NIP-44 decrypt.
+                        let still_candidate = {
+                            let subs = subscriptions.read().await;
+                            match subs.get(&key_clone) {
+                                Some(sub) if sub.tx.same_channel(&task_tx) => is_newer_event(
+                                    &event,
+                                    sub.latest_created_at,
+                                    sub.latest_event_id,
+                                ),
+                                _ => {
+                                    drop(subs);
+                                    break;
+                                }
+                            }
+                        };
+                        if !still_candidate {
+                            continue;
+                        }
 
-                    if !is_matching_tree_event_for(&event, pubkey, &tree_name_clone) {
-                        continue;
-                    }
-
-                    let mut subs = subscriptions.write().await;
-                    if let Some(sub) = subs.get_mut(&key_clone) {
+                        let Ok(event) = VerifiedEvent::try_from(*event) else {
+                            continue;
+                        };
+                        // Extract/decrypt CID outside the subscriptions write lock.
                         let new_cid = NostrRootResolver::cid_from_event_with_keys(
                             event.as_event(),
                             secret_key.as_ref(),
                         );
-                        if is_newer_event(
-                            event.as_event(),
-                            sub.latest_created_at,
-                            sub.latest_event_id,
-                        ) {
-                            sub.latest_created_at = event.created_at();
-                            sub.latest_event_id = Some(event.id());
 
-                            if new_cid != sub.current_cid {
-                                sub.current_cid = new_cid.clone();
-                                if sub.tx.send(new_cid).await.is_err() {
-                                    // Receiver dropped, clean up
-                                    subs.remove(&key_clone);
-                                    break;
+                        let to_send = {
+                            let mut subs = subscriptions.write().await;
+                            let Some(sub) = subs.get_mut(&key_clone) else {
+                                break;
+                            };
+                            if !sub.tx.same_channel(&task_tx) {
+                                break;
+                            }
+                            if is_newer_event(
+                                event.as_event(),
+                                sub.latest_created_at,
+                                sub.latest_event_id,
+                            ) {
+                                sub.latest_created_at = event.created_at();
+                                sub.latest_event_id = Some(event.id());
+                                if new_cid != sub.current_cid {
+                                    sub.current_cid = new_cid.clone();
+                                    Some((sub.tx.clone(), new_cid))
+                                } else {
+                                    None
                                 }
+                            } else {
+                                None
+                            }
+                        };
+
+                        if let Some((send_tx, cid_to_send)) = to_send {
+                            if send_tx.send(cid_to_send).await.is_err() {
+                                let mut subs = subscriptions.write().await;
+                                if subs.get(&key_clone).is_some_and(|s| s.tx.same_channel(&task_tx)) {
+                                    subs.remove(&key_clone);
+                                }
+                                break;
                             }
                         }
-                    } else {
-                        break;
                     }
                 }
             }
+
+            client.unsubscribe(&sub_id).await;
         });
 
         Ok(rx)
@@ -972,14 +1066,19 @@ impl RootResolver for NostrRootResolver {
         let output =
             await_publish_result(async move { client.send_event(&event_for_send).await }).await?;
 
-        {
+        let notify_tx = {
             let mut subs = self.subscriptions.write().await;
             if let Some(sub) = subs.get_mut(key) {
                 sub.current_cid = Some(cid.clone());
                 sub.latest_created_at = event.created_at;
                 sub.latest_event_id = Some(event.id);
-                let _ = sub.tx.send(Some(cid.clone())).await;
+                Some(sub.tx.clone())
+            } else {
+                None
             }
+        };
+        if let Some(tx) = notify_tx {
+            let _ = tx.send(Some(cid.clone())).await;
         }
 
         Ok(publish_succeeded(output.success.len()))
@@ -1045,14 +1144,19 @@ impl RootResolver for NostrRootResolver {
         let output =
             await_publish_result(async move { client.send_event(&event_for_send).await }).await?;
 
-        {
+        let notify_tx = {
             let mut subs = self.subscriptions.write().await;
             if let Some(sub) = subs.get_mut(key) {
                 sub.current_cid = Some(cid.clone());
                 sub.latest_created_at = event.created_at;
                 sub.latest_event_id = Some(event.id);
-                let _ = sub.tx.send(Some(cid.clone())).await;
+                Some(sub.tx.clone())
+            } else {
+                None
             }
+        };
+        if let Some(tx) = notify_tx {
+            let _ = tx.send(Some(cid.clone())).await;
         }
 
         Ok(publish_succeeded(output.success.len()))
@@ -2014,5 +2118,111 @@ mod tests {
         assert!(!publish_succeeded(0));
         assert!(publish_succeeded(1));
         assert!(publish_succeeded(2));
+    }
+
+    #[tokio::test]
+    async fn dropped_subscription_unsubscribes_and_slow_subscriber_does_not_hold_lock() {
+        let keys = Keys::generate();
+        let relay = TestRelay::with_events(vec![]);
+        let resolver = NostrRootResolver::new(NostrResolverConfig {
+            relays: vec![relay.url()],
+            resolve_timeout: Duration::from_secs(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let npub = keys.public_key().to_bech32().unwrap();
+        let key_a = format!("{npub}/slow-a");
+        let key_b = format!("{npub}/fast-b");
+
+        let rx_a = resolver.subscribe(&key_a).await.unwrap();
+        let mut rx_b = resolver.subscribe(&key_b).await.unwrap();
+        let _ = rx_b.recv().await; // initial None
+
+        // Drop rx_a and wait briefly for background task to unsubscribe cleanly.
+        drop(rx_a);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while resolver.subscriptions.read().await.contains_key(&key_a)
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!resolver.subscriptions.read().await.contains_key(&key_a));
+
+        // Fill key_b's channel (capacity 16) via ingest_event and verify another
+        // task can still acquire subscriptions.read() while a 17th send awaits.
+        let mut t = 1_700_000_000u64;
+        for i in 0..16u8 {
+            t += 1;
+            let event =
+                NostrRootResolver::root_event_builder("fast-b", &Cid::public([i + 1; 32]), None)
+                    .custom_created_at(Timestamp::from(t))
+                    .sign_with_keys(&keys)
+                    .unwrap();
+            resolver.ingest_event(event).await.unwrap();
+        }
+        // 17th event will block on bounded channel send, but MUST NOT hold subscriptions lock.
+        t += 1;
+        let event17 = NostrRootResolver::root_event_builder("fast-b", &Cid::public([99; 32]), None)
+            .custom_created_at(Timestamp::from(t))
+            .sign_with_keys(&keys)
+            .unwrap();
+        let resolver = Arc::new(resolver);
+        let r_clone = Arc::clone(&resolver);
+        let ingest_task = tokio::spawn(async move { r_clone.ingest_event(event17).await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let acquired =
+            tokio::time::timeout(Duration::from_millis(200), resolver.subscriptions.read()).await;
+        assert!(
+            acquired.is_ok(),
+            "subscriptions lock must not be held while awaiting slow subscriber send"
+        );
+        drop(acquired);
+        // Drain rx_b so ingest_task completes cleanly.
+        for _ in 0..17 {
+            let _ = rx_b.recv().await;
+        }
+        ingest_task.await.unwrap();
+        drop(rx_b);
+        resolver.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "benchmark for NostrRootResolver multi-relay duplicate event list()"]
+    async fn bench_resolver_multi_relay_list() {
+        let keys = Keys::generate();
+        let events: Vec<Event> = (0..100usize)
+            .map(|i| {
+                let mut hash = [0u8; 32];
+                hash[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                NostrRootResolver::root_event_builder(
+                    &format!("tree-{i:03}"),
+                    &Cid::public(hash),
+                    None,
+                )
+                .sign_with_keys(&keys)
+                .unwrap()
+            })
+            .collect();
+        // 4 relays each returning the same 100 signed events
+        let relays: Vec<TestRelay> = (0..4)
+            .map(|_| TestRelay::with_events(events.clone()))
+            .collect();
+        let resolver = NostrRootResolver::new(NostrResolverConfig {
+            relays: relays.iter().map(TestRelay::url).collect(),
+            resolve_timeout: Duration::from_secs(5),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let npub = keys.public_key().to_bech32().unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..5 {
+            let listed = resolver.list(&npub).await.unwrap();
+            assert_eq!(listed.len(), 100);
+        }
+        let list_5x_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        resolver.stop().await.unwrap();
+        println!("BENCH_RESOLVER list_4relays_100events_5x_ms={list_5x_ms:.2}");
     }
 }

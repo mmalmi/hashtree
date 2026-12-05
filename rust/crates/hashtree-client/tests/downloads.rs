@@ -422,3 +422,119 @@ async fn stalled_primary_before_headers_still_hedges_to_secondary() {
         "expected header-stall hedge well under 1s, took {elapsed:?}"
     );
 }
+
+#[tokio::test]
+#[ignore = "benchmark for BlobStore dead-daemon stall, has(), and get_many()"]
+async fn bench_client_dead_daemon_has_and_batch() {
+    use std::collections::HashMap;
+    // Bind and drop a listener to guarantee an unused loopback port (ConnectionRefused).
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_url = format!("http://{}", dead_listener.local_addr().unwrap());
+    drop(dead_listener);
+
+    let blobs: Vec<([u8; 32], Vec<u8>)> = (0..16usize)
+        .map(|i| {
+            let mut data = vec![(i & 0xff) as u8; 16 * 1024];
+            data[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            (sha256(&data), data)
+        })
+        .collect();
+    let map: Arc<HashMap<String, Vec<u8>>> = Arc::new(
+        blobs
+            .iter()
+            .map(|(h, d)| (format!("/{}.bin", hex::encode(h)), d.clone()))
+            .collect(),
+    );
+    let get_reqs = Arc::new(AtomicUsize::new(0));
+    let head_reqs = Arc::new(AtomicUsize::new(0));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_url = format!("http://{}", listener.local_addr().unwrap());
+    let map_c = Arc::clone(&map);
+    let gc = Arc::clone(&get_reqs);
+    let hc = Arc::clone(&head_reqs);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let map_c = Arc::clone(&map_c);
+            let gc = Arc::clone(&gc);
+            let hc = Arc::clone(&hc);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                while !buf.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    if socket.read(&mut byte).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    buf.push(byte[0]);
+                }
+                let header_str = String::from_utf8_lossy(&buf);
+                let line = header_str.lines().next().unwrap_or("");
+                let mut parts = line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                tokio::time::sleep(Duration::from_millis(3)).await;
+                if let Some(payload) = map_c.get(path) {
+                    if method == "HEAD" {
+                        hc.fetch_add(1, Ordering::SeqCst);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else {
+                        gc.fetch_add(1, Ordering::SeqCst);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        let _ = socket.write_all(payload).await;
+                    }
+                } else {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut cfg = config(vec![origin_url]);
+    cfg.daemon_url = Some(dead_url);
+    let store = Arc::new(BlobStore::new(temp.path(), cfg).unwrap());
+    let hashes: Vec<[u8; 32]> = blobs.iter().map(|(h, _)| *h).collect();
+
+    // 1. 4 cold sequential gets with dead daemon configured
+    let t0 = std::time::Instant::now();
+    for h in &hashes[..4] {
+        assert!(store.get(h).await.unwrap().is_some());
+    }
+    let dead_daemon_4_gets_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 2. has() on 4 cold hashes
+    get_reqs.store(0, Ordering::SeqCst);
+    head_reqs.store(0, Ordering::SeqCst);
+    let t1 = std::time::Instant::now();
+    for h in &hashes[4..8] {
+        assert!(store.has(h).await.unwrap());
+    }
+    let cold_has_4_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let has_gets = get_reqs.load(Ordering::SeqCst);
+    let has_heads = head_reqs.load(Ordering::SeqCst);
+
+    // 3. get_many() on 8 remaining cold hashes
+    let t2 = std::time::Instant::now();
+    let got = store.get_many(&hashes[8..16]).await.unwrap();
+    let get_many_8_ms = t2.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(got.iter().filter(|v| v.is_some()).count(), 8);
+
+    server.abort();
+    println!(
+        "BENCH_CLIENT dead_daemon_4_gets_ms={dead_daemon_4_gets_ms:.2} cold_has_4_ms={cold_has_4_ms:.2} \
+         (gets={has_gets},heads={has_heads}) get_many_8_ms={get_many_8_ms:.2}"
+    );
+}

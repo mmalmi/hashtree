@@ -99,6 +99,14 @@ impl Metadata {
         self.raw.num_pieces()
     }
     pub fn file(&self, index: usize) -> Result<&File> {
+        if let Some(file) = self.files.get(index) {
+            if file.index == index {
+                return Ok(file);
+            }
+        }
+        if let Ok(pos) = self.files.binary_search_by_key(&index, |f| f.index) {
+            return Ok(&self.files[pos]);
+        }
         self.files
             .iter()
             .find(|f| f.index == index)

@@ -262,10 +262,8 @@ fn encode_binary_batch_upload(items: &[BatchUploadItem]) -> Result<Vec<u8>, Blos
     body.extend_from_slice(&(items.len() as u32).to_be_bytes());
 
     for item in items {
-        let hash = hex::decode(&item.hash)
-            .map_err(|_| BlossomError::UploadFailed("invalid batch blob hash".to_string()))?;
-        let hash: [u8; 32] = hash
-            .try_into()
+        let mut hash = [0u8; 32];
+        hex::decode_to_slice(&item.hash, &mut hash)
             .map_err(|_| BlossomError::UploadFailed("invalid batch blob hash".to_string()))?;
         let content_type = item.content_type.as_deref().unwrap_or("");
         if content_type.len() > BINARY_BATCH_UPLOAD_MAX_CONTENT_TYPE_BYTES {
@@ -1317,36 +1315,24 @@ impl BlossomClient {
         server: &str,
         hashes: &[String],
     ) -> Result<Option<Vec<([u8; 32], Vec<u8>)>>, BlossomError> {
-        let mut lease =
-            HedgeStreamingLease::new(Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
-        self.download_batch_from_server_with_lease(server, hashes, &mut lease)
-            .await
-    }
-
-    async fn download_batch_from_server_with_lease(
-        &self,
-        server: &str,
-        hashes: &[String],
-        lease: &mut HedgeStreamingLease,
-    ) -> Result<Option<Vec<([u8; 32], Vec<u8>)>>, BlossomError> {
         if hashes.is_empty() {
             return Ok(Some(Vec::new()));
         }
+        let (requested, body) = prepare_batch_download_request(hashes)?;
+        let mut lease =
+            HedgeStreamingLease::new(Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
+        self.download_batch_from_server_prepared(server, &requested, &body, &mut lease)
+            .await
+    }
 
-        let mut requested = HashSet::with_capacity(hashes.len());
-        for hash_hex in hashes {
-            let bytes = hex::decode(hash_hex).map_err(|_| {
-                BlossomError::DownloadFailed(format!("invalid batch hash: {hash_hex}"))
-            })?;
-            let hash: [u8; 32] = bytes.try_into().map_err(|_| {
-                BlossomError::DownloadFailed(format!("invalid batch hash: {hash_hex}"))
-            })?;
-            requested.insert(hash);
-        }
-
+    async fn download_batch_from_server_prepared(
+        &self,
+        server: &str,
+        requested: &HashSet<[u8; 32]>,
+        body: &[u8],
+        lease: &mut HedgeStreamingLease,
+    ) -> Result<Option<Vec<([u8; 32], Vec<u8>)>>, BlossomError> {
         let url = format!("{}/blob/batch", server.trim_end_matches('/'));
-        let body = serde_json::to_vec(&UploadCheckRequest { hashes })
-            .map_err(|err| BlossomError::DownloadFailed(err.to_string()))?;
 
         let mut last_error = String::new();
         for attempt in 0..2 {
@@ -1359,7 +1345,7 @@ impl BlossomClient {
                 .post(&url)
                 .header(CONTENT_TYPE, "application/json")
                 .header("Accept", BLOB_BATCH_DOWNLOAD_CONTENT_TYPE)
-                .body(body.clone())
+                .body(body.to_vec())
                 .send()
                 .await
             {
@@ -1390,7 +1376,7 @@ impl BlossomClient {
 
             match batch_download::read_response(
                 resp,
-                &requested,
+                requested,
                 self.max_batch_download_bytes,
                 lease.sublease(),
             )
@@ -1421,16 +1407,24 @@ impl BlossomClient {
             return Ok(Some(Vec::new()));
         }
 
+        let (requested, body) = prepare_batch_download_request(hashes)?;
+        let requested = Arc::new(requested);
+        let body = Arc::new(body);
+
         match self
-            .hedge_read_servers(|server, mut lease| async move {
-                match self
-                    .download_batch_from_server_with_lease(&server, hashes, &mut lease)
-                    .await
-                {
-                    Ok(Some(items)) if !items.is_empty() => HedgeOutcome::Win(items),
-                    Ok(Some(_)) => HedgeOutcome::Continue(Ok(true)),
-                    Ok(None) => HedgeOutcome::Continue(Ok(false)),
-                    Err(err) => HedgeOutcome::Continue(Err(err)),
+            .hedge_read_servers(|server, mut lease| {
+                let requested = Arc::clone(&requested);
+                let body = Arc::clone(&body);
+                async move {
+                    match self
+                        .download_batch_from_server_prepared(&server, &requested, &body, &mut lease)
+                        .await
+                    {
+                        Ok(Some(items)) if !items.is_empty() => HedgeOutcome::Win(items),
+                        Ok(Some(_)) => HedgeOutcome::Continue(Ok(true)),
+                        Ok(None) => HedgeOutcome::Continue(Ok(false)),
+                        Err(err) => HedgeOutcome::Continue(Err(err)),
+                    }
                 }
             })
             .await
@@ -1591,8 +1585,13 @@ impl BlossomClient {
                     lease.acquire();
                     match Self::read_response_bytes_with_lease(&mut resp, &mut lease).await {
                         Ok(bytes) => {
-                            let computed = compute_sha256(&bytes);
-                            if computed == hash {
+                            let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                            let matches = {
+                                let mut expected = [0u8; 32];
+                                hex::decode_to_slice(hash, &mut expected)
+                                    .is_ok_and(|()| digest == expected)
+                            };
+                            if matches {
                                 if let Some(source) = x_source {
                                     debug!(
                                         "Downloaded {} ({} bytes) via {} [source: {}]",
@@ -1611,6 +1610,7 @@ impl BlossomClient {
                                 }
                                 return HedgeOutcome::Win(bytes);
                             }
+                            let computed = hex::encode(digest);
                             last_error = format!(
                                 "hash mismatch from {}: expected {}, got {} ({} bytes received)",
                                 server,
@@ -1672,17 +1672,48 @@ impl BlossomClient {
         &self,
         request: UploadBodyRequest,
     ) -> Result<reqwest::Response, BlossomError> {
+        let UploadBodyRequest {
+            method,
+            url,
+            auth_header,
+            content_type,
+            extra_headers,
+            body,
+        } = request;
         if self.upload_confirmation == UploadConfirmation::Descriptor {
             // The upload transport disables automatic redirects. A strict write
             // and its receipt must come from the originally selected writer.
-            return self.send_upload_body_once(&request.url, &request).await;
+            // Move `body` directly without cloning.
+            return self
+                .send_upload_body_once(
+                    &url,
+                    &method,
+                    &auth_header,
+                    &content_type,
+                    &extra_headers,
+                    body,
+                )
+                .await;
         }
-        let mut current_url = Url::parse(&request.url)
+        let mut current_url = Url::parse(&url)
             .map_err(|err| BlossomError::UploadFailed(format!("invalid upload URL: {err}")))?;
 
+        let mut remaining_body = Some(body);
         for redirect_count in 0..=MAX_UPLOAD_REDIRECTS {
+            let attempt_body = if redirect_count == MAX_UPLOAD_REDIRECTS {
+                remaining_body.take().unwrap_or_default()
+            } else {
+                remaining_body.as_ref().cloned().unwrap_or_default()
+            };
             let response = self
-                .send_upload_body_once(current_url.as_str(), &request)
+                .send_upload_body_once(
+                    current_url.as_str(),
+                    &method,
+                    &auth_header,
+                    &content_type,
+                    &extra_headers,
+                    attempt_body,
+                )
                 .await?;
             let status = response.status();
             if status != StatusCode::TEMPORARY_REDIRECT && status != StatusCode::PERMANENT_REDIRECT
@@ -1729,22 +1760,26 @@ impl BlossomClient {
     async fn send_upload_body_once(
         &self,
         url: &str,
-        request: &UploadBodyRequest,
+        method: &Method,
+        auth_header: &str,
+        content_type: &str,
+        extra_headers: &[(&'static str, String)],
+        body: Vec<u8>,
     ) -> Result<reqwest::Response, BlossomError> {
         let mut headers = HeaderMap::new();
         headers.insert(
             AUTHORIZATION,
-            HeaderValue::from_str(&request.auth_header).map_err(|err| {
+            HeaderValue::from_str(auth_header).map_err(|err| {
                 BlossomError::UploadFailed(format!("invalid Authorization header: {err}"))
             })?,
         );
         headers.insert(
             CONTENT_TYPE,
-            HeaderValue::from_str(&request.content_type).map_err(|err| {
+            HeaderValue::from_str(content_type).map_err(|err| {
                 BlossomError::UploadFailed(format!("invalid Content-Type header: {err}"))
             })?,
         );
-        for (name, value) in &request.extra_headers {
+        for (name, value) in extra_headers {
             headers.insert(
                 *name,
                 HeaderValue::from_str(value).map_err(|err| {
@@ -1755,11 +1790,63 @@ impl BlossomClient {
 
         Ok(self
             .upload_http
-            .request(request.method.clone(), url)
+            .request(method.clone(), url)
             .headers(headers)
-            .body(request.body.clone())
+            .body(body)
             .send()
             .await?)
+    }
+
+    /// Probe a blob's existence and byte length via HTTP `HEAD` across read servers
+    /// (falling back to write servers when no read servers are configured).
+    /// Returns `Some(Some(size))` if present with valid `Content-Length`,
+    /// `Some(None)` if present without `Content-Length`, or `None` if absent/unknown.
+    pub async fn head_readable(&self, hash: &str) -> Option<Option<u64>> {
+        use futures::stream::{FuturesUnordered, StreamExt};
+
+        let servers: &[String] = if !self.read_servers.is_empty() {
+            &self.read_servers
+        } else if !self.write_servers.is_empty() {
+            &self.write_servers
+        } else {
+            return None;
+        };
+
+        let mut probes = FuturesUnordered::new();
+        for server in servers {
+            let url = format!("{}/{}.bin", server.trim_end_matches('/'), hash);
+            let http = self.http.clone();
+            probes.push(async move {
+                let resp = http.head(&url).send().await.ok()?;
+                let status = resp.status();
+                if !status.is_success() {
+                    return None;
+                }
+                if let Some(ct) = resp.headers().get("content-type") {
+                    if ct
+                        .to_str()
+                        .is_ok_and(|ct_str| ct_str.starts_with("text/html"))
+                    {
+                        return None;
+                    }
+                }
+                let content_length = resp
+                    .headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok().and_then(|s| s.trim().parse::<u64>().ok()));
+                if content_length == Some(0) {
+                    return None;
+                }
+                Some(content_length)
+            });
+        }
+
+        while let Some(outcome) = probes.next().await {
+            if let Some(size_opt) = outcome {
+                return Some(size_opt);
+            }
+        }
+        None
     }
 
     fn upload_request_error(error: BlossomError) -> UploadAttemptError {
@@ -1931,6 +2018,21 @@ pub fn compute_sha256(data: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn prepare_batch_download_request(
+    hashes: &[String],
+) -> Result<(HashSet<[u8; 32]>, Vec<u8>), BlossomError> {
+    let mut requested = HashSet::with_capacity(hashes.len());
+    for hash_hex in hashes {
+        let mut hash = [0u8; 32];
+        hex::decode_to_slice(hash_hex, &mut hash)
+            .map_err(|_| BlossomError::DownloadFailed(format!("invalid batch hash: {hash_hex}")))?;
+        requested.insert(hash);
+    }
+    let body = serde_json::to_vec(&UploadCheckRequest { hashes })
+        .map_err(|err| BlossomError::DownloadFailed(err.to_string()))?;
+    Ok((requested, body))
+}
+
 /// Decode a binary `POST /blob/batch` response (`HTBDV1\0\0`).
 pub fn decode_binary_batch_download(
     bytes: &[u8],
@@ -1991,17 +2093,38 @@ enum HedgeOutcome<T, M> {
 mod store_impl {
     use super::*;
     use async_trait::async_trait;
-    use hashtree_core::{to_hex, Hash, Store, StoreError};
+    use futures::stream::{self, StreamExt};
+    use hashtree_core::{store::slice_blob_range, to_hex, Hash, Store, StoreError};
     use std::collections::{BTreeMap, HashMap};
-    use std::sync::RwLock;
+    use std::sync::{Mutex, RwLock};
+    use tokio::sync::watch;
 
     const DEFAULT_STORE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+    const STORE_BATCH_DOWNLOAD_CHUNK: usize = 256;
+    const STORE_CONCURRENT_FETCHES: usize = 16;
+    const LRU_TOUCH_STRIDE: u64 = 32;
+
+    type InFlightGetOutcome = Result<Option<Arc<Vec<u8>>>, String>;
+    type InFlightGetMap = Mutex<HashMap<Hash, watch::Receiver<Option<InFlightGetOutcome>>>>;
+
+    struct InFlightGuard {
+        map: Arc<InFlightGetMap>,
+        hash: Hash,
+    }
+
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.map.lock() {
+                guard.remove(&self.hash);
+            }
+        }
+    }
 
     struct BoundedBlobCache {
         max_bytes: usize,
         total_bytes: usize,
         tick: u64,
-        entries: HashMap<Hash, (Vec<u8>, u64)>,
+        entries: HashMap<Hash, (Arc<Vec<u8>>, u64)>,
         order: BTreeMap<u64, Hash>,
     }
 
@@ -2021,16 +2144,35 @@ mod store_impl {
             self.tick
         }
 
-        fn get(&mut self, hash: &Hash) -> Option<Vec<u8>> {
+        /// Fast shared-read lookup returning an `Arc<Vec<u8>>` plus whether the entry's
+        /// LRU position is stale enough to merit a write-lock touch.
+        fn get_arc(&self, hash: &Hash) -> Option<(Arc<Vec<u8>>, bool)> {
             if self.max_bytes == 0 {
                 return None;
             }
+            let (data, old_tick) = self.entries.get(hash)?;
+            let needs_touch = self.total_bytes >= self.max_bytes / 2
+                && self.tick.wrapping_sub(*old_tick) >= LRU_TOUCH_STRIDE;
+            Some((Arc::clone(data), needs_touch))
+        }
+
+        fn touch(&mut self, hash: &Hash) {
+            if self.max_bytes == 0 {
+                return;
+            }
             let new_tick = self.next_tick();
-            let (data, old_tick) = self.entries.get_mut(hash)?;
-            let prev = std::mem::replace(old_tick, new_tick);
-            self.order.remove(&prev);
-            self.order.insert(new_tick, *hash);
-            Some(data.clone())
+            if let Some((_, old_tick)) = self.entries.get_mut(hash) {
+                let prev = std::mem::replace(old_tick, new_tick);
+                self.order.remove(&prev);
+                self.order.insert(new_tick, *hash);
+            }
+        }
+
+        fn len_of(&self, hash: &Hash) -> Option<u64> {
+            if self.max_bytes == 0 {
+                return None;
+            }
+            self.entries.get(hash).map(|(d, _)| d.len() as u64)
         }
 
         fn contains(&self, hash: &Hash) -> bool {
@@ -2041,7 +2183,7 @@ mod store_impl {
             self.max_bytes != 0 && len <= self.max_bytes
         }
 
-        fn insert(&mut self, hash: Hash, data: Vec<u8>) -> bool {
+        fn insert_arc(&mut self, hash: Hash, data: Arc<Vec<u8>>) -> bool {
             debug_assert!(self.can_retain(data.len()));
             if self.entries.contains_key(&hash) {
                 return false;
@@ -2082,6 +2224,7 @@ mod store_impl {
     pub struct BlossomStore {
         client: BlossomClient,
         cache: RwLock<BoundedBlobCache>,
+        in_flight_gets: Arc<InFlightGetMap>,
     }
 
     impl BlossomStore {
@@ -2089,6 +2232,7 @@ mod store_impl {
             Self {
                 client,
                 cache: RwLock::new(BoundedBlobCache::new(DEFAULT_STORE_CACHE_MAX_BYTES)),
+                in_flight_gets: Arc::new(Mutex::new(HashMap::new())),
             }
         }
 
@@ -2103,6 +2247,7 @@ mod store_impl {
             Self {
                 client: self.client,
                 cache: RwLock::new(BoundedBlobCache::new(max_bytes)),
+                in_flight_gets: Arc::new(Mutex::new(HashMap::new())),
             }
         }
 
@@ -2114,6 +2259,76 @@ mod store_impl {
         /// Get underlying client
         pub fn client(&self) -> &BlossomClient {
             &self.client
+        }
+
+        fn get_cached_arc(&self, hash: &Hash) -> Option<Arc<Vec<u8>>> {
+            let (arc, needs_touch) = self.cache.read().unwrap().get_arc(hash)?;
+            if needs_touch {
+                self.cache.write().unwrap().touch(hash);
+            }
+            Some(arc)
+        }
+
+        async fn download_coalesced(&self, hash: Hash) -> Result<Option<Arc<Vec<u8>>>, StoreError> {
+            enum Role {
+                Leader(watch::Sender<Option<InFlightGetOutcome>>),
+                Waiter(watch::Receiver<Option<InFlightGetOutcome>>),
+            }
+
+            let role = {
+                let mut map = self.in_flight_gets.lock().unwrap();
+                if let Some(rx) = map.get(&hash) {
+                    Role::Waiter(rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    map.insert(hash, rx);
+                    Role::Leader(tx)
+                }
+            };
+
+            match role {
+                Role::Leader(tx) => {
+                    let _guard = InFlightGuard {
+                        map: Arc::clone(&self.in_flight_gets),
+                        hash,
+                    };
+                    let key = to_hex(&hash);
+                    let shared: InFlightGetOutcome =
+                        match self.client.try_download_result(&key).await {
+                            Ok(Some(data)) => {
+                                let arc = Arc::new(data);
+                                {
+                                    let mut cache = self.cache.write().unwrap();
+                                    if cache.can_retain(arc.len()) && !cache.contains(&hash) {
+                                        cache.insert_arc(hash, Arc::clone(&arc));
+                                    }
+                                }
+                                Ok(Some(arc))
+                            }
+                            Ok(None) => Ok(None),
+                            Err(err) => Err(err.to_string()),
+                        };
+                    let _ = tx.send(Some(shared.clone()));
+                    shared.map_err(StoreError::Other)
+                }
+                Role::Waiter(mut rx) => {
+                    let waited = match rx.wait_for(|v| v.is_some()).await {
+                        Ok(guard) => guard.as_ref().cloned(),
+                        Err(_) => None,
+                    };
+                    match waited {
+                        Some(outcome) => outcome.map_err(StoreError::Other),
+                        None => {
+                            let key = to_hex(&hash);
+                            match self.client.try_download_result(&key).await {
+                                Ok(Some(data)) => Ok(Some(Arc::new(data))),
+                                Ok(None) => Ok(None),
+                                Err(err) => Err(StoreError::Other(err.to_string())),
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2128,25 +2343,169 @@ mod store_impl {
                     cache.max_bytes
                 )));
             }
-            Ok(cache.insert(hash, data))
+            Ok(cache.insert_arc(hash, Arc::new(data)))
+        }
+
+        async fn put_many(&self, items: Vec<(Hash, Vec<u8>)>) -> Result<usize, StoreError> {
+            if items.is_empty() {
+                return Ok(0);
+            }
+            let mut cache = self.cache.write().unwrap();
+            let mut inserted = 0usize;
+            for (hash, data) in items {
+                if !cache.can_retain(data.len()) {
+                    return Err(StoreError::Other(format!(
+                        "cannot cache {} bytes with a {}-byte limit",
+                        data.len(),
+                        cache.max_bytes
+                    )));
+                }
+                if cache.insert_arc(hash, Arc::new(data)) {
+                    inserted += 1;
+                }
+            }
+            Ok(inserted)
         }
 
         async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
-            if let Some(data) = self.cache.write().unwrap().get(hash) {
-                return Ok(Some(data));
+            if let Some(arc) = self.get_cached_arc(hash) {
+                return Ok(Some((*arc).clone()));
+            }
+            Ok(self
+                .download_coalesced(*hash)
+                .await?
+                .map(|arc| Arc::try_unwrap(arc).unwrap_or_else(|shared| (*shared).clone())))
+        }
+
+        fn supports_batch_get(&self) -> bool {
+            true
+        }
+
+        async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+            if hashes.is_empty() {
+                return Ok(Vec::new());
             }
 
-            let key = to_hex(hash);
-            match self.client.try_download_result(&key).await {
-                Ok(Some(data)) => {
-                    let mut cache = self.cache.write().unwrap();
-                    if cache.can_retain(data.len()) && !cache.contains(hash) {
-                        cache.insert(*hash, data.clone());
+            let mut results: Vec<Option<Vec<u8>>> = vec![None; hashes.len()];
+            let mut missing_by_hash: HashMap<Hash, Vec<usize>> = HashMap::new();
+            let mut cached_arcs: Vec<(usize, Arc<Vec<u8>>)> = Vec::new();
+            {
+                let cache = self.cache.read().unwrap();
+                for (idx, hash) in hashes.iter().enumerate() {
+                    if let Some((arc, _)) = cache.get_arc(hash) {
+                        cached_arcs.push((idx, arc));
+                    } else {
+                        missing_by_hash.entry(*hash).or_default().push(idx);
                     }
-                    Ok(Some(data))
                 }
-                Ok(None) => Ok(None),
-                Err(err) => Err(StoreError::Other(err.to_string())),
+            }
+            for (idx, arc) in cached_arcs {
+                results[idx] = Some((*arc).clone());
+            }
+            if missing_by_hash.is_empty() {
+                return Ok(results);
+            }
+
+            let unique_missing: Vec<Hash> = missing_by_hash.keys().copied().collect();
+            let mut fetched: HashMap<Hash, Arc<Vec<u8>>> =
+                HashMap::with_capacity(unique_missing.len());
+
+            // Prefer `POST /blob/batch` in bounded chunks; fall back to concurrent
+            // single GETs if servers do not support the batch endpoint.
+            let mut batch_supported = !self.client.read_servers.is_empty();
+            let mut fallback_hashes: Vec<Hash> = Vec::new();
+            if batch_supported {
+                for chunk in unique_missing.chunks(STORE_BATCH_DOWNLOAD_CHUNK) {
+                    if !batch_supported {
+                        fallback_hashes.extend_from_slice(chunk);
+                        continue;
+                    }
+                    let hex_hashes: Vec<String> = chunk.iter().map(to_hex).collect();
+                    match self.client.download_batch(&hex_hashes).await {
+                        Ok(Some(items)) => {
+                            let mut cache = self.cache.write().unwrap();
+                            for (hash, data) in items {
+                                let arc = Arc::new(data);
+                                if cache.can_retain(arc.len()) && !cache.contains(&hash) {
+                                    cache.insert_arc(hash, Arc::clone(&arc));
+                                }
+                                fetched.insert(hash, arc);
+                            }
+                        }
+                        Ok(None) => {
+                            batch_supported = false;
+                            fallback_hashes.extend_from_slice(chunk);
+                        }
+                        Err(_) => {
+                            // Fall back to individual coalesced GETs for this chunk.
+                            fallback_hashes.extend_from_slice(chunk);
+                        }
+                    }
+                }
+            } else {
+                fallback_hashes = unique_missing;
+            }
+
+            if !fallback_hashes.is_empty() {
+                let mut stream = stream::iter(
+                    fallback_hashes
+                        .into_iter()
+                        .map(|hash| async move { (hash, self.download_coalesced(hash).await) }),
+                )
+                .buffer_unordered(STORE_CONCURRENT_FETCHES);
+                while let Some((hash, outcome)) = stream.next().await {
+                    if let Some(arc) = outcome? {
+                        fetched.insert(hash, arc);
+                    }
+                }
+            }
+
+            for (hash, indices) in missing_by_hash {
+                if let Some(arc) = fetched.remove(&hash) {
+                    let mut idx_iter = indices.into_iter().peekable();
+                    while let Some(idx) = idx_iter.next() {
+                        if idx_iter.peek().is_none() {
+                            results[idx] = Some(
+                                Arc::try_unwrap(arc).unwrap_or_else(|shared| (*shared).clone()),
+                            );
+                            break;
+                        } else {
+                            results[idx] = Some((*arc).clone());
+                        }
+                    }
+                }
+            }
+
+            Ok(results)
+        }
+
+        async fn get_range(
+            &self,
+            hash: &Hash,
+            start: u64,
+            end_inclusive: u64,
+        ) -> Result<Option<Vec<u8>>, StoreError> {
+            if let Some(arc) = self.get_cached_arc(hash) {
+                return Ok(Some(slice_blob_range(&arc, start, end_inclusive)?));
+            }
+            let Some(arc) = self.download_coalesced(*hash).await? else {
+                return Ok(None);
+            };
+            Ok(Some(slice_blob_range(&arc, start, end_inclusive)?))
+        }
+
+        async fn blob_size(&self, hash: &Hash) -> Result<Option<u64>, StoreError> {
+            if let Some(len) = self.cache.read().unwrap().len_of(hash) {
+                return Ok(Some(len));
+            }
+            let key = to_hex(hash);
+            match self.client.head_readable(&key).await {
+                Some(Some(size)) => Ok(Some(size)),
+                Some(None) => Ok(self
+                    .download_coalesced(*hash)
+                    .await?
+                    .map(|d| d.len() as u64)),
+                None => Ok(None),
             }
         }
 
@@ -2155,11 +2514,63 @@ mod store_impl {
                 return Ok(true);
             }
             let key = to_hex(hash);
-            Ok(self.client.exists(&key).await)
+            Ok(self.client.head_readable(&key).await.is_some())
+        }
+
+        async fn has_committed_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+            if hashes.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut results = vec![false; hashes.len()];
+            let mut missing_by_hash: HashMap<Hash, Vec<usize>> = HashMap::new();
+            {
+                let cache = self.cache.read().unwrap();
+                for (idx, hash) in hashes.iter().enumerate() {
+                    if cache.contains(hash) {
+                        results[idx] = true;
+                    } else {
+                        missing_by_hash.entry(*hash).or_default().push(idx);
+                    }
+                }
+            }
+            if missing_by_hash.is_empty() {
+                return Ok(results);
+            }
+
+            let unique_missing: Vec<Hash> = missing_by_hash.keys().copied().collect();
+            let mut stream = stream::iter(unique_missing.into_iter().map(|hash| async move {
+                let key = to_hex(&hash);
+                (hash, self.client.head_readable(&key).await.is_some())
+            }))
+            .buffer_unordered(STORE_CONCURRENT_FETCHES);
+            while let Some((hash, present)) = stream.next().await {
+                if present {
+                    if let Some(indices) = missing_by_hash.get(&hash) {
+                        for &idx in indices {
+                            results[idx] = true;
+                        }
+                    }
+                }
+            }
+            Ok(results)
         }
 
         async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {
             Ok(self.cache.write().unwrap().remove(hash))
+        }
+
+        async fn delete_many(&self, hashes: Vec<Hash>) -> Result<usize, StoreError> {
+            if hashes.is_empty() {
+                return Ok(0);
+            }
+            let mut cache = self.cache.write().unwrap();
+            let mut deleted = 0usize;
+            for hash in hashes {
+                if cache.remove(&hash) {
+                    deleted += 1;
+                }
+            }
+            Ok(deleted)
         }
     }
 }
@@ -3402,5 +3813,195 @@ mod tests {
         assert_eq!(store.get(&h2).await.unwrap(), Some(vec![2; 6]));
         assert!(!store.put(h2, vec![2; 6]).await.unwrap());
         assert_eq!(store.cached_bytes(), 6);
+    }
+
+    #[cfg(feature = "store")]
+    #[tokio::test]
+    #[ignore = "benchmark for BlossomStore batch get, coalescing, and cache hit concurrency"]
+    async fn bench_blossom_store_batch_and_coalesce() {
+        use hashtree_core::{sha256, Store};
+        use std::collections::HashMap;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let n = 32usize;
+        let blobs: Vec<([u8; 32], Vec<u8>)> = (0..n)
+            .map(|i| {
+                let mut data = vec![(i & 0xff) as u8; 16 * 1024];
+                data[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                (sha256(&data), data)
+            })
+            .collect();
+        let by_hex: Arc<HashMap<String, ([u8; 32], Vec<u8>)>> = Arc::new(
+            blobs
+                .iter()
+                .map(|(h, d)| (hex::encode(h), (*h, d.clone())))
+                .collect(),
+        );
+        let get_reqs = Arc::new(AtomicUsize::new(0));
+        let batch_reqs = Arc::new(AtomicUsize::new(0));
+        let head_reqs = Arc::new(AtomicUsize::new(0));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let map_c = Arc::clone(&by_hex);
+        let gc = Arc::clone(&get_reqs);
+        let bc = Arc::clone(&batch_reqs);
+        let hc = Arc::clone(&head_reqs);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let map_c = Arc::clone(&map_c);
+                let gc = Arc::clone(&gc);
+                let bc = Arc::clone(&bc);
+                let hc = Arc::clone(&hc);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let header_end = loop {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(pos + 4);
+                            }
+                            match stream.read(&mut tmp).await {
+                                Ok(0) | Err(_) => break None,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        };
+                        let Some(header_end) = header_end else {
+                            break;
+                        };
+                        let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let mut lines = header_str.lines();
+                        let Some(req_line) = lines.next() else {
+                            break;
+                        };
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("/");
+                        let mut content_len = 0usize;
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        while buf.len() < header_end + content_len {
+                            match stream.read(&mut tmp).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        }
+                        let body = buf[header_end..header_end + content_len].to_vec();
+                        buf.drain(..header_end + content_len);
+                        tokio::time::sleep(Duration::from_millis(3)).await;
+
+                        let resp = if method == "POST" && path == "/blob/batch" {
+                            bc.fetch_add(1, Ordering::SeqCst);
+                            let req_json: serde_json::Value =
+                                serde_json::from_slice(&body).unwrap_or_default();
+                            let req_hashes =
+                                req_json["hashes"].as_array().cloned().unwrap_or_default();
+                            let mut found = Vec::new();
+                            for h in req_hashes {
+                                if let Some(s) = h.as_str() {
+                                    if let Some(entry) = map_c.get(s) {
+                                        found.push(entry);
+                                    }
+                                }
+                            }
+                            let mut payload = BLOB_BATCH_DOWNLOAD_MAGIC.to_vec();
+                            payload.extend_from_slice(&(found.len() as u32).to_be_bytes());
+                            for (h, d) in found {
+                                payload.extend_from_slice(h);
+                                payload.extend_from_slice(&(d.len() as u64).to_be_bytes());
+                                payload.extend_from_slice(d);
+                            }
+                            let mut r = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: {BLOB_BATCH_DOWNLOAD_CONTENT_TYPE}\r\nContent-Length: {}\r\n\r\n",
+                                payload.len()
+                            )
+                            .into_bytes();
+                            r.extend_from_slice(&payload);
+                            r
+                        } else if method == "HEAD" {
+                            hc.fetch_add(1, Ordering::SeqCst);
+                            let hex_key = path.trim_start_matches('/').trim_end_matches(".bin");
+                            if let Some((_, d)) = map_c.get(hex_key) {
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                                    d.len()
+                                )
+                                .into_bytes()
+                            } else {
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec()
+                            }
+                        } else {
+                            gc.fetch_add(1, Ordering::SeqCst);
+                            let hex_key = path.trim_start_matches('/').trim_end_matches(".bin");
+                            if let Some((_, d)) = map_c.get(hex_key) {
+                                let mut r = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                                    d.len()
+                                )
+                                .into_bytes();
+                                r.extend_from_slice(d);
+                                r
+                            } else {
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec()
+                            }
+                        };
+                        if stream.write_all(&resp).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = BlossomClient::new_empty(Keys::generate()).with_read_servers(vec![url]);
+        let store = Arc::new(BlossomStore::new(client));
+        let hashes: Vec<[u8; 32]> = blobs.iter().map(|(h, _)| *h).collect();
+
+        // 1. Cold get_many of 32 blobs
+        let t0 = std::time::Instant::now();
+        let got = store.get_many(&hashes).await.unwrap();
+        let get_many_32_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(got.iter().filter(|v| v.is_some()).count(), n);
+        let gm_gets = get_reqs.load(Ordering::SeqCst);
+        let gm_batches = batch_reqs.load(Ordering::SeqCst);
+
+        // 2. Coalesced 16 concurrent gets on a cold blob
+        let store2 = Arc::new(BlossomStore::new(
+            BlossomClient::new_empty(Keys::generate())
+                .with_read_servers(store.client().read_servers().to_vec()),
+        ));
+        get_reqs.store(0, Ordering::SeqCst);
+        let target = hashes[0];
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let s = Arc::clone(&store2);
+            tasks.push(tokio::spawn(async move { s.get(&target).await.unwrap() }));
+        }
+        for t in tasks {
+            assert!(t.await.unwrap().is_some());
+        }
+        let coalesced_16_gets = get_reqs.load(Ordering::SeqCst);
+
+        // 3. Cold blob_size + has on read-only BlossomStore
+        get_reqs.store(0, Ordering::SeqCst);
+        head_reqs.store(0, Ordering::SeqCst);
+        let sz = store2.blob_size(&hashes[1]).await.unwrap();
+        let size_gets = get_reqs.load(Ordering::SeqCst);
+        let size_heads = head_reqs.load(Ordering::SeqCst);
+        let has_ro = store2.has(&hashes[2]).await.unwrap();
+
+        server.abort();
+        println!(
+            "BENCH_BLOSSOM get_many_32_ms={get_many_32_ms:.2} (gets={gm_gets},batches={gm_batches}) \
+             coalesced_16_gets={coalesced_16_gets} blob_size={sz:?} (gets={size_gets},heads={size_heads}) has_ro={has_ro}"
+        );
     }
 }

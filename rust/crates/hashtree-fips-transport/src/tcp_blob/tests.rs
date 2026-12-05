@@ -890,3 +890,79 @@ async fn wait_for_peer(endpoint: &FipsEndpoint, peer_npub: &str) {
 fn hash(data: &[u8]) -> Hash {
     Sha256::digest(data).into()
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "benchmark for TcpBlobTransport burst throughput and large blob latency"]
+async fn bench_tcp_blob_burst_and_large_transfer() {
+    let (endpoint_a, endpoint_b, peer_a) = connected_endpoints().await;
+    let store_a = Arc::new(MemoryStore::new());
+    let store_b = Arc::new(MemoryStore::new());
+
+    let n = 48usize;
+    let mut hashes = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut data = vec![(i & 0xff) as u8; 16 * 1024];
+        data[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        let h = hash(&data);
+        store_a.put(h, data).await.unwrap();
+        hashes.push(h);
+    }
+    let large: Vec<u8> = (0..(1024 * 1024)).map(|i| (i % 251) as u8).collect();
+    let large_hash = hash(&large);
+    store_a.put(large_hash, large.clone()).await.unwrap();
+
+    let transport_a = TcpBlobTransport::bind_with_config(
+        endpoint_a.clone(),
+        store_a,
+        test_config(Duration::from_secs(10)),
+    )
+    .await
+    .unwrap();
+    let transport_b = Arc::new(
+        TcpBlobTransport::bind_with_config(
+            endpoint_b.clone(),
+            store_b,
+            test_config(Duration::from_secs(10)),
+        )
+        .await
+        .unwrap(),
+    );
+
+    // 1. Burst of 48 x 16 KiB blobs (4 in flight at a time, exceeds MAX_TCP_CONNECTIONS=32)
+    let t0 = std::time::Instant::now();
+    for chunk in hashes.chunks(4) {
+        let mut tasks = Vec::new();
+        for &h in chunk {
+            let t = transport_b.clone();
+            tasks.push(tokio::spawn(async move {
+                t.fetch_from_peer(&h, peer_a).await.unwrap().unwrap()
+            }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.unwrap().len(), 16 * 1024);
+        }
+    }
+    let burst_48_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 2. Single 1 MiB blob transfer
+    let t1 = std::time::Instant::now();
+    let got_large = transport_b
+        .fetch_from_peer(&large_hash, peer_a)
+        .await
+        .unwrap()
+        .unwrap();
+    let large_1mib_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(got_large.len(), large.len());
+
+    transport_a.shutdown().await.unwrap();
+    Arc::try_unwrap(transport_b)
+        .ok()
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+    endpoint_a.shutdown().await.unwrap();
+    endpoint_b.shutdown().await.unwrap();
+
+    println!("BENCH_FIPS_TCP burst_48x16k_ms={burst_48_ms:.2} large_1mib_ms={large_1mib_ms:.2}");
+}

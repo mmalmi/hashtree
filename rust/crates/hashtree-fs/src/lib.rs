@@ -638,6 +638,14 @@ impl Store for FsBlobStore {
         self.get_sync(hash)
     }
 
+    fn supports_batch_get(&self) -> bool {
+        true
+    }
+
+    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        self.get_many_sync(hashes)
+    }
+
     async fn get_range(
         &self,
         hash: &Hash,

@@ -46,6 +46,7 @@ use content::*;
 pub(in crate::server) use content::{
     download_blob_batch, fetch_blob_for_tree, get_blob_range_without_blocking_runtime,
     get_blob_size_without_blocking_runtime, get_blob_without_blocking_runtime,
+    get_blobs_many_without_blocking_runtime,
 };
 use resolve::*;
 

@@ -23,7 +23,7 @@ impl TorrentRoute {
         if mappings.len() > 1_000_000 {
             return Err(Error::Invalid("too many blob mappings".into()));
         }
-        let mut index = HashMap::new();
+        let mut index = HashMap::with_capacity(mappings.len());
         for mapping in mappings {
             let size = torrent.metadata().file(mapping.file)?.size;
             if mapping.length > BLOB_MAX_BYTES

@@ -40,6 +40,8 @@ const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CONNECT_RETRY_DELAY_MS: u64 = 50;
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_millis(5_500);
+const MAX_IDLE_CONNS_PER_PEER: usize = MAX_OUTBOUND_GETS;
+const MAX_TOTAL_IDLE_CONNS: usize = MAX_TCP_CONNECTIONS / 2;
 
 static NEXT_ISN_SEED: AtomicU64 = AtomicU64::new(0x4854_5245_4554_4350);
 
@@ -323,8 +325,10 @@ impl<S: Store + ?Sized + 'static> TcpBlobTransport<S> {
             route,
             commands: command_rx,
             pending_commands: VecDeque::with_capacity(PENDING_COMMAND_CAPACITY),
-            active_gets: Vec::new(),
-            servers: HashMap::new(),
+            active_gets: Vec::with_capacity(MAX_OUTBOUND_GETS),
+            idle_connections: HashMap::new(),
+            idle_connection_count: 0,
+            servers: HashMap::with_capacity(MAX_SERVER_CONNECTIONS),
             store_loads: JoinSet::new(),
             store_load_connections: HashMap::new(),
             started: Instant::now(),
@@ -401,7 +405,15 @@ impl<S: Store + ?Sized + 'static> TcpBlobTransport<S> {
             })
             .await
             .map_err(|_| TcpBlobTransportError::Closed)?;
-        result.await.map_err(|_| TcpBlobTransportError::Closed)?
+        let reply = result.await.map_err(|_| TcpBlobTransportError::Closed)??;
+        // Verify payload SHA-256 on the caller task rather than stalling the
+        // single-threaded TCP/FIPS actor loop.
+        if let BlobReply::Data(ref data) = reply {
+            if !verify_hash(data, &request.hash) {
+                return Err(TcpBlobTransportError::HashMismatch);
+            }
+        }
+        Ok(reply)
     }
 
     pub fn route_to(self: &Arc<Self>, peer: PeerIdentity) -> TcpBlobPeerRoute<S> {
@@ -486,6 +498,7 @@ struct PendingGet {
 struct ActiveGet {
     request: PendingGet,
     connection: Option<ConnectionId>,
+    reused_connection: bool,
     deadline_ms: u64,
     phase: ClientPhase,
 }
@@ -529,6 +542,11 @@ struct StoreLoad {
     result: Result<BlobReply, StoreError>,
 }
 
+struct IdleConnection {
+    connection: ConnectionId,
+    expires_at_ms: u64,
+}
+
 struct TcpBlobActor {
     recent_requesters: Arc<RecentRequesters>,
     tcp: FipsTcpEndpoint,
@@ -537,6 +555,8 @@ struct TcpBlobActor {
     commands: mpsc::Receiver<Command>,
     pending_commands: VecDeque<Command>,
     active_gets: Vec<ActiveGet>,
+    idle_connections: HashMap<[u8; 16], VecDeque<IdleConnection>>,
+    idle_connection_count: usize,
     servers: HashMap<ConnectionId, ServerConnection>,
     store_loads: JoinSet<StoreLoad>,
     store_load_connections: HashMap<TaskId, ConnectionId>,
@@ -568,13 +588,14 @@ impl TcpBlobActor {
             }
 
             let now_ms = self.now_ms();
+            self.reap_idle_connections(now_ms).await;
             self.accept_connections(now_ms).await;
             self.drive_servers(now_ms).await;
             self.start_store_loads();
-            self.drive_clients(now_ms).await;
             if self.handle_pending_commands(now_ms).await {
                 return Ok(());
             }
+            self.drive_clients(now_ms).await;
         }
     }
 
@@ -637,6 +658,7 @@ impl TcpBlobActor {
                 self.active_gets.push(ActiveGet {
                     request,
                     connection: None,
+                    reused_connection: false,
                     deadline_ms: self.deadline_ms(now_ms),
                     phase: ClientPhase::WaitingToConnect {
                         retry_at_ms: now_ms,
@@ -666,24 +688,143 @@ impl TcpBlobActor {
                 .iter()
                 .filter_map(|active| active.connection),
         );
+        for pool in self.idle_connections.values() {
+            connections.extend(pool.iter().map(|idle| idle.connection));
+        }
         for connection in connections {
             let _ = self.tcp.close(connection, now_ms).await;
         }
         self.servers.clear();
         self.active_gets.clear();
+        self.idle_connections.clear();
+        self.idle_connection_count = 0;
         self.pending_commands.clear();
     }
 
+    async fn reap_idle_connections(&mut self, now_ms: u64) {
+        if self.idle_connection_count == 0 {
+            return;
+        }
+        let mut to_close = Vec::new();
+        self.idle_connections.retain(|_, pool| {
+            pool.retain(|idle| {
+                let alive = now_ms < idle.expires_at_ms
+                    && self.tcp.state(idle.connection) == Some(State::Established)
+                    && !self.tcp.is_read_closed(idle.connection);
+                if !alive {
+                    to_close.push(idle.connection);
+                    self.idle_connection_count = self.idle_connection_count.saturating_sub(1);
+                }
+                alive
+            });
+            !pool.is_empty()
+        });
+        for connection in to_close {
+            let _ = self.tcp.close(connection, now_ms).await;
+        }
+    }
+
+    async fn take_idle_connection(
+        &mut self,
+        peer: PeerIdentity,
+        now_ms: u64,
+    ) -> Option<ConnectionId> {
+        let key = *peer.node_addr().as_bytes();
+        let mut to_close = Vec::new();
+        let mut found = None;
+        if let Some(pool) = self.idle_connections.get_mut(&key) {
+            while let Some(idle) = pool.pop_front() {
+                self.idle_connection_count = self.idle_connection_count.saturating_sub(1);
+                if now_ms < idle.expires_at_ms
+                    && self.tcp.state(idle.connection) == Some(State::Established)
+                    && !self.tcp.is_read_closed(idle.connection)
+                {
+                    found = Some(idle.connection);
+                    break;
+                }
+                to_close.push(idle.connection);
+            }
+            if pool.is_empty() {
+                self.idle_connections.remove(&key);
+            }
+        }
+        for connection in to_close {
+            let _ = self.tcp.close(connection, now_ms).await;
+        }
+        found
+    }
+
+    async fn return_idle_connection(
+        &mut self,
+        peer: PeerIdentity,
+        connection: ConnectionId,
+        now_ms: u64,
+    ) {
+        if self.tcp.state(connection) != Some(State::Established)
+            || self.tcp.is_read_closed(connection)
+        {
+            let _ = self.tcp.close(connection, now_ms).await;
+            return;
+        }
+        let key = *peer.node_addr().as_bytes();
+        let peer_len = self.idle_connections.get(&key).map_or(0, VecDeque::len);
+        if peer_len >= MAX_IDLE_CONNS_PER_PEER || self.idle_connection_count >= MAX_TOTAL_IDLE_CONNS
+        {
+            let _ = self.tcp.close(connection, now_ms).await;
+            return;
+        }
+        let expires_at_ms = self.deadline_ms(now_ms);
+        self.idle_connections
+            .entry(key)
+            .or_default()
+            .push_back(IdleConnection {
+                connection,
+                expires_at_ms,
+            });
+        self.idle_connection_count += 1;
+    }
+
+    async fn evict_one_idle_connection(&mut self, now_ms: u64) -> bool {
+        let victim_key = self
+            .idle_connections
+            .iter()
+            .filter_map(|(key, pool)| pool.front().map(|idle| (*key, idle.expires_at_ms)))
+            .min_by_key(|(_, exp)| *exp)
+            .map(|(key, _)| key);
+        let Some(key) = victim_key else {
+            return false;
+        };
+        let popped = self
+            .idle_connections
+            .get_mut(&key)
+            .and_then(VecDeque::pop_front);
+        if self
+            .idle_connections
+            .get(&key)
+            .is_some_and(VecDeque::is_empty)
+        {
+            self.idle_connections.remove(&key);
+        }
+        if let Some(idle) = popped {
+            self.idle_connection_count = self.idle_connection_count.saturating_sub(1);
+            let _ = self.tcp.close(idle.connection, now_ms).await;
+            return true;
+        }
+        false
+    }
+
     async fn drive_clients(&mut self, now_ms: u64) {
-        let active_gets = std::mem::take(&mut self.active_gets);
-        for mut active in active_gets {
-            if active.request.reply.is_closed() {
+        let mut idx = 0usize;
+        while idx < self.active_gets.len() {
+            if self.active_gets[idx].request.reply.is_closed() {
+                let active = self.active_gets.swap_remove(idx);
                 if let Some(connection) = active.connection {
                     let _ = self.tcp.close(connection, now_ms).await;
                 }
                 continue;
             }
-            if now_ms >= active.deadline_ms {
+            if now_ms >= self.active_gets[idx].deadline_ms {
+                let active = self.active_gets.swap_remove(idx);
                 if let Some(connection) = active.connection {
                     let _ = self.tcp.close(connection, now_ms).await;
                 }
@@ -693,55 +834,90 @@ impl TcpBlobActor {
                     .send(Err(TcpBlobTransportError::Timeout));
                 continue;
             }
-            if let ClientPhase::WaitingToConnect { retry_at_ms } = active.phase {
+            if let ClientPhase::WaitingToConnect { retry_at_ms } = self.active_gets[idx].phase {
                 if now_ms < retry_at_ms {
-                    self.active_gets.push(active);
+                    idx += 1;
                     continue;
                 }
-                match self.tcp.connect(active.request.peer, now_ms).await {
-                    Ok(connection) => {
-                        active.connection = Some(connection);
-                        active.phase = ClientPhase::Connecting;
+                let peer = self.active_gets[idx].request.peer;
+                if let Some(connection) = self.take_idle_connection(peer, now_ms).await {
+                    self.active_gets[idx].connection = Some(connection);
+                    self.active_gets[idx].reused_connection = true;
+                    self.active_gets[idx].deadline_ms = self.deadline_ms(now_ms);
+                    self.active_gets[idx].phase = ClientPhase::WritingRequest { offset: 0 };
+                } else {
+                    let mut connect_res = self.tcp.connect(peer, now_ms).await;
+                    if matches!(
+                        connect_res,
+                        Err(AdapterError::Tcp(StackError::ConnectionLimit))
+                    ) && self.evict_one_idle_connection(now_ms).await
+                    {
+                        connect_res = self.tcp.connect(peer, now_ms).await;
                     }
-                    Err(error) if transient_connect_error(&error) => {
-                        active.phase = ClientPhase::WaitingToConnect {
-                            retry_at_ms: connect_retry_at(now_ms, active.deadline_ms),
-                        };
-                        self.active_gets.push(active);
-                        continue;
-                    }
-                    Err(error) => {
-                        let _ = active.request.reply.send(Err(transport_error(error)));
-                        continue;
+                    match connect_res {
+                        Ok(connection) => {
+                            self.active_gets[idx].connection = Some(connection);
+                            self.active_gets[idx].reused_connection = false;
+                            self.active_gets[idx].phase = ClientPhase::Connecting;
+                        }
+                        Err(error) if transient_connect_error(&error) => {
+                            let deadline = self.active_gets[idx].deadline_ms;
+                            self.active_gets[idx].phase = ClientPhase::WaitingToConnect {
+                                retry_at_ms: connect_retry_at(now_ms, deadline),
+                            };
+                            idx += 1;
+                            continue;
+                        }
+                        Err(error) => {
+                            let active = self.active_gets.swap_remove(idx);
+                            let _ = active.request.reply.send(Err(transport_error(error)));
+                            continue;
+                        }
                     }
                 }
             }
-            match drive_active_get(&mut self.tcp, &mut active, now_ms, self.idle_timeout_ms).await {
+
+            let drive = drive_active_get(
+                &mut self.tcp,
+                &mut self.active_gets[idx],
+                now_ms,
+                self.idle_timeout_ms,
+            )
+            .await;
+            match drive {
                 ClientDrive::Pending => {
-                    if active.request.reply.is_closed() {
+                    if self.active_gets[idx].request.reply.is_closed() {
+                        let active = self.active_gets.swap_remove(idx);
                         if let Some(connection) = active.connection {
                             let _ = self.tcp.close(connection, now_ms).await;
                         }
                     } else {
-                        self.active_gets.push(active);
+                        idx += 1;
                     }
                 }
                 ClientDrive::Complete(data) => {
+                    let active = self.active_gets.swap_remove(idx);
                     if let Some(connection) = active.connection {
-                        let _ = self.tcp.close(connection, now_ms).await;
+                        self.return_idle_connection(active.request.peer, connection, now_ms)
+                            .await;
                     }
                     let _ = active.request.reply.send(Ok(data));
                 }
-                ClientDrive::RetryConnect => {
-                    if let Some(connection) = active.connection.take() {
+                ClientDrive::RetryConnect { immediate } => {
+                    if let Some(connection) = self.active_gets[idx].connection.take() {
                         let _ = self.tcp.close(connection, now_ms).await;
                     }
-                    active.phase = ClientPhase::WaitingToConnect {
-                        retry_at_ms: connect_retry_at(now_ms, active.deadline_ms),
+                    self.active_gets[idx].reused_connection = false;
+                    let retry_at_ms = if immediate {
+                        now_ms
+                    } else {
+                        connect_retry_at(now_ms, self.active_gets[idx].deadline_ms)
                     };
-                    self.active_gets.push(active);
+                    self.active_gets[idx].phase = ClientPhase::WaitingToConnect { retry_at_ms };
+                    idx += 1;
                 }
                 ClientDrive::Failed(error) => {
+                    let active = self.active_gets.swap_remove(idx);
                     if let Some(connection) = active.connection {
                         let _ = self.tcp.close(connection, now_ms).await;
                     }
@@ -781,19 +957,23 @@ impl TcpBlobActor {
     }
 
     async fn drive_servers(&mut self, now_ms: u64) {
-        let servers = std::mem::take(&mut self.servers);
-        for (connection, mut server) in servers {
-            if drive_server(
+        let mut closed = Vec::new();
+        for (&connection, server) in &mut self.servers {
+            if !drive_server(
                 &mut self.tcp,
                 connection,
-                &mut server,
+                server,
+                &self.inbound_policy,
                 now_ms,
                 self.idle_timeout_ms,
             )
             .await
             {
-                self.servers.insert(connection, server);
-            } else {
+                closed.push(connection);
+            }
+        }
+        for connection in closed {
+            if let Some(server) = self.servers.remove(&connection) {
                 self.cancel_store_load(&server);
                 let _ = self.tcp.close(connection, now_ms).await;
             }
@@ -818,12 +998,19 @@ impl TcpBlobActor {
             self.recent_requesters.record(request.hash, peer);
             let route = self.route.clone();
             let abort = self.store_loads.spawn(async move {
-                StoreLoad {
-                    connection,
-                    result: INBOUND_BLOB_PEER
-                        .scope((request, peer), route.route(request))
-                        .await,
-                }
+                let result = match INBOUND_BLOB_PEER
+                    .scope((request, peer), route.route(request))
+                    .await
+                {
+                    Ok(BlobReply::Data(data)) if verify_hash(&data, &request.hash) => {
+                        Ok(BlobReply::Data(data))
+                    }
+                    Ok(BlobReply::Data(_)) => {
+                        Err(StoreError::Other("server blob hash mismatch".to_string()))
+                    }
+                    other => other,
+                };
+                StoreLoad { connection, result }
             });
             let task_id = abort.id();
             self.store_load_connections.insert(task_id, connection);
@@ -875,15 +1062,14 @@ impl TcpBlobActor {
             }
         };
         let reply = match result {
-            Some(Ok(BlobReply::Data(data))) if verify_hash(&data, &request.hash) => {
-                BlobReply::Data(data)
-            }
+            Some(Ok(reply @ BlobReply::Data(_))) => reply,
             Some(Ok(BlobReply::NoResult)) => BlobReply::NoResult,
             _ => {
                 let _ = self.tcp.close(connection, now_ms).await;
                 return;
             }
         };
+        let _ = request;
         let header = match encode_blob_reply_header(&reply) {
             Ok(header) => header,
             Err(_) => {
@@ -924,7 +1110,7 @@ fn tcp_blob_poll_interval(has_application_work: bool) -> Duration {
 enum ClientDrive {
     Pending,
     Complete(BlobReply),
-    RetryConnect,
+    RetryConnect { immediate: bool },
     Failed(TcpBlobTransportError),
 }
 
@@ -942,111 +1128,129 @@ async fn drive_active_get(
     if now_ms >= active.deadline_ms {
         return ClientDrive::Failed(TcpBlobTransportError::Timeout);
     }
-    if tcp.state(connection).is_none() {
-        if matches!(active.phase, ClientPhase::Connecting) {
-            return ClientDrive::RetryConnect;
-        }
-        return ClientDrive::Failed(TcpBlobTransportError::Transport(
-            "TCP/FIPS session closed".to_string(),
-        ));
-    }
 
-    match &mut active.phase {
-        ClientPhase::Connecting => {
-            if tcp.state(connection) == Some(State::Established) {
-                active.deadline_ms = refreshed_deadline(now_ms, idle_timeout_ms);
-                active.phase = ClientPhase::WritingRequest { offset: 0 };
+    loop {
+        if tcp.state(connection).is_none() {
+            if matches!(active.phase, ClientPhase::Connecting) {
+                return ClientDrive::RetryConnect { immediate: false };
             }
-            ClientDrive::Pending
-        }
-        ClientPhase::WaitingToConnect { .. } => ClientDrive::Failed(
-            TcpBlobTransportError::Transport("TCP/FIPS session was not opened".to_string()),
-        ),
-        ClientPhase::WritingRequest { offset } => {
-            let request = encode_blob_request(&active.request.blob);
-            match tcp.write(connection, &request[*offset..], now_ms).await {
-                Ok(written) => {
-                    if written > 0 {
-                        active.deadline_ms = refreshed_deadline(now_ms, idle_timeout_ms);
-                    }
-                    *offset += written;
-                    if *offset == request.len() {
-                        active.phase = ClientPhase::ReadingHeader {
-                            bytes: Vec::with_capacity(BLOB_REPLY_HEADER_BYTES),
-                        };
-                    }
-                    ClientDrive::Pending
-                }
-                Err(error) => ClientDrive::Failed(transport_error(error)),
-            }
-        }
-        ClientPhase::ReadingHeader { bytes } => {
-            match tcp
-                .read(connection, BLOB_REPLY_HEADER_BYTES - bytes.len(), now_ms)
-                .await
+            if active.reused_connection
+                && (matches!(active.phase, ClientPhase::WritingRequest { .. })
+                    || matches!(active.phase, ClientPhase::ReadingHeader { ref bytes } if bytes.is_empty()))
             {
-                Ok(chunk) => {
-                    if !chunk.is_empty() {
-                        active.deadline_ms = refreshed_deadline(now_ms, idle_timeout_ms);
-                    }
-                    bytes.extend_from_slice(&chunk);
-                }
-                Err(error) => return ClientDrive::Failed(transport_error(error)),
+                return ClientDrive::RetryConnect { immediate: true };
             }
-            if bytes.len() == BLOB_REPLY_HEADER_BYTES {
-                match decode_blob_reply_header(bytes).map_err(codec_error) {
-                    Ok(BlobReplyHeader::NoResult) => {
-                        return ClientDrive::Complete(BlobReply::NoResult)
-                    }
-                    Ok(BlobReplyHeader::Data(0)) => {
-                        let data = Vec::new();
-                        return if verify_hash(&data, &active.request.blob.hash) {
-                            ClientDrive::Complete(BlobReply::Data(data))
-                        } else {
-                            ClientDrive::Failed(TcpBlobTransportError::HashMismatch)
-                        };
-                    }
-                    Ok(BlobReplyHeader::Data(size)) => {
-                        active.phase = ClientPhase::ReadingBody {
-                            size,
-                            bytes: Vec::with_capacity(size.min(64 * 1024)),
-                        };
-                    }
-                    Err(error) => return ClientDrive::Failed(error),
+            return ClientDrive::Failed(TcpBlobTransportError::Transport(
+                "TCP/FIPS session closed".to_string(),
+            ));
+        }
+
+        match &mut active.phase {
+            ClientPhase::Connecting => {
+                if tcp.state(connection) == Some(State::Established) {
+                    active.deadline_ms = refreshed_deadline(now_ms, idle_timeout_ms);
+                    active.phase = ClientPhase::WritingRequest { offset: 0 };
+                    continue;
                 }
-            } else if tcp.is_read_closed(connection) {
+                return ClientDrive::Pending;
+            }
+            ClientPhase::WaitingToConnect { .. } => {
                 return ClientDrive::Failed(TcpBlobTransportError::Transport(
-                    "TCP/FIPS response closed before its header".to_string(),
+                    "TCP/FIPS session was not opened".to_string(),
                 ));
             }
-            ClientDrive::Pending
-        }
-        ClientPhase::ReadingBody { size, bytes } => {
-            match tcp
-                .read(connection, IO_CHUNK_BYTES.min(*size - bytes.len()), now_ms)
-                .await
-            {
-                Ok(chunk) => {
-                    if !chunk.is_empty() {
-                        active.deadline_ms = refreshed_deadline(now_ms, idle_timeout_ms);
+            ClientPhase::WritingRequest { offset } => {
+                let request = encode_blob_request(&active.request.blob);
+                while *offset < request.len() {
+                    match tcp.write(connection, &request[*offset..], now_ms).await {
+                        Ok(0) => return ClientDrive::Pending,
+                        Ok(written) => {
+                            active.deadline_ms = refreshed_deadline(now_ms, idle_timeout_ms);
+                            *offset += written;
+                        }
+                        Err(error) => {
+                            if active.reused_connection {
+                                return ClientDrive::RetryConnect { immediate: true };
+                            }
+                            return ClientDrive::Failed(transport_error(error));
+                        }
                     }
-                    bytes.extend_from_slice(&chunk);
                 }
-                Err(error) => return ClientDrive::Failed(transport_error(error)),
+                active.phase = ClientPhase::ReadingHeader {
+                    bytes: Vec::with_capacity(BLOB_REPLY_HEADER_BYTES),
+                };
+                continue;
             }
-            if bytes.len() == *size {
-                let data = std::mem::take(bytes);
-                if verify_hash(&data, &active.request.blob.hash) {
-                    ClientDrive::Complete(BlobReply::Data(data))
-                } else {
-                    ClientDrive::Failed(TcpBlobTransportError::HashMismatch)
+            ClientPhase::ReadingHeader { bytes } => {
+                while bytes.len() < BLOB_REPLY_HEADER_BYTES {
+                    match tcp
+                        .read(connection, BLOB_REPLY_HEADER_BYTES - bytes.len(), now_ms)
+                        .await
+                    {
+                        Ok(chunk) if chunk.is_empty() => break,
+                        Ok(chunk) => {
+                            active.deadline_ms = refreshed_deadline(now_ms, idle_timeout_ms);
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Err(error) => {
+                            if active.reused_connection && bytes.is_empty() {
+                                return ClientDrive::RetryConnect { immediate: true };
+                            }
+                            return ClientDrive::Failed(transport_error(error));
+                        }
+                    }
                 }
-            } else if tcp.is_read_closed(connection) {
-                ClientDrive::Failed(TcpBlobTransportError::Transport(
-                    "TCP/FIPS response closed before its payload".to_string(),
-                ))
-            } else {
-                ClientDrive::Pending
+                if bytes.len() == BLOB_REPLY_HEADER_BYTES {
+                    match decode_blob_reply_header(bytes).map_err(codec_error) {
+                        Ok(BlobReplyHeader::NoResult) => {
+                            return ClientDrive::Complete(BlobReply::NoResult)
+                        }
+                        Ok(BlobReplyHeader::Data(0)) => {
+                            return ClientDrive::Complete(BlobReply::Data(Vec::new()));
+                        }
+                        Ok(BlobReplyHeader::Data(size)) => {
+                            active.phase = ClientPhase::ReadingBody {
+                                size,
+                                bytes: Vec::with_capacity(size.min(64 * 1024)),
+                            };
+                            continue;
+                        }
+                        Err(error) => return ClientDrive::Failed(error),
+                    }
+                } else if tcp.is_read_closed(connection) {
+                    if active.reused_connection && bytes.is_empty() {
+                        return ClientDrive::RetryConnect { immediate: true };
+                    }
+                    return ClientDrive::Failed(TcpBlobTransportError::Transport(
+                        "TCP/FIPS response closed before its header".to_string(),
+                    ));
+                }
+                return ClientDrive::Pending;
+            }
+            ClientPhase::ReadingBody { size, bytes } => {
+                while bytes.len() < *size {
+                    match tcp
+                        .read(connection, IO_CHUNK_BYTES.min(*size - bytes.len()), now_ms)
+                        .await
+                    {
+                        Ok(chunk) if chunk.is_empty() => break,
+                        Ok(chunk) => {
+                            active.deadline_ms = refreshed_deadline(now_ms, idle_timeout_ms);
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Err(error) => return ClientDrive::Failed(transport_error(error)),
+                    }
+                }
+                if bytes.len() == *size {
+                    let data = std::mem::take(bytes);
+                    return ClientDrive::Complete(BlobReply::Data(data));
+                } else if tcp.is_read_closed(connection) {
+                    return ClientDrive::Failed(TcpBlobTransportError::Transport(
+                        "TCP/FIPS response closed before its payload".to_string(),
+                    ));
+                } else {
+                    return ClientDrive::Pending;
+                }
             }
         }
     }
@@ -1056,6 +1260,7 @@ async fn drive_server(
     tcp: &mut FipsTcpEndpoint,
     connection: ConnectionId,
     server: &mut ServerConnection,
+    inbound_policy: &InboundBlobPolicy,
     now_ms: u64,
     idle_timeout_ms: u64,
 ) -> bool {
@@ -1066,70 +1271,81 @@ async fn drive_server(
         return false;
     }
 
-    match &mut server.phase {
-        ServerPhase::ReadingRequest { bytes } => {
-            let chunk = match tcp
-                .read(connection, BLOB_REQUEST_BYTES - bytes.len(), now_ms)
-                .await
-            {
-                Ok(chunk) => chunk,
-                Err(_) => return false,
-            };
-            if !chunk.is_empty() {
-                server.deadline_ms = refreshed_deadline(now_ms, idle_timeout_ms);
-            }
-            bytes.extend_from_slice(&chunk);
-            if bytes.len() == BLOB_REQUEST_BYTES {
-                let request = match decode_blob_request(bytes) {
-                    Ok(request) => request,
-                    Err(_) => return false,
-                };
-                server.phase = ServerPhase::WaitingForStore { request };
-            } else if tcp.is_read_closed(connection) {
-                return false;
-            }
-            true
-        }
-        ServerPhase::WaitingForStore { .. } | ServerPhase::LoadingStore { .. } => true,
-        ServerPhase::WritingResponse {
-            header,
-            header_offset,
-            data,
-            data_offset,
-        } => {
-            if *header_offset < header.len() {
-                let written = match tcp
-                    .write(connection, &header[*header_offset..], now_ms)
-                    .await
-                {
-                    Ok(written) => written,
-                    Err(_) => return false,
-                };
-                if written > 0 {
+    loop {
+        match &mut server.phase {
+            ServerPhase::ReadingRequest { bytes } => {
+                while bytes.len() < BLOB_REQUEST_BYTES {
+                    let chunk = match tcp
+                        .read(connection, BLOB_REQUEST_BYTES - bytes.len(), now_ms)
+                        .await
+                    {
+                        Ok(chunk) => chunk,
+                        Err(_) => return false,
+                    };
+                    if chunk.is_empty() {
+                        break;
+                    }
                     server.deadline_ms = refreshed_deadline(now_ms, idle_timeout_ms);
+                    bytes.extend_from_slice(&chunk);
                 }
-                *header_offset += written;
+                if bytes.len() == BLOB_REQUEST_BYTES {
+                    if !inbound_policy(server.peer) {
+                        return false;
+                    }
+                    let request = match decode_blob_request(bytes) {
+                        Ok(request) => request,
+                        Err(_) => return false,
+                    };
+                    server.phase = ServerPhase::WaitingForStore { request };
+                } else if tcp.is_read_closed(connection) {
+                    return false;
+                }
                 return true;
             }
-            let Some(data) = data else {
-                return false;
-            };
-            if *data_offset == data.len() {
-                return false;
-            }
-            let end = (*data_offset + IO_CHUNK_BYTES).min(data.len());
-            let written = match tcp
-                .write(connection, &data[*data_offset..end], now_ms)
-                .await
-            {
-                Ok(written) => written,
-                Err(_) => return false,
-            };
-            if written > 0 {
+            ServerPhase::WaitingForStore { .. } | ServerPhase::LoadingStore { .. } => return true,
+            ServerPhase::WritingResponse {
+                header,
+                header_offset,
+                data,
+                data_offset,
+            } => {
+                while *header_offset < header.len() {
+                    let written = match tcp
+                        .write(connection, &header[*header_offset..], now_ms)
+                        .await
+                    {
+                        Ok(0) => return true,
+                        Ok(written) => written,
+                        Err(_) => return false,
+                    };
+                    server.deadline_ms = refreshed_deadline(now_ms, idle_timeout_ms);
+                    *header_offset += written;
+                }
+                if let Some(data) = data {
+                    while *data_offset < data.len() {
+                        let end = (*data_offset + IO_CHUNK_BYTES).min(data.len());
+                        let written = match tcp
+                            .write(connection, &data[*data_offset..end], now_ms)
+                            .await
+                        {
+                            Ok(0) => return true,
+                            Ok(written) => written,
+                            Err(_) => return false,
+                        };
+                        server.deadline_ms = refreshed_deadline(now_ms, idle_timeout_ms);
+                        *data_offset += written;
+                    }
+                }
+                // Response fully written: keep connection open for subsequent requests.
+                if tcp.is_read_closed(connection) {
+                    return false;
+                }
                 server.deadline_ms = refreshed_deadline(now_ms, idle_timeout_ms);
+                server.phase = ServerPhase::ReadingRequest {
+                    bytes: Vec::with_capacity(BLOB_REQUEST_BYTES),
+                };
+                continue;
             }
-            *data_offset += written;
-            *data_offset < data.len()
         }
     }
 }

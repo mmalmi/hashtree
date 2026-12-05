@@ -346,3 +346,53 @@ async fn end_to_end_sync_publishes_pins_and_resumes_cleanly() -> Result<()> {
     server_handle.abort();
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "benchmark for post_search_sync ShardedFsStore and StateDb"]
+async fn bench_post_search_sync_store_and_db() -> Result<()> {
+    use super::state_db::{ShardedFsStore, StateDb};
+    use hashtree_core::{sha256, Store};
+
+    let tmp = TempDir::new()?;
+    let fs_store = ShardedFsStore::new(tmp.path().join("blocks"))?;
+    let mut db = StateDb::open(&tmp.path().join("state.sqlite"))?;
+
+    let n = 1024usize;
+    let items: Vec<([u8; 32], Vec<u8>)> = (0..n)
+        .map(|i| {
+            let mut data = vec![(i & 0xff) as u8; 4 * 1024];
+            data[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            (sha256(&data), data)
+        })
+        .collect();
+    let hashes: Vec<[u8; 32]> = items.iter().map(|(h, _)| *h).collect();
+
+    let t0 = std::time::Instant::now();
+    let inserted = fs_store.put_many(items).await?;
+    let put_many_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(inserted, n);
+
+    let t1 = std::time::Instant::now();
+    let got = fs_store.get_many(&hashes).await?;
+    let get_many_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(got.iter().filter(|v| v.is_some()).count(), n);
+
+    db.mark_uploaded(&hashes[..n / 2])?;
+    let t2 = std::time::Instant::now();
+    for _ in 0..10 {
+        let pending = db.filter_unuploaded(&hashes)?;
+        assert_eq!(pending.len(), n / 2);
+    }
+    let filter_10x_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+    let t3 = std::time::Instant::now();
+    let pruned = fs_store.prune_unreachable(&hashes[..n / 2]);
+    let prune_ms = t3.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(pruned, n / 2);
+
+    println!(
+        "BENCH_POST_SEARCH sharded_put_1024_ms={put_many_ms:.2} sharded_get_1024_ms={get_many_ms:.2} \
+         filter_unuploaded_10x_ms={filter_10x_ms:.2} prune_512_ms={prune_ms:.2}"
+    );
+    Ok(())
+}

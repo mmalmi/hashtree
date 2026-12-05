@@ -3,7 +3,10 @@ use crate::{
     Error, Result, MAX_READ_BYTES,
 };
 use async_trait::async_trait;
-use hashtree_core::{sha256, Cid, Hash, HashTree, HashTreeConfig, Store, StoreError};
+use hashtree_core::{
+    decrypt_object, sha256, to_hex, try_decode_tree_node, Cid, Hash, HashTree, HashTreeConfig,
+    LinkType, Store, StoreError, TreeNode,
+};
 use serde::Serialize;
 use std::{
     collections::{HashSet, VecDeque},
@@ -41,11 +44,13 @@ struct TreeSource<S: Store> {
 // Peer requests are normally 16 KiB. Reuse a few immutable 2 MiB windows
 // instead of reading, hashing and decrypting the same hashtree chunk 128 times.
 const WINDOW_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_WINDOWS: usize = 4;
+const MAX_WINDOWS: usize = 8;
+const SNAPSHOT_BATCH_SIZE: usize = 64;
+
 struct ReadWindow {
     file: usize,
     start: u64,
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
 }
 
 #[async_trait]
@@ -64,34 +69,65 @@ impl<S: Store + 'static> Source for TreeSource<S> {
         if len == 0 {
             return Ok(Vec::new());
         }
-        let mut windows = self.windows.lock().await;
         let mut position = offset;
         let mut result = Vec::with_capacity(len);
         while position < end {
             let start = position / WINDOW_BYTES * WINDOW_BYTES;
             let window_end = start.saturating_add(WINDOW_BYTES).min(*size);
-            let entry = if let Some(index) = windows
-                .iter()
-                .position(|w| w.file == file && w.start == start)
-            {
-                windows.remove(index).expect("existing window")
-            } else {
-                let bytes = self
-                    .tree
-                    .read_file_range_cid(cid, start, Some(window_end))
-                    .await?
-                    .ok_or(Error::Content)?;
-                if bytes.len() as u64 != window_end - start {
-                    return Err(Error::Content);
+
+            // Check window cache without holding the mutex across store/decrypt I/O.
+            let cached = {
+                let mut windows = self.windows.lock().await;
+                if let Some(index) = windows
+                    .iter()
+                    .position(|w| w.file == file && w.start == start)
+                {
+                    let entry = windows.remove(index).expect("existing window");
+                    let bytes = Arc::clone(&entry.bytes);
+                    windows.push_front(entry);
+                    Some(bytes)
+                } else {
+                    None
                 }
-                ReadWindow { file, start, bytes }
             };
+
+            let window_bytes = match cached {
+                Some(bytes) => bytes,
+                None => {
+                    let bytes = self
+                        .tree
+                        .read_file_range_cid(cid, start, Some(window_end))
+                        .await?
+                        .ok_or(Error::Content)?;
+                    if bytes.len() as u64 != window_end - start {
+                        return Err(Error::Content);
+                    }
+                    let arc = Arc::new(bytes);
+                    let mut windows = self.windows.lock().await;
+                    if let Some(index) = windows
+                        .iter()
+                        .position(|w| w.file == file && w.start == start)
+                    {
+                        let entry = windows.remove(index).expect("existing window");
+                        let existing = Arc::clone(&entry.bytes);
+                        windows.push_front(entry);
+                        existing
+                    } else {
+                        windows.push_front(ReadWindow {
+                            file,
+                            start,
+                            bytes: Arc::clone(&arc),
+                        });
+                        windows.truncate(MAX_WINDOWS);
+                        arc
+                    }
+                }
+            };
+
             let take_until = end.min(window_end);
             result.extend_from_slice(
-                &entry.bytes[(position - start) as usize..(take_until - start) as usize],
+                &window_bytes[(position - start) as usize..(take_until - start) as usize],
             );
-            windows.push_front(entry);
-            windows.truncate(MAX_WINDOWS);
             position = take_until;
         }
         Ok(result)
@@ -110,42 +146,83 @@ impl Snapshot {
         validate_component(name)?;
         let verified = Arc::new(VerifiedStore(store));
         let tree = HashTree::new(HashTreeConfig::new(verified.clone()));
-        let mut pending = vec![(root, name.to_owned(), 0usize)];
+        let mut pending: Vec<(Cid, String, usize, Option<LinkType>)> =
+            vec![(root, name.to_owned(), 0usize, None)];
         let mut files = Vec::new();
-        while let Some((cid, path, depth)) = pending.pop() {
-            if depth > 128 || files.len() + pending.len() >= MAX_FILES {
-                return Err(Error::Invalid("snapshot exceeds file/depth limit".into()));
+        let mut batch = Vec::with_capacity(SNAPSHOT_BATCH_SIZE);
+        let mut batch_hashes = Vec::with_capacity(SNAPSHOT_BATCH_SIZE);
+
+        while !pending.is_empty() {
+            batch.clear();
+            batch_hashes.clear();
+            while batch.len() < SNAPSHOT_BATCH_SIZE {
+                let Some(item) = pending.pop() else {
+                    break;
+                };
+                if item.2 > 128 || files.len() + pending.len() + batch.len() >= MAX_FILES {
+                    return Err(Error::Invalid("snapshot exceeds file/depth limit".into()));
+                }
+                if item.0.key.is_some() && !allow_plaintext {
+                    return Err(Error::PlaintextPermission);
+                }
+                validate_path(&item.1)?;
+                batch_hashes.push(item.0.hash);
+                batch.push(item);
             }
-            if cid.key.is_some() && !allow_plaintext {
-                return Err(Error::PlaintextPermission);
-            }
-            if verified.get(&cid.hash).await?.is_none() {
-                return Err(Error::Content);
-            }
-            validate_path(&path)?;
-            if tree.is_dir(&cid).await? {
-                let entries = tree.list_directory_required(&cid).await?;
-                let mut names = HashSet::new();
-                for entry in entries {
-                    validate_component(&entry.name)?;
-                    if !names.insert(entry.name.clone()) {
-                        return Err(Error::Invalid("duplicate directory entry".into()));
+
+            let raw_blobs = verified.get_many(&batch_hashes).await?;
+            for ((cid, path, depth, hint_link_type), raw_opt) in batch.drain(..).zip(raw_blobs) {
+                let raw = raw_opt.ok_or(Error::Content)?;
+                let plaintext = match cid.key {
+                    Some(key) => decrypt_object(&raw, &key).map_err(|_| Error::Content)?,
+                    None => raw,
+                };
+
+                match try_decode_tree_node(&plaintext) {
+                    Some(node) if node.node_type.is_directory_like() => {
+                        push_dir_children(&tree, &cid, &node, &path, depth, &mut pending).await?;
                     }
-                    pending.push((
-                        Cid {
-                            hash: entry.hash,
-                            key: entry.key,
-                        },
-                        format!("{path}/{}", entry.name),
-                        depth + 1,
-                    ));
+                    Some(node) if node.node_type == LinkType::File => {
+                        // A historical byte-chunked directory may be wrapped in a File node
+                        // when its parent did not already tag it as LinkType::File.
+                        if hint_link_type != Some(LinkType::File) && tree.is_dir(&cid).await? {
+                            let entries = tree.list_directory_required(&cid).await?;
+                            let mut names = HashSet::with_capacity(entries.len());
+                            for entry in entries {
+                                validate_component(&entry.name)?;
+                                if !names.insert(entry.name.clone()) {
+                                    return Err(Error::Invalid("duplicate directory entry".into()));
+                                }
+                                pending.push((
+                                    Cid {
+                                        hash: entry.hash,
+                                        key: entry.key,
+                                    },
+                                    format!("{path}/{}", entry.name),
+                                    depth + 1,
+                                    Some(entry.link_type),
+                                ));
+                            }
+                        } else {
+                            if !allow_plaintext {
+                                check_public_file_links(&verified, &node.links, 1).await?;
+                            }
+                            let size: u64 = node.links.iter().map(|link| link.size).sum();
+                            files.push((path, cid, size));
+                        }
+                    }
+                    Some(node) => {
+                        if !allow_plaintext {
+                            check_public_file_links(&verified, &node.links, 1).await?;
+                        }
+                        let size: u64 = node.links.iter().map(|link| link.size).sum();
+                        files.push((path, cid, size));
+                    }
+                    None => {
+                        // Plain leaf blob file: already verified and decoded in one read.
+                        files.push((path, cid, plaintext.len() as u64));
+                    }
                 }
-            } else {
-                if !allow_plaintext {
-                    check_public_file(&tree, &cid).await?;
-                }
-                let size = tree.get_size_cid(&cid).await?;
-                files.push((path, cid, size));
             }
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -186,32 +263,100 @@ impl Snapshot {
     }
 }
 
-async fn check_public_file<S: Store>(tree: &HashTree<S>, root: &Cid) -> Result<()> {
-    let mut pending = vec![(root.clone(), 0)];
+async fn push_dir_children<S: Store>(
+    tree: &HashTree<S>,
+    cid: &Cid,
+    node: &TreeNode,
+    path: &str,
+    depth: usize,
+    pending: &mut Vec<(Cid, String, usize, Option<LinkType>)>,
+) -> Result<()> {
+    let has_internal_subdir = node
+        .links
+        .iter()
+        .any(|link| link.name.is_none() && link.link_type.is_directory_like());
+    if has_internal_subdir {
+        let entries = tree.list_directory_required(cid).await?;
+        let mut names = HashSet::with_capacity(entries.len());
+        for entry in entries {
+            validate_component(&entry.name)?;
+            if !names.insert(entry.name.clone()) {
+                return Err(Error::Invalid("duplicate directory entry".into()));
+            }
+            pending.push((
+                Cid {
+                    hash: entry.hash,
+                    key: entry.key,
+                },
+                format!("{path}/{}", entry.name),
+                depth + 1,
+                Some(entry.link_type),
+            ));
+        }
+        return Ok(());
+    }
+
+    let mut names = HashSet::with_capacity(node.links.len());
+    for link in &node.links {
+        let name = link.name.clone().unwrap_or_else(|| to_hex(&link.hash));
+        validate_component(&name)?;
+        if !names.insert(name.clone()) {
+            return Err(Error::Invalid("duplicate directory entry".into()));
+        }
+        pending.push((
+            Cid {
+                hash: link.hash,
+                key: link.key,
+            },
+            format!("{path}/{name}"),
+            depth + 1,
+            Some(link.link_type),
+        ));
+    }
+    Ok(())
+}
+
+async fn check_public_file_links<S: Store>(
+    verified: &VerifiedStore<S>,
+    root_links: &[hashtree_core::Link],
+    initial_depth: usize,
+) -> Result<()> {
+    let mut pending: Vec<(Hash, usize)> = Vec::new();
     let mut seen = HashSet::new();
-    while let Some((cid, depth)) = pending.pop() {
-        if cid.key.is_some() {
+    for link in root_links {
+        if link.key.is_some() {
             return Err(Error::PlaintextPermission);
         }
-        if depth > 128 {
-            return Err(Error::Invalid("file tree is too deep".into()));
+        if link.link_type.is_tree() && seen.insert(link.hash) {
+            pending.push((link.hash, initial_depth));
         }
-        if !seen.insert(cid.hash) {
-            continue;
+    }
+
+    while !pending.is_empty() {
+        let mut batch = Vec::with_capacity(pending.len().min(SNAPSHOT_BATCH_SIZE));
+        let mut batch_hashes = Vec::with_capacity(pending.len().min(SNAPSHOT_BATCH_SIZE));
+        while batch.len() < SNAPSHOT_BATCH_SIZE {
+            let Some((hash, depth)) = pending.pop() else {
+                break;
+            };
+            if depth > 128 {
+                return Err(Error::Invalid("file tree is too deep".into()));
+            }
+            batch_hashes.push(hash);
+            batch.push(depth);
         }
-        if let Some(node) = tree.get_node(&cid).await? {
-            for link in node.links {
-                if link.key.is_some() {
-                    return Err(Error::PlaintextPermission);
-                }
-                if link.link_type.is_tree() {
-                    pending.push((
-                        Cid {
-                            hash: link.hash,
-                            key: link.key,
-                        },
-                        depth + 1,
-                    ));
+        let blobs = verified.get_many(&batch_hashes).await?;
+        for (depth, blob_opt) in batch.into_iter().zip(blobs) {
+            if let Some(bytes) = blob_opt {
+                if let Some(node) = try_decode_tree_node(&bytes) {
+                    for link in node.links {
+                        if link.key.is_some() {
+                            return Err(Error::PlaintextPermission);
+                        }
+                        if link.link_type.is_tree() && seen.insert(link.hash) {
+                            pending.push((link.hash, depth + 1));
+                        }
+                    }
                 }
             }
         }
@@ -232,6 +377,26 @@ impl<S: Store> Store for VerifiedStore<S> {
         }
         Ok(data)
     }
+
+    fn supports_batch_get(&self) -> bool {
+        self.0.supports_batch_get()
+    }
+
+    async fn get_many(
+        &self,
+        hashes: &[Hash],
+    ) -> std::result::Result<Vec<Option<Vec<u8>>>, StoreError> {
+        let items = self.0.get_many(hashes).await?;
+        for (hash, data) in hashes.iter().zip(&items) {
+            if data.as_ref().is_some_and(|bytes| sha256(bytes) != *hash) {
+                return Err(StoreError::Other(
+                    "snapshot blob failed SHA-256 verification".into(),
+                ));
+            }
+        }
+        Ok(items)
+    }
+
     async fn put(&self, _: Hash, _: Vec<u8>) -> std::result::Result<bool, StoreError> {
         Err(StoreError::Other("snapshot is read-only".into()))
     }

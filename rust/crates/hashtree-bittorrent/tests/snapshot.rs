@@ -146,3 +146,36 @@ fn networking_and_discovery_are_explicit_and_bounded() {
     invalid.cache_bytes = 0;
     assert!(invalid.validate().is_err());
 }
+
+#[tokio::test]
+#[ignore = "benchmark for BitTorrent Snapshot::new read amplification and concurrent TreeSource::read"]
+async fn bench_bittorrent_snapshot_build() {
+    let store = Arc::new(CountingStore {
+        inner: MemoryStore::new(),
+        reads: AtomicUsize::new(0),
+    });
+    let tree = HashTree::new(HashTreeConfig::new(store.clone()).public());
+    let mut entries = Vec::with_capacity(200);
+    for i in 0..200usize {
+        let mut data = vec![(i & 0xff) as u8; 32 * 1024];
+        data[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        let (cid, size) = tree.put(&data).await.unwrap();
+        entries.push(
+            DirEntry::from_cid(format!("file_{i:04}.bin"), &cid)
+                .with_size(size)
+                .with_link_type(LinkType::File),
+        );
+    }
+    let root = tree.put_directory(entries).await.unwrap();
+
+    store.reads.store(0, Ordering::SeqCst);
+    let t0 = std::time::Instant::now();
+    let snapshot = Snapshot::new(store.clone(), root, "bench", false)
+        .await
+        .unwrap();
+    let snapshot_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let reads = store.reads.load(Ordering::SeqCst);
+    assert_eq!(snapshot.files().len(), 200);
+
+    println!("BENCH_BITTORRENT snapshot_200_files_ms={snapshot_ms:.2} store_reads={reads}");
+}

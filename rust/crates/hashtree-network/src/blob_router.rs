@@ -501,7 +501,9 @@ impl BlobRouter {
                             } else {
                                 self.record_success(&identity, elapsed).await;
                                 if let Some(cache) = &self.cache {
-                                    let _ = cache.put(request.hash, data.clone()).await;
+                                    if !cache.has(&request.hash).await.unwrap_or(false) {
+                                        let _ = cache.put(request.hash, data.clone()).await;
+                                    }
                                 }
                                 return Ok(Some(data));
                             }
@@ -565,12 +567,14 @@ impl BlobRouter {
     ) -> Vec<BlobRouteEntry> {
         let mut routes = self.routes.read().await.clone();
         routes.retain(|entry| tiers.contains(&entry.cost));
-        let preferred_order: HashMap<_, _> = preferred
-            .unwrap_or_default()
-            .iter()
-            .enumerate()
-            .map(|(index, identity)| (identity.clone(), index))
-            .collect();
+        let preferred_order: Option<HashMap<&BlobRouteIdentity, usize>> =
+            preferred.filter(|slice| !slice.is_empty()).map(|slice| {
+                slice
+                    .iter()
+                    .enumerate()
+                    .map(|(index, identity)| (identity, index))
+                    .collect()
+            });
         let now = Instant::now();
         let mut state = self.state.lock().await;
         state.searches = state.searches.wrapping_add(1);
@@ -578,30 +582,25 @@ impl BlobRouter {
             && state
                 .searches
                 .is_multiple_of(self.config.exploration_interval);
+        let default_stats = RouteOutcomes::default();
         let mut ordered = routes;
         ordered.sort_by(|left, right| {
             if left.cost != right.cost {
                 return left.cost.cmp(&right.cost);
             }
-            match (
-                preferred_order.get(&left.identity),
-                preferred_order.get(&right.identity),
-            ) {
-                (Some(left), Some(right)) => return left.cmp(right),
-                (Some(_), None) => return std::cmp::Ordering::Less,
-                (None, Some(_)) => return std::cmp::Ordering::Greater,
-                (None, None) => {}
+            if let Some(ref pref) = preferred_order {
+                match (pref.get(&left.identity), pref.get(&right.identity)) {
+                    (Some(left), Some(right)) => return left.cmp(right),
+                    (Some(_), None) => return std::cmp::Ordering::Less,
+                    (None, Some(_)) => return std::cmp::Ordering::Greater,
+                    (None, None) => {}
+                }
             }
-            let left_stats = state
-                .outcomes
-                .get(&left.identity)
-                .cloned()
-                .unwrap_or_default();
+            let left_stats = state.outcomes.get(&left.identity).unwrap_or(&default_stats);
             let right_stats = state
                 .outcomes
                 .get(&right.identity)
-                .cloned()
-                .unwrap_or_default();
+                .unwrap_or(&default_stats);
             let left_cooling = left_stats.cooldown_until.is_some_and(|until| until > now);
             let right_cooling = right_stats.cooldown_until.is_some_and(|until| until > now);
             left_cooling
@@ -618,8 +617,12 @@ impl BlobRouter {
         if explore {
             // Promote one probe per tier, keeping the usual ranking for its backups.
             for tier in ordered.chunk_by_mut(|left, right| left.cost == right.cost) {
-                let first =
-                    tier.partition_point(|entry| preferred_order.contains_key(&entry.identity));
+                let first = match preferred_order {
+                    Some(ref pref) => {
+                        tier.partition_point(|entry| pref.contains_key(&entry.identity))
+                    }
+                    None => 0,
+                };
                 let candidates = &mut tier[first..];
                 if let Some((probe, _)) = candidates.iter().enumerate().min_by_key(|(_, entry)| {
                     let last_attempt = state

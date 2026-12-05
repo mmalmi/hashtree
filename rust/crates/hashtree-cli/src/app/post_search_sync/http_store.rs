@@ -1,8 +1,9 @@
 //! High-throughput loopback HTTP block store + batched upload (`/__iris/store/check` + `batch`),
 //! `POST /api/pin-tree`, daemon Nostr publish (`POST /api/nostr/events`), and direct relay broadcast.
 
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -13,6 +14,7 @@ use hashtree_core::{sha256, to_hex, Hash, Store, StoreError};
 use lru::LruCache;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
 
 const BINARY_BATCH_UPLOAD_MAGIC: &[u8; 8] = b"HTBBV1\0\0";
@@ -56,11 +58,28 @@ pub struct PinTreeResponse {
     pub already_pinned: bool,
 }
 
+type InFlightGetOutcome = Result<Option<Arc<Vec<u8>>>, String>;
+type InFlightGetMap = Mutex<HashMap<Hash, watch::Receiver<Option<InFlightGetOutcome>>>>;
+
+struct InFlightGuard {
+    map: Arc<InFlightGetMap>,
+    hash: Hash,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            guard.remove(&self.hash);
+        }
+    }
+}
+
 pub struct HttpDaemonStore {
     base_url: String,
     client: reqwest::Client,
     pin_client: reqwest::Client,
-    cache: Mutex<LruCache<Hash, Vec<u8>>>,
+    cache: Mutex<LruCache<Hash, Arc<Vec<u8>>>>,
+    in_flight_gets: Arc<InFlightGetMap>,
 }
 
 impl HttpDaemonStore {
@@ -91,28 +110,11 @@ impl HttpDaemonStore {
             client,
             pin_client,
             cache: Mutex::new(LruCache::new(cap)),
+            in_flight_gets: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
-    /// Batch-fetch up to `256` blobs per request (up to 4 concurrent batch requests)
-    /// via `POST /blob/batch` and populate the local LRU cache.
-    pub async fn prefetch_many(&self, hashes: &[Hash]) {
-        if hashes.len() < 2 {
-            return;
-        }
-        let missing: Vec<Hash> = {
-            let Ok(guard) = self.cache.lock() else {
-                return;
-            };
-            hashes
-                .iter()
-                .copied()
-                .filter(|h| !guard.contains(h))
-                .collect()
-        };
-        if missing.is_empty() {
-            return;
-        }
+    async fn fetch_batch_verified(&self, missing: &[Hash]) -> HashMap<Hash, Arc<Vec<u8>>> {
         #[derive(Serialize)]
         struct BatchGetReq {
             hashes: Vec<String>,
@@ -145,15 +147,51 @@ impl HttpDaemonStore {
             .collect()
             .await;
 
-        if let Ok(mut guard) = self.cache.lock() {
-            for items in results {
-                for (hash, data) in items {
-                    if data.len() <= MAX_CACHEABLE_BLOCK_BYTES && sha256(&data) == hash {
-                        guard.put(hash, data);
+        // Verify SHA-256 outside the cache mutex so concurrent readers are never stalled.
+        let mut verified = HashMap::with_capacity(missing.len());
+        let mut to_cache = Vec::new();
+        for items in results {
+            for (hash, data) in items {
+                if sha256(&data) == hash {
+                    let arc = Arc::new(data);
+                    if arc.len() <= MAX_CACHEABLE_BLOCK_BYTES {
+                        to_cache.push((hash, Arc::clone(&arc)));
                     }
+                    verified.insert(hash, arc);
                 }
             }
         }
+        if !to_cache.is_empty() {
+            if let Ok(mut guard) = self.cache.lock() {
+                for (hash, arc) in to_cache {
+                    guard.put(hash, arc);
+                }
+            }
+        }
+        verified
+    }
+
+    /// Batch-fetch up to `256` blobs per request (up to 4 concurrent batch requests)
+    /// via `POST /blob/batch` and populate the local LRU cache.
+    pub async fn prefetch_many(&self, hashes: &[Hash]) {
+        if hashes.len() < 2 {
+            return;
+        }
+        let mut seen = HashSet::with_capacity(hashes.len());
+        let missing: Vec<Hash> = {
+            let Ok(guard) = self.cache.lock() else {
+                return;
+            };
+            hashes
+                .iter()
+                .copied()
+                .filter(|h| seen.insert(*h) && !guard.contains(h))
+                .collect()
+        };
+        if missing.is_empty() {
+            return;
+        }
+        let _ = self.fetch_batch_verified(&missing).await;
     }
 
     pub async fn check_many(&self, hashes: &[Hash]) -> Result<Vec<bool>> {
@@ -282,22 +320,8 @@ impl HttpDaemonStore {
         }
         Ok(())
     }
-}
 
-#[async_trait]
-impl Store for HttpDaemonStore {
-    async fn put(&self, _hash: Hash, _data: Vec<u8>) -> Result<bool, StoreError> {
-        Err(StoreError::Other(
-            "HttpDaemonStore::put not supported; use put_batch".into(),
-        ))
-    }
-
-    async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
-        if let Ok(mut guard) = self.cache.lock() {
-            if let Some(hit) = guard.get(hash) {
-                return Ok(Some(hit.clone()));
-            }
-        }
+    async fn fetch_single_uncached(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
         let hex = to_hex(hash);
         let resp = self
             .client
@@ -324,12 +348,131 @@ impl Store for HttpDaemonStore {
                 "hash mismatch for /__iris/store/{hex}"
             )));
         }
-        if bytes.len() <= MAX_CACHEABLE_BLOCK_BYTES {
+        Ok(Some(bytes))
+    }
+}
+
+#[async_trait]
+impl Store for HttpDaemonStore {
+    async fn put(&self, _hash: Hash, _data: Vec<u8>) -> Result<bool, StoreError> {
+        Err(StoreError::Other(
+            "HttpDaemonStore::put not supported; use put_batch".into(),
+        ))
+    }
+
+    async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        let cached = self
+            .cache
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.get(hash).cloned());
+        if let Some(hit) = cached {
+            return Ok(Some((*hit).clone()));
+        }
+
+        enum Role {
+            Leader(watch::Sender<Option<InFlightGetOutcome>>),
+            Waiter(watch::Receiver<Option<InFlightGetOutcome>>),
+        }
+
+        let role = {
+            let mut map = self.in_flight_gets.lock().unwrap();
+            if let Some(rx) = map.get(hash) {
+                Role::Waiter(rx.clone())
+            } else {
+                let (tx, rx) = watch::channel(None);
+                map.insert(*hash, rx);
+                Role::Leader(tx)
+            }
+        };
+
+        let shared = match role {
+            Role::Leader(tx) => {
+                let _guard = InFlightGuard {
+                    map: Arc::clone(&self.in_flight_gets),
+                    hash: *hash,
+                };
+                let outcome = self.fetch_single_uncached(hash).await;
+                let shared: InFlightGetOutcome = match outcome {
+                    Ok(Some(bytes)) => {
+                        let arc = Arc::new(bytes);
+                        if arc.len() <= MAX_CACHEABLE_BLOCK_BYTES {
+                            if let Ok(mut guard) = self.cache.lock() {
+                                guard.put(*hash, Arc::clone(&arc));
+                            }
+                        }
+                        Ok(Some(arc))
+                    }
+                    Ok(None) => Ok(None),
+                    Err(err) => Err(err.to_string()),
+                };
+                let _ = tx.send(Some(shared.clone()));
+                shared.map_err(StoreError::Other)?
+            }
+            Role::Waiter(mut rx) => {
+                let waited = match rx.wait_for(|v| v.is_some()).await {
+                    Ok(guard) => guard.as_ref().cloned(),
+                    Err(_) => None,
+                };
+                match waited {
+                    Some(outcome) => outcome.map_err(StoreError::Other)?,
+                    None => self.fetch_single_uncached(hash).await?.map(Arc::new),
+                }
+            }
+        };
+
+        Ok(shared.map(|arc| Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone())))
+    }
+
+    fn supports_batch_get(&self) -> bool {
+        true
+    }
+
+    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results: Vec<Option<Vec<u8>>> = vec![None; hashes.len()];
+        let mut missing_by_hash: HashMap<Hash, Vec<usize>> = HashMap::new();
+        let mut cached_arcs: Vec<(usize, Arc<Vec<u8>>)> = Vec::new();
+        {
             if let Ok(mut guard) = self.cache.lock() {
-                guard.put(*hash, bytes.clone());
+                for (idx, hash) in hashes.iter().enumerate() {
+                    if let Some(hit) = guard.get(hash) {
+                        cached_arcs.push((idx, Arc::clone(hit)));
+                    } else {
+                        missing_by_hash.entry(*hash).or_default().push(idx);
+                    }
+                }
+            } else {
+                for (idx, hash) in hashes.iter().enumerate() {
+                    missing_by_hash.entry(*hash).or_default().push(idx);
+                }
             }
         }
-        Ok(Some(bytes))
+        for (idx, arc) in cached_arcs {
+            results[idx] = Some((*arc).clone());
+        }
+        if missing_by_hash.is_empty() {
+            return Ok(results);
+        }
+
+        let unique_missing: Vec<Hash> = missing_by_hash.keys().copied().collect();
+        let mut fetched = self.fetch_batch_verified(&unique_missing).await;
+        for (hash, indices) in missing_by_hash {
+            if let Some(arc) = fetched.remove(&hash) {
+                let mut it = indices.into_iter().peekable();
+                while let Some(idx) = it.next() {
+                    if it.peek().is_none() {
+                        results[idx] = Some(Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()));
+                        break;
+                    } else {
+                        results[idx] = Some((*arc).clone());
+                    }
+                }
+            }
+        }
+        Ok(results)
     }
 
     async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
@@ -346,6 +489,48 @@ impl Store for HttpDaemonStore {
             .await
             .map_err(|e| StoreError::Other(format!("HEAD /__iris/store/{hex}: {e}")))?;
         Ok(resp.status().is_success())
+    }
+
+    async fn has_committed_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results = vec![false; hashes.len()];
+        let mut missing_by_hash: HashMap<Hash, Vec<usize>> = HashMap::new();
+        if let Ok(guard) = self.cache.lock() {
+            for (idx, hash) in hashes.iter().enumerate() {
+                if guard.contains(hash) {
+                    results[idx] = true;
+                } else {
+                    missing_by_hash.entry(*hash).or_default().push(idx);
+                }
+            }
+        } else {
+            for (idx, hash) in hashes.iter().enumerate() {
+                missing_by_hash.entry(*hash).or_default().push(idx);
+            }
+        }
+        if missing_by_hash.is_empty() {
+            return Ok(results);
+        }
+
+        let unique_missing: Vec<Hash> = missing_by_hash.keys().copied().collect();
+        for chunk in unique_missing.chunks(CHECK_CHUNK_SIZE) {
+            let present = self
+                .check_many(chunk)
+                .await
+                .map_err(|e| StoreError::Other(e.to_string()))?;
+            for (hash, is_present) in chunk.iter().zip(present) {
+                if is_present {
+                    if let Some(indices) = missing_by_hash.get(hash) {
+                        for &idx in indices {
+                            results[idx] = true;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(results)
     }
 
     async fn delete(&self, _hash: &Hash) -> Result<bool, StoreError> {

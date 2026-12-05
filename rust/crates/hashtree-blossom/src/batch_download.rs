@@ -82,8 +82,9 @@ async fn read_entries(
     let mut payload_left = after_header
         .checked_sub(count * ENTRY_HEADER_BYTES)
         .ok_or_else(|| invalid("batch download headers exceed byte limit"))?;
-    let mut items = Vec::new();
-    let mut seen = HashSet::new();
+    let cap = count.min(requested.len());
+    let mut items = Vec::with_capacity(cap);
+    let mut seen = HashSet::with_capacity(cap);
     for _ in 0..count {
         let mut entry = [0; ENTRY_HEADER_BYTES];
         input.read_exact(&mut entry).await.map_err(body_error)?;

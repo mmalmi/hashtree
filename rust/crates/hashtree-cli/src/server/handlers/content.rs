@@ -289,27 +289,23 @@ pub(in crate::server) async fn download_blob_batch(
     body.extend_from_slice(BLOB_BATCH_DOWNLOAD_MAGIC);
     body.extend_from_slice(&0u32.to_be_bytes());
 
-    const BLOB_BATCH_DOWNLOAD_CONCURRENCY: usize = 16;
-    let mut reads = futures::stream::iter(hashes.into_iter().map(|hash| {
-        let state = state.clone();
-        async move { (hash, get_blob_without_blocking_runtime(&state, hash).await) }
-    }))
-    .buffered(BLOB_BATCH_DOWNLOAD_CONCURRENCY);
+    let batch_values = match get_blobs_many_without_blocking_runtime(&state, &hashes).await {
+        Ok(values) => values,
+        Err(error) => {
+            return Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header(header::CONTENT_TYPE, "text/plain")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .body(Body::from(error))
+                .unwrap();
+        }
+    };
 
     let mut included = 0u32;
     let mut truncated = false;
-    while let Some((hash, result)) = reads.next().await {
-        let data = match result {
-            Ok(Some(data)) => data,
-            Ok(None) => continue,
-            Err(error) => {
-                return Response::builder()
-                    .status(StatusCode::INTERNAL_SERVER_ERROR)
-                    .header(header::CONTENT_TYPE, "text/plain")
-                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                    .body(Body::from(error))
-                    .unwrap();
-            }
+    for (hash, data_opt) in hashes.into_iter().zip(batch_values) {
+        let Some(data) = data_opt else {
+            continue;
         };
 
         let entry_len = 32usize.saturating_add(8).saturating_add(data.len());
@@ -560,6 +556,67 @@ async fn get_blob_once_without_blocking_runtime(
         }
         Err(error) => Err(format_blob_read_error("blob read", error)),
     }
+}
+
+pub(in crate::server) async fn get_blobs_many_without_blocking_runtime(
+    state: &AppState,
+    hashes: &[[u8; 32]],
+) -> Result<Vec<Option<Bytes>>, String> {
+    if hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut results: Vec<Option<Bytes>> = vec![None; hashes.len()];
+    let mut missing_by_hash: std::collections::HashMap<[u8; 32], Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, hash) in hashes.iter().enumerate() {
+        let hash_hex = to_hex(hash);
+        if let Some(body) = state.blob_cache.get_body(&hash_hex) {
+            results[idx] = Some(body);
+        } else {
+            missing_by_hash.entry(*hash).or_default().push(idx);
+        }
+    }
+    if missing_by_hash.is_empty() {
+        return Ok(results);
+    }
+
+    let unique_missing: Vec<[u8; 32]> = missing_by_hash.keys().copied().collect();
+    let router = state.store.store_arc();
+    let missing_for_read = unique_missing.clone();
+    let fetched = match run_blob_read(move || {
+        router
+            .get_many_sync(&missing_for_read)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    {
+        Ok(Ok(values)) => values,
+        Ok(Err(error)) => return Err(error),
+        Err(error) => return Err(format_blob_read_error("blob batch read", error)),
+    };
+
+    for (hash, data_opt) in unique_missing.into_iter().zip(fetched) {
+        let hash_hex = to_hex(&hash);
+        match data_opt {
+            Some(vec) => {
+                let bytes = Bytes::from(vec);
+                state
+                    .blob_cache
+                    .put_size(hash_hex.clone(), Some(bytes.len() as u64));
+                state.blob_cache.put_body_bytes(hash_hex, bytes.clone());
+                if let Some(indices) = missing_by_hash.get(&hash) {
+                    for &idx in indices {
+                        results[idx] = Some(bytes.clone());
+                    }
+                }
+            }
+            None => {
+                state.blob_cache.put_size(hash_hex, None);
+            }
+        }
+    }
+
+    Ok(results)
 }
 
 async fn blob_exists_without_blocking_runtime(

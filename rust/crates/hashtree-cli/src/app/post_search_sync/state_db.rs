@@ -4,123 +4,105 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use hashtree_core::{
     decode_tree_node, from_hex, nhash_decode, to_hex, Hash, LinkType, Store, StoreError,
 };
+use hashtree_fs::FsBlobStore;
 use hashtree_index::routed::LeveledRunState;
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// Local sharded block store (`blocks/<h[0..2]>/<h[2..4]>/<h[4..64]>`) compatible with
-/// `FilesystemBlockStore` from `iris-social`.
+/// `FilesystemBlockStore` from `iris-social`, backed by optimized `FsBlobStore`.
 #[derive(Clone)]
 pub struct ShardedFsStore {
-    root: PathBuf,
+    inner: Arc<FsBlobStore>,
 }
 
 impl ShardedFsStore {
     pub fn new(root: PathBuf) -> Result<Self> {
-        fs::create_dir_all(&root)?;
-        Ok(Self { root })
-    }
-
-    pub fn block_path(&self, hash: &Hash) -> PathBuf {
-        let hex = to_hex(hash);
-        self.root.join(&hex[..2]).join(&hex[2..4]).join(&hex[4..])
+        let inner = FsBlobStore::new(&root)?;
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
     }
 
     pub fn get_sync(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
-        let path = self.block_path(hash);
-        match fs::read(&path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(StoreError::Io(e)),
-        }
+        self.inner.get_sync(hash)
     }
 
-    pub fn put_sync(&self, hash: Hash, data: &[u8]) -> Result<bool, StoreError> {
-        let path = self.block_path(&hash);
-        if path.exists() {
-            return Ok(false);
-        }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        fs::write(&tmp, data)?;
-        fs::rename(&tmp, &path)?;
-        Ok(true)
+    pub fn get_many_sync(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        self.inner.get_many_sync(hashes)
     }
 
     pub fn prune_unreachable(&self, reachable: &[Hash]) -> usize {
-        let keep: HashSet<String> = reachable.iter().map(to_hex).collect();
-        let mut removed = 0usize;
-        let Ok(d1_entries) = fs::read_dir(&self.root) else {
+        let keep: HashSet<Hash> = reachable.iter().copied().collect();
+        let Ok(all_hashes) = self.inner.list() else {
             return 0;
         };
-        for d1 in d1_entries.flatten() {
-            let n1 = d1.file_name();
-            let Some(s1) = n1.to_str() else { continue };
-            if s1.len() != 2 {
-                continue;
-            }
-            let Ok(d2_entries) = fs::read_dir(d1.path()) else {
-                continue;
-            };
-            for d2 in d2_entries.flatten() {
-                let n2 = d2.file_name();
-                let Some(s2) = n2.to_str() else { continue };
-                if s2.len() != 2 {
-                    continue;
-                }
-                let Ok(files) = fs::read_dir(d2.path()) else {
-                    continue;
-                };
-                for f in files.flatten() {
-                    let nf = f.file_name();
-                    let Some(sf) = nf.to_str() else { continue };
-                    if sf.len() != 60 {
-                        continue;
-                    }
-                    let mut hex = String::with_capacity(64);
-                    hex.push_str(s1);
-                    hex.push_str(s2);
-                    hex.push_str(sf);
-                    if hex.bytes().all(|b| b.is_ascii_hexdigit()) && !keep.contains(&hex) {
-                        if fs::remove_file(f.path()).is_ok() {
-                            removed += 1;
-                        }
-                    }
-                }
-            }
+        let to_delete: Vec<Hash> = all_hashes
+            .into_iter()
+            .filter(|h| !keep.contains(h))
+            .collect();
+        if to_delete.is_empty() {
+            return 0;
         }
-        removed
+        self.inner.delete_many_sync(&to_delete).unwrap_or(0)
     }
 }
 
 #[async_trait]
 impl Store for ShardedFsStore {
     async fn put(&self, hash: Hash, data: Vec<u8>) -> Result<bool, StoreError> {
-        self.put_sync(hash, &data)
+        self.inner.put_sync(hash, &data)
+    }
+
+    async fn put_many(&self, items: Vec<(Hash, Vec<u8>)>) -> Result<usize, StoreError> {
+        self.inner.put_many_sync(&items)
     }
 
     async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
-        self.get_sync(hash)
+        self.inner.get_sync(hash)
+    }
+
+    fn supports_batch_get(&self) -> bool {
+        true
+    }
+
+    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        self.inner.get_many_sync(hashes)
+    }
+
+    async fn get_range(
+        &self,
+        hash: &Hash,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get_range_sync(hash, start, end_inclusive)
+    }
+
+    async fn blob_size(&self, hash: &Hash) -> Result<Option<u64>, StoreError> {
+        self.inner.blob_size_sync(hash)
     }
 
     async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
-        Ok(self.block_path(hash).exists())
+        Ok(self.inner.exists(hash))
+    }
+
+    async fn has_committed_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        self.inner.has_many_sync(hashes)
     }
 
     async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {
-        let path = self.block_path(hash);
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(StoreError::Io(e)),
-        }
+        self.inner.delete_sync(hash)
+    }
+
+    async fn delete_many(&self, hashes: Vec<Hash>) -> Result<usize, StoreError> {
+        self.inner.delete_many_sync(&hashes)
     }
 }
 
@@ -329,20 +311,14 @@ impl StateDb {
     pub fn author_counts(&self, pubkey: &str) -> Result<(u64, u64)> {
         let total: u64 = self
             .conn
-            .query_row(
-                "SELECT count FROM author_counts WHERE pubkey = ?1",
-                [pubkey],
-                |r| r.get::<_, i64>(0),
-            )
+            .prepare_cached("SELECT count FROM author_counts WHERE pubkey = ?1")?
+            .query_row([pubkey], |r| r.get::<_, i64>(0))
             .optional()?
             .unwrap_or(0) as u64;
         let other: u64 = self
             .conn
-            .query_row(
-                "SELECT count FROM author_other_counts WHERE pubkey = ?1",
-                [pubkey],
-                |r| r.get::<_, i64>(0),
-            )
+            .prepare_cached("SELECT count FROM author_other_counts WHERE pubkey = ?1")?
+            .query_row([pubkey], |r| r.get::<_, i64>(0))
             .optional()?
             .unwrap_or(0) as u64;
         Ok((total, other))
@@ -504,17 +480,25 @@ impl StateDb {
     }
 
     pub fn filter_unuploaded(&self, hashes: &[Hash]) -> Result<Vec<Hash>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT 1 FROM uploaded_blocks WHERE hash = ?1")?;
-        let mut pending = Vec::new();
-        for hash in hashes {
-            let hex = to_hex(hash);
-            let found: Option<i64> = stmt.query_row([&hex], |r| r.get(0)).optional()?;
-            if found.is_none() {
-                pending.push(*hash);
-            }
+        if hashes.is_empty() {
+            return Ok(Vec::new());
         }
+        // Group all lookups under one read transaction so SQLite does not
+        // acquire/release a shared lock per hash.
+        let tx = self.conn.unchecked_transaction()?;
+        let pending = {
+            let mut stmt = tx.prepare_cached("SELECT 1 FROM uploaded_blocks WHERE hash = ?1")?;
+            let mut pending = Vec::new();
+            for hash in hashes {
+                let hex = to_hex(hash);
+                let found: Option<i64> = stmt.query_row([&hex], |r| r.get(0)).optional()?;
+                if found.is_none() {
+                    pending.push(*hash);
+                }
+            }
+            pending
+        };
+        tx.commit()?;
         Ok(pending)
     }
 
@@ -546,48 +530,64 @@ impl StateDb {
         let mut new_children: Vec<(String, String)> = Vec::new();
 
         {
-            let mut get_children = self
-                .conn
-                .prepare_cached("SELECT children FROM block_children WHERE hash = ?1")?;
-            while let Some(hash) = stack.pop() {
-                if !seen.insert(hash) {
-                    continue;
-                }
-                hashes.push(hash);
-                let hex = to_hex(&hash);
-                if let Some(cached) = get_children
-                    .query_row([&hex], |r| r.get::<_, String>(0))
-                    .optional()?
-                {
-                    if !cached.is_empty() {
-                        for child_hex in cached.split(',') {
-                            if child_hex.len() == 64 {
-                                if let Ok(child_hash) = from_hex(child_hex) {
-                                    if !seen.contains(&child_hash) {
-                                        stack.push(child_hash);
+            let tx = self.conn.unchecked_transaction()?;
+            {
+                let mut get_children =
+                    tx.prepare_cached("SELECT children FROM block_children WHERE hash = ?1")?;
+                let mut disk_misses: Vec<(Hash, String)> = Vec::new();
+                while !stack.is_empty() {
+                    disk_misses.clear();
+                    while let Some(hash) = stack.pop() {
+                        if !seen.insert(hash) {
+                            continue;
+                        }
+                        hashes.push(hash);
+                        let hex = to_hex(&hash);
+                        if let Some(cached) = get_children
+                            .query_row([&hex], |r| r.get::<_, String>(0))
+                            .optional()?
+                        {
+                            if !cached.is_empty() {
+                                for child_hex in cached.split(',') {
+                                    if child_hex.len() == 64 {
+                                        if let Ok(child_hash) = from_hex(child_hex) {
+                                            if !seen.contains(&child_hash) {
+                                                stack.push(child_hash);
+                                            }
+                                        }
                                     }
                                 }
                             }
+                            continue;
+                        }
+                        disk_misses.push((hash, hex));
+                        if disk_misses.len() >= 128 {
+                            break;
                         }
                     }
-                    continue;
-                }
-                let bytes = local_store
-                    .get_sync(&hash)?
-                    .ok_or_else(|| anyhow!("missing local catalog block {hex}"))?;
-                let mut child_hexes = Vec::new();
-                if let Ok(node) = decode_tree_node(&bytes) {
-                    if node.node_type == LinkType::Dir {
-                        for link in &node.links {
-                            child_hexes.push(to_hex(&link.hash));
-                            if !seen.contains(&link.hash) {
-                                stack.push(link.hash);
+                    if !disk_misses.is_empty() {
+                        let miss_hashes: Vec<Hash> = disk_misses.iter().map(|(h, _)| *h).collect();
+                        let blobs = local_store.get_many_sync(&miss_hashes)?;
+                        for ((_, hex), blob_opt) in disk_misses.drain(..).zip(blobs) {
+                            let bytes = blob_opt
+                                .ok_or_else(|| anyhow!("missing local catalog block {hex}"))?;
+                            let mut child_hexes = Vec::new();
+                            if let Ok(node) = decode_tree_node(&bytes) {
+                                if node.node_type == LinkType::Dir {
+                                    for link in &node.links {
+                                        child_hexes.push(to_hex(&link.hash));
+                                        if !seen.contains(&link.hash) {
+                                            stack.push(link.hash);
+                                        }
+                                    }
+                                }
                             }
+                            new_children.push((hex, child_hexes.join(",")));
                         }
                     }
                 }
-                new_children.push((hex, child_hexes.join(",")));
             }
+            tx.commit()?;
         }
 
         if !new_children.is_empty() {
