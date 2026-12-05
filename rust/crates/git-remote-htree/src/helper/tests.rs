@@ -2354,6 +2354,50 @@ fn test_git_pack_checkpoint_generation_is_deterministic() {
 }
 
 #[test]
+fn test_git_pack_checkpoint_builds_inside_object_directory() {
+    let _env_lock = ENV_LOCK.lock().expect("env lock");
+    let (_home, repo, base_sha, _master_sha, _dev_sha) = create_repo_with_diverged_master_and_dev();
+    let _cwd_guard = CwdGuard::set(repo.path());
+    let objects_dir = repo
+        .path()
+        .join(".git/objects")
+        .canonicalize()
+        .expect("objects directory");
+
+    // git pack-objects renames its temporary pack from the object directory
+    // into place, which fails across filesystems.
+    let temp_dir = RemoteHelper::create_pack_temp_dir().expect("create pack temp dir");
+    let temp_path = temp_dir
+        .path()
+        .canonicalize()
+        .expect("pack temp dir exists");
+    assert_eq!(temp_path.parent(), Some(objects_dir.as_path()));
+    drop(temp_dir);
+    assert!(
+        !temp_path.exists(),
+        "pack temp dir should be removed on drop"
+    );
+
+    let packs = RemoteHelper::generate_git_pack_checkpoint(&base_sha, None)
+        .expect("generate checkpoint pack");
+    assert_eq!(
+        packs.len(),
+        2,
+        "checkpoint should hold one pack and its index"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(&objects_dir)
+        .expect("read objects directory")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("tmp_"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temporary pack directory should be removed: {leftovers:?}"
+    );
+}
+
+#[test]
 fn test_git_pack_checkpoint_plans_incremental_chain() {
     let _env_lock = ENV_LOCK.lock().expect("env lock");
     let (_home, repo, shas) = create_repo_with_linear_history(6);

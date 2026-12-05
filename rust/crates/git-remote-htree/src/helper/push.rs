@@ -13,6 +13,7 @@ use hashtree_core::{HashTree, LinkType, Store};
 use nostr_sdk::prelude::{PublicKey, ToBech32};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -2628,41 +2629,62 @@ impl RemoteHelper {
         Ok(commits[best].clone())
     }
 
+    fn git_object_directory() -> Result<PathBuf> {
+        let output = Command::new("git")
+            .args(["rev-parse", "--git-path", "objects"])
+            .output()
+            .context("run git rev-parse for object directory")?;
+        if !output.status.success() {
+            bail!(
+                "git rev-parse --git-path objects failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        let path =
+            String::from_utf8(output.stdout).context("object directory path is not valid UTF-8")?;
+        Ok(PathBuf::from(path.trim_end_matches(['\n', '\r'])))
+    }
+
+    /// Create a private directory for building a checkpoint pack.
+    ///
+    /// git pack-objects writes its pack into the object directory first and
+    /// then renames it to the requested path. A rename cannot cross
+    /// filesystems, so the directory goes next to the objects rather than in
+    /// the system temp directory, named the way git names its own temporary
+    /// object directories.
+    pub(super) fn create_pack_temp_dir() -> Result<PackTempDir> {
+        let objects_dir = Self::git_object_directory()?;
+        for _ in 0..8 {
+            let mut rand_bytes = [0u8; 16];
+            nostr_sdk::nostr::secp256k1::rand::RngCore::fill_bytes(
+                &mut nostr_sdk::nostr::secp256k1::rand::rngs::OsRng,
+                &mut rand_bytes,
+            );
+            let candidate =
+                objects_dir.join(format!("tmp_htree-git-pack-{}", hex::encode(rand_bytes)));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => return Ok(PackTempDir(candidate)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| format!("create {}", candidate.display()));
+                }
+            }
+        }
+        bail!("failed to create unique private pack temp dir")
+    }
+
     pub(super) fn generate_git_pack_checkpoint(
         tip: &str,
         exclude_tip: Option<&str>,
     ) -> Result<BTreeMap<String, Vec<u8>>> {
-        let temp_dir = {
-            let mut created = None;
-            for _ in 0..8 {
-                let mut rand_bytes = [0u8; 16];
-                nostr_sdk::nostr::secp256k1::rand::RngCore::fill_bytes(
-                    &mut nostr_sdk::nostr::secp256k1::rand::rngs::OsRng,
-                    &mut rand_bytes,
-                );
-                let candidate = std::env::temp_dir()
-                    .join(format!("htree-git-pack-{}", hex::encode(rand_bytes)));
-                let mut builder = std::fs::DirBuilder::new();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(0o700);
-                }
-                match builder.create(&candidate) {
-                    Ok(()) => {
-                        created = Some(candidate);
-                        break;
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(err) => {
-                        return Err(err).with_context(|| format!("create {}", candidate.display()));
-                    }
-                }
-            }
-            created
-                .ok_or_else(|| anyhow::anyhow!("failed to create unique private pack temp dir"))?
-        };
-        let pack_prefix = temp_dir.join("pack");
+        let temp_dir = Self::create_pack_temp_dir()?;
+        let pack_prefix = temp_dir.path().join("pack");
         let pack_prefix_str = pack_prefix
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("temporary pack path is not valid UTF-8"))?;
@@ -2702,7 +2724,6 @@ impl RemoteHelper {
             .context("wait for git pack-objects")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let _ = std::fs::remove_dir_all(&temp_dir);
             bail!(
                 "git pack-objects failed{}",
                 if stderr.is_empty() {
@@ -2723,8 +2744,8 @@ impl RemoteHelper {
 
         let pack_name = format!("pack-{}.pack", pack_hash);
         let idx_name = format!("pack-{}.idx", pack_hash);
-        let pack_path = temp_dir.join(&pack_name);
-        let idx_path = temp_dir.join(&idx_name);
+        let pack_path = temp_dir.path().join(&pack_name);
+        let idx_path = temp_dir.path().join(&idx_name);
 
         let mut files = BTreeMap::new();
         files.insert(
@@ -2735,7 +2756,6 @@ impl RemoteHelper {
             idx_name,
             std::fs::read(&idx_path).with_context(|| format!("read {}", idx_path.display()))?,
         );
-        let _ = std::fs::remove_dir_all(&temp_dir);
         Ok(files)
     }
 
@@ -3229,6 +3249,21 @@ impl RemoteHelper {
             &root_hash[..12]
         );
         Ok(hashes)
+    }
+}
+
+/// A temporary directory that is removed with its contents when dropped.
+pub(super) struct PackTempDir(PathBuf);
+
+impl PackTempDir {
+    pub(super) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for PackTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
