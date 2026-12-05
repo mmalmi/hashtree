@@ -1439,7 +1439,7 @@ mod tests {
         Ok(())
     }
 
-    async fn spawn_test_server(
+    pub(super) async fn spawn_test_server(
         store: Arc<HashtreeStore>,
     ) -> Result<(u16, tokio::task::JoinHandle<Result<()>>)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

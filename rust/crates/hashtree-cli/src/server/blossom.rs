@@ -1807,13 +1807,12 @@ pub async fn upload_blob(
         .as_secs();
     let descriptor = make_blob_descriptor(&headers, sha256_hex.clone(), size, content_type, now);
 
-    if state.optimistic_blossom_uploads && optimistic_upload_is_inflight(&sha256_hex) {
-        return upload_descriptor_response(StatusCode::ACCEPTED, &descriptor);
-    }
-
-    // Store public-write blobs in cache storage unless the writer is explicitly
-    // allowed, so untrusted public uploads do not become protected owned data.
-    if state.optimistic_blossom_uploads {
+    // A backup receipt covers the writer's retention claim as well as the bytes.
+    // Only disposable cache uploads can share a hash-only background write.
+    if state.optimistic_blossom_uploads && !is_allowed_author {
+        if optimistic_upload_is_inflight(&sha256_hex) {
+            return upload_descriptor_response(StatusCode::ACCEPTED, &descriptor);
+        }
         let queued_bytes = body.len().max(OPTIMISTIC_UPLOAD_MIN_QUEUE_CHARGE_BYTES);
         if queued_bytes <= state.optimistic_upload_queue_bytes {
             let permits = queued_bytes as u32;
@@ -2754,6 +2753,10 @@ fn mime_to_extension(mime: &str) -> &'static str {
         _ => ".bin",
     }
 }
+
+#[cfg(test)]
+#[path = "blossom_backup_tests.rs"]
+mod backup_tests;
 
 #[cfg(test)]
 mod tests {

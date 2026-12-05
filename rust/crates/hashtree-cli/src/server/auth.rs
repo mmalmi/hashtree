@@ -269,8 +269,7 @@ pub struct AppState {
     pub public_plaintext_reads: bool,
     /// Require untrusted cached blob ingress to look like encrypted CHK blobs.
     pub require_random_untrusted_ingest: bool,
-    /// Return from Blossom upload after validation while storage writes finish in
-    /// a bounded background queue.
+    /// Queue disposable cache uploads after validation. Owned uploads wait for retention.
     pub optimistic_blossom_uploads: bool,
     /// Background upload queue byte budget. Each queued body holds one permit per
     /// byte until the storage write completes.

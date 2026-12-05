@@ -437,8 +437,7 @@ pub struct BlossomConfig {
     /// Require public Blossom and peer-fetched cached blobs to look encrypted.
     #[serde(default = "default_require_random_untrusted_ingest")]
     pub require_random_untrusted_ingest: bool,
-    /// Return from Blossom PUT /upload after validation and queue local storage
-    /// writes in the background.
+    /// Queue public cache uploads in the background. Owned uploads wait for retention.
     #[serde(default = "default_optimistic_uploads")]
     pub optimistic_uploads: bool,
     /// Background write-behind targets for blobs accepted by this server.

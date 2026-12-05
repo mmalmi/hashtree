@@ -2,6 +2,19 @@
 
 This file records performance and behavior experiments without identifying data. Do not store pubkeys, secrets, IP addresses, private hostnames, exact private repo names, or raw content hashes here unless explicitly requested.
 
+## 2026-12-05 — Blossom backup retention with two uploaders
+
+Two authorized uploaders sent the same encrypted tree to a loopback Blossom server with optimistic uploads enabled. The regression test checks one stored payload per hash, both owner listings, deletion by the first uploader, cache eviction and a restore by the second uploader from a restarted server. A separate test interleaves a last-owner release with both single and batch publication through independent store handles.
+
+For the local cost, run `storage_write_bench --mode owned --requests 128 --size 65536 --max-bytes 67108864 --data-dir <scratch>` twice against the same directory. The first run inserts 8 MiB of payloads. The second repeats the same claims. Four paired trials used fresh LMDB directories, alternating build order, on macOS with the same unoptimized Cargo profile. The table shows medians. Wall time includes payload generation. Peak RSS covers the process.
+
+| Workload | Wall before / after | CPU before / after | Peak RSS before / after |
+| --- | --- | --- | --- |
+| First upload | 3.262 / 3.158 s | 1.13 / 1.08 s | 17.73 / 17.85 MiB |
+| Repeat upload | 0.817 / 0.819 s | 0.81 / 0.81 s | 16.55 / 16.64 MiB |
+
+All repeated uploads inserted zero bodies. The first-upload p95 was about 20 ms in both builds. These local measurements cover completed storage writes. Time to a confirmed HTTP receipt also includes queueing and transport.
+
 ## 2026-12-05 - Full-stack `hashtree-nostr` index read-path optimization (TypeScript client/worker + Rust server cache)
 
 We audited the Nostr event archive query path from `@hashtree/nostr` and `@hashtree/index` down through `@hashtree/worker`, `@hashtree/dexie`, `@hashtree/core`, and `hashtree-cli`'s raw blob HTTP cache, benchmarking before and after on macOS ARM64 (Node.js synthetic delayed-store benchmark: 8 ms simulated blob RTT, 64 authors, 1,200 events, 3-run quiet medians).

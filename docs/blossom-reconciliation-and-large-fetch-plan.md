@@ -33,6 +33,26 @@ Relevant code:
 - `rust/crates/hashtree-cli/src/storage.rs`
 - `rust/crates/git-remote-htree/tests/missing_old_chunks.rs`
 
+### Backup retention on an htree node
+
+Drive uses a stock Blossom server or an `htree` node through the same signed
+`PUT /upload` and raw hash reads. The client keeps the root CID and decryption
+keys. A host needs only the blob bytes and the uploader's retention claim.
+
+For an authorized backup writer, `htree` returns a completed upload receipt
+after it has stored the body and committed that writer's claim. Two writers can
+hold claims on one physical blob. Releasing either claim preserves the other
+writer's copy through cache eviction and restart. Optimistic queueing applies
+to disposable public cache uploads. A `HEAD` response proves availability at
+the time of the request. The uploader's Blossom listing establishes whether
+the server records the claim. A restore from an empty client checks the data.
+
+If the node gains configurable buckets, a bucket can name an allocation with a
+capacity and a retention rule. Upload authorization belongs to the ingest path,
+and each serving endpoint selects its read audience. `PoolStore` can place a
+bucket's bytes across disks. An independent backup destination keeps its own
+physical copy. The Blossom contract works with the existing default store.
+
 ### Best Protocol Shape
 
 The best fit is a Blossom-specific exact reconciliation protocol over lexicographically sorted SHA-256 hashes.

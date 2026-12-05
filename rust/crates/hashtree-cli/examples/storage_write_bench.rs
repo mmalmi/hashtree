@@ -5,8 +5,11 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+const BENCH_OWNER: [u8; 32] = [1; 32];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
+    Owned,
     Cached,
     CachedBatch,
 }
@@ -32,14 +35,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut written_hashes = Vec::new();
 
     match config.mode {
-        Mode::Cached => {
+        Mode::Owned | Mode::Cached => {
             for index in 0..config.requests {
                 let data = deterministic_payload(&config.seed, index, config.size);
                 let hash = sha256(&data);
                 let sample_started = Instant::now();
-                store.put_cached_blob(&data)?;
+                if config.mode == Mode::Owned {
+                    let (_, added) = store.put_owned_blob_with_inserted(&data, &BENCH_OWNER)?;
+                    inserted += usize::from(added);
+                } else {
+                    store.put_cached_blob(&data)?;
+                    inserted += 1;
+                }
                 samples.push(sample_started.elapsed());
-                inserted += 1;
                 written_hashes.push(hash);
             }
         }
@@ -100,7 +108,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         let cleanup_started = Instant::now();
         let mut deleted = 0usize;
         for hash in written_hashes {
-            if store.router().delete_sync(&hash)? {
+            let removed = if config.mode == Mode::Owned {
+                store.delete_blossom_blob(&hash, &BENCH_OWNER)?
+            } else {
+                store.router().delete_sync(&hash)?
+            };
+            if removed {
                 deleted += 1;
             }
         }
@@ -145,6 +158,7 @@ impl Config {
                 "--seed" => config.seed = required_value(&mut args, "--seed")?,
                 "--mode" => {
                     config.mode = match required_value(&mut args, "--mode")?.as_str() {
+                        "owned" => Mode::Owned,
                         "cached" => Mode::Cached,
                         "cached-batch" => Mode::CachedBatch,
                         other => return Err(format!("unknown mode: {other}").into()),

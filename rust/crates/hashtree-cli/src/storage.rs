@@ -31,6 +31,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 mod add_cache;
+mod blossom_claims;
 #[cfg(test)]
 mod nested_file_tests;
 #[cfg(all(test, feature = "s3"))]
@@ -3026,6 +3027,7 @@ impl HashtreeStore {
     ) -> Result<(String, bool)> {
         let hash = sha256(data);
         let incoming_bytes = data.len() as u64;
+        let claim_guard = self.lock_blossom_claims(blossom_claims::Access::Publish)?;
         let _retention_guard = self
             .cache_quota
             .protect_retention_hashes(vec![hash])
@@ -3049,6 +3051,7 @@ impl HashtreeStore {
 
         after_body_write();
         self.set_blob_owner_with_size(&hash, pubkey, incoming_bytes)?;
+        drop(claim_guard);
         if inserted {
             if let Err(err) = self.enforce_durable_blob_budget_after_insert(incoming_bytes) {
                 let _ = self.delete_blossom_blob(&hash, pubkey);
@@ -3153,6 +3156,7 @@ impl HashtreeStore {
         if items.is_empty() {
             return Ok(PutManyReport::default());
         }
+        let claim_guard = self.lock_blossom_claims(blossom_claims::Access::Publish)?;
         let _retention_guard = self
             .cache_quota
             .protect_retention_hashes(items.iter().map(|(hash, _)| *hash).collect())
@@ -3170,6 +3174,7 @@ impl HashtreeStore {
         after_body_write();
         let owner_started = Instant::now();
         self.put_blob_owners_for_batch(items, pubkey)?;
+        drop(claim_guard);
         let owner_index_ms = owner_started.elapsed().as_millis();
         let quota_started = Instant::now();
         if report.inserted_bytes > 0 {
@@ -3419,6 +3424,7 @@ impl HashtreeStore {
     /// Add an owner (pubkey) to a blob for Blossom protocol
     /// Multiple users can own the same blob - it's only deleted when all owners remove it
     pub fn set_blob_owner(&self, sha256: &[u8; 32], pubkey: &[u8; 32]) -> Result<()> {
+        let _claim_guard = self.lock_blossom_claims(blossom_claims::Access::Publish)?;
         let _retention_guard = self
             .cache_quota
             .protect_retention_hashes(vec![*sha256])
@@ -3526,6 +3532,7 @@ impl HashtreeStore {
     /// Only deletes the actual blob when no owners remain
     /// Returns true if the blob was actually deleted (no owners left)
     pub fn delete_blossom_blob(&self, sha256: &[u8; 32], pubkey: &[u8; 32]) -> Result<bool> {
+        let _claim_guard = self.lock_blossom_claims(blossom_claims::Access::Release)?;
         let key = Self::blob_owner_key(sha256, pubkey);
         let mut wtxn = self.env.write_txn()?;
 
