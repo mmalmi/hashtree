@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use common::{DirectTransport, FakeReceiver, FakeWallet, Seller, MINT, TARIFF};
 use hashtree_core::{BlobReply, BlobRequest, BlobRoute, Hash, StoreError};
 use hashtree_paid_retrieval::{
-    ClientPolicy, ContentHash, LimitedWallet, PaidBlobRoute, PaidBlobTransport, Reply, Request,
-    RetrievalWallet, SpendingLimit, Tariff,
+    BytePrice, ClientPolicy, ContentHash, LimitedWallet, PaidBlobRoute, PaidBlobTransport, Reply,
+    Request, RetrievalWallet, SpendingLimit, Tariff,
 };
 
 const TWO_MIB: usize = 2 * 1024 * 1024;
@@ -129,6 +129,36 @@ async fn the_prepaid_cap_bounds_what_one_provider_holds() {
     assert_eq!(read(&route, hash).await, Ok(BlobReply::NoResult));
     assert_eq!(route.stats().declined_limit, 1);
     assert_eq!(wallet.payments(), 0);
+}
+
+#[tokio::test]
+async fn top_ups_fit_the_remaining_prepaid_room_in_whole_sats() {
+    let tariff = Tariff {
+        rate: BytePrice::new(1, 1),
+        min_msat: 0,
+    };
+    for (first_price, can_top_up) in [(999, false), (1_000, true), (1_001, true)] {
+        let seller = Seller::with(|config| config.tariff = tariff);
+        let (first, _) = seller.add(1, first_price).await;
+        let (second, _) = seller.add(2, 1_999).await;
+        let wallet = FakeWallet::funded(&seller.mint, 21);
+        let capped = ClientPolicy {
+            max_tariff: tariff,
+            max_prepaid_msat: 2_000,
+            ..policy()
+        };
+        let route = route(&DirectTransport::new(&seller.provider), wallet, capped);
+
+        assert!(matches!(
+            read(&route, first).await.unwrap(),
+            BlobReply::Data(_)
+        ));
+        assert_eq!(seller.receiver.received(), 2);
+        // Spending the first blob's price frees that much room under the cap.
+        let result = read(&route, second).await.unwrap();
+        assert_eq!(matches!(result, BlobReply::Data(_)), can_top_up);
+        assert_eq!(seller.receiver.received(), if can_top_up { 3 } else { 2 });
+    }
 }
 
 #[tokio::test]

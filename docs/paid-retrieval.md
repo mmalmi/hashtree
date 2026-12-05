@@ -187,8 +187,9 @@ Three independent bounds, all on the client:
    It reserves the amount plus the fee ceiling before the wallet is asked,
    and with a `SpendStore` saves what was spent before each payment.
 
-Unresolved tokens count against `max_prepaid_msat`, so a provider cannot
-collect more by leaving payments unanswered.
+Both buyers subtract the positive provider balance and unresolved tokens from
+`max_prepaid_msat`. They round the remaining room down to whole sats and the
+amount needed up. With 999 msat of room the wallet issues no new token.
 
 ### Priorities before real-money use
 
@@ -200,13 +201,10 @@ collect more by leaving payments unanswered.
    test mint. Stop each process immediately after its wallet commits and
    before its local ledger records the result. Retrying the same payment must
    converge on one wallet spend and one durable credit.
-2. Make spending ceilings exact in both buyers. Today Rust and TypeScript
-   round the remaining prepaid room **up** to whole sats. With 999 msat of
-   room they can offer a 1-sat token. Round available room down and required
-   funds up. Test both sides of the 1,000 msat boundary, including outstanding
-   tokens. The daemon wallet also learns its sending fee after issuing a
-   token. Enforce the fee ceiling at issuance before promising a hard
-   lifetime cap including fees.
+2. Enforce the sending fee ceiling at issuance in the daemon wallet. Today
+   the wallet learns its fee after issuing a token. The buyer's prepaid cap
+   limits funds held by the provider. The lifetime wallet budget must also
+   cover fees.
 3. Bound what a restart can write off. Today the first eligible balance a
    provider reports after restart becomes the baseline. Persist enough of
    the last confirmed balance and outstanding debit authorizations to bound
@@ -473,6 +471,21 @@ proposed ways to subsidize retrieval. A sample demonstrates service at that
 instant, even if the provider fetched upstream. It cannot establish storage
 throughout a lease or an independent backup copy. The client keeps its keys
 and chooses independently operated replicas. See the [Blossom retention contract](blossom-reconciliation-and-large-fetch-plan.md#backup-retention-on-an-htree-node).
+
+### Implementation order
+
+1. Start the storage work with an operator-issued grant on the existing
+   Blossom endpoint. Use two uploaders, a shared hash and a controllable
+   clock. Verify duplicate uploads, concurrent quota reservations, restart,
+   expiry and restore before connecting a wallet.
+2. In parallel, expose the wallet's request-keyed send and total-cost limit
+   through the Cashu helper used by Hashtree. Add durable lookup of received
+   payments and run the [payment crash tests](#priorities-before-real-money-use)
+   through the helper.
+3. Join the two paths with one fixed-term purchase on a test mint. Interrupt
+   it between payment and grant activation. A retry must return the original
+   grant with one debit. Once a headless client can purchase and restore,
+   add plan selection and renewal to Drive.
 
 ## Provider ledger
 

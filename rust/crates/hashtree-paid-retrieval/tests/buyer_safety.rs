@@ -290,7 +290,11 @@ async fn a_provider_that_keeps_saying_not_yet_is_bounded_and_settled_later() {
     let (hash, data) = seller.add(1, 4_096).await;
     let wallet = FakeWallet::funded(&seller.mint, 21);
     let transport = DirectTransport::new(&seller.provider);
-    let route = PaidBlobRoute::new("seller", transport, wallet.clone(), policy());
+    let capped = ClientPolicy {
+        max_prepaid_msat: 10_999,
+        ..policy()
+    };
+    let route = PaidBlobRoute::new("seller", transport, wallet.clone(), capped);
 
     // The provider cannot reach its mint: every payment is "not yet".
     seller.receiver.offline.store(true, Ordering::SeqCst);
@@ -302,7 +306,7 @@ async fn a_provider_that_keeps_saying_not_yet_is_bounded_and_settled_later() {
                 .map(|reply| reply == BlobReply::NoResult),
         );
     }
-    // Two top-ups reach the prepaid cap; after that nothing more is paid.
+    // Two unresolved top-ups leave 999 msat of room, too little for another token.
     assert_eq!(wallet.payments(), 2);
     assert_eq!(outcomes.last(), Some(&Ok(true)));
     let account = route.account_state();

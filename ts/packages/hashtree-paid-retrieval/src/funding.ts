@@ -106,7 +106,8 @@ async function fund(core: BuyerCore, quote: Quote | null, carry: boolean): Promi
   // count as money it holds. Negative reported balances must never expand the
   // allowed prepaid ceiling above `maxPrepaidMsat`.
   const positiveBalance = balance > 0n ? balance : 0n;
-  const maxSat = satCeil(saturate(policy.maxPrepaidMsat - positiveBalance - unresolvedMsat(account)));
+  const roomMsat = saturate(policy.maxPrepaidMsat - positiveBalance - unresolvedMsat(account));
+  const maxSat = roomMsat / 1_000n;
   const needSat = satCeil(need);
   const minSat = needSat > terms.minTopupSat ? needSat : terms.minTopupSat;
   if (minSat > maxSat) {

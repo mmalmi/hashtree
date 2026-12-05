@@ -140,6 +140,22 @@ describe('PaidBlobRoute', () => {
     expect(wallet.payments).toBe(0);
   });
 
+  it.each([[999, false], [1_000, true], [1_001, true]] as const)(
+    'fits a whole-sat top-up within %i msat of prepaid room', async (firstPrice, canTopUp) => {
+      const tariff = { rate: { msat: 1n, perBytes: 1n }, minMsat: 0n };
+      const seller = new FakeSeller({ tariff });
+      const first = await seller.add(1, firstPrice);
+      const second = await seller.add(2, 1_999);
+      const wallet = new FakeWallet(seller.mint, 21n);
+      const paid = route(new DirectTransport(seller), wallet, { maxTariff: tariff, maxPrepaidMsat: 2_000n });
+
+      expect((await read(paid, first.hash)).type).toBe('data');
+      expect(seller.received).toBe(2n);
+      expect((await read(paid, second.hash)).type).toBe(canTopUp ? 'data' : 'no-result');
+      expect(seller.received).toBe(canTopUp ? 3n : 2n);
+    },
+  );
+
   it('declines a quote above the accepted tariff', async () => {
     const seller = new FakeSeller({ tariff: { ...TARIFF, minMsat: 5_000n } });
     const { hash } = await seller.add(1, 4_096);

@@ -327,13 +327,16 @@ describe('tokens whose fate is not known', () => {
     const seller = new FakeSeller();
     const { hash } = await seller.add(1, 4_096);
     const wallet = new FakeWallet(seller.mint, 21n);
-    const paid = route(new DirectTransport(seller), wallet);
+    const paid = new PaidBlobRoute({
+      provider: 'seller', transport: new DirectTransport(seller), wallet,
+      policy: { ...POLICY, maxPrepaidMsat: 10_999n },
+    });
 
     // The provider cannot reach its mint: every payment is "not yet".
     seller.offline = true;
     const outcomes = [];
     for (let attempt = 0; attempt < 7; attempt += 1) outcomes.push(await outcome(paid, hash));
-    // Two top-ups reach the prepaid cap; after that nothing more is paid.
+    // Two unresolved top-ups leave 999 msat of room, too little for another token.
     expect(wallet.payments).toBe(2);
     expect(outcomes.at(-1)).toBe('no-result');
     let account = paid.accountState();
