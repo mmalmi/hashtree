@@ -12,6 +12,7 @@ fn main() {
         build.cpp(true).std("c++17").files([
             "native/storage.cpp",
             "native/metadata.cpp",
+            "native/paid.cpp",
             "native/session.cpp",
         ]);
         if library.defines.contains_key("TORRENT_USE_OPENSSL") {

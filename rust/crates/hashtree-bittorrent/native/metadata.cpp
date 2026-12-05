@@ -1,9 +1,11 @@
 #include "internal.hpp"
+#include <libtorrent/bdecode.hpp>
 #include <libtorrent/create_torrent.hpp>
 #include <libtorrent/load_torrent.hpp>
 #include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/settings_pack.hpp>
 #include <libtorrent/write_resume_data.hpp>
+#include <algorithm>
 #include <cstring>
 #include <limits>
 
@@ -39,7 +41,31 @@ metadata::metadata(lt::add_torrent_params p, std::vector<char> b)
     : params(std::move(p)), bytes(std::move(b)) {
     if (!params.ti) throw failure("torrent has no metadata");
     validate(*params.ti);
-    for (auto f : params.ti->layout().file_range()) paths.push_back(params.ti->layout().file_path(f));
+    auto const& fs = params.ti->layout();
+    for (auto f : fs.file_range()) paths.push_back(fs.file_path(f));
+    if (params.ti->v2() && !bytes.empty()) {
+        lt::bdecode_node root;
+        lt::error_code ec;
+        if (lt::bdecode(bytes.data(), bytes.data() + bytes.size(), root, ec) == 0
+            && root.type() == lt::bdecode_node::dict_t) {
+            auto layers = root.dict_find_dict("piece layers");
+            if (layers) {
+                for (auto f : fs.file_range()) {
+                    if (fs.pad_file_at(f) || fs.file_size(f) <= 0) continue;
+                    auto file_root = fs.root(f);
+                    if (file_root.is_all_zeros()) continue;
+                    auto layer = layers.dict_find_string(
+                        lt::string_view(file_root.data(), std::size_t(file_root.size())));
+                    if (layer && layer.string_length() > 0 && (layer.string_length() % 32) == 0) {
+                        auto ptr = layer.string_ptr();
+                        v2_piece_layers.emplace(
+                            int(f),
+                            std::vector<char>(ptr, ptr + layer.string_length()));
+                    }
+                }
+            }
+        }
+    }
     // Only exact topics and the public display name are emitted, never local peers or paths.
     lt::add_torrent_params clean;
     clean.ti = params.ti;
@@ -124,4 +150,85 @@ int ht_meta_file_flags(void const* p, int i) {
 }
 int ht_meta_piece_length(void const* p) { return static_cast<ht::metadata const*>(p)->params.ti->piece_length(); }
 char const* ht_meta_magnet(void const* p) { return static_cast<ht::metadata const*>(p)->magnet.c_str(); }
+int ht_meta_has_v1(void const* p) { return static_cast<ht::metadata const*>(p)->params.ti->v1() ? 1 : 0; }
+int ht_meta_has_v2(void const* p) { return static_cast<ht::metadata const*>(p)->params.ti->v2() ? 1 : 0; }
+int ht_meta_info_hash_v1(void const* p, char* out20) {
+    auto const& ih = static_cast<ht::metadata const*>(p)->params.ti->info_hashes();
+    if (!ih.has_v1()) return 0;
+    std::memcpy(out20, ih.v1.data(), 20);
+    return 1;
+}
+int ht_meta_info_hash_v2(void const* p, char* out32) {
+    auto const& ih = static_cast<ht::metadata const*>(p)->params.ti->info_hashes();
+    if (!ih.has_v2()) return 0;
+    std::memcpy(out32, ih.v2.data(), 32);
+    return 1;
+}
+int ht_meta_num_pieces(void const* p) { return static_cast<ht::metadata const*>(p)->params.ti->num_pieces(); }
+int ht_meta_piece_size(void const* p, int piece) {
+    auto const& ti = *static_cast<ht::metadata const*>(p)->params.ti;
+    if (piece < 0 || piece >= ti.num_pieces()) return -1;
+    return ti.piece_size(libtorrent::piece_index_t(piece));
+}
+int ht_meta_piece_size2(void const* p, int piece) {
+    auto const& ti = *static_cast<ht::metadata const*>(p)->params.ti;
+    if (piece < 0 || piece >= ti.num_pieces()) return -1;
+    return ti.layout().piece_size2(libtorrent::piece_index_t(piece));
+}
+int ht_meta_piece_hash_v1(void const* p, int piece, char* out20) {
+    auto const& ti = *static_cast<ht::metadata const*>(p)->params.ti;
+    if (!ti.v1() || piece < 0 || piece >= ti.num_pieces()) return 0;
+    auto hash = ti.hash_for_piece(libtorrent::piece_index_t(piece));
+    std::memcpy(out20, hash.data(), 20);
+    return 1;
+}
+int ht_meta_file_root_v2(void const* p, int file, char* out32) {
+    auto const& ti = *static_cast<ht::metadata const*>(p)->params.ti;
+    auto const& fs = ti.layout();
+    if (!ti.v2() || file < 0 || file >= ti.num_files()) return 0;
+    auto f = libtorrent::file_index_t(file);
+    if (fs.pad_file_at(f) || fs.file_size(f) <= 0) return 0;
+    auto root = fs.root(f);
+    if (root.is_all_zeros()) return 0;
+    std::memcpy(out32, root.data(), 32);
+    return 1;
+}
+uint64_t ht_meta_file_offset(void const* p, int file) {
+    auto const& ti = *static_cast<ht::metadata const*>(p)->params.ti;
+    if (file < 0 || file >= ti.num_files()) return 0;
+    return std::uint64_t(ti.layout().file_offset(libtorrent::file_index_t(file)));
+}
+size_t ht_meta_file_piece_layer_v2_len(void const* p, int file) {
+    auto const& layers = static_cast<ht::metadata const*>(p)->v2_piece_layers;
+    auto it = layers.find(file);
+    return it == layers.end() ? 0 : it->second.size();
+}
+int ht_meta_file_piece_layer_v2(void const* p, int file, char* out, size_t len) {
+    auto const& layers = static_cast<ht::metadata const*>(p)->v2_piece_layers;
+    auto it = layers.find(file);
+    if (it == layers.end() || it->second.size() != len) return 0;
+    std::memcpy(out, it->second.data(), len);
+    return 1;
+}
+int ht_meta_v2_block_info(void const* p, int piece, int offset, int* file_out,
+    uint64_t* block_index_out, int* block_len_out) {
+    auto const& ti = *static_cast<ht::metadata const*>(p)->params.ti;
+    if (!ti.v2() || piece < 0 || piece >= ti.num_pieces() || offset < 0 || (offset % 16384) != 0)
+        return 0;
+    auto const& fs = ti.layout();
+    auto const pi = libtorrent::piece_index_t(piece);
+    int const psize2 = fs.piece_size2(pi);
+    if (offset >= psize2) return 0;
+    int const blen = std::min(16384, psize2 - offset);
+    auto slices = fs.map_block(pi, offset, blen);
+    if (slices.size() != 1) return 0;
+    auto const& s = slices[0];
+    if (fs.pad_file_at(s.file_index) || s.size != blen || s.offset < 0 || (s.offset % 16384) != 0)
+        return 0;
+    if (fs.root(s.file_index).is_all_zeros()) return 0;
+    *file_out = int(s.file_index);
+    *block_index_out = std::uint64_t(s.offset) / 16384;
+    *block_len_out = blen;
+    return 1;
+}
 }

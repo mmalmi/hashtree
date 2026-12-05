@@ -1,6 +1,7 @@
 #include "internal.hpp"
 #include <libtorrent/alert_types.hpp>
 #include <libtorrent/magnet_uri.hpp>
+#include <libtorrent/peer_class.hpp>
 #include <libtorrent/session.hpp>
 #include <libtorrent/settings_pack.hpp>
 #include <libtorrent/torrent_status.hpp>
@@ -9,7 +10,7 @@
 #include <cstring>
 
 namespace ht {
-lt::settings_pack settings(ht_options const& o, bool seed) {
+lt::settings_pack settings(ht_options const& o, bool seed, bool paid_seller) {
     lt::settings_pack s;
     s.set_str(lt::settings_pack::listen_interfaces, o.listen);
     s.set_str(lt::settings_pack::dht_bootstrap_nodes, o.bootstrap);
@@ -25,7 +26,18 @@ lt::settings_pack settings(ht_options const& o, bool seed) {
     s.set_int(lt::settings_pack::connections_limit, int(o.connections));
     s.set_int(lt::settings_pack::max_peerlist_size, 4000);
     s.set_int(lt::settings_pack::max_paused_peerlist_size, 1000);
-    s.set_int(lt::settings_pack::unchoke_slots_limit, seed ? 8 : 0);
+    if (paid_seller) {
+        s.set_int(lt::settings_pack::allowed_fast_set_size, 0);
+        // Paid sellers start with zero upload slots so libtorrent never
+        // preemptively unchokes a peer on handshake before payment (or
+        // non-ht_pay confirmation when paying_only is false).
+        s.set_int(lt::settings_pack::unchoke_slots_limit, 0);
+    } else {
+        s.set_int(lt::settings_pack::unchoke_slots_limit, seed ? 8 : 0);
+    }
+    if (std::strncmp(o.listen, "127.", 4) == 0 || std::strncmp(o.listen, "[::1]", 5) == 0) {
+        s.set_bool(lt::settings_pack::allow_multiple_connections_per_ip, true);
+    }
     s.set_int(lt::settings_pack::num_optimistic_unchoke_slots, 0);
     s.set_int(lt::settings_pack::upload_rate_limit, int(o.upload_limit));
     s.set_int(lt::settings_pack::download_rate_limit, int(o.download_limit));
@@ -53,6 +65,7 @@ struct operation {
 struct engine {
     std::shared_ptr<source> src;
     std::shared_ptr<cache> data;
+    std::shared_ptr<paid_bridge> paid;
     std::unique_ptr<lt::session> session;
     lt::torrent_handle handle;
     lt::add_torrent_params base;
@@ -63,19 +76,36 @@ struct engine {
     enum class phase { active, pausing, removing } state = phase::active;
     bool recycling() const { return state != phase::active; }
 
-    engine(lt::add_torrent_params p, ht_options const& o, std::shared_ptr<source> source)
-        : src(std::move(source)), data(std::make_shared<cache>()), base(std::move(p)), trackers(o.trackers != 0) {
+    engine(lt::add_torrent_params p, ht_options const& o, std::shared_ptr<source> source,
+        std::shared_ptr<paid_bridge> paid_b = nullptr)
+        : src(std::move(source)), data(std::make_shared<cache>()), paid(std::move(paid_b)),
+          base(std::move(p)), trackers(o.trackers != 0) {
         data->limit = std::size_t(o.cache_bytes);
         if (base.ti) {
             validate(*base.ti);
             if (!src && std::size_t(base.ti->piece_length()) > data->limit)
                 throw failure("piece cache must hold at least one torrent piece");
         }
-        lt::session_params parameters(settings(o, bool(src)));
-        parameters.disk_io_constructor = storage_factory(src, data);
+        bool const is_paid_seller = paid_bridge_is_seller(paid);
+        lt::session_params parameters(settings(o, bool(src), is_paid_seller));
+        parameters.disk_io_constructor = storage_factory(src, data, paid);
         session = std::make_unique<lt::session>(std::move(parameters));
+        if (paid) {
+            session->add_extension(make_paid_session_plugin(paid));
+        }
+        if (is_paid_seller) {
+            auto pci = session->get_peer_class(lt::session_handle::local_peer_class_id);
+            pci.ignore_unchoke_slots = false;
+            session->set_peer_class(lt::session_handle::local_peer_class_id, pci);
+        }
         add();
     }
+
+    ~engine() {
+        if (paid) paid_bridge_shutdown(paid);
+        session.reset();
+    }
+
     void add() {
         auto p = base;
         // No web seeds, embedded magnet peers, or filesystem storage are used by this adapter.
@@ -143,11 +173,6 @@ struct engine {
         return result;
     }
     void recycle(operation const& op, std::size_t required) {
-        // Eviction must also retract the old bitfield. Pause/drain and replace
-        // the torrent handle before dropping bytes; retain verified cached pieces.
-        // Persist each transition before awaiting its alert. Cancellation may
-        // arrive after removal was requested; the next read must finish that
-        // transition, not try to use or remove the old handle a second time.
         if (state == phase::active) {
             std::vector<lt::peer_info> connected;
             handle.get_peer_info(connected);
@@ -244,17 +269,34 @@ operation make_operation(std::uint64_t timeout, ht_cancel_fn fn, void* ctx) {
 extern "C" {
 void* ht_session_open(void const* metadata, ht_options const* opts, ht_file const* files,
     size_t count, ht_read_fn fn, void* ctx) {
+    return ht_session_open_paid(metadata, opts, files, count, fn, ctx, nullptr, nullptr);
+}
+void* ht_session_open_paid(void const* metadata, ht_options const* opts, ht_file const* files,
+    size_t count, ht_read_fn fn, void* ctx, ht_paid_callbacks const* paid_cb, void** bridge_out) {
     ht::clear_error();
+    if (bridge_out) *bridge_out = nullptr;
     try {
         auto src = fn ? ht::make_source(files, count, fn, ctx) : nullptr;
-        return new ht::engine(static_cast<ht::metadata const*>(metadata)->params, *opts, std::move(src));
+        auto paid = paid_cb ? ht::make_paid_bridge(*paid_cb) : nullptr;
+        auto* e = new ht::engine(static_cast<ht::metadata const*>(metadata)->params, *opts,
+            std::move(src), paid);
+        if (bridge_out && paid) *bridge_out = ht::make_paid_bridge_handle(paid);
+        return e;
     } catch (...) { ht::save_error(); return nullptr; }
 }
 void* ht_session_magnet(char const* magnet, ht_options const* opts) {
+    return ht_session_magnet_paid(magnet, opts, nullptr, nullptr);
+}
+void* ht_session_magnet_paid(char const* magnet, ht_options const* opts,
+    ht_paid_callbacks const* paid_cb, void** bridge_out) {
     ht::clear_error();
+    if (bridge_out) *bridge_out = nullptr;
     try {
         auto p = libtorrent::parse_magnet_uri(magnet);
-        return new ht::engine(std::move(p), *opts, nullptr);
+        auto paid = paid_cb ? ht::make_paid_bridge(*paid_cb) : nullptr;
+        auto* e = new ht::engine(std::move(p), *opts, nullptr, paid);
+        if (bridge_out && paid) *bridge_out = ht::make_paid_bridge_handle(paid);
+        return e;
     } catch (...) { ht::save_error(); return nullptr; }
 }
 void* ht_session_metadata(void* ptr, uint64_t timeout, ht_cancel_fn fn, void* ctx) {
@@ -316,6 +358,66 @@ int ht_session_read(void* ptr, int file, uint64_t offset, uint32_t length, char*
             position += std::uint64_t(size);
             copied += std::uint32_t(size);
         }
+        return 0;
+    } catch (...) { ht::save_error(); return -1; }
+}
+int ht_session_has_verified_piece(void* ptr, int32_t piece, char* out, size_t len) {
+    auto& e = *static_cast<ht::engine*>(ptr);
+    std::lock_guard<std::mutex> lock(e.data->mutex);
+    auto it = e.data->pieces.find(piece);
+    if (it == e.data->pieces.end() || !it->second.verified || it->second.data.size() != len)
+        return 0;
+    it->second.age = ++e.data->clock;
+    std::memcpy(out, it->second.data.data(), len);
+    return 1;
+}
+int ht_session_put_verified_piece(void* ptr, int32_t piece, char const* data, size_t len) {
+    ht::clear_error();
+    try {
+        auto& e = *static_cast<ht::engine*>(ptr);
+        auto ti = e.base.ti;
+        if (!ti || e.src || piece < 0 || piece >= ti->num_pieces())
+            throw ht::failure("invalid verified piece index");
+        if (len != std::size_t(ti->piece_size(libtorrent::piece_index_t(piece))))
+            throw ht::failure("verified piece size mismatch");
+        std::lock_guard<std::mutex> lock(e.data->mutex);
+        auto existing = e.data->pieces.find(piece);
+        if (existing != e.data->pieces.end()) {
+            e.data->bytes -= existing->second.data.size();
+            e.data->pieces.erase(existing);
+        }
+        if (len > e.data->limit) throw ht::failure("piece exceeds cache limit");
+        while (len > e.data->limit - e.data->bytes) {
+            auto oldest = std::min_element(e.data->pieces.begin(), e.data->pieces.end(),
+                [](auto const& a, auto const& b) { return a.second.age < b.second.age; });
+            if (oldest == e.data->pieces.end()) throw ht::failure("piece exceeds cache limit");
+            e.data->bytes -= oldest->second.data.size();
+            e.data->pieces.erase(oldest);
+            e.reset_needed = true;
+        }
+        ht::piece entry;
+        entry.data.assign(data, data + len);
+        entry.verified = true;
+        entry.age = ++e.data->clock;
+        e.data->pieces.emplace(piece, std::move(entry));
+        e.data->bytes += len;
+        return 0;
+    } catch (...) { ht::save_error(); return -1; }
+}
+int ht_session_fetch_piece(void* ptr, int32_t piece, char* out, size_t len,
+    uint64_t timeout, ht_cancel_fn fn, void* ctx) {
+    ht::clear_error();
+    try {
+        auto& e = *static_cast<ht::engine*>(ptr);
+        auto ti = e.base.ti;
+        if (!ti || e.src || piece < 0 || piece >= ti->num_pieces())
+            throw ht::failure("invalid torrent piece");
+        auto op = ht::make_operation(timeout, fn, ctx);
+        e.fetch(piece, op);
+        std::lock_guard<std::mutex> lock(e.data->mutex);
+        auto const& entry = e.data->pieces.at(piece);
+        if (!entry.verified || entry.data.size() != len) throw ht::failure("unverified piece");
+        std::memcpy(out, entry.data.data(), len);
         return 0;
     } catch (...) { ht::save_error(); return -1; }
 }

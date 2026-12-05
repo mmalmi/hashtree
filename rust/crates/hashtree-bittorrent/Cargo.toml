@@ -9,7 +9,18 @@ readme = "../../../docs/torrent-bridge-plan.md"
 
 [features]
 default = []
-libtorrent = ["dep:cc", "dep:pkg-config"]
+libtorrent = [
+    "dep:cc",
+    "dep:pkg-config",
+    "dep:hashtree-paid-retrieval",
+    "dep:x25519-dalek",
+    "dep:aes-gcm",
+    "dep:hkdf",
+    "dep:sha2",
+    "dep:sha1",
+    "dep:rand",
+    "dep:hex",
+]
 
 [dependencies]
 hashtree-core.workspace = true
@@ -17,13 +28,22 @@ async-trait.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 futures.workspace = true
+hashtree-paid-retrieval = { workspace = true, optional = true }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"], optional = true }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"], optional = true }
+hkdf = { version = "0.13", optional = true }
+sha2 = { version = "0.11", optional = true }
+sha1 = { version = "0.10", optional = true }
+rand = { version = "0.8", optional = true }
+hex = { workspace = true, optional = true }
 
 [build-dependencies]
 cc = { version = "1", optional = true }
 pkg-config = { version = "0.3", optional = true }
 
 [dev-dependencies]
+hashtree-paid-retrieval = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["full"] }

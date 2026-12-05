@@ -9,9 +9,13 @@ pub use snapshot::{File, Snapshot};
 #[cfg(feature = "libtorrent")]
 mod ffi;
 #[cfg(feature = "libtorrent")]
+mod paid;
+#[cfg(feature = "libtorrent")]
 mod route;
 #[cfg(feature = "libtorrent")]
 mod torrent;
+#[cfg(feature = "libtorrent")]
+pub use paid::{PaidClientConfig, PaidPeerStats, PaidSeedConfig, SellerIdentity, SellerPublicKey};
 #[cfg(feature = "libtorrent")]
 pub use route::{BlobMapping, TorrentRoute};
 #[cfg(feature = "libtorrent")]

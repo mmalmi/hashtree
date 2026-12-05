@@ -72,8 +72,9 @@ struct storage {
 
 class disk final : public lt::disk_interface, public lt::buffer_allocator_interface {
     lt::io_context& io;
-    boost::asio::executor_work_guard<lt::io_context::executor_type> work;
+    std::shared_ptr<boost::asio::executor_work_guard<lt::io_context::executor_type>> work;
     boost::asio::thread_pool worker{1};
+    std::atomic<bool> stopping{false};
     std::atomic<bool> joined{false};
     std::map<std::uint32_t, std::shared_ptr<storage>> stores;
     std::uint32_t next = 0;
@@ -81,7 +82,10 @@ class disk final : public lt::disk_interface, public lt::buffer_allocator_interf
     std::shared_ptr<cache> data;
 public:
     disk(lt::io_context& i, std::shared_ptr<source> s, std::shared_ptr<cache> c)
-        : io(i), work(boost::asio::make_work_guard(i)), src(std::move(s)), data(std::move(c)) {}
+        : io(i),
+          work(std::make_shared<boost::asio::executor_work_guard<lt::io_context::executor_type>>(
+              boost::asio::make_work_guard(i))),
+          src(std::move(s)), data(std::move(c)) {}
     ~disk() override { abort(true); }
     lt::storage_holder new_torrent(lt::storage_params const& p, std::shared_ptr<void> const&) override {
         auto id = next++;
@@ -94,12 +98,29 @@ public:
     void update_stats_counters(lt::counters&) const override {}
     std::vector<lt::open_file_state> get_status(lt::storage_index_t) const override { return {}; }
     void abort(bool wait) override {
-        if (wait && !joined.exchange(true)) worker.join();
-        work.reset();
+        stopping.store(true, std::memory_order_release);
+        if (wait) {
+            if (!joined.exchange(true)) worker.join();
+            work->reset();
+            return;
+        }
+        // Drain already-queued worker jobs onto io_context before releasing the
+        // work guard so no completion handler holding a torrent/storage_holder
+        // outlives disk destruction when session::~session tears down io_context.
+        auto w = work;
+        boost::asio::post(worker, [&io = this->io, w = std::move(w)] {
+            boost::asio::post(io, [w = std::move(w)] { w->reset(); });
+        });
     }
 
     void async_read(lt::storage_index_t s, lt::peer_request const& r,
         std::function<void(lt::disk_buffer_holder, lt::storage_error const&)> done, lt::disk_job_flags_t) override {
+        if (stopping.load(std::memory_order_acquire)) {
+            boost::asio::post(io, [this, done = std::move(done)] {
+                done(lt::disk_buffer_holder(*this, nullptr), io_error());
+            });
+            return;
+        }
         auto st = stores.at(std::uint32_t(s));
         boost::asio::post(worker, [this, st, r, done=std::move(done)] {
             char* buffer = nullptr;
@@ -118,6 +139,10 @@ public:
     bool async_write(lt::storage_index_t s, lt::peer_request const& r, char const* bytes,
         std::shared_ptr<lt::disk_observer>, std::function<void(lt::storage_error const&)> done,
         lt::disk_job_flags_t) override {
+        if (stopping.load(std::memory_order_acquire)) {
+            boost::asio::post(io, [done = std::move(done)] { done(io_error()); });
+            return false;
+        }
         auto st = stores.at(std::uint32_t(s));
         std::vector<char> copy(bytes, bytes + r.length);
         boost::asio::post(worker, [this, st, r, copy=std::move(copy), done=std::move(done)] {
@@ -130,6 +155,10 @@ public:
     void async_hash(lt::storage_index_t s, lt::piece_index_t p, lt::span<lt::sha256_hash> v2,
         lt::disk_job_flags_t flags,
         std::function<void(lt::piece_index_t, lt::sha1_hash const&, lt::storage_error const&)> done) override {
+        if (stopping.load(std::memory_order_acquire)) {
+            boost::asio::post(io, [done = std::move(done), p] { done(p, {}, io_error()); });
+            return;
+        }
         auto st = stores.at(std::uint32_t(s));
         boost::asio::post(worker, [this, st, p, v2, flags, done=std::move(done)] {
             lt::sha1_hash hash;
@@ -149,6 +178,10 @@ public:
     }
     void async_hash2(lt::storage_index_t s, lt::piece_index_t p, int offset, lt::disk_job_flags_t,
         std::function<void(lt::piece_index_t, lt::sha256_hash const&, lt::storage_error const&)> done) override {
+        if (stopping.load(std::memory_order_acquire)) {
+            boost::asio::post(io, [done = std::move(done), p] { done(p, {}, io_error()); });
+            return;
+        }
         auto st = stores.at(std::uint32_t(s));
         boost::asio::post(worker, [this, st, p, offset, done=std::move(done)] {
             lt::sha256_hash hash;
@@ -170,6 +203,10 @@ public:
         boost::asio::post(io, [done] { done(lt::status_t{}, {}); });
     }
     void async_release_files(lt::storage_index_t, std::function<void()> done) override {
+        if (stopping.load(std::memory_order_acquire)) {
+            if (done) boost::asio::post(io, std::move(done));
+            return;
+        }
         boost::asio::post(worker, [this, done] { if (done) boost::asio::post(io, done); });
     }
     void async_stop_torrent(lt::storage_index_t s, std::function<void()> done) override {
@@ -194,6 +231,10 @@ public:
     }
     void async_clear_piece(lt::storage_index_t, lt::piece_index_t p,
         std::function<void(lt::piece_index_t)> done) override {
+        if (stopping.load(std::memory_order_acquire)) {
+            boost::asio::post(io, [done = std::move(done), p] { done(p); });
+            return;
+        }
         auto c = data;
         boost::asio::post(worker, [this, c, p, done] {
             if (c) {
@@ -216,9 +257,13 @@ public:
 #endif
 };
 }
-lt::disk_io_constructor_type storage_factory(std::shared_ptr<source> src, std::shared_ptr<cache> data) {
-    return [src=std::move(src), data=std::move(data)](lt::io_context& io,
+lt::disk_io_constructor_type storage_factory(
+    std::shared_ptr<source> src,
+    std::shared_ptr<cache> data,
+    std::shared_ptr<paid_bridge> paid) {
+    return [src=std::move(src), data=std::move(data), paid=std::move(paid)](lt::io_context& io,
         lt::settings_interface const&, lt::counters&) {
+        if (paid) paid_bridge_attach_io(paid, &io);
         return std::make_unique<disk>(io, src, data);
     };
 }
