@@ -5638,6 +5638,7 @@ mod tests {
             sync: true,
             pack_target_bytes: None,
             pinned_root: None,
+            pack_fd_cache: Arc::new(PackFdCache::default()),
         }
         .prepare_runtime()?;
         Ok((
