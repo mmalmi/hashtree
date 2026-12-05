@@ -50,6 +50,7 @@ fi
 
 printf '%s\n' "$PLAN_OUTPUT" | grep -Fx 'hashtree-fuse' >/dev/null
 printf '%s\n' "$PLAN_OUTPUT" | grep -Fx 'hashtree-collection' >/dev/null
+printf '%s\n' "$PLAN_OUTPUT" | grep -Fx 'hashtree-buckets' >/dev/null
 printf '%s\n' "$PLAN_OUTPUT" | grep -Fx 'hashtree-paid-retrieval' >/dev/null
 printf '%s\n' "$PLAN_OUTPUT" | grep -Fx 'hashtree-cashu-cli' >/dev/null
 printf '%s\n' "$PLAN_OUTPUT" | grep -Fx 'hashtree-lmdb-master-sys' >/dev/null
@@ -64,6 +65,7 @@ fuse_line="$(plan_line hashtree-fuse)"
 fuser_line="$(plan_line hashtree-fuser)"
 config_line="$(plan_line hashtree-config)"
 core_line="$(plan_line hashtree-core)"
+buckets_line="$(plan_line hashtree-buckets)"
 bittorrent_line="$(plan_line hashtree-bittorrent)"
 collection_line="$(plan_line hashtree-collection)"
 nostr_line="$(plan_line hashtree-nostr)"
@@ -78,7 +80,7 @@ heed_line="$(plan_line hashtree-heed)"
 social_graph_heed_line="$(plan_line hashtree-nostr-social-graph-heed)"
 lmdb_line="$(plan_line hashtree-lmdb)"
 
-if [ -z "$fuser_line" ] || [ -z "$fuse_line" ] || [ -z "$core_line" ] || [ -z "$bittorrent_line" ] || [ -z "$collection_line" ] || \
+if [ -z "$fuser_line" ] || [ -z "$fuse_line" ] || [ -z "$core_line" ] || [ -z "$buckets_line" ] || [ -z "$bittorrent_line" ] || [ -z "$collection_line" ] || \
     [ -z "$nostr_line" ] || [ -z "$transport_line" ] || \
     [ -z "$nostr_pubsub_line" ] || [ -z "$cli_line" ] || \
     [ -z "$cashu_cli_line" ] || [ -z "$embedded_line" ] || \
@@ -113,6 +115,11 @@ fi
 
 if [ "$fuse_line" -ge "$cli_line" ]; then
     echo "hashtree-fuse must be published before hashtree-cli" >&2
+    exit 1
+fi
+
+if [ "$core_line" -ge "$buckets_line" ] || [ "$buckets_line" -ge "$cli_line" ]; then
+    echo "hashtree-buckets must be published after core and before hashtree-cli" >&2
     exit 1
 fi
 

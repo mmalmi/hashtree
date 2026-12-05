@@ -302,7 +302,10 @@ async fn operator_grants_enforce_dedup_quotas_downtime_expiry_pins_and_audiences
             tokio::try_join!(alice_client.upload(&bytes), bob_client.upload(&bytes))?;
         }
         // Physical store holds 1 copy of each shared hash (+ 1 private own blob).
-        assert_eq!(store.router().writable_stats()?.count, shared_hashes.len() + 1);
+        assert_eq!(
+            store.router().writable_stats()?.count,
+            shared_hashes.len() + 1
+        );
         assert_eq!(
             buckets.get_grant("op-alice").unwrap().used_bytes,
             shared_total_bytes
@@ -341,7 +344,10 @@ async fn operator_grants_enforce_dedup_quotas_downtime_expiry_pins_and_audiences
             .body(alice_overflow.clone())
             .send()
             .await?;
-        assert_eq!(over_resp.status(), reqwest::StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(
+            over_resp.status(),
+            reqwest::StatusCode::INSUFFICIENT_STORAGE
+        );
         assert!(!store.blob_exists(&sha256(&alice_overflow))?);
 
         // Private "own" blob is never served over public GET/HEAD.
@@ -351,7 +357,10 @@ async fn operator_grants_enforce_dedup_quotas_downtime_expiry_pins_and_audiences
             reqwest::StatusCode::NOT_FOUND
         );
         assert_eq!(
-            http.head(format!("{url}/{priv_hex}")).send().await?.status(),
+            http.head(format!("{url}/{priv_hex}"))
+                .send()
+                .await?
+                .status(),
             reqwest::StatusCode::NOT_FOUND
         );
 
@@ -392,7 +401,10 @@ async fn operator_grants_enforce_dedup_quotas_downtime_expiry_pins_and_audiences
             .send()
             .await?;
         assert_eq!(alice_get.status(), reqwest::StatusCode::OK);
-        assert_eq!(alice_get.bytes().await?.as_ref(), owner_only_blob.as_slice());
+        assert_eq!(
+            alice_get.bytes().await?.as_ref(),
+            owner_only_blob.as_slice()
+        );
 
         let _ = stop.send(());
         task.await??;
@@ -435,7 +447,10 @@ async fn operator_grants_enforce_dedup_quotas_downtime_expiry_pins_and_audiences
         let unique_hex = hex::encode(alice_unique_hash);
         let grace_restore = http.get(format!("{url}/{unique_hex}")).send().await?;
         assert_eq!(grace_restore.status(), reqwest::StatusCode::OK);
-        assert_eq!(grace_restore.bytes().await?.as_ref(), alice_unique.as_slice());
+        assert_eq!(
+            grace_restore.bytes().await?.as_ref(),
+            alice_unique.as_slice()
+        );
 
         let _ = stop.send(());
         task.await??;
@@ -634,7 +649,10 @@ async fn concurrent_http_uploads_and_batches_enforce_quota_without_overshoot() -
         .body(encode_batch(&[&blob_c]))
         .send()
         .await?;
-    assert_eq!(batch_over.status(), reqwest::StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(
+        batch_over.status(),
+        reqwest::StatusCode::INSUFFICIENT_STORAGE
+    );
     assert_eq!(buckets.get_grant("batch-bob").unwrap().used_bytes, 2048);
     assert_eq!(buckets.get_grant("batch-bob").unwrap().reserved_bytes, 0);
     assert!(!store.blob_exists(&sha256(&blob_c))?);
@@ -694,5 +712,158 @@ price_sat = 1000
     assert_eq!(leases.provider_id, "node-test");
     assert_eq!(leases.plans.len(), 1);
     assert_eq!(leases.plans[0].plan_id, "1gb-30d");
+    Ok(())
+}
+
+#[tokio::test]
+async fn existing_install_upgrade_preserves_legacy_config_unbucketed_blobs_and_allowed_npubs(
+) -> Result<()> {
+    use hashtree_buckets::{
+        BucketConfig, BucketManager, ManualClock, PhysicalStoreConfig, RestoreTerms,
+        DEFAULT_BUCKET_HOSTED, DEFAULT_STORE_ID,
+    };
+    // 1. Legacy v0.5.5/v0.5.6 config.toml (zero bucket/lease fields) parses cleanly with defaults.
+    let legacy_toml = r#"
+[server]
+bind_address = "127.0.0.1:8080"
+enable_auth = false
+public_writes = false
+
+[storage]
+data_dir = "/tmp/legacy-htree"
+max_size_gb = 10
+"#;
+    let legacy_cfg: crate::config::Config = toml::from_str(legacy_toml)?;
+    assert_eq!(legacy_cfg.storage.max_size_gb, 10);
+    assert_eq!(legacy_cfg.storage.reserved_non_hosted_gb, 0);
+    assert!(legacy_cfg.storage.stores.is_empty());
+    assert!(legacy_cfg.storage.buckets.is_empty());
+    assert!(legacy_cfg.storage.leases.is_none());
+
+    // 2. Existing on-disk store populated BEFORE BucketManager existed (no buckets/journal.wal).
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(HashtreeStore::with_options_and_backend(
+        dir.path(),
+        None,
+        64 * 1024 * 1024,
+        true,
+        &StorageBackend::Fs,
+    )?);
+    let legacy_author = Keys::generate();
+    let legacy_author_hex = legacy_author.public_key().to_hex();
+    let legacy_author_pk = legacy_author.public_key().to_bytes();
+
+    let pre_existing_blob = b"pre-existing blob stored before buckets existed".to_vec();
+    let pre_existing_hash = sha256(&pre_existing_blob);
+    store.put_blob(&pre_existing_blob)?;
+    store.set_blob_owner(&pre_existing_hash, &legacy_author_pk)?;
+    assert!(!dir.path().join("buckets").exists());
+
+    // 3. Upgrade opens BucketManager in-place without touching existing blobs.
+    let clock = Arc::new(ManualClock::new(1_700_000_000));
+    let buckets = Arc::new(BucketManager::open_with_clock(
+        dir.path().join("buckets"),
+        vec![PhysicalStoreConfig::new(DEFAULT_STORE_ID, 64 * 1024 * 1024)],
+        BucketConfig::default_buckets(),
+        clock.clone(),
+    )?);
+
+    let mut allowed = HashSet::new();
+    allowed.insert(legacy_author_hex.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = HashtreeServer::new(store.clone(), addr.to_string())
+        .with_public_writes(false)
+        .with_allowed_pubkeys(allowed)
+        .with_buckets(buckets.clone());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(server.run_with_listener_until(listener, async {
+        let _ = stopped.await;
+    }));
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Pre-existing unbucketed blob remains readable via GET, HEAD, and /list/<pubkey>/check.
+    let pre_hex = hex::encode(pre_existing_hash);
+    assert_eq!(
+        http.head(format!("{base}/{pre_hex}"))
+            .send()
+            .await?
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        http.get(format!("{base}/{pre_hex}"))
+            .send()
+            .await?
+            .bytes()
+            .await?
+            .as_ref(),
+        pre_existing_blob.as_slice()
+    );
+
+    let client = BlossomClient::new_empty(legacy_author.clone()).with_servers(vec![base.clone()]);
+    assert!(
+        client
+            .unconfirmed_owners_on_server(&base, &[pre_existing_hash].into_iter().collect())
+            .await?
+            .is_empty(),
+        "pre-existing blob ownership must remain confirmed after upgrade"
+    );
+
+    // Allowed author uploads without any storage grant (100% legacy behavior).
+    let fresh_blob = b"new upload from existing allowed_npub without grant".to_vec();
+    let fresh_hash = sha256(&fresh_blob);
+    let fresh_hex = hex::encode(fresh_hash);
+    let upload_resp = http
+        .put(format!("{base}/upload"))
+        .header(
+            "Authorization",
+            blossom_auth(&legacy_author, "upload", Some(&fresh_hex))?,
+        )
+        .header("Content-Type", "application/octet-stream")
+        .body(fresh_blob.clone())
+        .send()
+        .await?;
+    assert!(
+        upload_resp.status().is_success(),
+        "allowed_npub upload failed: {}",
+        upload_resp.status()
+    );
+
+    // Even if an allowed_npub had a temporary grant that expired, allowlist authority still works.
+    let _expired = buckets.issue_operator_grant(
+        Some("temp-grant".into()),
+        DEFAULT_BUCKET_HOSTED,
+        legacy_author_pk,
+        1024,
+        Some(10),
+        RestoreTerms {
+            grace_secs: 5,
+            ..RestoreTerms::default()
+        },
+        None,
+    )?;
+    clock.set(1_700_000_100);
+    let post_expiry_blob = b"upload after temp grant expired for allowed_npub".to_vec();
+    let post_expiry_hex = hex::encode(sha256(&post_expiry_blob));
+    let post_resp = http
+        .put(format!("{base}/upload"))
+        .header(
+            "Authorization",
+            blossom_auth(&legacy_author, "upload", Some(&post_expiry_hex))?,
+        )
+        .header("Content-Type", "application/octet-stream")
+        .body(post_expiry_blob)
+        .send()
+        .await?;
+    assert!(
+        post_resp.status().is_success(),
+        "expired grant must not lock out an existing allowed_npub (got {})",
+        post_resp.status()
+    );
+
+    let _ = stop.send(());
+    task.await??;
     Ok(())
 }

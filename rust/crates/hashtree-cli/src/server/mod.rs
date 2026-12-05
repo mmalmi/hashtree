@@ -16,9 +16,9 @@ mod pooled_store;
 mod request_paths;
 mod root_read_relays;
 mod status_metrics;
-pub mod storage_leases;
 #[cfg(test)]
 mod storage_lease_tests;
+pub mod storage_leases;
 mod ui;
 pub mod ws_relay;
 

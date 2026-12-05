@@ -26,14 +26,15 @@ use hashtree_core::{sha256, DirEntry, HashTree, HashTreeConfig, MemoryStore, Sto
 use nostr::Keys;
 
 use crate::cashu_helper::{CashuLeaseReceiver, DurableCashuHelperClient};
-use crate::paid_retrieval::durable_tests::{find_htree_cashu_binary, fund_local_wallet};
+use crate::paid_retrieval::durable_tests::{
+    find_htree_cashu_binary, fund_local_wallet, TestDurableCashuClient,
+};
 use crate::storage_lease_client::StorageLeaseClient;
 use crate::{HashtreeServer, HashtreeStore};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn end_to_end_paid_storage_leases_on_local_mint_with_crash_capacity_dedup_and_cold_restore(
 ) -> Result<()> {
-    let helper_bin = find_htree_cashu_binary();
     let dir = tempfile::tempdir()?;
     let provider_dir = dir.path().join("provider");
     let alice_dir = dir.path().join("alice");
@@ -57,10 +58,10 @@ async fn end_to_end_paid_storage_leases_on_local_mint_with_crash_capacity_dedup_
     fund_local_wallet(&bob_dir, &mint, &network, 64).await;
     fund_local_wallet(&charlie_dir, &mint, &network, 32).await;
 
-    let alice_cashu = DurableCashuHelperClient::new(&helper_bin, &alice_dir);
-    let bob_cashu = DurableCashuHelperClient::new(&helper_bin, &bob_dir);
-    let charlie_cashu = DurableCashuHelperClient::new(&helper_bin, &charlie_dir);
-    let provider_cashu = DurableCashuHelperClient::new(&helper_bin, &provider_dir);
+    let alice_cashu = TestDurableCashuClient::for_dir(&alice_dir);
+    let bob_cashu = TestDurableCashuClient::for_dir(&bob_dir);
+    let charlie_cashu = TestDurableCashuClient::for_dir(&charlie_dir);
+    let provider_cashu = TestDurableCashuClient::for_dir(&provider_dir);
     let lease_receiver = Arc::new(CashuLeaseReceiver::new(provider_cashu.clone()));
 
     let alice = Keys::generate();
@@ -191,7 +192,9 @@ async fn end_to_end_paid_storage_leases_on_local_mint_with_crash_capacity_dedup_
             52
         );
         assert_eq!(
-            load_mint_balance(&provider_dir, mint.url()).await?.balance_sat,
+            load_mint_balance(&provider_dir, mint.url())
+                .await?
+                .balance_sat,
             12
         );
 
@@ -239,10 +242,14 @@ async fn end_to_end_paid_storage_leases_on_local_mint_with_crash_capacity_dedup_
             52
         );
         assert_eq!(
-            load_mint_balance(&provider_dir, mint.url()).await?.balance_sat,
+            load_mint_balance(&provider_dir, mint.url())
+                .await?
+                .balance_sat,
             24
         );
-        assert!(buckets.list_grants(Some(bob.public_key().to_bytes())).is_empty());
+        assert!(buckets
+            .list_grants(Some(bob.public_key().to_bytes()))
+            .is_empty());
 
         // Restart node from disk (reopen BucketManager & HashtreeStore)!
         drop(buckets);
@@ -284,7 +291,9 @@ async fn end_to_end_paid_storage_leases_on_local_mint_with_crash_capacity_dedup_
             52
         );
         assert_eq!(
-            load_mint_balance(&provider_dir, mint.url()).await?.balance_sat,
+            load_mint_balance(&provider_dir, mint.url())
+                .await?
+                .balance_sat,
             24
         );
 
@@ -308,7 +317,9 @@ async fn end_to_end_paid_storage_leases_on_local_mint_with_crash_capacity_dedup_
             "expected 507 Insufficient Storage, got: {charlie_err}"
         );
         assert_eq!(
-            load_mint_balance(&charlie_dir, mint.url()).await?.balance_sat,
+            load_mint_balance(&charlie_dir, mint.url())
+                .await?
+                .balance_sat,
             32,
             "Charlie's wallet must not be debited when physical capacity is full"
         );
@@ -357,7 +368,9 @@ async fn end_to_end_paid_storage_leases_on_local_mint_with_crash_capacity_dedup_
             40
         );
         assert_eq!(
-            load_mint_balance(&provider_dir, mint.url()).await?.balance_sat,
+            load_mint_balance(&provider_dir, mint.url())
+                .await?
+                .balance_sat,
             36
         );
 
@@ -429,7 +442,10 @@ async fn end_to_end_paid_storage_leases_on_local_mint_with_crash_capacity_dedup_
         assert!(bob_summary["sent"].get("retrieval").is_none());
 
         let provider_summary = provider_cashu.purpose_summary().await?;
-        assert_eq!(provider_summary["received"]["storage-lease"]["amount_sat"], 36);
+        assert_eq!(
+            provider_summary["received"]["storage-lease"]["amount_sat"],
+            36
+        );
         assert!(provider_summary["received"].get("retrieval").is_none());
 
         // Paid retrieval state directory was never even created by storage lease purchases.
@@ -591,9 +607,7 @@ async fn cross_repo_idrive_cli_purchases_syncs_audits_renews_and_cold_restores()
         .as_str()
         .expect("grant_id")
         .to_string();
-    let initial_expiry = bought["grant"]["expires_at"]
-        .as_u64()
-        .expect("expires_at");
+    let initial_expiry = bought["grant"]["expires_at"].as_u64().expect("expires_at");
 
     let replayed = run_idrive(
         &drive_cfg,

@@ -701,16 +701,10 @@ mod tests {
         assert_eq!(lookup["amount_sat"], 16);
 
         // 5. Retrieval spend uses separate purpose ("retrieval") and is distinguishable in purpose_summary.
-        let retrieval_send = send_request(
-            &buyer_dir,
-            "retrieval-pay-1",
-            mint.url(),
-            4,
-            1,
-            "retrieval",
-        )
-        .await
-        .unwrap();
+        let retrieval_send =
+            send_request(&buyer_dir, "retrieval-pay-1", mint.url(), 4, 1, "retrieval")
+                .await
+                .unwrap();
         assert_eq!(retrieval_send["status"], "ok");
         let summary = purpose_summary(&buyer_dir).unwrap();
         assert_eq!(summary["sent"]["storage-lease"]["amount_sat"], 16);

@@ -2847,15 +2847,7 @@ fn test_cli_parses_issue_and_pr_commands() {
         _ => panic!("expected issue list"),
     }
 
-    match Cli::parse_from([
-        "htree",
-        "issue",
-        "view",
-        "3da81b56ad8b",
-        "--json",
-    ])
-    .command
-    {
+    match Cli::parse_from(["htree", "issue", "view", "3da81b56ad8b", "--json"]).command {
         Commands::Issue {
             command:
                 IssueCommands::View {
@@ -2929,7 +2921,15 @@ fn test_cli_parses_issue_and_pr_commands() {
     }
 
     assert!(matches!(
-        Cli::parse_from(["htree", "issue", "resolve", "3da81b56ad8b", "--reason", "Fixed"]).command,
+        Cli::parse_from([
+            "htree",
+            "issue",
+            "resolve",
+            "3da81b56ad8b",
+            "--reason",
+            "Fixed"
+        ])
+        .command,
         Commands::Issue {
             command: IssueCommands::Resolve { .. }
         }

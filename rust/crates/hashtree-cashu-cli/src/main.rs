@@ -327,8 +327,7 @@ async fn main() -> Result<()> {
                 } else {
                     token.ok_or_else(|| anyhow::anyhow!("missing --token or --token-stdin"))?
                 };
-                let result =
-                    durable::receive_reconcile(&data_dir, &mint, &token, &purpose).await?;
+                let result = durable::receive_reconcile(&data_dir, &mint, &token, &purpose).await?;
                 println!("{}", serde_json::to_string(&result)?);
             }
             InternalCommands::LookupReceived { mint, token_hash } => {

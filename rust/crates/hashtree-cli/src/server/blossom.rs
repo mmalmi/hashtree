@@ -482,7 +482,10 @@ fn bucket_error_response(error: hashtree_buckets::BucketError) -> Response<Body>
     blossom_json_error(status, error.to_string())
 }
 
-pub(super) fn optional_blossom_get_caller(headers: &HeaderMap, sha256_hex: &str) -> Option<[u8; 32]> {
+pub(super) fn optional_blossom_get_caller(
+    headers: &HeaderMap,
+    sha256_hex: &str,
+) -> Option<[u8; 32]> {
     if !headers.contains_key(header::AUTHORIZATION) {
         return None;
     }
@@ -1827,7 +1830,9 @@ pub async fn upload_blob(
     // Check write access: allowed_npubs/social graph, active storage grant, or public_writes.
     let is_allowed_author = is_allowed_write_author(&state, &auth.pubkey);
     let use_grant_quota = state.buckets.is_some()
-        && (has_any_grant || preferred_bucket.is_some());
+        && (has_active_grant
+            || (!is_allowed_author && has_any_grant)
+            || preferred_bucket.is_some());
     let track_ownership = is_allowed_author || has_active_grant;
 
     if !is_allowed_author && has_any_grant && !has_active_grant {
@@ -2229,7 +2234,9 @@ async fn upload_decoded_blob_batch(
 
     let is_allowed_author = is_allowed_write_author(&state, &auth.pubkey);
     let use_grant_quota = state.buckets.is_some()
-        && (has_any_grant || preferred_bucket.is_some());
+        && (has_active_grant
+            || (!is_allowed_author && has_any_grant)
+            || preferred_bucket.is_some());
     let track_ownership = is_allowed_author || has_active_grant;
 
     if !is_allowed_author && has_any_grant && !has_active_grant {
@@ -2340,9 +2347,12 @@ async fn upload_decoded_blob_batch(
         let Some(buckets) = state.buckets.as_deref() else {
             return blossom_json_error(StatusCode::INTERNAL_SERVER_ERROR, "Bucket manager missing");
         };
-        let all_encrypted = items.iter().zip(replica_specs.iter()).all(|((_, data), (_, ct))| {
-            is_chk_content_type(ct) && validate_untrusted_blob(data, true).is_ok()
-        });
+        let all_encrypted = items
+            .iter()
+            .zip(replica_specs.iter())
+            .all(|((_, data), (_, ct))| {
+                is_chk_content_type(ct) && validate_untrusted_blob(data, true).is_ok()
+            });
         let sizes: Vec<([u8; 32], u64)> = items
             .iter()
             .map(|(hash, data)| (*hash, data.len() as u64))

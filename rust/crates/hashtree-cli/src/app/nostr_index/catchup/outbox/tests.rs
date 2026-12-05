@@ -98,8 +98,7 @@ impl MockRelay {
                                                 .unwrap();
                                         }
                                         storage.seal().unwrap();
-                                        let mut neg =
-                                            Negentropy::owned(storage, 65_536).unwrap();
+                                        let mut neg = Negentropy::owned(storage, 65_536).unwrap();
                                         let reply = neg
                                             .reconcile(&hex::decode(initial_hex).unwrap())
                                             .unwrap();
@@ -283,7 +282,8 @@ async fn negentropy_skips_downloads_when_already_synced_and_fetches_only_delta()
     let ev3 = sign_note(&author, "note-3-only-on-outbox", 1030);
 
     // Case 1: outbox relay has exact same events we already hold -> 0 REQs, 0 events sent!
-    let synced_relay = MockRelay::start(vec![ev1.clone(), ev2.clone()], MockNegMode::Supported).await;
+    let synced_relay =
+        MockRelay::start(vec![ev1.clone(), ev2.clone()], MockNegMode::Supported).await;
     let session = OutboxSession::from_plan(
         plan_for(&[(author.public_key(), vec![synced_relay.url.clone()])]),
         test_config(),
@@ -294,7 +294,13 @@ async fn negentropy_skips_downloads_when_already_synced_and_fetches_only_delta()
         stored_event_from_nostr_sdk_event(&ev2),
     ];
     let added = session
-        .supplement_author(&author.public_key().to_hex(), &policy, 1000, 1100, &mut known)
+        .supplement_author(
+            &author.public_key().to_hex(),
+            &policy,
+            1000,
+            1100,
+            &mut known,
+        )
         .await;
     assert_eq!(added, 0);
     assert_eq!(synced_relay.stats.neg_opens.load(Ordering::SeqCst), 1);
@@ -313,7 +319,13 @@ async fn negentropy_skips_downloads_when_already_synced_and_fetches_only_delta()
         test_config(),
     );
     let added = session2
-        .supplement_author(&author.public_key().to_hex(), &policy, 1000, 1100, &mut known)
+        .supplement_author(
+            &author.public_key().to_hex(),
+            &policy,
+            1000,
+            1100,
+            &mut known,
+        )
         .await;
     assert_eq!(added, 1);
     assert_eq!(known.len(), 3);
@@ -336,7 +348,13 @@ async fn empty_known_set_skips_negentropy_and_uses_plain_one_rtt_req() {
     let policy = test_policy();
     let mut known = Vec::new();
     let added = session
-        .supplement_author(&author.public_key().to_hex(), &policy, 1000, 1100, &mut known)
+        .supplement_author(
+            &author.public_key().to_hex(),
+            &policy,
+            1000,
+            1100,
+            &mut known,
+        )
         .await;
     assert_eq!(added, 1);
     assert_eq!(known[0].id, ev1.id.to_hex());
@@ -407,7 +425,13 @@ async fn ssrf_guard_rejects_private_relays_when_enforced_and_quarantines() {
     let policy = test_policy();
     let mut known = Vec::new();
     let added = session
-        .supplement_author(&author.public_key().to_hex(), &policy, 1000, 1100, &mut known)
+        .supplement_author(
+            &author.public_key().to_hex(),
+            &policy,
+            1000,
+            1100,
+            &mut known,
+        )
         .await;
     assert_eq!(added, 0);
     assert_eq!(relay.stats.reqs.load(Ordering::SeqCst), 0);
@@ -418,7 +442,12 @@ async fn ssrf_guard_rejects_private_relays_when_enforced_and_quarantines() {
 async fn discovers_relay_lists_from_core_relays_and_quarantines_dead_write_relay() {
     let author = Keys::generate();
     let nip65 = EventBuilder::new(Kind::Custom(nostr_pubsub::RELAY_LIST_KIND), "")
-        .tags(vec![nostr::Tag::parse(["r", "wss://outbox.example.com", "write"]).unwrap()])
+        .tags(vec![nostr::Tag::parse([
+            "r",
+            "wss://outbox.example.com",
+            "write",
+        ])
+        .unwrap()])
         .custom_created_at(Timestamp::from(1500))
         .sign_with_keys(&author)
         .unwrap();
@@ -445,7 +474,13 @@ async fn discovers_relay_lists_from_core_relays_and_quarantines_dead_write_relay
     let policy = test_policy();
     let mut known = Vec::new();
     let added = session
-        .supplement_author(&author.public_key().to_hex(), &policy, 1000, 1100, &mut known)
+        .supplement_author(
+            &author.public_key().to_hex(),
+            &policy,
+            1000,
+            1100,
+            &mut known,
+        )
         .await;
     assert_eq!(added, 0);
     assert!(session.is_quarantined(&dead_url));

@@ -180,10 +180,7 @@ impl AccountState {
                 .map(payment_of)
                 .collect::<io::Result<_>>()?,
             blocked: fields.get("k").map(text_of).transpose()?,
-            resync_cap_msat: fields
-                .get("x")
-                .map(|_| fields.number("x"))
-                .transpose()?,
+            resync_cap_msat: fields.get("x").map(|_| fields.number("x")).transpose()?,
         })
     }
 }

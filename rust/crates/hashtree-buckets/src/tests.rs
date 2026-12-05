@@ -59,7 +59,11 @@ impl StubLeaseReceiver {
 
 #[async_trait]
 impl LeasePaymentReceiver for StubLeaseReceiver {
-    async fn receive(&self, mint_url: &str, token: &str) -> std::result::Result<u64, LeaseReceiveError> {
+    async fn receive(
+        &self,
+        mint_url: &str,
+        token: &str,
+    ) -> std::result::Result<u64, LeaseReceiveError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         {
             let mut flag = self.fail_unavailable_once.lock().unwrap();
@@ -183,7 +187,9 @@ fn two_uploaders_share_hash_with_independent_logical_quotas_and_zero_byte_retrie
     assert_eq!(manager.claim_count_for_hash(&shared_hash), 2);
 
     // Alice deletes her claim: Alice frees logical quota, Bob keeps claim and full logical usage.
-    let released = manager.release_owner_claim(alice, shared_hash, None).unwrap();
+    let released = manager
+        .release_owner_claim(alice, shared_hash, None)
+        .unwrap();
     assert_eq!(released.released_grants, vec![g_alice.grant_id.clone()]);
     assert_eq!(released.remaining_claims_on_hash, 1);
     assert!(!manager.has_owner_claim(&alice, &shared_hash));
@@ -365,7 +371,9 @@ fn expiry_during_downtime_honors_grace_and_preserves_other_grant_and_private_blo
 
         let sweep = manager.sweep_expired().unwrap();
         assert_eq!(sweep.expired_grant_ids, vec!["op-alice".to_string()]);
-        assert!(sweep.unclaimed_hashes.contains(&(DEFAULT_STORE_ID.into(), alice_only)));
+        assert!(sweep
+            .unclaimed_hashes
+            .contains(&(DEFAULT_STORE_ID.into(), alice_only)));
         // Shared hash is still claimed by Bob -> MUST NOT appear in unclaimed_hashes!
         assert!(!sweep
             .unclaimed_hashes
@@ -457,7 +465,8 @@ async fn lease_purchase_reserves_capacity_recovers_after_crash_and_replays_one_d
     let charlie = [0x73u8; 32];
 
     // Physical capacity = 25_000 with 5_000 reserved for non-hosted -> 20_000 sellable!
-    let stores = vec![PhysicalStoreConfig::new(DEFAULT_STORE_ID, 25_000).with_reserved_non_hosted(5_000)];
+    let stores =
+        vec![PhysicalStoreConfig::new(DEFAULT_STORE_ID, 25_000).with_reserved_non_hosted(5_000)];
 
     // 1. Alice quotes 10_000, Bob quotes 10_000 -> Charlie's 10_000 quote fails BEFORE funds!
     let q_alice;
@@ -528,7 +537,9 @@ async fn lease_purchase_reserves_capacity_recovers_after_crash_and_replays_one_d
         // Next attempt redeems, then crashes right before activation!
         let crash = manager
             .settle_lease_purchase_with_hook(&req_alice, &receiver, || {
-                Err(BucketError::Journal("simulated crash before activation".into()))
+                Err(BucketError::Journal(
+                    "simulated crash before activation".into(),
+                ))
             })
             .await;
         assert!(crash.is_err());
@@ -558,7 +569,11 @@ async fn lease_purchase_reserves_capacity_recovers_after_crash_and_replays_one_d
     assert!(!activated.replayed);
     assert_eq!(activated.grant.grant_id, "lease-purch-alice-1");
     assert_eq!(activated.paid_sat, 25);
-    assert_eq!(receiver.call_count(), 2, "must not ask mint again after Redeemed");
+    assert_eq!(
+        receiver.call_count(),
+        2,
+        "must not ask mint again after Redeemed"
+    );
 
     // 4. Replay after lost reply returns exact same grant & expiry with zero extra debit.
     let replayed = manager
@@ -579,7 +594,9 @@ async fn lease_purchase_reserves_capacity_recovers_after_crash_and_replays_one_d
         token: "tok-alice-1".into(),
     };
     assert!(matches!(
-        manager.settle_lease_purchase(&replay_attack, &receiver).await,
+        manager
+            .settle_lease_purchase(&replay_attack, &receiver)
+            .await,
         Err(BucketError::TokenReplay)
     ));
 

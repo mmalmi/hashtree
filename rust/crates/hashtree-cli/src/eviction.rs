@@ -26,8 +26,7 @@ pub fn spawn_background_eviction_task_with_buckets(
         loop {
             ticker.tick().await;
             if let Some(buckets) = buckets.as_deref() {
-                match crate::storage_buckets::run_bucket_expiry_sweep(buckets, store.as_ref())
-                {
+                match crate::storage_buckets::run_bucket_expiry_sweep(buckets, store.as_ref()) {
                     Ok(report) if !report.expired_grant_ids.is_empty() => {
                         tracing::info!(
                             "{} bucket expiry sweep purged {} grant(s), released {} owner claim(s)",

@@ -51,8 +51,14 @@ impl DurableCashuHelperClient {
     }
 
     pub async fn purpose_summary(&self) -> Result<Value> {
-        self.run_json(&[OsString::from("internal"), OsString::from("purpose-summary")], None)
-            .await
+        self.run_json(
+            &[
+                OsString::from("internal"),
+                OsString::from("purpose-summary"),
+            ],
+            None,
+        )
+        .await
     }
 
     async fn run_json(&self, extra_args: &[OsString], stdin: Option<&str>) -> Result<Value> {
@@ -109,9 +115,9 @@ fn parse_sent_payment(value: &Value) -> Result<CashuSentPayment, DurableSendErro
         .ok_or_else(|| DurableSendError::Unavailable("missing mint_url in helper reply".into()))?
         .to_string();
     let unit = value["unit"].as_str().unwrap_or("sat").to_string();
-    let amount_sat = value["amount_sat"]
-        .as_u64()
-        .ok_or_else(|| DurableSendError::Unavailable("missing amount_sat in helper reply".into()))?;
+    let amount_sat = value["amount_sat"].as_u64().ok_or_else(|| {
+        DurableSendError::Unavailable("missing amount_sat in helper reply".into())
+    })?;
     let send_fee_sat = value["send_fee_sat"].as_u64().unwrap_or(0);
     let operation_id = value["operation_id"]
         .as_str()
@@ -303,11 +309,9 @@ impl DurableCashuClient for DurableCashuHelperClient {
             .await
             .map_err(|err| ReceiveError::Unavailable(err.to_string()))?;
         match reply["status"].as_str().unwrap_or("") {
-            "found" => Ok(Some(
-                reply["amount_sat"]
-                    .as_u64()
-                    .ok_or_else(|| ReceiveError::Unavailable("missing amount_sat".into()))?,
-            )),
+            "found" => Ok(Some(reply["amount_sat"].as_u64().ok_or_else(|| {
+                ReceiveError::Unavailable("missing amount_sat".into())
+            })?)),
             "not_found" => Ok(None),
             other => Err(ReceiveError::Unavailable(format!(
                 "unexpected lookup-received status: {other}"

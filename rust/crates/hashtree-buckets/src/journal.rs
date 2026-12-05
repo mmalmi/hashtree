@@ -6,9 +6,7 @@ use std::path::{Path, PathBuf};
 use hashtree_core::sha256;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{
-    hex_bytes_32, Claim, Grant, PurchaseRecord, PurchaseState, StorageQuote,
-};
+use crate::model::{hex_bytes_32, Claim, Grant, PurchaseRecord, PurchaseState, StorageQuote};
 use crate::{BucketError, Result};
 
 const JOURNAL_MAGIC: &str = "HTREE-BUCKETS-WAL-V1";
@@ -206,7 +204,8 @@ impl BucketState {
                 hash,
                 size_bytes,
             } => {
-                self.private_blobs.insert((bucket.clone(), hash), size_bytes);
+                self.private_blobs
+                    .insert((bucket.clone(), hash), size_bytes);
                 self.private_buckets_by_hash
                     .entry(hash)
                     .or_default()
@@ -382,7 +381,10 @@ impl FileBucketJournal {
         }
         fs::rename(&tmp_path, &self.path)?;
         sync_dir(&self.dir)?;
-        let mut reopened = OpenOptions::new().read(true).append(true).open(&self.path)?;
+        let mut reopened = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&self.path)?;
         reopened.seek(SeekFrom::End(0))?;
         self.file = reopened;
         self.written_bytes = buf.len() as u64;
@@ -472,7 +474,9 @@ fn parse_verified_line(line: &str) -> std::result::Result<JournalEntry, String> 
         .ok_or_else(|| "missing checksum separator".to_string())?;
     let expected = record_checksum(payload.as_bytes());
     if checksum != expected {
-        return Err(format!("checksum mismatch (expected {expected}, got {checksum})"));
+        return Err(format!(
+            "checksum mismatch (expected {expected}, got {checksum})"
+        ));
     }
     serde_json::from_str::<JournalEntry>(payload).map_err(|e| format!("invalid json: {e}"))
 }

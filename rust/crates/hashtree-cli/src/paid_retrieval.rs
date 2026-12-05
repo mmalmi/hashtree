@@ -7,11 +7,11 @@
 
 #[cfg(test)]
 mod command_tests;
-#[cfg(test)]
-pub(crate) mod durable_tests;
 mod commands;
 mod config;
 pub mod credit;
+#[cfg(test)]
+pub(crate) mod durable_tests;
 mod http;
 mod spend_store;
 mod status;
@@ -255,8 +255,7 @@ pub async fn start_daemon_with_keys_and_buckets(
     keys: Option<&nostr::Keys>,
     buckets: Option<Arc<BucketManager>>,
 ) -> Result<Option<Arc<DaemonPaidRetrieval>>> {
-    let cashu =
-        start_daemon_cashu(config, data_dir, bind_address, fips, store, buckets).await?;
+    let cashu = start_daemon_cashu(config, data_dir, bind_address, fips, store, buckets).await?;
     let Some(credit) = &config.paid_retrieval.credit else {
         return Ok(cashu);
     };

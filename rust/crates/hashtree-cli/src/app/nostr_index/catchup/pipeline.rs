@@ -43,7 +43,10 @@ where
     CommitFuture: Future<Output = Result<W>>,
 {
     let sources: Vec<S> = sources.into_iter().collect();
-    assert!((1..=8).contains(&sources.len()), "one to eight owned author slots");
+    assert!(
+        (1..=8).contains(&sources.len()),
+        "one to eight owned author slots"
+    );
     let mut next_to_fetch = authors.clone();
     let mut fetching = JoinSet::new();
     let mut ready = BTreeMap::new();

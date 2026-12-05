@@ -1,9 +1,9 @@
 //! Pull request creation via NIP-34 (kind 1618)
 
 use anyhow::{Context, Result};
+use git_remote_htree::nostr_client::resolve_identity;
 #[cfg(test)]
 use git_remote_htree::nostr_client::PullRequestStateFilter;
-use git_remote_htree::nostr_client::resolve_identity;
 use nostr_sdk::prelude::*;
 use std::process::Command;
 use std::time::Duration;

@@ -2,51 +2,329 @@
 //! wallet boundary against a real SQLite-backed CDK `LocalMint` and the real
 //! compiled `htree-cashu` helper binary.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use cashu_service::simulation::{IssuerMode, LocalMint, PaymentNetwork, VirtualClock};
-use cashu_service::{create_topup_quote, load_mint_balance, load_wallet_overview};
+use cashu_service::{
+    create_topup_quote, load_mint_balance, load_wallet_overview, receive_payment_token,
+    revoke_pending_payment, send_payment_token, CashuMintBalance, CashuReceivedPayment,
+    CashuSentPayment,
+};
 use hashtree_buckets::{
     BucketConfig, BucketManager, PhysicalStoreConfig, ReadEndpoint, DEFAULT_BUCKET_OWN,
     DEFAULT_STORE_ID,
 };
 use hashtree_core::{sha256, BlobReply, BlobRequest, BlobRoute, Hash, StoreError};
 use hashtree_paid_retrieval::{
-    AccountState, ClientPolicy, ContentHash, DurableCashuReceiver, DurableCashuWallet, ErrorCode,
+    is_transient_cashu_error, validate_cashu_token_mint, AccountState, ClientPolicy, ContentHash,
+    DurableCashuClient, DurableCashuReceiver, DurableCashuWallet, DurableSendError, ErrorCode,
     FileAccountStore, FileLedgerStore, PaidBlobProvider, PaidBlobRoute, PaidBlobTransport, Payment,
-    PaymentIntent, PaymentReceiver, ProviderConfig, Reply, Request, RetrievalWallet, METHOD_CASHU,
+    PaymentIntent, PaymentReceiver, ProviderConfig, ReceiveError, Reply, Request, RetrievalWallet,
+    METHOD_CASHU,
 };
 
 use crate::cashu_helper::DurableCashuHelperClient;
 use crate::storage_buckets::BucketScopedRoute;
 
-pub(crate) fn find_htree_cashu_binary() -> PathBuf {
-    let exe = std::env::current_exe().expect("current_exe");
-    let target_dir = exe
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("target debug dir");
+pub(crate) fn try_find_htree_cashu_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let target_dir = exe.parent().and_then(|p| p.parent())?;
     let candidate = target_dir.join(if cfg!(windows) {
         "htree-cashu.exe"
     } else {
         "htree-cashu"
     });
     if candidate.is_file() {
-        return candidate;
+        return Some(candidate);
     }
     if let Ok(path) = std::env::var("CASHU_SERVICE_HELPER") {
         let p = PathBuf::from(path);
         if p.is_file() {
-            return p;
+            return Some(p);
         }
     }
-    panic!(
-        "expected compiled htree-cashu binary at {} (run `cargo build -p hashtree-cashu-cli` first)",
-        candidate.display()
-    );
+    None
+}
+
+pub(crate) fn find_htree_cashu_binary() -> PathBuf {
+    try_find_htree_cashu_binary().unwrap_or_else(|| {
+        panic!(
+            "expected compiled htree-cashu binary (run `cargo build -p hashtree-cashu-cli` first)"
+        )
+    })
+}
+
+#[derive(Default)]
+struct InProcessWalletState {
+    sends: BTreeMap<String, (String, CashuSentPayment)>,
+    received: BTreeMap<(String, String), (String, u64)>,
+}
+
+/// In-process `DurableCashuClient` fallback used ONLY when `target/debug/htree-cashu`
+/// has not been compiled yet (e.g. `scripts/release-gate.sh --lane rust`, which runs
+/// `--exclude hashtree-cashu-cli`). Whenever `htree-cashu` is built, tests run the
+/// real compiled subprocess binary.
+#[derive(Clone)]
+pub(crate) struct InProcessDurableCashuClient {
+    data_dir: PathBuf,
+    state: Arc<Mutex<InProcessWalletState>>,
+}
+
+impl InProcessDurableCashuClient {
+    fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+            state: Arc::new(Mutex::new(InProcessWalletState::default())),
+        }
+    }
+
+    fn purpose_summary(&self) -> serde_json::Value {
+        let state = self.state.lock().unwrap();
+        let mut sent = serde_json::Map::new();
+        for (purpose, payment) in state.sends.values() {
+            let entry = sent.entry(purpose.clone()).or_insert_with(
+                || serde_json::json!({ "count": 0u64, "amount_sat": 0u64, "fee_sat": 0u64 }),
+            );
+            entry["count"] = serde_json::json!(entry["count"].as_u64().unwrap_or(0) + 1);
+            entry["amount_sat"] =
+                serde_json::json!(entry["amount_sat"].as_u64().unwrap_or(0) + payment.amount_sat);
+            entry["fee_sat"] =
+                serde_json::json!(entry["fee_sat"].as_u64().unwrap_or(0) + payment.send_fee_sat);
+        }
+        let mut received = serde_json::Map::new();
+        for (purpose, amount) in state.received.values() {
+            let entry = received
+                .entry(purpose.clone())
+                .or_insert_with(|| serde_json::json!({ "count": 0u64, "amount_sat": 0u64 }));
+            entry["count"] = serde_json::json!(entry["count"].as_u64().unwrap_or(0) + 1);
+            entry["amount_sat"] =
+                serde_json::json!(entry["amount_sat"].as_u64().unwrap_or(0) + *amount);
+        }
+        serde_json::json!({ "sent": sent, "received": received })
+    }
+}
+
+fn norm_mint(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+#[async_trait]
+impl DurableCashuClient for InProcessDurableCashuClient {
+    async fn send_request(
+        &self,
+        request_id: &str,
+        mint_url: &str,
+        amount_sat: u64,
+        max_fee_sat: u64,
+        purpose: &str,
+    ) -> Result<CashuSentPayment, DurableSendError> {
+        if let Some((_, existing)) = self.state.lock().unwrap().sends.get(request_id).cloned() {
+            return Ok(existing);
+        }
+        let sent = send_payment_token(&self.data_dir, mint_url, amount_sat)
+            .await
+            .map_err(|err| {
+                let msg = format!("{err:#}");
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("insufficient") || lower.contains("not enough") {
+                    DurableSendError::InsufficientFunds
+                } else if is_transient_cashu_error(&msg) {
+                    DurableSendError::Unavailable(msg)
+                } else {
+                    DurableSendError::Rejected(msg)
+                }
+            })?;
+        if sent.send_fee_sat > max_fee_sat {
+            let _ =
+                revoke_pending_payment(&self.data_dir, &sent.mint_url, &sent.operation_id).await;
+            return Err(DurableSendError::FeeExceeded {
+                send_fee_sat: sent.send_fee_sat,
+                max_fee_sat,
+            });
+        }
+        self.state
+            .lock()
+            .unwrap()
+            .sends
+            .insert(request_id.to_string(), (purpose.to_string(), sent.clone()));
+        Ok(sent)
+    }
+
+    async fn recover_send(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<CashuSentPayment>, DurableSendError> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .sends
+            .get(request_id)
+            .map(|(_, p)| p.clone()))
+    }
+
+    async fn revoke_payment(&self, mint_url: &str, operation_id: &str) -> Result<(), String> {
+        revoke_pending_payment(&self.data_dir, mint_url, operation_id)
+            .await
+            .map(|_| ())
+            .map_err(|err| format!("{err:#}"))
+    }
+
+    async fn mint_balance(&self, mint_url: &str) -> Result<CashuMintBalance, String> {
+        load_mint_balance(&self.data_dir, mint_url)
+            .await
+            .map_err(|err| format!("{err:#}"))
+    }
+
+    async fn receive_reconcile(
+        &self,
+        mint_url: &str,
+        token: &str,
+        purpose: &str,
+    ) -> Result<CashuReceivedPayment, ReceiveError> {
+        validate_cashu_token_mint(mint_url, token)?;
+        let key = (norm_mint(mint_url), hex::encode(sha256(token.as_bytes())));
+        if let Some((_, amount)) = self.state.lock().unwrap().received.get(&key).cloned() {
+            return Ok(CashuReceivedPayment {
+                mint_url: mint_url.to_string(),
+                unit: "sat".to_string(),
+                amount_sat: amount,
+            });
+        }
+        match receive_payment_token(&self.data_dir, token).await {
+            Ok(received) => {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .received
+                    .insert(key, (purpose.to_string(), received.amount_sat));
+                Ok(received)
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if is_transient_cashu_error(&msg) {
+                    Err(ReceiveError::Unavailable(msg))
+                } else {
+                    Err(ReceiveError::Rejected(msg))
+                }
+            }
+        }
+    }
+
+    async fn lookup_received(
+        &self,
+        mint_url: &str,
+        token_hash_hex: &str,
+    ) -> Result<Option<u64>, ReceiveError> {
+        let key = (norm_mint(mint_url), token_hash_hex.to_ascii_lowercase());
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .received
+            .get(&key)
+            .map(|(_, a)| *a))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum TestDurableCashuClient {
+    Helper(DurableCashuHelperClient),
+    InProcess(InProcessDurableCashuClient),
+}
+
+impl TestDurableCashuClient {
+    pub(crate) fn for_dir(data_dir: impl Into<PathBuf>) -> Self {
+        let data_dir = data_dir.into();
+        if let Some(bin) = try_find_htree_cashu_binary() {
+            Self::Helper(DurableCashuHelperClient::new(bin, data_dir))
+        } else if std::env::var("REQUIRE_HTREE_CASHU_BIN").is_ok() {
+            panic!("REQUIRE_HTREE_CASHU_BIN is set but compiled htree-cashu binary was not found");
+        } else {
+            Self::InProcess(InProcessDurableCashuClient::new(data_dir))
+        }
+    }
+
+    pub(crate) async fn purpose_summary(&self) -> anyhow::Result<serde_json::Value> {
+        match self {
+            Self::Helper(h) => h.purpose_summary().await,
+            Self::InProcess(ip) => Ok(ip.purpose_summary()),
+        }
+    }
+}
+
+#[async_trait]
+impl DurableCashuClient for TestDurableCashuClient {
+    async fn send_request(
+        &self,
+        request_id: &str,
+        mint_url: &str,
+        amount_sat: u64,
+        max_fee_sat: u64,
+        purpose: &str,
+    ) -> Result<CashuSentPayment, DurableSendError> {
+        match self {
+            Self::Helper(h) => {
+                h.send_request(request_id, mint_url, amount_sat, max_fee_sat, purpose)
+                    .await
+            }
+            Self::InProcess(ip) => {
+                ip.send_request(request_id, mint_url, amount_sat, max_fee_sat, purpose)
+                    .await
+            }
+        }
+    }
+
+    async fn recover_send(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<CashuSentPayment>, DurableSendError> {
+        match self {
+            Self::Helper(h) => h.recover_send(request_id).await,
+            Self::InProcess(ip) => ip.recover_send(request_id).await,
+        }
+    }
+
+    async fn revoke_payment(&self, mint_url: &str, operation_id: &str) -> Result<(), String> {
+        match self {
+            Self::Helper(h) => h.revoke_payment(mint_url, operation_id).await,
+            Self::InProcess(ip) => ip.revoke_payment(mint_url, operation_id).await,
+        }
+    }
+
+    async fn mint_balance(&self, mint_url: &str) -> Result<CashuMintBalance, String> {
+        match self {
+            Self::Helper(h) => h.mint_balance(mint_url).await,
+            Self::InProcess(ip) => ip.mint_balance(mint_url).await,
+        }
+    }
+
+    async fn receive_reconcile(
+        &self,
+        mint_url: &str,
+        token: &str,
+        purpose: &str,
+    ) -> Result<CashuReceivedPayment, ReceiveError> {
+        match self {
+            Self::Helper(h) => h.receive_reconcile(mint_url, token, purpose).await,
+            Self::InProcess(ip) => ip.receive_reconcile(mint_url, token, purpose).await,
+        }
+    }
+
+    async fn lookup_received(
+        &self,
+        mint_url: &str,
+        token_hash_hex: &str,
+    ) -> Result<Option<u64>, ReceiveError> {
+        match self {
+            Self::Helper(h) => h.lookup_received(mint_url, token_hash_hex).await,
+            Self::InProcess(ip) => ip.lookup_received(mint_url, token_hash_hex).await,
+        }
+    }
 }
 
 pub(crate) async fn fund_local_wallet(
@@ -98,7 +376,6 @@ impl PaidBlobTransport for DirectTransport {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_cashu_boundary_recovers_buyer_and_seller_crashes_on_local_mint() {
-    let helper_bin = find_htree_cashu_binary();
     let temp = tempfile::tempdir().unwrap();
     let buyer_dir = temp.path().join("buyer");
     let seller_dir = temp.path().join("seller");
@@ -115,8 +392,8 @@ async fn durable_cashu_boundary_recovers_buyer_and_seller_crashes_on_local_mint(
     .unwrap();
     fund_local_wallet(&buyer_dir, &mint, &network, 64).await;
 
-    let buyer_helper = DurableCashuHelperClient::new(&helper_bin, &buyer_dir);
-    let seller_helper = DurableCashuHelperClient::new(&helper_bin, &seller_dir);
+    let buyer_helper = TestDurableCashuClient::for_dir(&buyer_dir);
+    let seller_helper = TestDurableCashuClient::for_dir(&seller_dir);
     let buyer_wallet = Arc::new(DurableCashuWallet::new(
         buyer_helper.clone(),
         vec![mint.url().to_string()],
@@ -153,8 +430,10 @@ async fn durable_cashu_boundary_recovers_buyer_and_seller_crashes_on_local_mint(
         None,
     ));
 
-    let mut provider_config =
-        ProviderConfig::new(crate::paid_retrieval::DEFAULT_TARIFF, vec![mint.url().to_string()]);
+    let mut provider_config = ProviderConfig::new(
+        crate::paid_retrieval::DEFAULT_TARIFF,
+        vec![mint.url().to_string()],
+    );
     provider_config.grace_msat = 0;
     provider_config.min_topup_sat = 1;
     let ledger_dir = temp.path().join("seller-ledger");
@@ -191,8 +470,12 @@ async fn durable_cashu_boundary_recovers_buyer_and_seller_crashes_on_local_mint(
         htl: 1,
         payment: None,
     };
-    let priv_reply = Reply::decode(&provider.handle(Some("peer-buyer"), &priv_req.encode()).await)
-        .unwrap();
+    let priv_reply = Reply::decode(
+        &provider
+            .handle(Some("peer-buyer"), &priv_req.encode())
+            .await,
+    )
+    .unwrap();
     assert!(matches!(priv_reply, Reply::NoResult { .. }));
     assert_eq!(reads.load(Ordering::SeqCst), 0);
 
@@ -301,7 +584,10 @@ async fn durable_cashu_boundary_recovers_buyer_and_seller_crashes_on_local_mint(
         .await
         .unwrap();
     // Mint redeems & records in seller's durable WAL, simulating crash before provider ledger commits!
-    let redeemed_sat = seller_receiver.receive(mint.url(), &tok2.token).await.unwrap();
+    let redeemed_sat = seller_receiver
+        .receive(mint.url(), &tok2.token)
+        .await
+        .unwrap();
     assert_eq!(redeemed_sat, 4);
     assert_eq!(
         seller_receiver
@@ -334,9 +620,7 @@ async fn durable_cashu_boundary_recovers_buyer_and_seller_crashes_on_local_mint(
     let dead_addr = dead_listener.local_addr().unwrap();
     drop(dead_listener);
     let dead_mint = format!("http://{dead_addr}");
-    let raw_v3 = format!(
-        r#"{{"token":[{{"mint":"{dead_mint}","proofs":[]}}],"unit":"sat"}}"#
-    );
+    let raw_v3 = format!(r#"{{"token":[{{"mint":"{dead_mint}","proofs":[]}}],"unit":"sat"}}"#);
     use base64::Engine;
     let fake_dead_token = format!(
         "cashuA{}",
@@ -345,7 +629,10 @@ async fn durable_cashu_boundary_recovers_buyer_and_seller_crashes_on_local_mint(
     let dead_provider = PaidBlobProvider::new(
         scoped_route,
         seller_receiver.clone(),
-        ProviderConfig::new(crate::paid_retrieval::DEFAULT_TARIFF, vec![dead_mint.clone()]),
+        ProviderConfig::new(
+            crate::paid_retrieval::DEFAULT_TARIFF,
+            vec![dead_mint.clone()],
+        ),
     );
     let dead_pay = Request::Pay {
         account: None,
@@ -356,9 +643,12 @@ async fn durable_cashu_boundary_recovers_buyer_and_seller_crashes_on_local_mint(
             token: fake_dead_token,
         },
     };
-    let dead_reply =
-        Reply::decode(&dead_provider.handle(Some("peer-buyer"), &dead_pay.encode()).await)
-            .unwrap();
+    let dead_reply = Reply::decode(
+        &dead_provider
+            .handle(Some("peer-buyer"), &dead_pay.encode())
+            .await,
+    )
+    .unwrap();
     match dead_reply {
         Reply::Error {
             code: ErrorCode::Retry,

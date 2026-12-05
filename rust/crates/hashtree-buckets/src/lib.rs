@@ -94,7 +94,9 @@ pub enum BucketError {
     GrantExpired,
     #[error("storage grant quota exceeded: needs {required} bytes, limit is {quota} bytes")]
     QuotaExceeded { required: u64, quota: u64 },
-    #[error("physical store capacity exceeded: needs {required} bytes, available is {available} bytes")]
+    #[error(
+        "physical store capacity exceeded: needs {required} bytes, available is {available} bytes"
+    )]
     PhysicalCapacityExceeded { required: u64, available: u64 },
     #[error("bucket requires encrypted/high-entropy blobs")]
     EncryptionRequired,

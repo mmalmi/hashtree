@@ -327,11 +327,11 @@ impl OutboxSession {
             return None;
         }
         let conn_lock = self.relay_conn(relay);
-        let mut conn = match tokio::time::timeout(self.config.author_timeout, conn_lock.lock()).await
-        {
-            Ok(guard) => guard,
-            Err(_) => return None,
-        };
+        let mut conn =
+            match tokio::time::timeout(self.config.author_timeout, conn_lock.lock()).await {
+                Ok(guard) => guard,
+                Err(_) => return None,
+            };
         if self.is_quarantined(relay) {
             return None;
         }

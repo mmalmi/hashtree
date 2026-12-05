@@ -21,9 +21,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::server::blossom::BLOSSOM_AUTH_KIND;
-use crate::server::storage_leases::{
-    PurchaseHttpRequest, QuoteHttpRequest, StorageTermsResponse,
-};
+use crate::server::storage_leases::{PurchaseHttpRequest, QuoteHttpRequest, StorageTermsResponse};
 
 const PURCHASE_WAL_HEADER: &str = "HTREE-LEASE-CLIENT-WAL-V1";
 pub const STORAGE_LEASES_DIR: &str = "storage-leases";
@@ -151,7 +149,8 @@ fn persist_purchase(data_dir: &Path, rec: &LocalPurchaseRecord) -> Result<()> {
     let payload = serde_json::to_string(rec)?;
     let checksum = hex::encode(sha256(payload.as_bytes()));
     writeln!(file, "{checksum}\t{payload}")?;
-    file.sync_data().context("failed to sync lease client WAL")?;
+    file.sync_data()
+        .context("failed to sync lease client WAL")?;
     Ok(())
 }
 
@@ -279,8 +278,7 @@ impl StorageLeaseClient {
     ) -> Result<PurchaseOutcome> {
         let base = normalize_url(server_url);
         let wallet_req_id = format!("lease:{purchase_id}");
-        let existing = load_local_purchases(&self.data_dir)?
-            .remove(purchase_id);
+        let existing = load_local_purchases(&self.data_dir)?.remove(purchase_id);
 
         let mut record = match existing {
             Some(rec) => rec,

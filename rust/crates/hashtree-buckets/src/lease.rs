@@ -27,7 +27,11 @@ pub enum LeaseReceiveError {
 /// ledger so lease debits never silently draw down a buyer's retrieval balance.
 #[async_trait]
 pub trait LeasePaymentReceiver: Send + Sync {
-    async fn receive(&self, mint_url: &str, token: &str) -> std::result::Result<u64, LeaseReceiveError>;
+    async fn receive(
+        &self,
+        mint_url: &str,
+        token: &str,
+    ) -> std::result::Result<u64, LeaseReceiveError>;
 
     async fn already_received(
         &self,
@@ -113,7 +117,9 @@ impl BucketManager {
             .plans
             .iter()
             .find(|p| p.plan_id == request.plan_id)
-            .ok_or_else(|| BucketError::InvalidQuote(format!("unknown plan '{}'", request.plan_id)))?;
+            .ok_or_else(|| {
+                BucketError::InvalidQuote(format!("unknown plan '{}'", request.plan_id))
+            })?;
         if plan.quota_bytes == 0 || plan.term_secs == 0 || plan.price_sat == 0 {
             return Err(BucketError::InvalidConfig(format!(
                 "plan '{}' must have positive quota_bytes, term_secs, and price_sat",
@@ -286,9 +292,7 @@ impl BucketManager {
                 }
                 match existing.status {
                     PurchaseState::Activated {
-                        grant_id,
-                        paid_sat,
-                        ..
+                        grant_id, paid_sat, ..
                     } => {
                         let grant = inner
                             .state
@@ -510,9 +514,7 @@ impl BucketManager {
         // Guard against concurrent duplicate caller finishing activation first.
         if let Some(existing) = inner.state.purchases.get(&request.purchase_id) {
             if let PurchaseState::Activated {
-                grant_id,
-                paid_sat,
-                ..
+                grant_id, paid_sat, ..
             } = &existing.status
             {
                 let grant = inner
@@ -647,8 +649,10 @@ impl BucketManager {
     pub fn grant_allows_restore(&self, grant_id: &str) -> bool {
         let now = self.now_unix_secs();
         let inner = self.lock_inner();
-        inner.state.grants.get(grant_id).is_some_and(|g| {
-            matches!(g.state_at(now), GrantState::Active | GrantState::Grace)
-        })
+        inner
+            .state
+            .grants
+            .get(grant_id)
+            .is_some_and(|g| matches!(g.state_at(now), GrantState::Active | GrantState::Grace))
     }
 }

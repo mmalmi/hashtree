@@ -5,8 +5,8 @@ use hashtree_cli::config::{
     pubkey_bytes,
 };
 use hashtree_cli::{
-    Config, FetchConfig, FetchProgress, Fetcher, HashtreeServer,
-    HashtreeStore, NostrKeys, NostrResolverConfig, NostrRootResolver, NostrToBech32, RootResolver,
+    Config, FetchConfig, FetchProgress, Fetcher, HashtreeServer, HashtreeStore, NostrKeys,
+    NostrResolverConfig, NostrRootResolver, NostrToBech32, RootResolver,
     BACKGROUND_EVICTION_INTERVAL, PRIORITY_OTHER,
 };
 use hashtree_core::{
@@ -654,25 +654,26 @@ fn run_command(
                 )?;
                 Some(manager)
             };
-            let paid_retrieval = match hashtree_cli::paid_retrieval::start_daemon_with_keys_and_buckets(
-                &config,
-                &data_dir,
-                &bind_address,
-                fips_handle.as_ref(),
-                &store,
-                Some(&keys),
-                buckets.clone(),
-            )
-            .await
-            {
-                Ok(paid) => paid,
-                Err(error) => {
-                    if let Some(handle) = &fips_handle {
-                        handle.shutdown().await;
+            let paid_retrieval =
+                match hashtree_cli::paid_retrieval::start_daemon_with_keys_and_buckets(
+                    &config,
+                    &data_dir,
+                    &bind_address,
+                    fips_handle.as_ref(),
+                    &store,
+                    Some(&keys),
+                    buckets.clone(),
+                )
+                .await
+                {
+                    Ok(paid) => paid,
+                    Err(error) => {
+                        if let Some(handle) = &fips_handle {
+                            handle.shutdown().await;
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
-                }
-            };
+                };
             let nostr_cache =
                 hashtree_cli::fips_transport::new_daemon_nostr_cache(store.store_arc());
             let retained_nostr_cache = if pool_audit_read_only {
@@ -2701,8 +2702,9 @@ fn run_command(
                             println!("{}", serde_json::to_string_pretty(&receipt)?);
                         }
                         LeaseCommands::Status { server, json } => {
-                            let local =
-                                hashtree_cli::storage_lease_client::load_local_purchases(&data_dir)?;
+                            let local = hashtree_cli::storage_lease_client::load_local_purchases(
+                                &data_dir,
+                            )?;
                             let remote = if let Some(ref srv) = server {
                                 let (keys, _) = ensure_keys()?;
                                 Some(lease_client.fetch_grants(srv, &keys).await?)
@@ -2813,14 +2815,8 @@ fn run_command(
                 relays,
                 json,
             } => {
-                super::issue::list_issues(
-                    repo.as_deref(),
-                    state,
-                    label.as_deref(),
-                    &relays,
-                    json,
-                )
-                .await?;
+                super::issue::list_issues(repo.as_deref(), state, label.as_deref(), &relays, json)
+                    .await?;
             }
             IssueCommands::View {
                 id,

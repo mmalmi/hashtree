@@ -225,13 +225,10 @@ async fn fetch_relay_lists_from_one_core_relay(
                         break;
                     }
                     if let Some(raw_event) = parts.get(2) {
-                        if let Ok(event) =
-                            serde_json::from_value::<nostr::Event>(raw_event.clone())
+                        if let Ok(event) = serde_json::from_value::<nostr::Event>(raw_event.clone())
                         {
-                            if matches!(
-                                event.kind.as_u16(),
-                                RELAY_LIST_KIND | CONTACT_LIST_KIND
-                            ) && author_set.contains(event.pubkey.to_hex().as_str())
+                            if matches!(event.kind.as_u16(), RELAY_LIST_KIND | CONTACT_LIST_KIND)
+                                && author_set.contains(event.pubkey.to_hex().as_str())
                                 && event.verify().is_ok()
                             {
                                 out.push(event);
@@ -347,8 +344,7 @@ pub(super) async fn reconcile_negentropy(
         };
         match parts.first().and_then(|v| v.as_str()) {
             Some("NEG-MSG")
-                if parts.get(1).and_then(|v| v.as_str()) == Some(sub_id)
-                    && parts.len() >= 3 =>
+                if parts.get(1).and_then(|v| v.as_str()) == Some(sub_id) && parts.len() >= 3 =>
             {
                 rounds += 1;
                 ensure!(rounds <= MAX_NEG_ROUNDS, "negentropy round limit exceeded");
@@ -385,9 +381,7 @@ pub(super) async fn reconcile_negentropy(
                     }
                 }
             }
-            Some("NEG-ERR" | "CLOSED")
-                if parts.get(1).and_then(|v| v.as_str()) == Some(sub_id) =>
-            {
+            Some("NEG-ERR" | "CLOSED") if parts.get(1).and_then(|v| v.as_str()) == Some(sub_id) => {
                 return Ok(NegOutcome::Unsupported);
             }
             Some("NOTICE") => {
@@ -573,10 +567,7 @@ async fn run_verified_req(
             }
             Some("EOSE") => break,
             Some("CLOSED") => {
-                let reason = parts
-                    .get(2)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("closed");
+                let reason = parts.get(2).and_then(|v| v.as_str()).unwrap_or("closed");
                 bail!("outbox relay CLOSED subscription: {reason}");
             }
             _ => {}

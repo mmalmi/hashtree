@@ -578,9 +578,9 @@ async fn restart_with_bounded_resync_cap_limits_writeoff_and_blocks_theft() {
 
 #[tokio::test]
 async fn funded_read_finishes_under_concurrent_quote_load_with_zero_quote_body_reads() {
-    use std::sync::atomic::AtomicUsize;
     use hashtree_core::{sha256, BlobRoute, StoreError};
     use hashtree_paid_retrieval::{PaidBlobProvider, ProviderConfig};
+    use std::sync::atomic::AtomicUsize;
 
     struct CountingSingleBlob {
         hash: Hash,

@@ -14,9 +14,7 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use hashtree_buckets::{
-    BucketError, LeasePlan, PurchaseRequest, QuoteRequest, RestoreTerms,
-};
+use hashtree_buckets::{BucketError, LeasePlan, PurchaseRequest, QuoteRequest, RestoreTerms};
 use hashtree_core::from_hex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -74,7 +72,9 @@ fn retryable_json_response(status: StatusCode, error: &str) -> Response<Body> {
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::RETRY_AFTER, "1")
-        .body(Body::from(json!({ "error": error, "retryable": true }).to_string()))
+        .body(Body::from(
+            json!({ "error": error, "retryable": true }).to_string(),
+        ))
         .unwrap()
 }
 
@@ -83,8 +83,12 @@ fn verify_lease_caller(headers: &HeaderMap, action: &str) -> Result<[u8; 32], Re
         Ok(auth) => auth,
         Err((status, reason)) => return Err(json_response(status, json!({ "error": reason }))),
     };
-    from_hex(&auth.pubkey)
-        .map_err(|_| json_response(StatusCode::BAD_REQUEST, json!({ "error": "Invalid pubkey" })))
+    from_hex(&auth.pubkey).map_err(|_| {
+        json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "Invalid pubkey" }),
+        )
+    })
 }
 
 fn map_bucket_error(err: BucketError) -> Response<Body> {
@@ -116,14 +120,12 @@ fn map_bucket_error(err: BucketError) -> Response<Body> {
             StatusCode::NOT_FOUND,
             json!({ "error": format!("Unknown bucket: {name}") }),
         ),
-        BucketError::InvalidQuote(reason) => json_response(
-            StatusCode::BAD_REQUEST,
-            json!({ "error": reason }),
-        ),
-        BucketError::PaymentRejected(reason) => json_response(
-            StatusCode::PAYMENT_REQUIRED,
-            json!({ "error": reason }),
-        ),
+        BucketError::InvalidQuote(reason) => {
+            json_response(StatusCode::BAD_REQUEST, json!({ "error": reason }))
+        }
+        BucketError::PaymentRejected(reason) => {
+            json_response(StatusCode::PAYMENT_REQUIRED, json!({ "error": reason }))
+        }
         BucketError::PaymentUnavailable(reason) => {
             retryable_json_response(StatusCode::SERVICE_UNAVAILABLE, &reason)
         }
@@ -131,10 +133,9 @@ fn map_bucket_error(err: BucketError) -> Response<Body> {
             StatusCode::CONFLICT,
             json!({ "error": "Cashu token was already used for another purchase" }),
         ),
-        BucketError::PurchaseConflict(reason) => json_response(
-            StatusCode::CONFLICT,
-            json!({ "error": reason }),
-        ),
+        BucketError::PurchaseConflict(reason) => {
+            json_response(StatusCode::CONFLICT, json!({ "error": reason }))
+        }
         other => json_response(
             StatusCode::BAD_REQUEST,
             json!({ "error": other.to_string() }),

@@ -687,10 +687,7 @@ pub async fn start_embedded(opts: EmbeddedDaemonOptions) -> Result<EmbeddedDaemo
             &opts.data_dir,
             &config.storage,
         )?);
-        let _ = crate::storage_buckets::run_bucket_expiry_sweep(
-            manager.as_ref(),
-            store.as_ref(),
-        )?;
+        let _ = crate::storage_buckets::run_bucket_expiry_sweep(manager.as_ref(), store.as_ref())?;
         Some(manager)
     };
     let paid_retrieval = match crate::paid_retrieval::start_daemon_with_keys_and_buckets(

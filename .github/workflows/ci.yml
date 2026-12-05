@@ -216,7 +216,7 @@ jobs:
             -p hashtree-bittorrent -p hashtree-fuser -p hashtree-fuse \
             -p hashtree-network -p hashtree-fips-transport -p hashtree-updater \
             -p hashtree-peer-payments -p hashtree-fips-credit-link \
-            -p hashtree-paid-retrieval -p hashtree-cli
+            -p hashtree-buckets -p hashtree-paid-retrieval -p hashtree-cli
       - name: Preserve the verified library package
         uses: actions/upload-artifact@v4
         with:

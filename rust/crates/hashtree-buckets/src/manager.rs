@@ -538,8 +538,7 @@ impl BucketManager {
             .grants
             .values()
             .filter(|g| {
-                g.owner_pubkey == owner_pubkey
-                    && preferred_bucket.is_none_or(|b| g.bucket == b)
+                g.owner_pubkey == owner_pubkey && preferred_bucket.is_none_or(|b| g.bucket == b)
             })
             .collect();
 
@@ -671,8 +670,7 @@ impl BucketManager {
             .grants
             .values()
             .filter(|g| {
-                g.owner_pubkey == owner_pubkey
-                    && preferred_bucket.is_none_or(|b| g.bucket == b)
+                g.owner_pubkey == owner_pubkey && preferred_bucket.is_none_or(|b| g.bucket == b)
             })
             .collect();
 
@@ -878,11 +876,7 @@ impl BucketManager {
 
         let mut reports = Vec::with_capacity(reservations.len());
         for res in &mut reservations {
-            let updated = inner
-                .state
-                .grants
-                .get(&res.grant_id)
-                .expect("grant exists");
+            let updated = inner.state.grants.get(&res.grant_id).expect("grant exists");
             let newly_claimed = planned_new.contains(&(res.grant_id.clone(), res.hash));
             reports.push(ClaimCommitReport {
                 grant_id: updated.grant_id.clone(),
@@ -1033,7 +1027,11 @@ impl BucketManager {
         report.expired_grant_ids = to_purge;
         report.expired_quote_ids = expired_quotes;
         for (owner, hash) in touched_owner_hashes {
-            if !inner.state.claims_by_owner_hash.contains_key(&(owner, hash)) {
+            if !inner
+                .state
+                .claims_by_owner_hash
+                .contains_key(&(owner, hash))
+            {
                 report.released_owner_hashes.push((owner, hash));
             }
         }
@@ -1110,11 +1108,7 @@ impl BucketManager {
 
     pub fn claim_count_for_hash(&self, hash: &[u8; 32]) -> usize {
         let inner = self.lock_inner();
-        inner
-            .state
-            .claims_by_hash
-            .get(hash)
-            .map_or(0, HashSet::len)
+        inner.state.claims_by_hash.get(hash).map_or(0, HashSet::len)
     }
 
     /// Least-privilege read audience check.
@@ -1162,15 +1156,14 @@ impl BucketManager {
                     ReadAudience::Public => return true,
                     ReadAudience::AuthenticatedOwners => {
                         if let Some(caller) = caller_pubkey {
-                            let caller_has_bucket_grant =
-                                inner.state.grants.values().any(|g| {
-                                    g.bucket == bucket.name
-                                        && g.owner_pubkey == caller
-                                        && matches!(
-                                            g.state_at(now),
-                                            GrantState::Active | GrantState::Grace
-                                        )
-                                });
+                            let caller_has_bucket_grant = inner.state.grants.values().any(|g| {
+                                g.bucket == bucket.name
+                                    && g.owner_pubkey == caller
+                                    && matches!(
+                                        g.state_at(now),
+                                        GrantState::Active | GrantState::Grace
+                                    )
+                            });
                             if caller_has_bucket_grant {
                                 return true;
                             }

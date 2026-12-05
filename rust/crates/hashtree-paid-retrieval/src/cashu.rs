@@ -2,9 +2,7 @@
 //! `htree-cashu` helper implements.
 
 use async_trait::async_trait;
-use cashu_service::{
-    CashuMintBalance, CashuPaymentClient, CashuReceivedPayment, CashuSentPayment,
-};
+use cashu_service::{CashuMintBalance, CashuPaymentClient, CashuReceivedPayment, CashuSentPayment};
 use hashtree_core::sha256;
 
 use crate::message::PaymentId;
@@ -395,18 +393,14 @@ impl<C> CashuReceiver<C> {
 impl<C: CashuPaymentClient> PaymentReceiver for CashuReceiver<C> {
     async fn receive(&self, mint_url: &str, token: &str) -> Result<u64, ReceiveError> {
         validate_cashu_token_mint(token, mint_url)?;
-        let received = self
-            .client
-            .receive_payment(token)
-            .await
-            .map_err(|err| {
-                let detail = err.to_string();
-                if is_transient_cashu_error(&detail) {
-                    ReceiveError::Unavailable(detail)
-                } else {
-                    ReceiveError::Rejected("payment token was rejected".into())
-                }
-            })?;
+        let received = self.client.receive_payment(token).await.map_err(|err| {
+            let detail = err.to_string();
+            if is_transient_cashu_error(&detail) {
+                ReceiveError::Unavailable(detail)
+            } else {
+                ReceiveError::Rejected("payment token was rejected".into())
+            }
+        })?;
         if received.unit != "sat" || normalize_mint(&received.mint_url) != normalize_mint(mint_url)
         {
             return Err(ReceiveError::Rejected(
