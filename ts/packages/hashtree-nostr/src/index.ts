@@ -36,6 +36,7 @@ export {
   NostrEventStore,
   decodeStoredNostrEventMsgpack,
   encodeStoredNostrEventMsgpack,
+  type NostrEventStoreOptions,
   type StoredNostrEvent,
   type NostrEventManifest,
   type ListEventsOptions,

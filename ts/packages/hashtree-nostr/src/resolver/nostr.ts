@@ -31,6 +31,11 @@ import {
   isHashtreeRootKind,
 } from '../snapshot.js';
 
+const MAX_NPUB_DECODE_CACHE = 1_024;
+const MAX_LOCAL_LIST_CACHE_NPUBS = 256;
+const MAX_LOCAL_LIST_CACHE_ENTRIES_PER_NPUB = 1_000;
+const HEX_64_RE = /^[0-9a-fA-F]{64}$/;
+
 // Nostr event structure (minimal)
 export interface NostrEvent {
   id?: string;
@@ -42,10 +47,7 @@ export interface NostrEvent {
   sig?: string;
 }
 
-function isAuthorizedRootEvent(event: NostrEvent, expectedPubkey: string): boolean {
-  if (event.pubkey !== expectedPubkey || !isHashtreeRootKind(event.kind)) {
-    return false;
-  }
+function verifyRootEventSignature(event: NostrEvent): boolean {
   if (typeof event.sig === 'string') {
     if (typeof event.id !== 'string') {
       return false;
@@ -91,12 +93,17 @@ interface SubscriptionEntry {
   ) => void>;
   currentHash: string | null;
   currentKey: string | null;
+  currentCid: CID | null;
   currentVisibility: SubscribeVisibilityInfo | null;
   latestCreatedAt: number;
   latestEventId: string | null;
 }
 
-type CachedListEntry = ParsedTreeVisibility & { created_at: number; eventId?: string };
+type CachedListEntry = ParsedTreeVisibility & {
+  created_at: number;
+  eventId?: string;
+  parsedCid?: CID;
+};
 
 /**
  * Parsed visibility info from a nostr event
@@ -128,12 +135,97 @@ interface LegacyContentPayload {
   selfEncryptedLinkKey?: string;
 }
 
-function hasLabel(event: NostrEvent, label: string): boolean {
-  return event.tags.some(tag => tag[0] === 'l' && tag[1] === label);
+interface ExtractedEventTags {
+  dTag?: string;
+  hashTag?: string;
+  keyTag?: string;
+  encryptedKeyTag?: string;
+  keyIdTag?: string;
+  selfEncryptedKeyTag?: string;
+  selfEncryptedLinkKeyTag?: string;
+  hasAnyLabel: boolean;
+  hasHashtreeLabel: boolean;
+  labels: string[];
 }
 
-function hasAnyLabel(event: NostrEvent): boolean {
-  return event.tags.some(tag => tag[0] === 'l');
+function extractEventTags(event: NostrEvent): ExtractedEventTags {
+  let dTag: string | undefined;
+  let hashTag: string | undefined;
+  let keyTag: string | undefined;
+  let encryptedKeyTag: string | undefined;
+  let keyIdTag: string | undefined;
+  let selfEncryptedKeyTag: string | undefined;
+  let selfEncryptedLinkKeyTag: string | undefined;
+  let hasAnyLabel = false;
+  let hasHashtreeLabel = false;
+  let firstLabel: string | undefined;
+  let labels: string[] | undefined;
+  let labelSet: Set<string> | undefined;
+
+  const tags = event.tags;
+  for (let i = 0; i < tags.length; i += 1) {
+    const tag = tags[i];
+    if (!tag || tag.length === 0) continue;
+    const name = tag[0];
+    const value = tag[1];
+    switch (name) {
+      case 'd':
+        if (dTag === undefined) dTag = value;
+        break;
+      case 'l':
+        hasAnyLabel = true;
+        if (value === HASHTREE_LABEL) {
+          hasHashtreeLabel = true;
+        }
+        if (typeof value === 'string' && value.length > 0) {
+          if (firstLabel === undefined) {
+            firstLabel = value;
+          } else if (!labels) {
+            if (value !== firstLabel) {
+              labels = [firstLabel, value];
+              labelSet = new Set(labels);
+            }
+          } else if (!labelSet!.has(value)) {
+            labelSet!.add(value);
+            labels.push(value);
+          }
+        }
+        break;
+      case 'hash':
+        if (hashTag === undefined) hashTag = value;
+        break;
+      case 'key':
+        if (keyTag === undefined) keyTag = value;
+        break;
+      case 'encryptedKey':
+        if (encryptedKeyTag === undefined) encryptedKeyTag = value;
+        break;
+      case 'keyId':
+        if (keyIdTag === undefined) keyIdTag = value;
+        break;
+      case 'selfEncryptedKey':
+        if (selfEncryptedKeyTag === undefined) selfEncryptedKeyTag = value;
+        break;
+      case 'selfEncryptedLinkKey':
+        if (selfEncryptedLinkKeyTag === undefined) selfEncryptedLinkKeyTag = value;
+        break;
+      default:
+        break;
+    }
+  }
+
+  return {
+    dTag,
+    hashTag,
+    keyTag,
+    encryptedKeyTag,
+    keyIdTag,
+    selfEncryptedKeyTag,
+    selfEncryptedLinkKeyTag,
+    hasAnyLabel,
+    hasHashtreeLabel,
+    labels: labels ?? (firstLabel !== undefined ? [firstLabel] : []),
+  };
 }
 
 function uniqueLabels(labels: string[]): string[] {
@@ -168,38 +260,52 @@ function compareReplaceableEventOrder(
   return currentId.localeCompare(candidateId);
 }
 
-function parseLabels(event: NostrEvent): string[] {
-  return uniqueLabels(
-    event.tags
-      .filter(tag => tag[0] === 'l')
-      .map(tag => tag[1])
-      .filter((label): label is string => typeof label === 'string' && label.length > 0)
-  );
+function visibilityEquals(
+  current: SubscribeVisibilityInfo | null,
+  next: ParsedTreeVisibility,
+): boolean {
+  if (!current) return false;
+  return current.visibility === next.visibility
+    && current.encryptedKey === next.encryptedKey
+    && current.keyId === next.keyId
+    && current.selfEncryptedKey === next.selfEncryptedKey
+    && current.selfEncryptedLinkKey === next.selfEncryptedLinkKey;
+}
+
+function buildCachedCid(hashHex: string, keyHex?: string): CID | undefined {
+  if (!hashHex) return undefined;
+  try {
+    return cid(fromHex(hashHex), keyHex ? objectKeyFromHex(keyHex) : undefined);
+  } catch {
+    return undefined;
+  }
 }
 
 function parseLegacyContent(event: NostrEvent): LegacyContentPayload | null {
   const content = event.content?.trim();
   if (!content) return null;
 
-  try {
-    const parsed = JSON.parse(content);
-    if (parsed && typeof parsed === 'object') {
-      const payload = parsed as Record<string, unknown>;
-      return {
-        hash: typeof payload.hash === 'string' ? payload.hash : undefined,
-        key: typeof payload.key === 'string' ? payload.key : undefined,
-        visibility: typeof payload.visibility === 'string' ? payload.visibility as TreeVisibility : undefined,
-        encryptedKey: typeof payload.encryptedKey === 'string' ? payload.encryptedKey : undefined,
-        keyId: typeof payload.keyId === 'string' ? payload.keyId : undefined,
-        selfEncryptedKey: typeof payload.selfEncryptedKey === 'string' ? payload.selfEncryptedKey : undefined,
-        selfEncryptedLinkKey: typeof payload.selfEncryptedLinkKey === 'string' ? payload.selfEncryptedLinkKey : undefined,
-      };
+  if (content.charCodeAt(0) === 123 /* '{' */) {
+    try {
+      const parsed = JSON.parse(content);
+      if (parsed && typeof parsed === 'object') {
+        const payload = parsed as Record<string, unknown>;
+        return {
+          hash: typeof payload.hash === 'string' ? payload.hash : undefined,
+          key: typeof payload.key === 'string' ? payload.key : undefined,
+          visibility: typeof payload.visibility === 'string' ? payload.visibility as TreeVisibility : undefined,
+          encryptedKey: typeof payload.encryptedKey === 'string' ? payload.encryptedKey : undefined,
+          keyId: typeof payload.keyId === 'string' ? payload.keyId : undefined,
+          selfEncryptedKey: typeof payload.selfEncryptedKey === 'string' ? payload.selfEncryptedKey : undefined,
+          selfEncryptedLinkKey: typeof payload.selfEncryptedLinkKey === 'string' ? payload.selfEncryptedLinkKey : undefined,
+        };
+      }
+    } catch {
+      // Ignore JSON parse errors.
     }
-  } catch {
-    // Ignore JSON parse errors.
   }
 
-  if (/^[0-9a-fA-F]{64}$/.test(content)) {
+  if (HEX_64_RE.test(content)) {
     return { hash: content };
   }
 
@@ -207,30 +313,31 @@ function parseLegacyContent(event: NostrEvent): LegacyContentPayload | null {
 }
 
 /**
- * Parse hash and visibility info from a nostr event
- * Supports all visibility levels: public, link-visible, private
+ * Parse hash and visibility info from pre-extracted nostr event tags.
+ * Supports all visibility levels: public, link-visible, private.
  */
-function parseHashAndVisibility(event: NostrEvent): ParsedTreeVisibility | null {
-  const hashTag = event.tags.find(t => t[0] === 'hash')?.[1];
-  const legacyContent = hashTag ? null : parseLegacyContent(event);
-  const hash = hashTag ?? legacyContent?.hash;
+function parseHashAndVisibilityFromTags(
+  event: NostrEvent,
+  tags: ExtractedEventTags,
+): (ParsedTreeVisibility & { parsedCid: CID }) | null {
+  const legacyContent = tags.hashTag ? null : parseLegacyContent(event);
+  const hash = tags.hashTag ?? legacyContent?.hash;
   if (!hash) return null;
 
-  const keyTag = event.tags.find(t => t[0] === 'key')?.[1];
-  const encryptedKeyTag = event.tags.find(t => t[0] === 'encryptedKey')?.[1];
-  const keyIdTag = event.tags.find(t => t[0] === 'keyId')?.[1];
-  const selfEncryptedKeyTag = event.tags.find(t => t[0] === 'selfEncryptedKey')?.[1];
-  const selfEncryptedLinkKeyTag = event.tags.find(t => t[0] === 'selfEncryptedLinkKey')?.[1];
-
-  const key = keyTag ?? legacyContent?.key;
-  if (key !== undefined) {
-    try { objectKeyFromHex(key); } catch { return null; }
+  const key = tags.keyTag ?? legacyContent?.key;
+  let parsedCid: CID;
+  try {
+    const keyBytes = key !== undefined ? objectKeyFromHex(key) : undefined;
+    parsedCid = cid(fromHex(hash), keyBytes);
+  } catch {
+    return null;
   }
-  const encryptedKey = encryptedKeyTag ?? legacyContent?.encryptedKey;
-  const keyId = keyIdTag ?? legacyContent?.keyId;
-  const selfEncryptedKey = selfEncryptedKeyTag ?? legacyContent?.selfEncryptedKey;
-  const selfEncryptedLinkKey = selfEncryptedLinkKeyTag ?? legacyContent?.selfEncryptedLinkKey;
-  const labels = parseLabels(event);
+
+  const encryptedKey = tags.encryptedKeyTag ?? legacyContent?.encryptedKey;
+  const keyId = tags.keyIdTag ?? legacyContent?.keyId;
+  const selfEncryptedKey = tags.selfEncryptedKeyTag ?? legacyContent?.selfEncryptedKey;
+  const selfEncryptedLinkKey = tags.selfEncryptedLinkKeyTag ?? legacyContent?.selfEncryptedLinkKey;
+  const labels = tags.labels;
 
   let visibility: TreeVisibility;
   if (encryptedKey) {
@@ -244,17 +351,42 @@ function parseHashAndVisibility(event: NostrEvent): ParsedTreeVisibility | null 
     visibility = legacyContent?.visibility ?? 'public';
   }
 
-  return { hash, visibility, labels, key, encryptedKey, keyId, selfEncryptedKey, selfEncryptedLinkKey };
+  return {
+    hash,
+    visibility,
+    labels,
+    key,
+    encryptedKey,
+    keyId,
+    selfEncryptedKey,
+    selfEncryptedLinkKey,
+    parsedCid,
+  };
 }
 
-/**
- * Legacy parse function for backwards compatibility
- * @deprecated Use parseHashAndVisibility instead
- */
-function parseHashAndKey(event: NostrEvent): { hash: string; key?: string } | null {
-  const result = parseHashAndVisibility(event);
-  if (!result) return null;
-  return { hash: result.hash, key: result.key };
+function buildListResult(
+  npubStr: string,
+  entriesByDTag: Map<string, CachedListEntry>,
+): RefResolverListEntry[] {
+  const result: RefResolverListEntry[] = [];
+  for (const [dTag, entry] of entriesByDTag) {
+    if (!entry.hash) continue; // Skip deleted trees
+    const entryCid = entry.parsedCid ?? buildCachedCid(entry.hash, entry.key);
+    if (!entryCid) continue;
+    entry.parsedCid = entryCid;
+    result.push({
+      key: `${npubStr}/${dTag}`,
+      cid: entryCid,
+      labels: entry.labels,
+      visibility: entry.visibility,
+      encryptedKey: entry.encryptedKey,
+      keyId: entry.keyId,
+      selfEncryptedKey: entry.selfEncryptedKey,
+      selfEncryptedLinkKey: entry.selfEncryptedLinkKey,
+      createdAt: entry.created_at,
+    });
+  }
+  return result;
 }
 
 /** Event type for publishing (created_at optional - usually auto-set by NDK) */
@@ -289,7 +421,6 @@ export interface NostrRefResolverConfig {
 /**
  * Create a NostrRefResolver instance
  */
-
 export function createNostrRefResolver(config: NostrRefResolverConfig): RefResolver {
   const { subscribe: nostrSubscribe, publish: nostrPublish, getPubkey, nip19, visibility } = config;
 
@@ -302,13 +433,68 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
     npub: string;
     entriesByDTag: Map<string, CachedListEntry>;
     callbacks: Set<(entries: RefResolverListEntry[]) => void>;
-    unsubscribe: () => void;
+    emitNow: () => void;
+    stop: () => void;
   }
   const listSubscriptions = new Map<string, ListSubscriptionEntry>();
 
-  // Persistent local cache for list entries (survives subscription lifecycle)
+  // Bounded LRU cache for nip19.decode(npub)
+  const npubDecodeCache = new Map<string, string | null>();
+
+  // Bounded persistent local cache for list entries (survives subscription lifecycle)
   // Key is npub, value is map of tree name -> entry
   const localListCache = new Map<string, Map<string, CachedListEntry>>();
+
+  function decodeNpub(npubStr: string): string | null {
+    const cached = npubDecodeCache.get(npubStr);
+    if (cached !== undefined) {
+      npubDecodeCache.delete(npubStr);
+      npubDecodeCache.set(npubStr, cached);
+      return cached;
+    }
+    let pubkey: string | null = null;
+    try {
+      const decoded = nip19.decode(npubStr);
+      if (decoded.type === 'npub' && typeof decoded.data === 'string') {
+        pubkey = decoded.data;
+      }
+    } catch {
+      pubkey = null;
+    }
+    if (npubDecodeCache.size >= MAX_NPUB_DECODE_CACHE) {
+      const oldest = npubDecodeCache.keys().next().value;
+      if (oldest !== undefined) {
+        npubDecodeCache.delete(oldest);
+      }
+    }
+    npubDecodeCache.set(npubStr, pubkey);
+    return pubkey;
+  }
+
+  function setLocalListCacheEntry(npubStr: string, treeName: string, entry: CachedListEntry): void {
+    let npubCache = localListCache.get(npubStr);
+    if (npubCache) {
+      localListCache.delete(npubStr);
+      localListCache.set(npubStr, npubCache);
+    } else {
+      if (localListCache.size >= MAX_LOCAL_LIST_CACHE_NPUBS) {
+        const oldestNpub = localListCache.keys().next().value;
+        if (oldestNpub !== undefined) {
+          localListCache.delete(oldestNpub);
+        }
+      }
+      npubCache = new Map();
+      localListCache.set(npubStr, npubCache);
+    }
+    npubCache.delete(treeName);
+    if (npubCache.size >= MAX_LOCAL_LIST_CACHE_ENTRIES_PER_NPUB) {
+      const oldestTree = npubCache.keys().next().value;
+      if (oldestTree !== undefined) {
+        npubCache.delete(oldestTree);
+      }
+    }
+    npubCache.set(treeName, entry);
+  }
 
   function nextReplaceableCreatedAt(key: string, npubStr: string, treeName: string, minimum: number): number {
     let latestKnown = 0;
@@ -335,7 +521,7 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
    * Parse a pointer key into pubkey and tree name
    * Key format: "npub1.../treename" or "npub1.../path/to/treename"
    */
-  function parseKey(key: string): { pubkey: string; treeName: string } | null {
+  function parseKey(key: string): { npubStr: string; pubkey: string; treeName: string } | null {
     const slashIdx = key.indexOf('/');
     if (slashIdx === -1) return null;
 
@@ -343,13 +529,9 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
     const treeName = key.slice(slashIdx + 1);
     if (!treeName) return null;
 
-    try {
-      const decoded = nip19.decode(npubStr);
-      if (decoded.type !== 'npub') return null;
-      return { pubkey: decoded.data as string, treeName };
-    } catch {
-      return null;
-    }
+    const pubkey = decodeNpub(npubStr);
+    if (!pubkey) return null;
+    return { npubStr, pubkey, treeName };
   }
 
   return {
@@ -364,18 +546,14 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
       const { pubkey, treeName } = parsed;
 
       return new Promise((resolve) => {
-        let latestData: { hash: string; key?: string } | null = null;
+        let latestCid: CID | null = null;
         let latestCreatedAt = 0;
         let latestEventId: string | null = null;
         let resolveTimeout: ReturnType<typeof setTimeout> | null = null;
 
         const doResolve = () => {
           unsubscribe();
-          if (latestData) {
-            resolve(cid(fromHex(latestData.hash), latestData.key ? objectKeyFromHex(latestData.key) : undefined));
-          } else {
-            resolve(null);
-          }
+          resolve(latestCid);
         };
 
         const unsubscribe = nostrSubscribe(
@@ -385,23 +563,31 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
             '#d': [treeName],
           },
           (event) => {
-            if (!isAuthorizedRootEvent(event, pubkey)) return;
-            const dTag = event.tags.find(t => t[0] === 'd')?.[1];
-            if (dTag !== treeName) return;
-            if (hasAnyLabel(event) && !hasLabel(event, HASHTREE_LABEL)) return;
+            if (event.pubkey !== pubkey || !isHashtreeRootKind(event.kind)) return;
+            if (event.id && event.id === latestEventId) return;
 
-            const hashAndKey = parseHashAndKey(event);
-            if (!hashAndKey) return;
+            const tags = extractEventTags(event);
+            if (tags.dTag !== treeName) return;
+            if (tags.hasAnyLabel && !tags.hasHashtreeLabel) return;
 
-            if (compareReplaceableEventOrder(
-              event.created_at || 0,
+            const eventCreatedAt = event.created_at || 0;
+            const order = compareReplaceableEventOrder(
+              eventCreatedAt,
               event.id ?? null,
               latestCreatedAt,
               latestEventId,
-            ) > 0) {
-              latestCreatedAt = event.created_at || 0;
+            );
+            if (latestCid !== null && order <= 0) return;
+
+            const parsedEvent = parseHashAndVisibilityFromTags(event, tags);
+            if (!parsedEvent) return;
+
+            if (!verifyRootEventSignature(event)) return;
+
+            if (order > 0 || latestCid === null) {
+              latestCreatedAt = eventCreatedAt;
               latestEventId = event.id ?? null;
-              latestData = hashAndKey;
+              latestCid = parsedEvent.parsedCid;
             }
 
             // Debounce: wait 100ms after last event to allow newer events to arrive
@@ -434,7 +620,7 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
         return () => {};
       }
 
-      const { pubkey, treeName } = parsed;
+      const { npubStr, pubkey, treeName } = parsed;
 
       // Check if we already have a subscription for this key
       let sub = subscriptions.get(key);
@@ -443,14 +629,9 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
         // Add callback to existing subscription
         sub.callbacks.add(callback);
         // Fire immediately with current value
-        console.log('[Resolver] Reusing subscription for', key, {
-          hasCurrentHash: !!sub.currentHash,
-          currentVisibility: sub.currentVisibility ? JSON.stringify(sub.currentVisibility) : 'null'
-        });
-        if (sub.currentHash) {
-          const keyBytes = sub.currentKey ? objectKeyFromHex(sub.currentKey) : undefined;
+        if (sub.currentCid) {
           callback(
-            cid(fromHex(sub.currentHash), keyBytes),
+            sub.currentCid,
             sub.currentVisibility ?? undefined,
             {
               updatedAt: sub.latestCreatedAt,
@@ -461,8 +642,7 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
       } else {
         // Helper to notify all callbacks
         const notifyCallbacks = (subEntry: SubscriptionEntry) => {
-          if (!subEntry.currentHash) return;
-          const keyBytes = subEntry.currentKey ? objectKeyFromHex(subEntry.currentKey) : undefined;
+          if (!subEntry.currentCid) return;
           const visibilityInfo = subEntry.currentVisibility ?? undefined;
           const metadata = {
             updatedAt: subEntry.latestCreatedAt,
@@ -470,7 +650,7 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
           };
           for (const cb of subEntry.callbacks) {
             try {
-              cb(cid(fromHex(subEntry.currentHash), keyBytes), visibilityInfo, metadata);
+              cb(subEntry.currentCid, visibilityInfo, metadata);
             } catch (e) {
               console.error('Resolver callback error:', e);
             }
@@ -485,98 +665,89 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
             '#d': [treeName],
           },
           (event) => {
-            if (!isAuthorizedRootEvent(event, pubkey)) return;
-            const dTag = event.tags.find(t => t[0] === 'd')?.[1];
-            if (dTag !== treeName) return;
-            if (hasAnyLabel(event) && !hasLabel(event, HASHTREE_LABEL)) return;
+            if (event.pubkey !== pubkey || !isHashtreeRootKind(event.kind)) return;
 
             const subEntry = subscriptions.get(key);
             if (!subEntry) return;
+            if (event.id && event.id === subEntry.latestEventId) return;
 
-            const visibilityData = parseHashAndVisibility(event);
-            console.log('[Resolver] Event received for', key, {
-              visibilityData: visibilityData ? {
-                visibility: visibilityData.visibility,
-                hasSelfEncryptedLinkKey: !!visibilityData.selfEncryptedLinkKey,
-                hasEncryptedKey: !!visibilityData.encryptedKey
-              } : 'null'
-            });
-            if (!visibilityData) return;
+            const tags = extractEventTags(event);
+            if (tags.dTag !== treeName) return;
+            if (tags.hasAnyLabel && !tags.hasHashtreeLabel) return;
 
             const eventCreatedAt = event.created_at || 0;
-            const newHash = visibilityData.hash;
-            const newKey = visibilityData.key;
             const eventOrder = compareReplaceableEventOrder(
               eventCreatedAt,
               event.id ?? null,
               subEntry.latestCreatedAt,
               subEntry.latestEventId,
             );
+            if (eventOrder < 0) return;
 
-            // Only update if this event is newer, or if it matches the same source event but
-            // provides data we haven't stored yet.
-            const currentVisibilityJson = JSON.stringify(subEntry.currentVisibility ?? null);
-            const nextVisibilityJson = JSON.stringify({
+            const visibilityData = parseHashAndVisibilityFromTags(event, tags);
+            if (!visibilityData) return;
+
+            const newHash = visibilityData.hash;
+            const newKey = visibilityData.key;
+            const hasChangedData =
+              newHash !== subEntry.currentHash ||
+              (newKey ?? null) !== subEntry.currentKey ||
+              !visibilityEquals(subEntry.currentVisibility, visibilityData);
+
+            if (eventOrder === 0 && !hasChangedData) return;
+
+            if (!verifyRootEventSignature(event)) return;
+
+            subEntry.currentHash = newHash;
+            subEntry.currentKey = newKey || null;
+            subEntry.currentCid = visibilityData.parsedCid;
+            subEntry.latestCreatedAt = eventCreatedAt;
+            subEntry.latestEventId = event.id ?? null;
+
+            // Build visibility info for callback
+            const visibilityInfo: SubscribeVisibilityInfo = {
               visibility: visibilityData.visibility,
               encryptedKey: visibilityData.encryptedKey,
               keyId: visibilityData.keyId,
               selfEncryptedKey: visibilityData.selfEncryptedKey,
               selfEncryptedLinkKey: visibilityData.selfEncryptedLinkKey,
+            };
+            subEntry.currentVisibility = visibilityInfo;
+
+            // Update localListCache so other subscriptions can find this data
+            setLocalListCacheEntry(npubStr, treeName, {
+              hash: newHash,
+              visibility: visibilityData.visibility,
+              labels: visibilityData.labels,
+              key: newKey,
+              encryptedKey: visibilityData.encryptedKey,
+              keyId: visibilityData.keyId,
+              selfEncryptedKey: visibilityData.selfEncryptedKey,
+              selfEncryptedLinkKey: visibilityData.selfEncryptedLinkKey,
+              created_at: eventCreatedAt,
+              eventId: event.id,
+              parsedCid: visibilityData.parsedCid,
             });
-            const hasChangedData =
-              newHash !== subEntry.currentHash ||
-              (newKey ?? null) !== subEntry.currentKey ||
-              nextVisibilityJson !== currentVisibilityJson;
 
-            if (eventOrder > 0 || (eventOrder === 0 && hasChangedData)) {
-              subEntry.currentHash = newHash;
-              subEntry.currentKey = newKey || null;
-              subEntry.latestCreatedAt = eventCreatedAt;
-              subEntry.latestEventId = event.id ?? null;
-
-              // Build visibility info for callback
-              const visibilityInfo: SubscribeVisibilityInfo = {
-                visibility: visibilityData.visibility,
-                encryptedKey: visibilityData.encryptedKey,
-                keyId: visibilityData.keyId,
-                selfEncryptedKey: visibilityData.selfEncryptedKey,
-                selfEncryptedLinkKey: visibilityData.selfEncryptedLinkKey,
-              };
-              subEntry.currentVisibility = visibilityInfo;
-
-              // Update localListCache so other subscriptions can find this data
-              const npubStr = key.split('/')[0];
-              let npubCache = localListCache.get(npubStr);
-              if (!npubCache) {
-                npubCache = new Map();
-                localListCache.set(npubStr, npubCache);
-              }
-              npubCache.set(treeName, {
-                hash: newHash,
-                visibility: visibilityData.visibility,
-                key: newKey,
-                encryptedKey: visibilityData.encryptedKey,
-                keyId: visibilityData.keyId,
-                selfEncryptedKey: visibilityData.selfEncryptedKey,
-                selfEncryptedLinkKey: visibilityData.selfEncryptedLinkKey,
-                created_at: eventCreatedAt,
-                eventId: event.id,
-              });
-
-              notifyCallbacks(subEntry);
-            }
+            notifyCallbacks(subEntry);
           }
         );
 
         // Check localListCache for initial values (from recent publish calls)
-        const npubStr = key.split('/')[0];
         const cachedEntry = localListCache.get(npubStr)?.get(treeName);
+        const cachedCid = cachedEntry?.hash
+          ? (cachedEntry.parsedCid ?? buildCachedCid(cachedEntry.hash, cachedEntry.key) ?? null)
+          : null;
+        if (cachedEntry && cachedCid) {
+          cachedEntry.parsedCid = cachedCid;
+        }
 
         sub = {
           unsubscribe,
           callbacks: new Set([callback]),
           currentHash: cachedEntry?.hash ?? null,
           currentKey: cachedEntry?.key ?? null,
+          currentCid: cachedCid,
           currentVisibility: cachedEntry ? {
             visibility: cachedEntry.visibility,
             encryptedKey: cachedEntry.encryptedKey,
@@ -590,10 +761,9 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
         subscriptions.set(key, sub);
 
         // Fire callback immediately with cached value if available
-        if (cachedEntry?.hash) {
-          const keyBytes = cachedEntry.key ? objectKeyFromHex(cachedEntry.key) : undefined;
+        if (cachedCid) {
           callback(
-            cid(fromHex(cachedEntry.hash), keyBytes),
+            cachedCid,
             sub.currentVisibility ?? undefined,
             {
               updatedAt: sub.latestCreatedAt,
@@ -631,7 +801,7 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
       const parsed = parseKey(key);
       if (!parsed) return { success: false };
 
-      const { treeName } = parsed;
+      const { npubStr, treeName } = parsed;
       const pubkey = getPubkey();
 
       if (!pubkey) return { success: false };
@@ -641,7 +811,6 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
       const chkKey = rootCid.key; // Raw encryption key (Uint8Array)
       const chkKeyHex = chkKey ? toHex(chkKey) : undefined;
       const now = Math.floor(Date.now() / 1000);
-      const npubStr = key.split('/')[0];
       const publishCreatedAt = nextReplaceableCreatedAt(key, npubStr, treeName, now);
       const publishMs = Math.max(Date.now(), publishCreatedAt * 1000);
 
@@ -670,7 +839,7 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
           tags.push(['l', label]);
         }
       }
-      const allLabels = uniqueLabels(tags.filter(tag => tag[0] === 'l').map(tag => tag[1]));
+      const allLabels = uniqueLabels(tags.filter(tag => tag[0] === 'l').map(tag => tag[1]!));
 
       // Handle visibility-specific encryption and tags
       if (chkKey) {
@@ -689,10 +858,12 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
             resultLinkKey = linkKey;
             const encryptedKey = encryptKeyForLink(chkKey, linkKey);
             const keyId = await computeKeyId(linkKey);
-            tags.push(['encryptedKey', toHex(encryptedKey)]);
-            tags.push(['keyId', toHex(keyId)]);
-            visibilityInfo.encryptedKey = toHex(encryptedKey);
-            visibilityInfo.keyId = toHex(keyId);
+            const encryptedKeyHex = toHex(encryptedKey);
+            const keyIdHex = toHex(keyId);
+            tags.push(['encryptedKey', encryptedKeyHex]);
+            tags.push(['keyId', keyIdHex]);
+            visibilityInfo.encryptedKey = encryptedKeyHex;
+            visibilityInfo.keyId = keyIdHex;
 
             if (visibility?.encrypt) {
               // Encrypt contentKey to self (so owner can always access without linkKey)
@@ -736,14 +907,11 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
       }
 
       // 1. Update local caches FIRST (optimistic update for instant UI)
+      const cachedCid = visibilityType === 'public'
+        ? cid(rootCid.hash, chkKey)
+        : cid(rootCid.hash);
 
-      // Update local list cache (persists even without active subscription)
-      let npubCache = localListCache.get(npubStr);
-      if (!npubCache) {
-        npubCache = new Map();
-        localListCache.set(npubStr, npubCache);
-      }
-      npubCache.set(treeName, {
+      const nextEntry: CachedListEntry = {
         hash: hashHex,
         visibility: visibilityType,
         labels: allLabels,
@@ -754,13 +922,18 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
         selfEncryptedLinkKey: visibilityInfo.selfEncryptedLinkKey,
         created_at: publishCreatedAt,
         eventId: undefined,
-      });
+        parsedCid: cachedCid,
+      };
+
+      // Update local list cache (persists even without active subscription)
+      setLocalListCacheEntry(npubStr, treeName, nextEntry);
 
       // Update active subscription state
       const sub = subscriptions.get(key);
       if (sub) {
         sub.currentHash = hashHex;
         sub.currentKey = visibilityType === 'public' ? chkKeyHex || null : null;
+        sub.currentCid = rootCid;
         sub.latestCreatedAt = publishCreatedAt;
         sub.latestEventId = null;
         sub.currentVisibility = visibilityInfo;
@@ -785,41 +958,8 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
         if (existingWasDeleted && hashHex && timeDiff < 30) {
           // Blocked stale undelete
         } else {
-          listSub.entriesByDTag.set(treeName, {
-            hash: hashHex,
-            visibility: visibilityType,
-            labels: allLabels,
-            key: visibilityType === 'public' ? chkKeyHex : undefined,
-            encryptedKey: visibilityInfo.encryptedKey,
-            keyId: visibilityInfo.keyId,
-            selfEncryptedKey: visibilityInfo.selfEncryptedKey,
-            selfEncryptedLinkKey: visibilityInfo.selfEncryptedLinkKey,
-            created_at: publishCreatedAt,
-            eventId: undefined,
-          });
-          // Emit updated state immediately to ALL callbacks
-          const result: RefResolverListEntry[] = [];
-          for (const [dTag, entry] of listSub.entriesByDTag) {
-            if (!entry.hash) continue; // Skip deleted trees
-            result.push({
-              key: `${npubStr}/${dTag}`,
-              cid: cid(fromHex(entry.hash), entry.key ? objectKeyFromHex(entry.key) : undefined),
-              labels: entry.labels,
-              visibility: entry.visibility,
-              encryptedKey: entry.encryptedKey,
-              keyId: entry.keyId,
-              selfEncryptedKey: entry.selfEncryptedKey,
-              selfEncryptedLinkKey: entry.selfEncryptedLinkKey,
-              createdAt: entry.created_at,
-            });
-          }
-          for (const cb of listSub.callbacks) {
-            try {
-              cb(result);
-            } catch (e) {
-              console.error('List callback error:', e);
-            }
-          }
+          listSub.entriesByDTag.set(treeName, nextEntry);
+          listSub.emitNow();
         }
       }
 
@@ -849,23 +989,15 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
      * Supports multiple subscribers per npub - all callbacks receive updates.
      */
     list(prefix: string, callback: (entries: RefResolverListEntry[]) => void): () => void {
-      const parts = prefix.split('/');
-      if (parts.length === 0) {
+      const slashIdx = prefix.indexOf('/');
+      const npubStr = slashIdx === -1 ? prefix : prefix.slice(0, slashIdx);
+      if (!npubStr) {
         callback([]);
         return () => {};
       }
 
-      const npubStr = parts[0];
-      let pubkey: string;
-
-      try {
-        const decoded = nip19.decode(npubStr);
-        if (decoded.type !== 'npub') {
-          callback([]);
-          return () => {};
-        }
-        pubkey = decoded.data as string;
-      } catch {
+      const pubkey = decodeNpub(npubStr);
+      if (!pubkey) {
         callback([]);
         return () => {};
       }
@@ -878,31 +1010,14 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
         existingSub.callbacks.add(callback);
 
         // Fire immediately with current state
-        const result: RefResolverListEntry[] = [];
-        for (const [dTag, entry] of existingSub.entriesByDTag) {
-          if (!entry.hash) {
-            continue;
-          }
-          result.push({
-            key: `${npubStr}/${dTag}`,
-            cid: cid(fromHex(entry.hash), entry.key ? objectKeyFromHex(entry.key) : undefined),
-            labels: entry.labels,
-            visibility: entry.visibility,
-            encryptedKey: entry.encryptedKey,
-            keyId: entry.keyId,
-            selfEncryptedKey: entry.selfEncryptedKey,
-            selfEncryptedLinkKey: entry.selfEncryptedLinkKey,
-            createdAt: entry.created_at,
-          });
-        }
-        callback(result);
+        callback(buildListResult(npubStr, existingSub.entriesByDTag));
 
         // Return unsubscribe that removes this callback
         return () => {
           existingSub.callbacks.delete(callback);
           // If no more callbacks, clean up the subscription
           if (existingSub.callbacks.size === 0) {
-            existingSub.unsubscribe();
+            existingSub.stop();
             listSubscriptions.delete(npubStr);
           }
         };
@@ -920,23 +1035,13 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
         }
       }
 
+      let stopped = false;
+      let dirty = false;
+      let flushScheduled = false;
+
       const emitCurrentState = () => {
-        const result: RefResolverListEntry[] = [];
-        for (const [dTag, entry] of entriesByDTag) {
-          // Skip entries with empty/null hash (deleted trees)
-          if (!entry.hash) continue;
-          result.push({
-            key: `${npubStr}/${dTag}`,
-            cid: cid(fromHex(entry.hash), entry.key ? objectKeyFromHex(entry.key) : undefined),
-            labels: entry.labels,
-            visibility: entry.visibility,
-            encryptedKey: entry.encryptedKey,
-            keyId: entry.keyId,
-            selfEncryptedKey: entry.selfEncryptedKey,
-            selfEncryptedLinkKey: entry.selfEncryptedLinkKey,
-            createdAt: entry.created_at,
-          });
-        }
+        dirty = false;
+        const result = buildListResult(npubStr, entriesByDTag);
         // Notify ALL callbacks
         for (const cb of callbacks) {
           try {
@@ -945,6 +1050,17 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
             console.error('List callback error:', e);
           }
         }
+      };
+
+      const scheduleEmit = () => {
+        dirty = true;
+        if (flushScheduled || stopped) return;
+        flushScheduled = true;
+        queueMicrotask(() => {
+          flushScheduled = false;
+          if (stopped || !dirty || callbacks.size === 0) return;
+          emitCurrentState();
+        });
       };
 
       // Emit cached entries immediately if any
@@ -959,36 +1075,63 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
           '#l': [HASHTREE_LABEL],
         },
         (event) => {
-          if (!isAuthorizedRootEvent(event, pubkey)) return;
-          if (!hasLabel(event, HASHTREE_LABEL)) return;
-          const dTag = event.tags.find(t => t[0] === 'd')?.[1];
+          if (stopped) return;
+          if (event.pubkey !== pubkey || !isHashtreeRootKind(event.kind)) return;
+
+          const tags = extractEventTags(event);
+          if (!tags.hasHashtreeLabel) return;
+          const dTag = tags.dTag;
           if (!dTag) return;
 
-          const parsed = parseHashAndVisibility(event);
-          const hasHash = !!parsed?.hash;
           const existing = entriesByDTag.get(dTag);
           const eventTime = event.created_at || 0;
 
           if (existing) {
-            const existingIsDeleted = !existing.hash;
-            const timeDiff = eventTime - existing.created_at;
+            if (existing.eventId && event.id === existing.eventId) return;
             const eventOrder = compareReplaceableEventOrder(
               eventTime,
               event.id ?? null,
               existing.created_at,
               existing.eventId,
             );
+            if (eventOrder < 0) return;
+
+            const parsed = parseHashAndVisibilityFromTags(event, tags);
+            const hasHash = !!parsed?.hash;
+            const existingIsDeleted = !existing.hash;
+            const timeDiff = eventTime - existing.created_at;
 
             // Block stale events from "undeleting" within 30 seconds
             if (existingIsDeleted && hasHash && timeDiff < 30) {
               return;
             }
-            if (eventOrder < 0) return;
             if (eventOrder === 0 && existing.hash === (parsed?.hash ?? '')) return;
+
+            if (!verifyRootEventSignature(event)) return;
+
+            const entryData: CachedListEntry = {
+              hash: parsed?.hash ?? '',
+              visibility: parsed?.visibility ?? 'public',
+              labels: parsed?.labels,
+              key: parsed?.key,
+              encryptedKey: parsed?.encryptedKey,
+              keyId: parsed?.keyId,
+              selfEncryptedKey: parsed?.selfEncryptedKey,
+              selfEncryptedLinkKey: parsed?.selfEncryptedLinkKey,
+              created_at: eventTime,
+              eventId: event.id,
+              parsedCid: parsed?.parsedCid,
+            };
+            entriesByDTag.set(dTag, entryData);
+            setLocalListCacheEntry(npubStr, dTag, entryData);
+            scheduleEmit();
+            return;
           }
 
-          // Update the entry
-          const entryData = {
+          const parsed = parseHashAndVisibilityFromTags(event, tags);
+          if (!verifyRootEventSignature(event)) return;
+
+          const entryData: CachedListEntry = {
             hash: parsed?.hash ?? '',
             visibility: parsed?.visibility ?? 'public',
             labels: parsed?.labels,
@@ -999,34 +1142,38 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
             selfEncryptedLinkKey: parsed?.selfEncryptedLinkKey,
             created_at: eventTime,
             eventId: event.id,
+            parsedCid: parsed?.parsedCid,
           };
           entriesByDTag.set(dTag, entryData);
 
           // Also update localListCache so subscribe() can find this data
           // This enables cross-function caching: list() receives data, subscribe() can use it
-          let npubCache = localListCache.get(npubStr);
-          if (!npubCache) {
-            npubCache = new Map();
-            localListCache.set(npubStr, npubCache);
-          }
-          npubCache.set(dTag, entryData);
+          setLocalListCacheEntry(npubStr, dTag, entryData);
 
-          emitCurrentState();
+          scheduleEmit();
         }
       );
+
+      const stopSub = () => {
+        if (stopped) return;
+        stopped = true;
+        dirty = false;
+        unsubscribe();
+      };
 
       // Register this list subscription
       listSubscriptions.set(npubStr, {
         npub: npubStr,
         entriesByDTag,
         callbacks,
-        unsubscribe,
+        emitNow: emitCurrentState,
+        stop: stopSub,
       });
 
       return () => {
         callbacks.delete(callback);
         if (callbacks.size === 0) {
-          unsubscribe();
+          stopSub();
           listSubscriptions.delete(npubStr);
         }
       };
@@ -1040,6 +1187,9 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
         sub.unsubscribe();
       }
       subscriptions.clear();
+      for (const [, listSub] of listSubscriptions) {
+        listSub.stop();
+      }
       listSubscriptions.clear();
     },
 
@@ -1051,34 +1201,31 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
       const parsed = parseKey(key);
       if (!parsed) return false;
 
-      const { treeName } = parsed;
+      const { npubStr, treeName } = parsed;
       const pubkey = getPubkey();
       if (!pubkey) return false;
 
       const now = Math.floor(Date.now() / 1000);
-      const npubStr = key.split('/')[0];
       const deleteCreatedAt = nextReplaceableCreatedAt(key, npubStr, treeName, now + 1);
       const deleteMs = Math.max(Date.now(), deleteCreatedAt * 1000);
 
-      // Update local list cache with empty hash (marks as deleted)
-      let npubCache = localListCache.get(npubStr);
-      if (!npubCache) {
-        npubCache = new Map();
-        localListCache.set(npubStr, npubCache);
-      }
-      npubCache.set(treeName, {
+      const deletedEntry: CachedListEntry = {
         hash: '', // Empty hash marks as deleted
         visibility: 'public',
         key: undefined,
         created_at: deleteCreatedAt,
         eventId: undefined,
-      });
+      };
+
+      // Update local list cache with empty hash (marks as deleted)
+      setLocalListCacheEntry(npubStr, treeName, deletedEntry);
 
       // Update active subscription state
       const sub = subscriptions.get(key);
       if (sub) {
         sub.currentHash = null;
         sub.currentKey = null;
+        sub.currentCid = null;
         sub.latestCreatedAt = deleteCreatedAt;
         sub.latestEventId = null;
         sub.currentVisibility = null;
@@ -1095,36 +1242,8 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
       // Update active list subscriptions - set hash to empty and emit
       const listSub = listSubscriptions.get(npubStr);
       if (listSub) {
-        listSub.entriesByDTag.set(treeName, {
-          hash: '', // Empty hash marks as deleted
-          visibility: 'public',
-          key: undefined,
-          created_at: deleteCreatedAt,
-          eventId: undefined,
-        });
-        // Emit - filter out empty hashes (deleted trees)
-        const result: RefResolverListEntry[] = [];
-        for (const [dTag, entry] of listSub.entriesByDTag) {
-          if (!entry.hash) continue;
-          result.push({
-            key: `${npubStr}/${dTag}`,
-            cid: cid(fromHex(entry.hash), entry.key ? objectKeyFromHex(entry.key) : undefined),
-            labels: entry.labels,
-            visibility: entry.visibility,
-            encryptedKey: entry.encryptedKey,
-            keyId: entry.keyId,
-            selfEncryptedKey: entry.selfEncryptedKey,
-            selfEncryptedLinkKey: entry.selfEncryptedLinkKey,
-            createdAt: entry.created_at,
-          });
-        }
-        for (const cb of listSub.callbacks) {
-          try {
-            cb(result);
-          } catch (e) {
-            console.error('List callback error:', e);
-          }
-        }
+        listSub.entriesByDTag.set(treeName, deletedEntry);
+        listSub.emitNow();
       }
 
       // 2. Publish to Nostr - event without hash tag
@@ -1152,20 +1271,14 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
     injectListEntry(entry: RefResolverListEntry): void {
       const parts = entry.key.split('/');
       if (parts.length !== 2) return;
-      const [npubStr, treeName] = parts;
+      const [npubStr, treeName] = parts as [string, string];
 
       const now = Math.floor(Date.now() / 1000);
-      const hasHash = !!toHex(entry.cid.hash);
+      const hashHex = toHex(entry.cid.hash);
+      const hasHash = !!hashHex;
       const injectedCreatedAt = nextReplaceableCreatedAt(entry.key, npubStr, treeName, now);
 
-      // Update the local list cache
-      let npubCache = localListCache.get(npubStr);
-      if (!npubCache) {
-        npubCache = new Map();
-        localListCache.set(npubStr, npubCache);
-      }
-
-      const existing = npubCache.get(treeName);
+      const existing = localListCache.get(npubStr)?.get(treeName);
       const existingWasDeletedCache = existing && !existing.hash;
       const timeDiffCache = existing ? now - existing.created_at : 0;
 
@@ -1174,19 +1287,22 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
         return;
       }
 
+      const injectedEntry: CachedListEntry = {
+        hash: hashHex,
+        visibility: entry.visibility ?? 'public',
+        labels: entry.labels,
+        key: entry.cid.key ? toHex(entry.cid.key) : undefined,
+        encryptedKey: entry.encryptedKey,
+        keyId: entry.keyId,
+        selfEncryptedKey: entry.selfEncryptedKey,
+        selfEncryptedLinkKey: entry.selfEncryptedLinkKey,
+        created_at: injectedCreatedAt,
+        eventId: undefined,
+        parsedCid: entry.cid,
+      };
+
       if (!existing || compareReplaceableEventOrder(injectedCreatedAt, null, existing.created_at, existing.eventId) >= 0) {
-        npubCache.set(treeName, {
-          hash: toHex(entry.cid.hash),
-          visibility: entry.visibility ?? 'public',
-          labels: entry.labels,
-          key: entry.cid.key ? toHex(entry.cid.key) : undefined,
-          encryptedKey: entry.encryptedKey,
-          keyId: entry.keyId,
-          selfEncryptedKey: entry.selfEncryptedKey,
-          selfEncryptedLinkKey: entry.selfEncryptedLinkKey,
-          created_at: injectedCreatedAt,
-          eventId: undefined,
-        });
+        setLocalListCacheEntry(npubStr, treeName, injectedEntry);
       }
 
       // If there's an active list subscription for this npub, update it too
@@ -1202,41 +1318,8 @@ export function createNostrRefResolver(config: NostrRefResolverConfig): RefResol
         }
 
         if (!existingSub || compareReplaceableEventOrder(injectedCreatedAt, null, existingSub.created_at, existingSub.eventId) >= 0) {
-          listSub.entriesByDTag.set(treeName, {
-            hash: toHex(entry.cid.hash),
-            visibility: entry.visibility ?? 'public',
-            labels: entry.labels,
-            key: entry.cid.key ? toHex(entry.cid.key) : undefined,
-            encryptedKey: entry.encryptedKey,
-            keyId: entry.keyId,
-            selfEncryptedKey: entry.selfEncryptedKey,
-            selfEncryptedLinkKey: entry.selfEncryptedLinkKey,
-            created_at: injectedCreatedAt,
-            eventId: undefined,
-          });
-          // Emit updated state to ALL callbacks
-          const result: RefResolverListEntry[] = [];
-          for (const [dTag, e] of listSub.entriesByDTag) {
-            if (!e.hash) continue; // Skip deleted trees
-            result.push({
-              key: `${npubStr}/${dTag}`,
-              cid: cid(fromHex(e.hash), e.key ? objectKeyFromHex(e.key) : undefined),
-              labels: e.labels,
-              visibility: e.visibility,
-              encryptedKey: e.encryptedKey,
-              keyId: e.keyId,
-              selfEncryptedKey: e.selfEncryptedKey,
-              selfEncryptedLinkKey: e.selfEncryptedLinkKey,
-              createdAt: e.created_at,
-            });
-          }
-          for (const cb of listSub.callbacks) {
-            try {
-              cb(result);
-            } catch (err) {
-              console.error('List callback error:', err);
-            }
-          }
+          listSub.entriesByDTag.set(treeName, injectedEntry);
+          listSub.emitNow();
         }
       }
     },

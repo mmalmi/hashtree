@@ -1,4 +1,5 @@
-import { NostrEventStore, type StoredNostrEvent } from '@hashtree/nostr';
+import { NostrEventStore, type NostrEventManifest, type StoredNostrEvent } from '@hashtree/nostr';
+import type { Store } from '@hashtree/core';
 import { verifyEvent } from 'nostr-tools/pure';
 import {
   cloneNostrEvent,
@@ -69,6 +70,7 @@ export class HashtreeNostrEventReader implements NostrEventReaderContract {
   private readonly priority;
   private readonly maxConcurrentPartitions;
   private readonly verifyEvents;
+  private readonly manifestCaches = new WeakMap<Store, Map<string, NostrEventManifest>>();
 
   constructor(options: HashtreeNostrEventReaderOptions) {
     this.store = options.store;
@@ -97,55 +99,59 @@ export class HashtreeNostrEventReader implements NostrEventReaderContract {
     const limit = normalizeGlobalLimit(options.limit);
     const cancellation = new QueryCancellation(options);
 
-    const searchFilters = filters.filter(isSearchFilter);
-    const indexFilters = filters.filter((filter) => !isSearchFilter(filter));
-    const runIndex = filters.length === 0 || indexFilters.length > 0;
-    const runSearch = searchFilters.length > 0 && this.searchRootProvider !== undefined;
+    try {
+      const searchFilters = filters.filter(isSearchFilter);
+      const indexFilters = filters.filter((filter) => !isSearchFilter(filter));
+      const runIndex = filters.length === 0 || indexFilters.length > 0;
+      const runSearch = searchFilters.length > 0 && this.searchRootProvider !== undefined;
 
-    const laneResults = await Promise.all([
-      runIndex
-        ? this.queryLane(this.rootProvider, indexFilters, 'index', limit, cancellation)
-        : null,
-      runSearch && this.searchRootProvider
-        ? this.queryLane(this.searchRootProvider, searchFilters, 'search', limit, cancellation)
-        : null,
-    ]);
-    cancellation.throwIfCancelled();
+      const laneResults = await Promise.all([
+        runIndex
+          ? this.queryLane(this.rootProvider, indexFilters, 'index', limit, cancellation)
+          : null,
+        runSearch && this.searchRootProvider
+          ? this.queryLane(this.searchRootProvider, searchFilters, 'search', limit, cancellation)
+          : null,
+      ]);
+      cancellation.throwIfCancelled();
 
-    const reports: HashtreeNostrPartitionReport[] = [];
-    let merged: NostrVerifiedEvent[] = [];
-    const mergedScores = new Map<string, number>();
-    let preferRelevance = runSearch && !runIndex;
+      const reports: HashtreeNostrPartitionReport[] = [];
+      let merged: NostrVerifiedEvent[] = [];
+      const mergedScores = new Map<string, number>();
+      let preferRelevance = runSearch && !runIndex;
 
-    for (const lane of laneResults) {
-      if (!lane) continue;
-      reports.push(...lane.reports);
-      if (lane.scores) {
-        for (const [id, score] of lane.scores) {
-          const prev = mergedScores.get(id);
-          if (prev === undefined || score > prev) mergedScores.set(id, score);
+      for (const lane of laneResults) {
+        if (!lane) continue;
+        reports.push(...lane.reports);
+        if (lane.scores) {
+          for (const [id, score] of lane.scores) {
+            const prev = mergedScores.get(id);
+            if (prev === undefined || score > prev) mergedScores.set(id, score);
+          }
         }
+        if (!lane.preferRelevance) preferRelevance = false;
+        merged = mergeVerifiedEvents(
+          merged,
+          lane.events,
+          limit,
+          preferRelevance ? mergedScores : undefined,
+        );
       }
-      if (!lane.preferRelevance) preferRelevance = false;
-      merged = mergeVerifiedEvents(
-        merged,
-        lane.events,
-        limit,
-        preferRelevance ? mergedScores : undefined,
-      );
+
+      const events: NostrReaderQueryEvent[] = merged.map((event) => ({
+        event,
+        source: this.source,
+        priority: this.priority,
+      }));
+
+      return {
+        events,
+        complete: reports.every((report) => report.status !== 'unavailable'),
+        partitions: reports,
+      };
+    } finally {
+      cancellation.dispose();
     }
-
-    const events: NostrReaderQueryEvent[] = merged.map((event) => ({
-      event,
-      source: this.source,
-      priority: this.priority,
-    }));
-
-    return {
-      events,
-      complete: reports.every((report) => report.status !== 'unavailable'),
-      partitions: reports,
-    };
   }
 
   private async queryLane(
@@ -269,6 +275,7 @@ export class HashtreeNostrEventReader implements NostrEventReaderContract {
 
     const guardedStore = new GuardedReplicaStore(replica.store, cancellation);
     const effectiveFilters = filters.length === 0 ? [{}] : filters;
+    const querySignal = cancellation.effectiveSignal;
 
     let queryOutput: ReplicaQueryOutput;
     try {
@@ -281,7 +288,7 @@ export class HashtreeNostrEventReader implements NostrEventReaderContract {
             replica.root!,
             filter,
             limit,
-            cancellation.signal,
+            querySignal,
           );
           if (result.sort === 'latest') preferRelevance = false;
           for (const [id, score] of result.scores) {
@@ -296,19 +303,20 @@ export class HashtreeNostrEventReader implements NostrEventReaderContract {
           preferRelevance,
         };
       } else {
-        const eventStore = new NostrEventStore(guardedStore);
+        const manifestCache = this.manifestCacheFor(guardedStore.underlyingStore);
+        const eventStore = new NostrEventStore(guardedStore, { manifestCache });
         const groups = await Promise.all(effectiveFilters.map(async (filter) => {
           const plan = planFilterQuery(filter, limit);
           if (plan.impossible) return [];
           return await eventStore.query(replica.root, plan.query, {
             ...plan.options,
-            signal: cancellation.signal,
+            signal: querySignal,
           });
         }));
         queryOutput = { events: dedupeStoredEvents(groups.flat()) };
       }
     } catch (error) {
-      if (isCancellationError(error) || cancellation.signal?.aborted) throw error;
+      if (isCancellationError(error) || cancellation.isCancelled) throw error;
       if (error instanceof HashtreeNostrReplicaUnavailableError) throw error;
       throw new HashtreeNostrReplicaCorruptError(
         'Hashtree Nostr replica contains unreadable index data',
@@ -322,7 +330,9 @@ export class HashtreeNostrEventReader implements NostrEventReaderContract {
     let verificationBatch: readonly NostrEvent[];
     try {
       candidates = storedEvents.map((event) => cloneNostrEvent(event));
-      verificationBatch = Object.freeze(candidates.map((event) => cloneNostrEvent(event)));
+      verificationBatch = this.verifyEvents === verifyNostrEventBatch
+        ? Object.freeze(candidates.slice())
+        : Object.freeze(candidates.map((event) => cloneNostrEvent(event)));
     } catch (error) {
       throw invalidReplicaEvent(error);
     }
@@ -343,7 +353,7 @@ export class HashtreeNostrEventReader implements NostrEventReaderContract {
     } catch (error) {
       verificationError = error;
       cancellation.throwIfCancelled();
-      if (isCancellationError(error) || cancellation.signal?.aborted) throw error;
+      if (isCancellationError(error) || cancellation.isCancelled) throw error;
       throw new HashtreeNostrVerifierUnavailableError(error);
     } finally {
       verifierCancellation.dispose(verificationError);
@@ -361,6 +371,15 @@ export class HashtreeNostrEventReader implements NostrEventReaderContract {
     } catch (error) {
       throw invalidReplicaEvent(error);
     }
+  }
+
+  private manifestCacheFor(store: Store): Map<string, NostrEventManifest> {
+    let cache = this.manifestCaches.get(store);
+    if (!cache) {
+      cache = new Map();
+      this.manifestCaches.set(store, cache);
+    }
+    return cache;
   }
 }
 
@@ -383,35 +402,9 @@ const verifyNostrEventBatch: HashtreeNostrEventBatchVerifier = (events, context)
 function createVerifierCancellation(
   cancellation: QueryCancellation,
 ): VerifierCancellation {
-  if (cancellation.deadline === undefined) {
-    return {
-      signal: cancellation.signal,
-      dispose() {},
-    };
-  }
-
-  const controller = new AbortController();
-  const sourceSignal = cancellation.signal;
-  const deadline = cancellation.deadline;
-  const abortFromSource = () => controller.abort(sourceSignal?.reason);
-  sourceSignal?.addEventListener('abort', abortFromSource, { once: true });
-  if (sourceSignal?.aborted) abortFromSource();
-  const timer = setTimeout(
-    () => controller.abort(verifierDeadlineError()),
-    Math.max(0, deadline - Date.now()),
-  );
-
   return {
-    signal: controller.signal,
-    dispose(reason) {
-      clearTimeout(timer);
-      sourceSignal?.removeEventListener('abort', abortFromSource);
-      // The query timer can expire before the wall clock reaches its deadline.
-      // Preserve that cancellation when retiring the verifier's separate timer.
-      if (!controller.signal.aborted && (isCancellationError(reason) || Date.now() >= deadline)) {
-        controller.abort(isCancellationError(reason) ? reason : verifierDeadlineError());
-      }
-    },
+    signal: cancellation.effectiveSignal,
+    dispose() {},
   };
 }
 

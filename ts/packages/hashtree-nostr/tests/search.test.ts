@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
-import { MemoryStore, nhashEncode, sha256 } from '@hashtree/core';
+import { MemoryStore, nhashEncode, sha256, verifyBlobData } from '@hashtree/core';
 import {
   buildPostSearchV5RoutedBaseRun,
   compactPostSearchV5RoutedRuns,
@@ -19,6 +19,7 @@ import {
   createPostSearchV5VisibilityOverlay,
   openPostSearchV5RoutedCatalog,
   readPostSearchV5RoutedCatalog,
+  readPostSearchV5VisibilityOverlay,
   updatePostSearchV5VisibilityOverlay,
   writePostSearchV5RoutedCatalog,
   writePostSearchV5VisibilityOverlay,
@@ -236,6 +237,87 @@ describe('Nostr routed event search in @hashtree/nostr', () => {
     ])).resolves.toEqual({ stored: 2, inserted: 2, bytes: first.length + second.length });
     await expect(store.checkMany([firstHash, missingHash, secondHash]))
       .resolves.toEqual([true, false, true]);
+  });
+
+  it('HttpBlockStore coalesces concurrent GETs, caches 404/405 batch unsupported status, and marks verified blobs', async () => {
+    const payload = new TextEncoder().encode('coalesced-http-block');
+    const hash = await sha256(payload);
+    let getCalls = 0;
+    let checkCalls = 0;
+    let batchCalls = 0;
+
+    const store = new HttpBlockStore('http://127.0.0.1:8080', {
+      credentials: { username: 'u', password: 'p' },
+      retryDelaysMs: [],
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const req = new Request(input, init);
+        const path = new URL(req.url).pathname;
+        if (req.method === 'GET') {
+          getCalls += 1;
+          await new Promise((r) => setTimeout(r, 10));
+          return new Response(payload, { status: 200 });
+        }
+        if (path === '/__iris/store/check') {
+          checkCalls += 1;
+          return new Response(null, { status: 404 });
+        }
+        if (path === '/__iris/store/batch') {
+          batchCalls += 1;
+          return new Response(null, { status: 405 });
+        }
+        return new Response(null, { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const [a, b, c] = await Promise.all([store.get(hash), store.get(hash), store.get(hash)]);
+    expect(getCalls).toBe(1);
+    expect(a).toEqual(payload);
+    expect(b).toEqual(payload);
+    // Returning verified blobs lets verifyBlobData pass without copying/re-hashing
+    expect(await verifyBlobData(hash, c!, 'http')).toBe(c);
+    // Coalesced copies are isolated
+    a![0] = 0;
+    expect(b![0]).toBe(payload[0]);
+
+    // Unsupported 404/405 endpoints are cached after first probe
+    expect(await store.checkMany([hash])).toBeNull();
+    expect(await store.checkMany([hash])).toBeNull();
+    expect(checkCalls).toBe(1);
+
+    expect(await store.putBatch([{ hash, data: payload }])).toBeNull();
+    expect(await store.putBatch([{ hash, data: payload }])).toBeNull();
+    expect(batchCalls).toBe(1);
+  });
+
+  it('readPostSearchV5VisibilityOverlay reads each block once without redundant root or walkBlocks re-reads', async () => {
+    const sk = generateSecretKey();
+    const del = signNote(sk, '', 1_700_000_040, [['e', '1'.repeat(64)]], 5);
+    const article = signNote(sk, 'body', 1_700_000_050, [['d', 'post-1']], 30023);
+    const overlay = updatePostSearchV5VisibilityOverlay(
+      createPostSearchV5VisibilityOverlay(),
+      [del, article],
+    ).overlay;
+
+    const backing = new MemoryStore();
+    const written = await writePostSearchV5VisibilityOverlay(backing, overlay);
+
+    let gets = 0;
+    const counted = {
+      put: (h: Uint8Array, d: Uint8Array) => backing.put(h, d),
+      get: (h: Uint8Array) => {
+        gets += 1;
+        return backing.get(h);
+      },
+      has: (h: Uint8Array) => backing.has(h),
+      delete: (h: Uint8Array) => backing.delete(h),
+    };
+
+    const read = await readPostSearchV5VisibilityOverlay(counted, written.root);
+    expect(read.exactTombstoneCount).toBe(1);
+    expect(read.coordinateStateCount).toBe(1);
+    expect(read.reachableNodeCount).toBe(3);
+    // Exactly 1 read per reachable block (root + manifest + 1 page)
+    expect(gets).toBe(3);
   });
 
   it('ranks sort:latest by posting createdAt rather than BM25 score and honors since/until without scanning old docs', async () => {

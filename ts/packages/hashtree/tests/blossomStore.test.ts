@@ -697,4 +697,143 @@ describe('BlossomStore', () => {
     await expect(store.get(hash2)).rejects.toThrow(/backoff/i);
     expect(fetchMock.mock.calls.length).toBe(callsBefore);
   });
+
+  it('coalesces concurrent raw GETs while isolating per-caller AbortSignal and buffers', async () => {
+    const hash = await makeHash();
+    let resolveFetch!: (res: Response) => void;
+    let observedSignal: AbortSignal | undefined;
+    const fetchMock = vi.fn((_input: string | URL | RequestInfo, init?: RequestInit) => {
+      observedSignal = init?.signal ?? undefined;
+      return new Promise<Response>((resolve) => {
+        resolveFetch = resolve;
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const store = new BlossomStore({
+      servers: [{ url: 'https://cdn.example', read: true }],
+    });
+
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const p1 = store.get(hash, c1.signal);
+    const p2 = store.get(hash, c2.signal);
+    const p3 = store.get(hash);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    c1.abort(new Error('caller-1 cancelled'));
+    await expect(p1).rejects.toThrow(/caller-1 cancelled/);
+    // Underlying fetch must stay alive because p2 and p3 are still waiting.
+    expect(observedSignal?.aborted).toBe(false);
+
+    resolveFetch(makeResponse(200, DATA));
+    const [r2, r3] = await Promise.all([p2, p3]);
+    expect(r2).toEqual(DATA);
+    expect(r3).toEqual(DATA);
+    r2![0] = 99;
+    expect(r3![0]).toBe(DATA[0]);
+  });
+
+  it('probes has() in parallel across read servers and aborts remaining probes on first hit', async () => {
+    vi.useFakeTimers();
+    const hash = await makeHash();
+    let slowAborted = false;
+    const fetchMock = vi.fn((input: string | URL | RequestInfo, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('https://fast-hit.example/')) {
+        return new Promise<Response>((resolve) => {
+          setTimeout(() => resolve(makeResponse(200)), 10);
+        });
+      }
+      return new Promise<Response>((resolve, reject) => {
+        const id = setTimeout(() => resolve(makeResponse(404)), 200);
+        init?.signal?.addEventListener('abort', () => {
+          slowAborted = true;
+          clearTimeout(id);
+          reject(init.signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+        }, { once: true });
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const store = new BlossomStore({
+      servers: [
+        { url: 'https://slow-a.example', read: true },
+        { url: 'https://slow-b.example', read: true },
+        { url: 'https://fast-hit.example', read: true },
+      ],
+    });
+
+    const hasPromise = store.has(hash);
+    await vi.advanceTimersByTimeAsync(10);
+    await expect(hasPromise).resolves.toBe(true);
+    expect(slowAborted).toBe(true);
+  });
+
+  it('handles multi-chunk ReadableStream with content-length and applies timeout on delete()', async () => {
+    const payload = new Uint8Array([10, 20, 30, 40, 50, 60]);
+    const hash = await makeHashFor(payload);
+    let deleteSignal: AbortSignal | null | undefined;
+    const fetchMock = vi.fn((_input: string | URL | RequestInfo, init?: RequestInit) => {
+      if (init?.method === 'DELETE') {
+        deleteSignal = init.signal;
+        return Promise.resolve(makeResponse(200));
+      }
+      const chunks = [payload.subarray(0, 2), payload.subarray(2, 4), payload.subarray(4)];
+      let idx = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (idx < chunks.length) controller.enqueue(chunks[idx++]!);
+          else controller.close();
+        },
+      });
+      return Promise.resolve(new Response(stream, {
+        status: 200,
+        headers: { 'content-length': String(payload.length) },
+      }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const store = new BlossomStore({
+      servers: [{ url: 'https://cdn.example', read: true, write: true }],
+      signer,
+    });
+
+    await expect(store.get(hash)).resolves.toEqual(payload);
+    await expect(store.delete(hash)).resolves.toBe(true);
+    expect(deleteSignal).toBeInstanceOf(AbortSignal);
+  });
+
+  it('expires hashAttempts failures after TTL instead of permanently blackholing a hash', async () => {
+    vi.useFakeTimers();
+    const hash = await makeHash();
+    const hashHex = toHex(hash);
+    let fail = true;
+    const fetchMock = vi.fn(() => (
+      fail
+        ? Promise.resolve(makeResponse(503, undefined, { error: 'down' }))
+        : Promise.resolve(makeResponse(201, undefined, { sha256: hashHex }))
+    ));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const store = new BlossomStore({
+      servers: [{ url: 'https://write.example', write: true }],
+      signer,
+    });
+
+    for (let i = 0; i < 4; i += 1) {
+      const p = store.put(hash, DATA);
+      const settled = p.catch((e) => e);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await settled).toBeInstanceOf(Error);
+    }
+
+    // Within TTL, 5th attempt short-circuits to false
+    await expect(store.put(hash, DATA)).resolves.toBe(false);
+
+    // After TTL (5 min) and backoff expire, upload succeeds
+    fail = false;
+    await vi.advanceTimersByTimeAsync(5 * 60_000 + 1);
+    await expect(store.put(hash, DATA)).resolves.toBe(true);
+  });
 });

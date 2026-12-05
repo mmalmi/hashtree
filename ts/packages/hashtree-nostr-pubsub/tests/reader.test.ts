@@ -594,6 +594,37 @@ describe('HashtreeNostrEventReader', () => {
       name: 'TimeoutError',
     });
   });
+
+  it('shares a single deadline timer across all block reads and propagates AbortSignal to store.get', async () => {
+    const events = Array.from({ length: 20 }, (_, i) => event(aliceKey, 100 + i));
+    const indexed = await buildIndex(events);
+    const receivedSignals: Array<AbortSignal | undefined> = [];
+    const signalAwareStore: Store = {
+      get: (hash: Hash, signal?: AbortSignal) => {
+        receivedSignals.push(signal);
+        return indexed.store.get(hash);
+      },
+      has: (hash) => indexed.store.has(hash),
+      put: (hash, data) => indexed.store.put(hash, data),
+      delete: (hash) => indexed.store.delete(hash),
+    };
+
+    const timeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      const reader = new HashtreeNostrEventReader({
+        store: signalAwareStore,
+        roots: indexed.root,
+        verifyEvents: async (batch) => batch.map(() => true),
+      });
+      const report = await reader.query([{}], { deadline: Date.now() + 5_000 });
+      expect(report.events).toHaveLength(20);
+      expect(timeoutSpy).toHaveBeenCalledTimes(1);
+      expect(receivedSignals.length).toBeGreaterThan(20);
+      expect(receivedSignals.every((s) => s instanceof AbortSignal)).toBe(true);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+  });
 });
 
 class DelayedStore implements Store {

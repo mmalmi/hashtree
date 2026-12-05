@@ -91,4 +91,12 @@ describe('blob route contract', () => {
       expect(reply.data).toEqual(new Uint8Array([1, 2, 3]));
     }
   });
+
+  it('reports whether StoreBlobRoute is backed by a specific store instance', () => {
+    const local = new MemoryStore();
+    const other = new MemoryStore();
+    const route = new StoreBlobRoute('local', local);
+    expect(route.usesStore(local)).toBe(true);
+    expect(route.usesStore(other)).toBe(false);
+  });
 });

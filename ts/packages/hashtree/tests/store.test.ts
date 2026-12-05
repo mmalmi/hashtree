@@ -175,4 +175,59 @@ describe('MemoryStore', () => {
       expect(hexKeys).toEqual(expectedKeys);
     });
   });
+
+  describe('totalBytes maintenance and batch/copy options', () => {
+    it('maintains O(1) totalBytes across put, duplicate put, delete, and clear', async () => {
+      const data1 = new Uint8Array([1, 2, 3]);
+      const data2 = new Uint8Array([4, 5, 6, 7]);
+      const hash1 = await sha256(data1);
+      const hash2 = await sha256(data2);
+
+      expect(await store.put(hash1, data1)).toBe(true);
+      expect(store.totalBytes).toBe(3);
+      expect(await store.put(hash1, data1)).toBe(false);
+      expect(store.totalBytes).toBe(3);
+
+      expect(await store.put(hash2, data2)).toBe(true);
+      expect(store.totalBytes).toBe(7);
+
+      expect(await store.delete(hash1)).toBe(true);
+      expect(store.totalBytes).toBe(4);
+      expect(await store.delete(hash1)).toBe(false);
+      expect(store.totalBytes).toBe(4);
+
+      store.clear();
+      expect(store.totalBytes).toBe(0);
+    });
+
+    it('supports putMany, getMany, and hasMany with watcher delivery', async () => {
+      const d1 = new Uint8Array([10, 20]);
+      const d2 = new Uint8Array([30, 40, 50]);
+      const missing = new Uint8Array(32).fill(9);
+      const h1 = await sha256(d1);
+      const h2 = await sha256(d2);
+
+      let watched: Uint8Array | null = null;
+      store.watch(h2, (bytes) => {
+        watched = bytes;
+      });
+
+      expect(await store.putMany([{ hash: h1, data: d1 }, { hash: h2, data: d2 }, { hash: h1, data: d1 }]))
+        .toEqual([true, true, false]);
+      expect(store.totalBytes).toBe(5);
+      expect(watched).toEqual(d2);
+      expect(await store.hasMany([h1, missing, h2])).toEqual([true, false, true]);
+      expect(await store.getMany([h1, missing, h2])).toEqual([d1, null, d2]);
+    });
+
+    it('supports zero-copy mode via copyOnRead/copyOnWrite options', async () => {
+      const zeroCopy = new MemoryStore({ copyOnRead: false, copyOnWrite: false });
+      const data = new Uint8Array([7, 8, 9]);
+      const hash = await sha256(data);
+
+      await zeroCopy.put(hash, data);
+      const got = await zeroCopy.get(hash);
+      expect(got).toBe(data);
+    });
+  });
 });

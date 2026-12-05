@@ -28,6 +28,7 @@ export {
   LinkType,
   toHex,
   fromHex,
+  hashEquals,
   cid,
 } from './types.js';
 
@@ -44,6 +45,7 @@ export {
   blobData,
   blobReplyFromNullable,
   createBlobRequest,
+  markVerifiedBlobData,
   verifyBlobData,
 } from './blob-route.js';
 export type {
@@ -81,7 +83,7 @@ export {
 } from './codec.js';
 
 // Storage adapters
-export { MemoryStore } from './store/memory.js';
+export { MemoryStore, type MemoryStoreOptions } from './store/memory.js';
 export {
   BlossomStore,
   type BlossomStoreConfig,

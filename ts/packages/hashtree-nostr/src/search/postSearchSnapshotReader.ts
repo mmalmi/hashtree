@@ -396,24 +396,28 @@ export class HashtreeNostrSnapshotReader implements PostSearchSnapshotReader {
 }
 
 function createCoalescingReadStore(store: Store, maxBlocks: number): Store {
-  const reads = new Map<string, Promise<Uint8Array | null>>();
+  const reads = new Map<string, { promise: Promise<Uint8Array | null>; claimed: boolean }>();
 
   return {
     put: async (hash, data) => await store.put(hash, data),
     get: async (hash: Hash): Promise<Uint8Array | null> => {
       const key = toHex(hash);
-      let pending = reads.get(key);
-      if (pending) {
+      let entry = reads.get(key);
+      if (entry) {
         reads.delete(key);
-        reads.set(key, pending);
+        reads.set(key, entry);
       } else {
-        pending = store.get(hash).catch((error: unknown) => {
-          if (reads.get(key) === pending) {
+        const created = {
+          claimed: false,
+          promise: Promise.resolve<Uint8Array | null>(null),
+        };
+        created.promise = store.get(hash).catch((error: unknown) => {
+          if (reads.get(key) === created) {
             reads.delete(key);
           }
           throw error;
         });
-        reads.set(key, pending);
+        reads.set(key, created);
         while (reads.size > maxBlocks) {
           const oldest = reads.keys().next().value;
           if (oldest === undefined) {
@@ -421,9 +425,17 @@ function createCoalescingReadStore(store: Store, maxBlocks: number): Store {
           }
           reads.delete(oldest);
         }
+        entry = created;
       }
-      const data = await pending;
-      return data ? new Uint8Array(data) : null;
+      const data = await entry.promise;
+      if (!data) {
+        return null;
+      }
+      if (!entry.claimed) {
+        entry.claimed = true;
+        return data;
+      }
+      return new Uint8Array(data);
     },
     has: async (hash) => await store.has(hash),
     delete: async (hash) => await store.delete(hash),
@@ -463,14 +475,14 @@ async function* streamBTreeLinksRange(
 ): AsyncGenerator<{ key: string; cid: CID }> {
   const entries = await tree.listDirectory(node);
   const isLeaf = entries.length === 0 || entries.some((entry) => entry.type !== LinkType.Dir);
-  const sorted = [...entries].sort((left, right) =>
-    compareBTreeKeys(unescapeBTreeKey(left.name), unescapeBTreeKey(right.name)));
+  const sorted = entries
+    .map((entry) => ({ entry, key: unescapeBTreeKey(entry.name) }))
+    .sort((left, right) => compareBTreeKeys(left.key, right.key));
   if (isLeaf) {
-    for (const entry of sorted) {
+    for (const { entry, key } of sorted) {
       if (entry.type !== LinkType.File) {
         continue;
       }
-      const key = unescapeBTreeKey(entry.name);
       if (compareBTreeKeys(key, startKey) < 0) {
         continue;
       }
@@ -482,10 +494,9 @@ async function* streamBTreeLinksRange(
     return;
   }
   for (let index = 0; index < sorted.length; index += 1) {
-    const child = sorted[index]!;
-    const childMinKey = unescapeBTreeKey(child.name);
+    const { entry: child, key: childMinKey } = sorted[index]!;
     const childMaxKey = index < sorted.length - 1
-      ? unescapeBTreeKey(sorted[index + 1]!.name)
+      ? sorted[index + 1]!.key
       : undefined;
     if (childMaxKey !== undefined && compareBTreeKeys(childMaxKey, startKey) <= 0) {
       continue;
@@ -501,6 +512,7 @@ async function* streamBTreeLinksRange(
 }
 
 function unescapeBTreeKey(name: string): string {
+  if (!name.includes('%')) return name;
   return name.replace(/%2F/gi, '/').replace(/%00/gi, '\0').replace(/%25/g, '%');
 }
 

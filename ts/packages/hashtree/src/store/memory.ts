@@ -3,26 +3,41 @@
  * Useful for testing and temporary data
  */
 
-import { Store, Hash, toHex } from '../types.js';
+import { Store, Hash, toHex, fromHex } from '../types.js';
+
+export interface MemoryStoreOptions {
+  /** Return a defensive copy on get/watch (default: true). */
+  copyOnRead?: boolean;
+  /** Store a defensive copy on put (default: true). */
+  copyOnWrite?: boolean;
+}
 
 export class MemoryStore implements Store {
   private data = new Map<string, Uint8Array>();
   private watchers = new Map<string, Set<(data: Uint8Array) => void>>();
+  private byteCount = 0;
+  private readonly copyOnRead: boolean;
+  private readonly copyOnWrite: boolean;
 
-  async put(hash: Hash, data: Uint8Array): Promise<boolean> {
+  constructor(options?: MemoryStoreOptions) {
+    this.copyOnRead = options?.copyOnRead ?? true;
+    this.copyOnWrite = options?.copyOnWrite ?? true;
+  }
+
+  private putSync(hash: Hash, data: Uint8Array): boolean {
     const key = toHex(hash);
     if (this.data.has(key)) {
       return false;
     }
-    // Store a copy to prevent external mutation
-    const stored = new Uint8Array(data);
+    const stored = this.copyOnWrite ? new Uint8Array(data) : data;
     this.data.set(key, stored);
+    this.byteCount += stored.byteLength;
     const subs = this.watchers.get(key);
     if (subs) {
       this.watchers.delete(key);
       for (const cb of subs) {
         try {
-          cb(new Uint8Array(stored));
+          cb(this.copyOnRead ? new Uint8Array(stored) : stored);
         } catch {
           // Subscriber errors must not affect put
         }
@@ -31,27 +46,65 @@ export class MemoryStore implements Store {
     return true;
   }
 
-  async get(hash: Hash): Promise<Uint8Array | null> {
-    const key = toHex(hash);
-    const data = this.data.get(key);
+  private getSync(hash: Hash): Uint8Array | null {
+    const data = this.data.get(toHex(hash));
     if (!data) return null;
-    // Return a copy to prevent external mutation
-    return new Uint8Array(data);
+    return this.copyOnRead ? new Uint8Array(data) : data;
+  }
+
+  async put(hash: Hash, data: Uint8Array): Promise<boolean> {
+    return this.putSync(hash, data);
+  }
+
+  async get(hash: Hash): Promise<Uint8Array | null> {
+    return this.getSync(hash);
   }
 
   async has(hash: Hash): Promise<boolean> {
     return this.data.has(toHex(hash));
   }
 
+  async getMany(hashes: readonly Hash[]): Promise<Array<Uint8Array | null>> {
+    const out = new Array<Uint8Array | null>(hashes.length);
+    for (let i = 0; i < hashes.length; i += 1) {
+      out[i] = this.getSync(hashes[i]!);
+    }
+    return out;
+  }
+
+  async putMany(entries: ReadonlyArray<{ hash: Hash; data: Uint8Array }>): Promise<boolean[]> {
+    const out = new Array<boolean>(entries.length);
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i]!;
+      out[i] = this.putSync(entry.hash, entry.data);
+    }
+    return out;
+  }
+
+  async hasMany(hashes: readonly Hash[]): Promise<boolean[]> {
+    const out = new Array<boolean>(hashes.length);
+    for (let i = 0; i < hashes.length; i += 1) {
+      out[i] = this.data.has(toHex(hashes[i]!));
+    }
+    return out;
+  }
+
   async delete(hash: Hash): Promise<boolean> {
-    return this.data.delete(toHex(hash));
+    const key = toHex(hash);
+    const existing = this.data.get(key);
+    if (!existing) {
+      return false;
+    }
+    this.data.delete(key);
+    this.byteCount -= existing.byteLength;
+    return true;
   }
 
   watch(hash: Hash, callback: (data: Uint8Array) => void): () => void {
     const key = toHex(hash);
     const existing = this.data.get(key);
     if (existing) {
-      callback(new Uint8Array(existing));
+      callback(this.copyOnRead ? new Uint8Array(existing) : existing);
       return () => {};
     }
     let subs = this.watchers.get(key);
@@ -79,11 +132,7 @@ export class MemoryStore implements Store {
    * Get total bytes stored
    */
   get totalBytes(): number {
-    let total = 0;
-    for (const data of this.data.values()) {
-      total += data.length;
-    }
-    return total;
+    return this.byteCount;
   }
 
   /**
@@ -91,18 +140,18 @@ export class MemoryStore implements Store {
    */
   clear(): void {
     this.data.clear();
+    this.byteCount = 0;
   }
 
   /**
    * List all hashes
    */
   keys(): Hash[] {
-    return Array.from(this.data.keys()).map(hex => {
-      const bytes = new Uint8Array(hex.length / 2);
-      for (let i = 0; i < bytes.length; i++) {
-        bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
-      }
-      return bytes;
-    });
+    const out = new Array<Hash>(this.data.size);
+    let i = 0;
+    for (const hex of this.data.keys()) {
+      out[i++] = fromHex(hex);
+    }
+    return out;
   }
 }

@@ -2,15 +2,35 @@ import { toHex, type Hash, type Store } from '@hashtree/core';
 import { QueryCancellation } from './cancellation.js';
 import { HashtreeNostrReplicaUnavailableError } from './types.js';
 
+type SignalAwareStoreGet = (hash: Hash, signal?: AbortSignal) => Promise<Uint8Array | null>;
+
 /** Bounds reads and turns an absent content-addressed block into replica failure. */
 export class GuardedReplicaStore implements Store {
+  readonly underlyingStore: Store;
+
   constructor(
     private readonly store: Store,
     private readonly cancellation: QueryCancellation,
-  ) {}
+  ) {
+    this.underlyingStore = store instanceof GuardedReplicaStore ? store.underlyingStore : store;
+  }
+
+  isCancelled(): boolean {
+    return this.cancellation.isCancelled;
+  }
+
+  waitFor<T>(operation: Promise<T>): Promise<T> {
+    return this.cancellation.wait(operation);
+  }
 
   async get(hash: Hash): Promise<Uint8Array> {
-    const value = await this.run(() => this.store.get(hash), 'read');
+    const signal = this.cancellation.effectiveSignal;
+    const value = await this.run(
+      () => (signal
+        ? (this.store.get as SignalAwareStoreGet)(hash, signal)
+        : this.store.get(hash)),
+      'read',
+    );
     if (!value) {
       throw new HashtreeNostrReplicaUnavailableError(
         `Hashtree replica is missing block ${toHex(hash)}`,

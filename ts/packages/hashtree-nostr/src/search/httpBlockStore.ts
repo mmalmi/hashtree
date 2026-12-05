@@ -1,4 +1,4 @@
-import { sha256, toHex, type Hash, type Store } from '@hashtree/core';
+import { hashEquals, markVerifiedBlobData, sha256, toHex, type Hash, type Store } from '@hashtree/core';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const BATCH_TIMEOUT_MS = 120_000;
@@ -6,6 +6,7 @@ const DEFAULT_RETRY_DELAYS_MS = [250, 1_000, 4_000] as const;
 const RETRYABLE_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
 const BINARY_BATCH_UPLOAD_MAGIC = new Uint8Array([0x48, 0x54, 0x42, 0x42, 0x56, 0x31, 0x00, 0x00]); // "HTBBV1\0\0"
 const MAX_UPLOAD_CHECK_HASHES = 10_000;
+const UTF8_ENCODER = new TextEncoder();
 
 export interface HttpBlockStoreCredentials {
   username: string;
@@ -16,6 +17,11 @@ export interface HttpBlockStoreBatchPutResult {
   stored: number;
   inserted: number;
   bytes: number;
+}
+
+interface InFlightHttpGet {
+  waiters: number;
+  promise: Promise<Uint8Array | null>;
 }
 
 /** Parse either a JSON credentials object or Hashtree's username:password auth.cookie. */
@@ -60,6 +66,10 @@ export interface HttpBlockStoreOptions {
   timeoutMs?: number;
 }
 
+function cancelBody(response: Response): void {
+  void response.body?.cancel?.().catch(() => undefined);
+}
+
 /**
  * Universal (browser & Node) Store adapter for a Hashtree daemon's /__iris/store
  * endpoints, supporting single-blob operations as well as batched presence checks
@@ -71,6 +81,9 @@ export class HttpBlockStore implements Store {
   private readonly fetchImpl: typeof fetch;
   private readonly retryDelaysMs: readonly number[];
   private readonly timeoutMs: number;
+  private readonly inFlightGets = new Map<string, InFlightHttpGet>();
+  private checkManySupported = true;
+  private putBatchSupported = true;
 
   constructor(baseUrl: string, options: HttpBlockStoreOptions) {
     const url = new URL(baseUrl);
@@ -92,18 +105,22 @@ export class HttpBlockStore implements Store {
 
   async put(hash: Hash, data: Uint8Array): Promise<boolean> {
     const expected = toHex(hash);
-    if (toHex(await sha256(data)) !== expected) {
+    if (!hashEquals(await sha256(data), hash)) {
       throw new Error(`Refusing Hashtree block with hash mismatch: ${expected}`);
     }
+    const body: BodyInit = data.buffer instanceof ArrayBuffer
+      ? (data as unknown as BodyInit)
+      : new Uint8Array(data);
     const response = await this.request(expected, {
       method: 'PUT',
       headers: {
         authorization: this.authorization,
         'content-type': 'application/octet-stream',
       },
-      body: new Uint8Array(data).buffer,
+      body,
     });
     if (response.status !== 200 && response.status !== 201) {
+      cancelBody(response);
       throw statusError('PUT', response.status);
     }
     const result = await parsePutResponse(response);
@@ -115,15 +132,47 @@ export class HttpBlockStore implements Store {
 
   async get(hash: Hash): Promise<Uint8Array | null> {
     const expected = toHex(hash);
+    let entry = this.inFlightGets.get(expected);
+    if (!entry) {
+      const created: InFlightHttpGet = {
+        waiters: 1,
+        promise: Promise.resolve(null),
+      };
+      created.promise = (async () => {
+        try {
+          return await this.fetchVerifiedBlob(hash, expected);
+        } finally {
+          if (this.inFlightGets.get(expected) === created) {
+            this.inFlightGets.delete(expected);
+          }
+        }
+      })();
+      this.inFlightGets.set(expected, created);
+      entry = created;
+    } else {
+      entry.waiters += 1;
+    }
+
+    const data = await entry.promise;
+    if (!data) {
+      return null;
+    }
+    const out = entry.waiters > 1 ? new Uint8Array(data) : data;
+    return markVerifiedBlobData(hash, out);
+  }
+
+  private async fetchVerifiedBlob(hash: Hash, expected: string): Promise<Uint8Array | null> {
     const response = await this.request(expected);
     if (response.status === 404) {
+      cancelBody(response);
       return null;
     }
     if (response.status !== 200) {
+      cancelBody(response);
       throw statusError('GET', response.status);
     }
     const data = new Uint8Array(await response.arrayBuffer());
-    if (toHex(await sha256(data)) !== expected) {
+    if (!hashEquals(await sha256(data), hash)) {
       throw new Error(`Hashtree store GET returned corrupt block: ${expected}`);
     }
     return data;
@@ -131,6 +180,7 @@ export class HttpBlockStore implements Store {
 
   async has(hash: Hash): Promise<boolean> {
     const response = await this.request(toHex(hash), { method: 'HEAD' });
+    cancelBody(response);
     if (response.status === 200) {
       return true;
     }
@@ -145,6 +195,7 @@ export class HttpBlockStore implements Store {
       method: 'DELETE',
       headers: { authorization: this.authorization },
     });
+    cancelBody(response);
     if (response.status === 200) {
       return true;
     }
@@ -159,6 +210,9 @@ export class HttpBlockStore implements Store {
    * Returns null if the daemon does not support the batch check endpoint (404/405).
    */
   async checkMany(hashes: readonly Hash[]): Promise<boolean[] | null> {
+    if (!this.checkManySupported) {
+      return null;
+    }
     if (hashes.length === 0) {
       return [];
     }
@@ -174,10 +228,12 @@ export class HttpBlockStore implements Store {
         body: JSON.stringify({ hashes: chunk.map((h) => toHex(h)) }),
       }, Math.max(this.timeoutMs, BATCH_TIMEOUT_MS));
       if (response.status === 404 || response.status === 405) {
-        await response.body?.cancel().catch(() => undefined);
+        cancelBody(response);
+        this.checkManySupported = false;
         return null;
       }
       if (response.status !== 200) {
+        cancelBody(response);
         throw statusError('POST /__iris/store/check', response.status);
       }
       const payload = await parseCheckResponse(response);
@@ -201,15 +257,23 @@ export class HttpBlockStore implements Store {
   async putBatch(
     entries: ReadonlyArray<{ hash: Hash; data: Uint8Array }>,
   ): Promise<HttpBlockStoreBatchPutResult | null> {
+    if (!this.putBatchSupported) {
+      return null;
+    }
     if (entries.length === 0) {
       return { stored: 0, inserted: 0, bytes: 0 };
     }
-    let totalBodyBytes = BINARY_BATCH_UPLOAD_MAGIC.length + 4;
-    for (const { hash, data } of entries) {
-      const expected = toHex(hash);
-      if (toHex(await sha256(data)) !== expected) {
-        throw new Error(`Refusing Hashtree block with hash mismatch: ${expected}`);
+    const verified = await Promise.all(entries.map(async ({ hash, data }) => ({
+      hash,
+      valid: hashEquals(await sha256(data), hash),
+    })));
+    for (const item of verified) {
+      if (!item.valid) {
+        throw new Error(`Refusing Hashtree block with hash mismatch: ${toHex(item.hash)}`);
       }
+    }
+    let totalBodyBytes = BINARY_BATCH_UPLOAD_MAGIC.length + 4;
+    for (const { data } of entries) {
       totalBodyBytes += 32 + 2 + 8 + data.byteLength;
     }
     const body = new Uint8Array(totalBodyBytes);
@@ -239,10 +303,12 @@ export class HttpBlockStore implements Store {
       body: body.buffer,
     }, Math.max(this.timeoutMs, BATCH_TIMEOUT_MS));
     if (response.status === 404 || response.status === 405) {
-      await response.body?.cancel().catch(() => undefined);
+      cancelBody(response);
+      this.putBatchSupported = false;
       return null;
     }
     if (response.status !== 200) {
+      cancelBody(response);
       throw statusError('POST /__iris/store/batch', response.status);
     }
     const result = await parseBatchPutResponse(response);
@@ -276,7 +342,7 @@ export class HttpBlockStore implements Store {
         if (!RETRYABLE_STATUS_CODES.has(response.status) || delay === undefined) {
           return response;
         }
-        await response.body?.cancel().catch(() => undefined);
+        cancelBody(response);
         await sleep(delay);
       } catch (error) {
         const delay = this.retryDelaysMs[attempt];
@@ -297,7 +363,7 @@ export class HttpBlockStore implements Store {
 }
 
 function encodeBase64Utf8(input: string): string {
-  const bytes = new TextEncoder().encode(input);
+  const bytes = UTF8_ENCODER.encode(input);
   let binary = '';
   for (const b of bytes) {
     binary += String.fromCharCode(b);

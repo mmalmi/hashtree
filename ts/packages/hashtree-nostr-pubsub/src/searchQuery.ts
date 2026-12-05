@@ -9,6 +9,7 @@ import {
 import { matchFilter } from 'nostr-tools/filter';
 import { stripSearchFromFilter, type NostrFilter } from './nostrTypes.js';
 import { minimumDefined } from './filterQuery.js';
+import { GuardedReplicaStore } from './guardedStore.js';
 
 const ROUTED_CATALOG_CACHE_LIMIT = 16;
 const DEFAULT_SEARCH_LIMIT = 20;
@@ -166,17 +167,26 @@ async function openCachedCatalog(
   store: Store,
   root: CID,
 ): Promise<PostSearchV5RoutedCatalogLookup> {
-  let cache = catalogCaches.get(store);
+  const guarded = store instanceof GuardedReplicaStore ? store : null;
+  const cacheStore = guarded ? guarded.underlyingStore : store;
+  let cache = catalogCaches.get(cacheStore);
   if (!cache) {
     cache = new Map();
-    catalogCaches.set(store, cache);
+    catalogCaches.set(cacheStore, cache);
   }
   const key = nhashEncode(root);
   const existing = cache.get(key);
   if (existing) {
     cache.delete(key);
     cache.set(key, existing);
-    return await existing;
+    try {
+      return await (guarded ? guarded.waitFor(existing) : existing);
+    } catch (error) {
+      // If another caller's cancellation aborted the shared open, retry with our own store.
+      if (!guarded || guarded.isCancelled()) {
+        throw error;
+      }
+    }
   }
   while (cache.size >= ROUTED_CATALOG_CACHE_LIMIT) {
     const oldest = cache.keys().next().value;

@@ -2,6 +2,55 @@
 
 This file records performance and behavior experiments without identifying data. Do not store pubkeys, secrets, IP addresses, private hostnames, exact private repo names, or raw content hashes here unless explicitly requested.
 
+## 2026-12-06 — Remaining Rust & TypeScript storage, network, transport, and resolver adapters
+
+Audited and optimized all storage, network, transport, and resolver adapters across Rust and TypeScript that had not been optimized in the recent LMDB/`PoolStore`, `FsBlobStore`, `hashtree-fuse`, and `@hashtree/dexie` passes.
+
+### Rust adapter changes
+- **`hashtree-core` (`MemoryStore`, `BufferedStore`) & `hashtree-fs`**: replaced `MemoryStore`'s `HashMap<String, _>` hex keys with native `[u8; 32]` `Hash` keys, maintained O(1) `total_bytes`, dropped evicted buffers outside the write lock, added `supports_batch_get`/`delete_many`; batched `BufferedStore::{put_many, put_many_optimistic, delete_many}` (eliminating 2×N lock churn and O(K×N) `order.retain`) and made `stats()` O(1); wired `FsBlobStore` `Store::supports_batch_get`/`get_many` to `get_many_sync`.
+- **`hashtree-s3` (`S3Store`)**: replaced unbounded single-worker sync channel with bounded channel + 8-way concurrent upload/delete workers and S3 `DeleteObjects` (up to 1,000 keys/request), added singleflight GET coalescing, `HEAD`-only `blob_size`, full batch overrides (`put_many`, `put_many_optimistic`, `get_many`, `has_committed_many`, `delete_many`), and local `pin`/`stats`/`evict` forwarding.
+- **`hashtree-blossom` (`BlossomStore`, `BlossomClient`)**: stored `Arc<Vec<u8>>` with read-lock-friendly LRU touch stride in `BoundedBlobCache`, added singleflight GET coalescing, wired `get_many` to `POST /blob/batch` (with bounded concurrent fallback), fixed `has()`/`blob_size()` to probe `read_servers` via parallel `HEAD`, pre-built batch download request/hash sets once per hedged call, moved strict `Descriptor` upload bodies without cloning, and used stack `[u8; 32]` hex decoding and raw digest verification.
+- **`hashtree-client` (`BlobStore`)**: added immediate hedge triggering on transient retry backoff plus fast-fail + 5 s cooldown on dead loopback daemon (`ConnectionRefused`) when fallback `read_servers` exist (eliminating 150 ms dead stalls per block), switched `has()`/`blob_size()` from full `GET` to local `stat` + remote `HEAD`, added singleflight coalescing, zero-copy `FsBlobStore::put_sync`, `Vec::with_capacity(content_length)`, and full batch/range overrides.
+- **`hashtree-network` (`RoutedStore`, `BlobRouter`)**: fast-pathed `RoutedStore::{get, has, get_many, get_range, blob_size}` on local `primary` hits (eliminating double SHA-256, redundant write-back, and periodic remote probes on local data), added singleflight coalescing + full `Store` forwarding, skipped redundant `cache.put` when `BlobRouter` already has the hash cached, and eliminated per-search `preferred_order` `HashMap` / `RouteOutcomes` clones.
+- **`hashtree-fips-transport` (`TcpBlobTransport`)**: added bounded per-peer keep-alive connection pooling (compatible with legacy 1-req/conn peers via automatic fresh-connect retry, re-checking `inbound_policy` per request), tight multi-phase/multi-chunk progress loops in `drive_active_get`/`drive_server`, off-actor SHA-256 verification, and in-place connection iteration (eliminating `TIME_WAIT` exhaustion at ~32 blobs/s).
+- **`hashtree-bittorrent` (`Snapshot`, `TreeSource`, `Metadata`, `TorrentRoute`)**: single-pass batched verified decode in `Snapshot::new` (cutting 4× read+hash amplification down to 1×), released `TreeSource::windows` mutex across I/O, made `Metadata::file` O(1) indexed / O(log F) binary search (fixing O(M×F) `TorrentRoute::new`), and pre-sized `TorrentRoute` map.
+- **`hashtree-resolver` (`NostrRootResolver`)**: released `subscriptions` write lock before awaiting bounded channel sends across all 5 update sites, deduplicated events by `event.id` and pre-filtered pubkey/kind/`d`-tag/label/staleness before Schnorr verification & NIP-44 decryption, returned `into_values()` without cloning, and unsubscribed relay filters cleanly when receivers drop.
+- **`hashtree-cli` storage adapters**: wired `LocalStore::Fs` `supports_batch_get`/`get_many_sync` and parallel `verify_blobs_sync`; batched `StorageRouter` S3 misses in one concurrent future and eliminated redundant local lookups + full S3 GETs for `blob_size`; batched `AccessRecordingStore::get_many` lock and forwarded `put_many_optimistic`; batched `POST /blob/batch` and `PooledReadStore::get_many` via `blob_cache` + one `get_many_sync`; backed `post_search_sync::ShardedFsStore` with `FsBlobStore` (fixing PID temp-file race), moved `HttpDaemonStore` SHA-256 outside its cache mutex with singleflight + batch `Store` overrides, and wrapped `StateDb::{filter_unuploaded, collect_reachable_hashes}` in read transactions with cached statements.
+
+### Rust before vs after (`--release`, macOS ARM64 APFS, local loopback mocks)
+
+| Crate / Workload | Before | After | Speedup / Reduction |
+| --- | ---: | ---: | ---: |
+| `hashtree-core` `MemoryStore` `put_many` / `get_many` (20k × 256 B) | 3.17 ms / 2.16 ms | 1.24 ms / 0.89 ms | 2.56× / 2.43× |
+| `hashtree-core` `MemoryStore` `stats`+`evict_if_needed` (200×) / `keys` (20k) | 16.16 ms / 5.41 ms | 0.13 ms / 0.04 ms | 124× / 135× |
+| `hashtree-core` `BufferedStore` `put_many` (20k) / `delete_many` (2k) | 3.73 ms / 49.84 ms | 1.77 ms / 0.47 ms | 2.11× / 106× |
+| `hashtree-s3` 64 × 16 KiB upload drain / `get_many` (3 ms mock RTT) | 290.86 ms / 299.75 ms | 43.09 ms / 22.33 ms | 6.75× / 13.4× |
+| `hashtree-s3` `blob_size` (32 cold) / 16 concurrent GETs / 64 deletes | 32 GETs / 16 GETs / 284.19 ms (64 req) | 0 GETs (32 HEADs) / 1 GET / 5.83 ms (1 req) | 16× coalesced / 48.7× |
+| `hashtree-network` `RoutedStore` 512 × 16 KiB local `get` / `has` / `get_many` | 228.42 / 233.82 / 232.90 ms (32 remote probes) | 0.34 / 0.04 / 0.73 ms (0 remote probes) | 672× / 5,845× / 319× |
+| `hashtree-client` `BlobStore` dead-daemon 4 `get` / 4 cold `has` / 8 `get_many` | 630.97 ms / 637.73 ms (4 GET) / 1,272.67 ms | 22.07 ms / 20.48 ms (4 HEAD) / 19.23 ms | 28.6× / 31.1× / 66.2× |
+| `hashtree-blossom` `BlossomStore` 32 `get_many` / 16 concurrent GET / `blob_size` | 178.84 ms (32 GET) / 16 GET / 1 GET | 6.66 ms (1 batch) / 1 GET / 1 HEAD | 26.9× / 16× coalesced |
+| `hashtree-fips-transport` 48 × 16 KiB burst (exceeds `MAX_TCP_CONNECTIONS=32`) | 3,115.32 ms | 88.01 ms | 35.4× |
+| `hashtree-bittorrent` `Snapshot::new` (200 × 32 KiB files) | 14.70 ms (805 store reads) | 8.47 ms (204 store reads) | 1.74× / 3.95× fewer reads |
+| `hashtree-resolver` `list()` (4 relays × 100 duplicate signed events, 5×) | 49.70 ms | 30.68 ms | 1.62× |
+| `hashtree-cli` `LocalStore::Fs` `get_many` / `verify_blobs` (1,024 × 8 KiB) | 21.56 ms / 21.56 ms (`supports_batch_get=false`) | 10.04 ms / 13.25 ms (`supports_batch_get=true`) | 2.15× / 1.63× |
+| `hashtree-cli` `post_search_sync` `ShardedFsStore` put/get/prune + `StateDb::filter_unuploaded` | 181.34 / 19.04 / 43.82 / 10.00 ms | 67.22 / 10.77 / 25.61 / 3.41 ms | 2.70× / 1.77× / 1.71× / 2.93× |
+
+### TypeScript adapter changes & before vs after (median of 3 runs, Node/Vitest)
+- **`@hashtree/core`**: `MemoryStore` O(1) `totalBytes`, `fromHex` in `keys()`, `getMany`/`putMany`/`hasMany`, optional copy flags; `FallbackStore` cleared timeout timers (zero timer leaks), aborted losing fallbacks & skipped redundant verify/writeback, isolated coalesced copies; `BlossomStore` raw-GET in-flight coalescing with per-caller `AbortSignal`, precomputed URL preferences, `hashEquals`, single-buffer bounded reads + non-ok body cancel, parallel ordered `has()`, `delete()` timeout, O(1) `writeWaiters` queue, bounded TTL `hashAttempts`; `blob-route.ts` `hashEquals` + `StoreBlobRoute.usesStore`.
+- **`@hashtree/mesh`**: fixed `BlobRouter` `setTimeout(0)` busy-spin & Promise reaction leak when no more hedges can launch, skipped `cache.put` on local cache route hits, eliminated unnecessary `Map`/microtask allocations, O(R) `setRoutes`.
+- **`@hashtree/nostr-pubsub`**: eliminated `HashtreeRuntimeEventStore` O(N²) `getById` decodes in `putPending`/`updatePending`, batched `listPending` & `delete(ids)`, released writer lock before immutable reads; shared single lazy timer + abort listener in `QueryCancellation`, propagated signal, unwrapped `GuardedReplicaStore` in `searchQuery.ts` `catalogCaches` `WeakMap` (fixing 0% hit rate).
+- **`@hashtree/nostr` & `@hashtree/git`**: pre-filtered `NostrRefResolver` events before Schnorr `verifyEvent()`, cached `CID`s + microtask-batched `list()` bursts, removed hot `JSON.stringify`/`console.log`, unsubscribed `listSubscriptions` in `stop()`; parallelized `HttpBlockStore::putBatch` SHA-256, removed `put()` copy, tagged `markVerifiedBlobData`, added `get()` coalescing + 404/405 capability cache; reduced `postSearchV5OverlayStore` read amplification and unified `hashtree-git` tag parsing.
+
+| Package / Workload | Before | After | Speedup / Reduction |
+| --- | ---: | ---: | ---: |
+| `@hashtree/core` `MemoryStore.totalBytes` (500× / 10k) / `keys()` (20× / 10k) | 11.13 ms / 111.00 ms | 0.02 ms / 25.06 ms | 556× / 4.43× |
+| `@hashtree/core` `FallbackStore` (40 reads, 2 slow + 1 fast) | 120 leaked timers, 120 `primary.put` | 0 leaked timers, 40 `primary.put`, 80 aborted | 0 leaks / 3× fewer writes |
+| `@hashtree/core` `BlossomStore` 64 concurrent GETs / 4-server `has()` | 64 fetches / 64.55 ms | 1 fetch / 16.58 ms | 64× fewer / 3.89× |
+| `@hashtree/mesh` `BlobRouter` dual slow routes / 2,000 local cache hits | 53 `setTimeout` / 2,000 `cache.put` | 2 `setTimeout` / 0 `cache.put` | Busy-spin & writeback eliminated |
+| `@hashtree/nostr-pubsub` `putPending` (60) / `QueryCancellation` (120) / `searchQuery` (20×) | 2,676 gets / 129 timers / 280 gets | 783 gets / 1 timer / 71 gets | 3.42× / 129× / 3.94× |
+| `@hashtree/nostr` `NostrRefResolver.list()` (250 burst) / `HttpBlockStore` `putBatch` (64×32k) | 242.80 ms (100 emits) / 3.01 ms | 109.60 ms (1 emit) / 1.30 ms | 2.22× / 2.32× |
+| `@hashtree/nostr` `postSearchV5OverlayStore` read / `@hashtree/git` `parseHtreeVisibility` (20k) | 8 gets (5.92 ms) / 4.91 ms | 3 gets (5.04 ms) / 1.23 ms | 2.67× fewer gets / 3.99× |
+
 ## 2026-12-05 — Historical Nostr archive catch-up (`htree nostr-index catch-up`) end-to-end throughput on mirrored HDD
 
 Iteratively profiled and optimized the durable historical Nostr archive catch-up pipeline (~28.4M indexed events, ~83.9M `by-tag` entries, 9 B-tree projections, mirrored HDD RAID1 with strict `HTREE_LMDB_NO_SYNC=0` / `HTREE_LMDB_NO_META_SYNC=0` durability and 8 GiB / 12 GiB memory bounds) across three production-verified iterations:

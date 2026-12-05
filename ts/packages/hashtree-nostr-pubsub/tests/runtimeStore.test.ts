@@ -115,4 +115,62 @@ describe('Hashtree runtime event persistence', () => {
     await Promise.all([store.put(event(1)), store.put(event(2)), store.put(event(3))]);
     expect((await store.query([{}])).map((entry) => entry.created_at)).toEqual([3, 2, 1]);
   });
+
+  it('batches multi-id deletes, avoids O(N^2) outbox scans, and releases withLock before reading immutable roots', async () => {
+    const blocks = new MemoryStore();
+    let state: HashtreeRuntimeState | null = null;
+    let lockHeld = false;
+    let lockHeldDuringBlockRead = false;
+    let getCount = 0;
+    const trackedBlocks = {
+      put: (h: Uint8Array, d: Uint8Array) => blocks.put(h, d),
+      get: (h: Uint8Array) => {
+        getCount += 1;
+        if (lockHeld) lockHeldDuringBlockRead = true;
+        return blocks.get(h);
+      },
+      has: (h: Uint8Array) => blocks.has(h),
+      delete: (h: Uint8Array) => blocks.delete(h),
+    };
+    const storage = {
+      load: async () => structuredClone(state),
+      save: async (next: HashtreeRuntimeState) => { state = structuredClone(next); },
+      withLock: async <T>(op: () => Promise<T>): Promise<T> => {
+        lockHeld = true;
+        try {
+          return await op();
+        } finally {
+          lockHeld = false;
+        }
+      },
+    };
+    const store = new HashtreeRuntimeEventStore(trackedBlocks, storage);
+
+    const events = Array.from({ length: 10 }, (_, i) => event(100 + i, 1));
+    for (const ev of events) {
+      await store.put(ev);
+    }
+    // Batch delete 6 IDs in one commit
+    await store.delete(events.slice(0, 6).map((ev) => ev.id));
+
+    lockHeldDuringBlockRead = false;
+    const remaining = await store.query([{}]);
+    expect(remaining.map((ev) => ev.id).sort()).toEqual(events.slice(6).map((ev) => ev.id).sort());
+    expect(lockHeldDuringBlockRead).toBe(false);
+
+    // Outbox putPending for replaceable events drops superseded older entry and rejects older late entry
+    const newer = event(200, 30064);
+    const older = event(150, 30064);
+    await store.putPending({ event: newer, attempts: 1, updatedAt: 200 });
+    await store.putPending({ event: older, attempts: 1, updatedAt: 150 });
+    expect((await store.listPending()).map((entry) => entry.event.id)).toEqual([newer.id]);
+
+    // Regular pending events do not trigger O(N^2) full-blob re-reads
+    getCount = 0;
+    for (const ev of events) {
+      await store.putPending({ event: ev, attempts: 1, updatedAt: ev.created_at });
+    }
+    expect(getCount).toBeLessThan(200);
+    expect(await store.listPending()).toHaveLength(11);
+  });
 });

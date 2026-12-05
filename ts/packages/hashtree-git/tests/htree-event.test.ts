@@ -142,4 +142,21 @@ describe('htree event helpers', () => {
 
     expect(cid.key).toEqual(rootKey);
   });
+
+  it('uses first-tag-wins semantics in single-pass tag parsing when duplicate tags exist', async () => {
+    const firstKey = makeBytes(1);
+    const secondKey = makeBytes(2);
+    const tags = [
+      ['hash', ROOT_HASH_HEX],
+      ['hash', 'bb'.repeat(32)],
+      ['key', toHex(firstKey)],
+      ['key', toHex(secondKey)],
+    ];
+
+    const vis = parseHtreeVisibility(tags);
+    expect(vis.rootKey).toBe(toHex(firstKey));
+    const cid = await resolveHtreeRootCid({ tags });
+    expect(toHex(cid.hash)).toBe(ROOT_HASH_HEX);
+    expect(cid.key).toEqual(firstKey);
+  });
 });

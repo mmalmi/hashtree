@@ -135,15 +135,36 @@ export interface HtreeVisibilityInfo {
   selfEncryptedLinkKey?: string;
 }
 
-/**
- * Parse visibility from Nostr event tags.
- */
-export function parseHtreeVisibility(tags: string[][]): HtreeVisibilityInfo {
-  const rootKey = tags.find((tag) => tag[0] === 'key')?.[1];
-  const encryptedKey = tags.find((tag) => tag[0] === 'encryptedKey')?.[1];
-  const keyId = tags.find((tag) => tag[0] === 'keyId')?.[1];
-  const selfEncryptedKey = tags.find((tag) => tag[0] === 'selfEncryptedKey')?.[1];
-  const selfEncryptedLinkKey = tags.find((tag) => tag[0] === 'selfEncryptedLinkKey')?.[1];
+interface ParsedHtreeTags extends HtreeVisibilityInfo {
+  hashTag?: string;
+}
+
+function parseHtreeTags(tags: string[][]): ParsedHtreeTags {
+  let hashTag: string | undefined;
+  let rootKey: string | undefined;
+  let encryptedKey: string | undefined;
+  let keyId: string | undefined;
+  let selfEncryptedKey: string | undefined;
+  let selfEncryptedLinkKey: string | undefined;
+
+  for (let i = 0; i < tags.length; i += 1) {
+    const tag = tags[i];
+    if (!tag) continue;
+    const name = tag[0];
+    if (name === 'hash') {
+      if (hashTag === undefined) hashTag = tag[1];
+    } else if (name === 'key') {
+      if (rootKey === undefined) rootKey = tag[1];
+    } else if (name === 'encryptedKey') {
+      if (encryptedKey === undefined) encryptedKey = tag[1];
+    } else if (name === 'keyId') {
+      if (keyId === undefined) keyId = tag[1];
+    } else if (name === 'selfEncryptedKey') {
+      if (selfEncryptedKey === undefined) selfEncryptedKey = tag[1];
+    } else if (name === 'selfEncryptedLinkKey') {
+      if (selfEncryptedLinkKey === undefined) selfEncryptedLinkKey = tag[1];
+    }
+  }
 
   let visibility: TreeVisibility;
   if (encryptedKey) {
@@ -154,6 +175,14 @@ export function parseHtreeVisibility(tags: string[][]): HtreeVisibilityInfo {
     visibility = 'public';
   }
 
+  return { hashTag, visibility, rootKey, encryptedKey, keyId, selfEncryptedKey, selfEncryptedLinkKey };
+}
+
+/**
+ * Parse visibility from Nostr event tags.
+ */
+export function parseHtreeVisibility(tags: string[][]): HtreeVisibilityInfo {
+  const { visibility, rootKey, encryptedKey, keyId, selfEncryptedKey, selfEncryptedLinkKey } = parseHtreeTags(tags);
   return { visibility, rootKey, encryptedKey, keyId, selfEncryptedKey, selfEncryptedLinkKey };
 }
 
@@ -171,15 +200,15 @@ export interface ResolveHtreeRootCidOptions {
 export async function resolveHtreeRootCid(options: ResolveHtreeRootCidOptions): Promise<CID> {
   const { tags, content, linkKey, requirePrivate, decryptSelfKey } = options;
 
-  const hashTag = tags.find((tag) => tag[0] === 'hash')?.[1];
-  const rootHashHex = (hashTag ?? content ?? '').trim();
+  const parsed = parseHtreeTags(tags);
+  const rootHashHex = (parsed.hashTag ?? content ?? '').trim();
 
   if (!HEX_32_RE.test(rootHashHex)) {
     throw new Error('Invalid Htree root hash');
   }
 
   const rootHash = fromHex(rootHashHex.toLowerCase());
-  const visibility = parseHtreeVisibility(tags);
+  const visibility = parsed;
 
   if (visibility.encryptedKey) {
     if (!linkKey) {

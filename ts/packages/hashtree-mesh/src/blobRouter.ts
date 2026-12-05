@@ -1,6 +1,7 @@
 import {
   BLOB_MAX_HTL,
   BLOB_NO_RESULT,
+  StoreBlobRoute,
   blobData,
   createBlobRequest,
   verifyBlobData,
@@ -195,16 +196,25 @@ function score(outcome: RouteOutcome): number {
   return 0.7 * reliability + 0.3 * latency;
 }
 
-function sleep(ms: number): { promise: Promise<void>; cancel: () => void } {
+function sleepNull(ms: number): { promise: Promise<null>; cancel: () => void } {
   let timeout: ReturnType<typeof setTimeout> | undefined;
   return {
     promise: new Promise((resolve) => {
-      timeout = setTimeout(resolve, ms);
+      timeout = setTimeout(() => resolve(null), ms);
     }),
     cancel: () => {
       if (timeout !== undefined) clearTimeout(timeout);
     },
   };
+}
+
+function isRouteBackedByStore(route: BlobRoute, store: Store): boolean {
+  if (route instanceof StoreBlobRoute) {
+    return route.usesStore(store);
+  }
+  const maybeUsesStore = (route as { usesStore?: unknown }).usesStore;
+  return typeof maybeUsesStore === 'function'
+    && (maybeUsesStore as (candidate: Store) => boolean).call(route, store);
 }
 
 /** Adaptive read routing across opaque local or network blob targets. */
@@ -228,13 +238,24 @@ export class BlobRouter implements BlobRoute {
 
   setRoutes(routes: readonly BlobRoute[]): void {
     validateRoutes(routes, this.config.maxRoutes);
-    const previous = new Map(this.routes.map((route) => [route.id, route]));
+    const previous = new Map<string, BlobRoute>();
+    for (const route of this.routes) {
+      previous.set(route.id, route);
+    }
+    const nextById = new Map<string, BlobRoute>();
+    for (const route of routes) {
+      nextById.set(route.id, route);
+    }
     for (const [id] of this.routeOutcomes) {
-      const replacement = routes.find((route) => route.id === id);
-      if (!replacement || previous.get(id) !== replacement) this.routeOutcomes.delete(id);
+      const replacement = nextById.get(id);
+      if (!replacement || previous.get(id) !== replacement) {
+        this.routeOutcomes.delete(id);
+      }
     }
     for (const route of routes) {
-      if (!this.routeOutcomes.has(route.id)) this.routeOutcomes.set(route.id, defaultOutcome());
+      if (!this.routeOutcomes.has(route.id)) {
+        this.routeOutcomes.set(route.id, defaultOutcome());
+      }
     }
     this.routes = [...routes];
   }
@@ -287,7 +308,7 @@ export class BlobRouter implements BlobRoute {
     const maxAttempts = Math.min(this.config.maxRouteAttempts, outerBudget);
     if (maxAttempts < 1) throw new Error('Blob retrieval has no route attempt budget');
 
-    const ordered = this.orderedRoutes(options.preferredRouteIds, options.allowedRouteIds);
+    const ordered = this.orderedRoutes(options.preferredRouteIds, options.allowedRouteIds, now);
     if (ordered.length === 0) return null;
     const attemptLimit = Math.min(maxAttempts, ordered.length);
     const maxInFlight = Math.min(this.config.maxInFlight, attemptLimit);
@@ -305,26 +326,41 @@ export class BlobRouter implements BlobRoute {
     const clearCancellation = (): void => {
       if (cancelSearch) outerSignal?.removeEventListener('abort', cancelSearch);
     };
+    const routeAttemptBudget = Math.max(1, Math.min(this.config.routeAttemptBudget, outerBudget));
 
     const launch = (): void => {
-      const route = ordered[nextRoute++];
+      const route = ordered[nextRoute++]!;
       attempted += 1;
       const controller = new AbortController();
-      const abort = (): void => controller.abort(outerSignal?.reason);
-      outerSignal?.addEventListener('abort', abort, { once: true });
+      const abort = outerSignal ? (): void => controller.abort(outerSignal.reason) : undefined;
+      if (abort) outerSignal?.addEventListener('abort', abort, { once: true });
       const routeContext: BlobRouteContext = {
         signal: controller.signal,
         deadlineMs,
-        attemptBudget: Math.max(1, Math.min(this.config.routeAttemptBudget, outerBudget)),
+        attemptBudget: routeAttemptBudget,
       };
       const started = Date.now();
-      const promise = Promise.resolve()
-        .then(() => route.read(request, routeContext))
+      let readPromise: Promise<BlobReply>;
+      try {
+        readPromise = route.read(request, routeContext);
+      } catch (error) {
+        if (abort) outerSignal?.removeEventListener('abort', abort);
+        attempts.set(route.id, {
+          route,
+          controller,
+          startedMs: started,
+          promise: Promise.resolve<AttemptOutcome>({ type: 'failure', route, error: asError(error) }),
+        });
+        return;
+      }
+      const promise = readPromise
         .then((reply): AttemptOutcome => reply.type === 'data'
           ? { type: 'data', route, data: reply.data, elapsedMs: Math.max(1, Date.now() - started) }
           : { type: 'no-result', route })
         .catch((error: unknown): AttemptOutcome => ({ type: 'failure', route, error: asError(error) }))
-        .finally(() => outerSignal?.removeEventListener('abort', abort));
+        .finally(() => {
+          if (abort) outerSignal?.removeEventListener('abort', abort);
+        });
       attempts.set(route.id, { route, controller, startedMs: started, promise });
     };
 
@@ -336,12 +372,14 @@ export class BlobRouter implements BlobRoute {
     let nextHedgeMs = Date.now() + this.config.hedgeDelayMs;
 
     while (attempts.size > 0) {
-      const waitUntilMs = Math.min(nextHedgeMs, deadlineMs);
-      const timer = sleep(Math.max(0, waitUntilMs - Date.now()));
-      const racers: Array<Promise<AttemptOutcome | null | typeof SEARCH_CANCELLED>> = [
-        ...[...attempts.values()].map((attempt) => attempt.promise),
-        timer.promise.then(() => null),
-      ];
+      const canHedge = attempted < attemptLimit && attempts.size < maxInFlight;
+      const waitUntilMs = canHedge ? Math.min(nextHedgeMs, deadlineMs) : deadlineMs;
+      const timer = sleepNull(Math.max(0, waitUntilMs - Date.now()));
+      const racers: Array<Promise<AttemptOutcome | null | typeof SEARCH_CANCELLED>> = [];
+      for (const attempt of attempts.values()) {
+        racers.push(attempt.promise);
+      }
+      racers.push(timer.promise);
       if (cancellation) racers.push(cancellation);
       const winner = await Promise.race(racers);
       timer.cancel();
@@ -387,7 +425,9 @@ export class BlobRouter implements BlobRoute {
           }
           abortPending();
           clearCancellation();
-          if (this.cache) void this.cache.put(request.hash, data).catch(() => false);
+          if (this.cache && !isRouteBackedByStore(winner.route, this.cache)) {
+            void this.cache.put(request.hash, data).catch(() => false);
+          }
           return { data, routeId: winner.route.id };
         } catch (error) {
           this.recordFailure(winner.route.id);
@@ -414,7 +454,7 @@ export class BlobRouter implements BlobRoute {
     }
     if (failures.length > 0) {
       clearCancellation();
-      throw new AggregateError(failures, `Blob retrieval was incomplete: ${failures[0].message}`);
+      throw new AggregateError(failures, `Blob retrieval was incomplete: ${failures[0]!.message}`);
     }
     clearCancellation();
     return null;
@@ -423,38 +463,67 @@ export class BlobRouter implements BlobRoute {
   private orderedRoutes(
     preferredRouteIds?: readonly string[],
     allowedRouteIds?: readonly string[],
+    now = Date.now(),
   ): BlobRoute[] {
     const allowed = allowedRouteIds ? new Set(allowedRouteIds) : null;
-    const routes = (allowed
-      ? this.routes.filter((route) => allowed.has(route.id) || (route.groupId && allowed.has(route.groupId)))
-      : [...this.routes])
-      .filter((route) => route.isAvailable?.() ?? true);
-    const preferred = new Map((preferredRouteIds ?? []).map((id, index) => [id, index]));
-    const now = Date.now();
+    const routes: BlobRoute[] = [];
+    for (const route of this.routes) {
+      if (allowed && !allowed.has(route.id) && !(route.groupId && allowed.has(route.groupId))) {
+        continue;
+      }
+      if (route.isAvailable && !route.isAvailable()) {
+        continue;
+      }
+      routes.push(route);
+    }
+
     this.searches = (this.searches + 1) % Number.MAX_SAFE_INTEGER;
+    if (routes.length <= 1) {
+      return routes;
+    }
+
+    let preferred: Map<string, number> | null = null;
+    if (preferredRouteIds && preferredRouteIds.length > 0) {
+      preferred = new Map<string, number>();
+      for (let i = 0; i < preferredRouteIds.length; i += 1) {
+        preferred.set(preferredRouteIds[i]!, i);
+      }
+    }
+
     const explore = this.config.explorationInterval > 0
       && this.searches % this.config.explorationInterval === 0;
-    return routes.sort((left, right) => {
-      const leftPreferred = preferred.get(left.id) ?? (left.groupId ? preferred.get(left.groupId) : undefined);
-      const rightPreferred = preferred.get(right.id) ?? (right.groupId ? preferred.get(right.groupId) : undefined);
-      if (leftPreferred !== undefined || rightPreferred !== undefined) {
-        if (leftPreferred === undefined) return 1;
-        if (rightPreferred === undefined) return -1;
-        if (leftPreferred !== rightPreferred) return leftPreferred - rightPreferred;
-      }
-      const leftOutcome = this.outcome(left.id);
-      const rightOutcome = this.outcome(right.id);
-      const cooldownDiff = Number((leftOutcome.cooldownUntilMs ?? 0) > now)
-        - Number((rightOutcome.cooldownUntilMs ?? 0) > now);
-      if (cooldownDiff !== 0) return cooldownDiff;
-      if (explore) {
-        const attemptDiff = (leftOutcome.lastAttemptMs ?? 0) - (rightOutcome.lastAttemptMs ?? 0);
-        return attemptDiff || left.id.localeCompare(right.id);
-      }
-      const scoreDiff = score(rightOutcome) - score(leftOutcome);
-      const attemptDiff = (leftOutcome.lastAttemptMs ?? 0) - (rightOutcome.lastAttemptMs ?? 0);
-      return scoreDiff || attemptDiff || left.id.localeCompare(right.id);
+
+    const scored = routes.map((route) => {
+      const outcome = this.outcome(route.id);
+      const preferredRank = preferred
+        ? (preferred.get(route.id) ?? (route.groupId ? preferred.get(route.groupId) : undefined))
+        : undefined;
+      return {
+        route,
+        preferredRank,
+        coolingDown: (outcome.cooldownUntilMs ?? 0) > now ? 1 : 0,
+        score: explore ? 0 : score(outcome),
+        lastAttemptMs: outcome.lastAttemptMs ?? 0,
+      };
     });
+
+    scored.sort((left, right) => {
+      if (left.preferredRank !== undefined || right.preferredRank !== undefined) {
+        if (left.preferredRank === undefined) return 1;
+        if (right.preferredRank === undefined) return -1;
+        if (left.preferredRank !== right.preferredRank) return left.preferredRank - right.preferredRank;
+      }
+      const cooldownDiff = left.coolingDown - right.coolingDown;
+      if (cooldownDiff !== 0) return cooldownDiff;
+      if (!explore) {
+        const scoreDiff = right.score - left.score;
+        if (scoreDiff !== 0) return scoreDiff;
+      }
+      const attemptDiff = left.lastAttemptMs - right.lastAttemptMs;
+      return attemptDiff || left.route.id.localeCompare(right.route.id);
+    });
+
+    return scored.map((entry) => entry.route);
   }
 
   private outcome(routeId: string): RouteOutcome {

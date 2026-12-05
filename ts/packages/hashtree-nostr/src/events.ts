@@ -312,13 +312,15 @@ function mergeQueriedEvents(eventGroups: StoredNostrEvent[][], limit?: number): 
   return limit === undefined ? ordered : ordered.slice(0, limit);
 }
 
+const UTF8_ENCODER = new TextEncoder();
+
 function canonicalEventIdPayload(event: Omit<StoredNostrEvent, 'id' | 'sig'>): string {
   return JSON.stringify([0, event.pubkey, event.created_at, event.kind, event.tags, event.content]);
 }
 
 async function computeCanonicalEventId(event: Omit<StoredNostrEvent, 'sig'>): Promise<string> {
   const payload = canonicalEventIdPayload(event);
-  return toHex(await sha256(new TextEncoder().encode(payload)));
+  return toHex(await sha256(UTF8_ENCODER.encode(payload)));
 }
 
 const DEFAULT_MANIFEST_CACHE_SIZE = 16;
@@ -327,17 +329,23 @@ function manifestCidKey(cid: CID): string {
   return `${toHex(cid.hash)}:${cid.key ? toHex(cid.key) : ''}`;
 }
 
+export interface NostrEventStoreOptions {
+  /** Optional shared LRU manifest cache reused across store/reader instances. */
+  manifestCache?: Map<string, NostrEventManifest>;
+}
+
 export class NostrEventStore {
   private readonly store: Store;
   private readonly tree: HashTree;
   private readonly btree: BTree;
-  private readonly manifestCache = new Map<string, NostrEventManifest>();
+  private readonly manifestCache: Map<string, NostrEventManifest>;
   private readonly inFlightManifests = new Map<string, Promise<NostrEventManifest>>();
 
-  constructor(store: Store) {
+  constructor(store: Store, options?: NostrEventStoreOptions) {
     this.store = store;
     this.tree = new HashTree({ store });
     this.btree = new BTree(store);
+    this.manifestCache = options?.manifestCache ?? new Map<string, NostrEventManifest>();
   }
 
   encodeEvent(event: StoredNostrEvent): Uint8Array {
@@ -422,12 +430,74 @@ export class NostrEventStore {
     return this.readStoredEvent(eventCid);
   }
 
+  /**
+   * Check which event IDs exist in `by-id` without reading or decoding event blobs.
+   */
+  async existingIds(
+    root: CID | null,
+    eventIds: readonly string[],
+    options: { concurrency?: number; signal?: AbortSignal } = {},
+  ): Promise<Set<string>> {
+    const present = new Set<string>();
+    if (!root || eventIds.length === 0) {
+      return present;
+    }
+    const uniqueIds = dedupeValues(eventIds.map((id) => validateHex64(id, 'event id')));
+    const manifest = await this.getManifest(root);
+    if (!manifest.byId) {
+      return present;
+    }
+    await this.btree.getLinks(manifest.byId, uniqueIds, {
+      concurrency: options.concurrency ?? DEFAULT_POINT_LOOKUP_CONCURRENCY,
+      signal: options.signal,
+      onMatch: (key) => {
+        present.add(key);
+      },
+    });
+    return present;
+  }
+
   /** Remove an event from every index without deleting blocks used by older roots. */
   async delete(root: CID | null, eventId: string): Promise<CID | null> {
-    const event = await this.getById(root, eventId);
-    if (!event) return root;
-    const writer = this.collectionWriterFromManifest(await this.getManifest(root));
+    if (!root) return null;
+    const manifest = await this.getManifest(root);
+    const eventCid = await this.btree.getLink(manifest.byId, validateHex64(eventId, 'event id'));
+    if (!eventCid) return root;
+    const event = await this.readStoredEvent(eventCid);
+    const writer = this.collectionWriterFromManifest(manifest);
     await writer.delete(event);
+    return this.writeManifest(collectionManifestToNostrEventManifest(writer.manifest()));
+  }
+
+  /**
+   * Remove multiple events from every index in a single writer/manifest commit
+   * instead of rewriting the manifest and metadata once per ID.
+   */
+  async deleteMany(root: CID | null, eventIds: readonly string[]): Promise<CID | null> {
+    if (!root || eventIds.length === 0) {
+      return root;
+    }
+    const uniqueIds = dedupeValues(eventIds.map((id) => validateHex64(id, 'event id')));
+    if (uniqueIds.length === 1) {
+      return this.delete(root, uniqueIds[0]!);
+    }
+    const manifest = await this.getManifest(root);
+    if (!manifest.byId) {
+      return root;
+    }
+    const existing = await this.queryByIds(manifest.byId, {
+      ids: uniqueIds,
+      authors: [],
+      kinds: [],
+      tags: new Map(),
+    });
+    if (existing.length === 0) {
+      return root;
+    }
+    const writer = this.collectionWriterFromManifest(manifest);
+    for (const event of existing) {
+      await writer.delete(event);
+    }
     return this.writeManifest(collectionManifestToNostrEventManifest(writer.manifest()));
   }
 
@@ -1041,7 +1111,20 @@ export class NostrEventStore {
     }
 
     const { cid } = await this.tree.putDirectory(entries);
+    this.cacheManifest(cid, manifest);
     return cid;
+  }
+
+  private cacheManifest(root: CID, manifest: NostrEventManifest): void {
+    const cacheKey = manifestCidKey(root);
+    this.manifestCache.delete(cacheKey);
+    if (this.manifestCache.size >= DEFAULT_MANIFEST_CACHE_SIZE) {
+      const oldest = this.manifestCache.keys().next().value;
+      if (oldest !== undefined) {
+        this.manifestCache.delete(oldest);
+      }
+    }
+    this.manifestCache.set(cacheKey, manifest);
   }
 
   private validateEventShape(event: StoredNostrEvent): StoredNostrEvent {

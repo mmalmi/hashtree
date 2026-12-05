@@ -236,4 +236,43 @@ describe('HashtreeNostrEventReader NIP-50 search', () => {
       [catalogOnly.id, relayOnly.id].sort(),
     );
   });
+
+  it('reuses cached routed search catalog across repeated reader NIP-50 queries', async () => {
+    const backing = new MemoryStore();
+    let getCount = 0;
+    const countedStore = {
+      put: (h: Uint8Array, d: Uint8Array) => backing.put(h, d),
+      get: (h: Uint8Array) => {
+        getCount += 1;
+        return backing.get(h);
+      },
+      has: (h: Uint8Array) => backing.has(h),
+      delete: (h: Uint8Array) => backing.delete(h),
+    };
+    const sk = generateSecretKey();
+    const note = finalizeEvent({
+      kind: 1,
+      created_at: 1_700_000_100,
+      tags: [],
+      content: 'Cached routed search catalog test note about hashtree',
+    }, sk);
+    const searchRoot = await buildTestSearchCatalog(backing, note.pubkey, [note]);
+    const reader = new HashtreeNostrEventReader({
+      store: countedStore,
+      roots: null,
+      searchRoots: searchRoot,
+      verifyEvents: async (batch) => batch.map(() => true),
+    });
+
+    getCount = 0;
+    const first = await reader.query([{ search: 'hashtree', limit: 5 }]);
+    const firstGets = getCount;
+    expect(first.events.map((e) => e.event.id)).toEqual([note.id]);
+
+    getCount = 0;
+    const second = await reader.query([{ search: 'hashtree', limit: 5 }]);
+    const secondGets = getCount;
+    expect(second.events.map((e) => e.event.id)).toEqual([note.id]);
+    expect(secondGets).toBeLessThan(firstGets);
+  });
 });

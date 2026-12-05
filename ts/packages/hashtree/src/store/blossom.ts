@@ -3,7 +3,7 @@
  * Uses Blossom protocol for remote blob storage
  */
 
-import { StoreWithMeta, Hash, toHex } from '../types.js';
+import { StoreWithMeta, Hash, toHex, hashEquals } from '../types.js';
 import { sha256 } from '../hash.js';
 import { markVerifiedBlobData } from '../blob-route.js';
 
@@ -97,25 +97,47 @@ interface ReadServerStats {
   lastFailureMs?: number;
 }
 
+interface ReadOutcome {
+  serverUrl: string;
+  data: Uint8Array | null;
+  error?: Error;
+}
+
 interface InFlightReadRequest {
   server: BlossomServer;
   settled: boolean;
   abort: () => void;
-  promise: Promise<{ serverUrl: string; data: Uint8Array | null; error?: Error }>;
+  promise: Promise<ReadOutcome>;
+}
+
+interface SharedServerReadWaiter {
+  settled: boolean;
+  resolve: (result: ReadOutcome) => void;
+  cleanup: () => void;
+}
+
+interface SharedServerRead {
+  server: BlossomServer;
+  controller: AbortController;
+  cancelledByCaller: boolean;
+  waiters: Set<SharedServerReadWaiter>;
 }
 
 /** Backoff config */
 const BASE_BACKOFF_MS = 1000; // 1 second
 const MAX_BACKOFF_MS = 60000; // 1 minute
 const MAX_HASH_ATTEMPTS = 4; // Give up after this many attempts per hash
+const HASH_ATTEMPTS_TTL_MS = 5 * 60_000; // 5 minutes
+const MAX_HASH_ATTEMPTS_ENTRIES = 4_096;
 
 /** Size threshold for existence check before upload (256KB) */
 const EXISTENCE_CHECK_THRESHOLD = 256 * 1024;
 
-/** Timeout for HEAD requests (5 seconds) */
+/** Timeout for HEAD requests (15 seconds) */
 const HEAD_TIMEOUT_MS = 15_000;
 const DEFAULT_GET_TIMEOUT_MS = 60_000;
 const PUT_TIMEOUT_MS = 120_000;
+const MAX_DELETE_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_CONCURRENT_WRITES = 4;
 const MAX_WRITE_BACKOFF_WAIT_MS = 5_000;
 const GET_HEDGE_INTERVAL_MS = 75;
@@ -125,7 +147,6 @@ const BLOB_BATCH_DOWNLOAD_CONTENT_TYPE = 'application/vnd.hashtree.blob-batch.v1
 const MAX_BLOSSOM_BLOB_BYTES = 64 * 1024 * 1024;
 const MAX_BLOSSOM_BATCH_BYTES = 128 * 1024 * 1024;
 const MAX_COALESCED_BATCH_HASHES = 64;
-const HASH_HEX_64_RE = /^[0-9a-f]{64}$/;
 
 interface PendingBatchGroup {
   server: BlossomServer;
@@ -142,26 +163,33 @@ function toValidatedHashHex(hash: Hash): string {
   if (!(hash instanceof Uint8Array) || hash.length !== 32) {
     throw new Error('Blossom hash must be 32 bytes');
   }
-  const hashHex = toHex(hash).toLowerCase();
-  if (!HASH_HEX_64_RE.test(hashHex)) {
-    throw new Error('Invalid Blossom hash hex');
-  }
-  return hashHex;
+  return toHex(hash);
+}
+
+function cancelResponseBody(response: Response): void {
+  void response.body?.cancel?.().catch(() => {});
 }
 
 async function readResponseBytesBounded(response: Response, maxBytes: number): Promise<Uint8Array> {
   const headerLength = response.headers?.get?.('content-length');
+  let expectedLength = -1;
   if (headerLength !== null && headerLength !== undefined && headerLength !== '') {
     const parsedLength = Number(headerLength);
     if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
       await response.body?.cancel?.().catch(() => {});
       throw new Error(`Blossom response exceeds maximum size of ${maxBytes} bytes`);
     }
+    if (Number.isSafeInteger(parsedLength) && parsedLength >= 0) {
+      expectedLength = parsedLength;
+    }
   }
 
   if (response.body && typeof response.body.getReader === 'function') {
     const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
+    let firstChunk: Uint8Array | null = null;
+    let buffer: Uint8Array | null = null;
+    let bufferOffset = 0;
+    let chunks: Uint8Array[] | null = null;
     let total = 0;
     try {
       while (true) {
@@ -173,13 +201,41 @@ async function readResponseBytesBounded(response: Response, maxBytes: number): P
           await reader.cancel().catch(() => {});
           throw new Error(`Blossom response exceeds maximum size of ${maxBytes} bytes`);
         }
-        chunks.push(value);
+        if (firstChunk === null && buffer === null && chunks === null) {
+          firstChunk = value;
+        } else if (buffer !== null) {
+          if (bufferOffset + value.byteLength <= buffer.byteLength) {
+            buffer.set(value, bufferOffset);
+            bufferOffset += value.byteLength;
+          } else {
+            chunks = [buffer.subarray(0, bufferOffset), value];
+            buffer = null;
+          }
+        } else if (chunks !== null) {
+          chunks.push(value);
+        } else if (firstChunk !== null) {
+          if (expectedLength >= total) {
+            buffer = new Uint8Array(expectedLength);
+            buffer.set(firstChunk, 0);
+            buffer.set(value, firstChunk.byteLength);
+            bufferOffset = total;
+          } else {
+            chunks = [firstChunk, value];
+          }
+          firstChunk = null;
+        }
       }
     } finally {
       reader.releaseLock();
     }
-    if (chunks.length === 1) {
-      return chunks[0];
+    if (buffer !== null) {
+      return bufferOffset === buffer.byteLength ? buffer : buffer.slice(0, bufferOffset);
+    }
+    if (firstChunk !== null) {
+      return firstChunk;
+    }
+    if (chunks === null) {
+      return new Uint8Array(0);
     }
     const merged = new Uint8Array(total);
     let offset = 0;
@@ -229,6 +285,22 @@ function defaultReadStats(): ReadServerStats {
   };
 }
 
+function computeDefaultReadPreference(server: BlossomServer): number {
+  let score = server.write ? 0 : 0.08;
+  try {
+    const hostname = new URL(server.url).hostname.toLowerCase();
+    if (hostname.includes('cdn') || hostname.includes('cache') || hostname.includes('edge')) {
+      score += 0.06;
+    }
+    if (hostname.includes('upload') || hostname.includes('origin')) {
+      score -= 0.04;
+    }
+  } catch {
+    // Ignore invalid URLs and use the basic read/write preference only.
+  }
+  return score;
+}
+
 const BATCH_UNSUPPORTED_STATUSES = new Set([400, 401, 403, 404, 405, 501]);
 
 function isBatchUnsupportedStatus(status: number): boolean {
@@ -240,7 +312,10 @@ function isFetchTransportError(error: unknown): boolean {
 }
 
 export class BlossomStore implements StoreWithMeta {
-  private servers: BlossomServer[];
+  private readonly servers: BlossomServer[];
+  private readonly readServers: BlossomServer[];
+  private readonly writeServers: BlossomServer[];
+  private readonly serverReadPreference = new Map<string, number>();
   private signer?: BlossomSigner;
   private logger?: BlossomLogger;
   private onUploadProgress?: BlossomUploadCallback;
@@ -251,15 +326,22 @@ export class BlossomStore implements StoreWithMeta {
   private serverHealth: Map<string, ServerHealth> = new Map();
   private readStats: Map<string, ReadServerStats> = new Map();
   private pendingBatchReads: Map<string, PendingBatchGroup> = new Map();
+  private inFlightServerReads: Map<string, SharedServerRead> = new Map();
   private batchUnsupportedServers: Set<string> = new Set();
   private hashAttempts: Map<string, HashAttempts> = new Map();
   private activeWrites = 0;
-  private readonly writeWaiters: Array<() => void> = [];
+  private readonly writeWaiters: Array<(() => void) | undefined> = [];
+  private writeWaitersHead = 0;
 
   constructor(config: BlossomStoreConfig) {
     this.servers = config.servers.map(s =>
       typeof s === 'string' ? { url: s, write: false } : s
     );
+    this.readServers = this.servers.filter((server) => server.read !== false);
+    this.writeServers = this.servers.filter((server) => server.write);
+    for (const server of this.servers) {
+      this.serverReadPreference.set(server.url, computeDefaultReadPreference(server));
+    }
     this.signer = config.signer;
     this.logger = config.logger;
     this.onUploadProgress = config.onUploadProgress;
@@ -271,12 +353,12 @@ export class BlossomStore implements StoreWithMeta {
 
   /** Get list of write-enabled server URLs */
   getWriteServers(): string[] {
-    return this.servers.filter(s => s.write).map(s => s.url);
+    return this.writeServers.map(s => s.url);
   }
 
   /** Get read-enabled servers in configured order. */
   getReadServers(): BlossomServer[] {
-    return this.servers.filter((server) => server.read !== false);
+    return this.readServers.slice();
   }
 
   /** Check whether a configured server URL is currently in error backoff. */
@@ -286,12 +368,12 @@ export class BlossomStore implements StoreWithMeta {
 
   /** True when at least one configured read server is not currently in error backoff. */
   hasAvailableReadServer(): boolean {
-    return this.getReadServers().some((server) => !this.isServerInBackoff(server.url));
+    return this.readServers.some((server) => !this.isServerInBackoff(server.url));
   }
 
   /** Check if server is in backoff period */
-  private isServerInBackoff(serverUrl: string): boolean {
-    return this.serverBackoffRemainingMs(serverUrl) > 0;
+  private isServerInBackoff(serverUrl: string, now?: number): boolean {
+    return this.serverBackoffRemainingMs(serverUrl, now) > 0;
   }
 
   private serverBackoffRemainingMs(serverUrl: string, now = Date.now()): number {
@@ -385,23 +467,11 @@ export class BlossomStore implements StoreWithMeta {
   }
 
   private defaultReadPreference(server: BlossomServer): number {
-    let score = server.write ? 0 : 0.08;
-    try {
-      const hostname = new URL(server.url).hostname.toLowerCase();
-      if (hostname.includes('cdn') || hostname.includes('cache') || hostname.includes('edge')) {
-        score += 0.06;
-      }
-      if (hostname.includes('upload') || hostname.includes('origin')) {
-        score -= 0.04;
-      }
-    } catch {
-      // Ignore invalid URLs and use the basic read/write preference only.
-    }
-    return score;
+    return this.serverReadPreference.get(server.url) ?? computeDefaultReadPreference(server);
   }
 
   private scoreReadServer(server: BlossomServer, now: number): number {
-    if (this.isServerInBackoff(server.url)) {
+    if (this.isServerInBackoff(server.url, now)) {
       return Number.NEGATIVE_INFINITY;
     }
     const stats = this.readStatsFor(server.url);
@@ -416,23 +486,29 @@ export class BlossomStore implements StoreWithMeta {
       - failurePenalty;
   }
 
-  private orderedReadServers(readServers: BlossomServer[]): BlossomServer[] {
-    const now = Date.now();
-    return [...readServers].sort((left, right) => {
-      const scoreDiff = this.scoreReadServer(right, now) - this.scoreReadServer(left, now);
+  private orderedReadServers(readServers: BlossomServer[], now = Date.now()): BlossomServer[] {
+    if (readServers.length <= 1) {
+      return readServers;
+    }
+    const scored = readServers.map((server) => ({
+      server,
+      score: this.scoreReadServer(server, now),
+      pref: this.defaultReadPreference(server),
+    }));
+    scored.sort((left, right) => {
+      const scoreDiff = right.score - left.score;
       if (Math.abs(scoreDiff) > Number.EPSILON) {
         return scoreDiff;
       }
-      const leftPreference = this.defaultReadPreference(left);
-      const rightPreference = this.defaultReadPreference(right);
-      if (leftPreference !== rightPreference) {
-        return rightPreference - leftPreference;
+      if (left.pref !== right.pref) {
+        return right.pref - left.pref;
       }
-      return left.url.localeCompare(right.url);
+      return left.server.url.localeCompare(right.server.url);
     });
+    return scored.map((entry) => entry.server);
   }
 
-  private shouldProbeMultipleReadServers(readServers: BlossomServer[]): boolean {
+  private shouldProbeMultipleReadServers(readServers: BlossomServer[], now = Date.now()): boolean {
     if (readServers.length <= 1) {
       return false;
     }
@@ -445,7 +521,6 @@ export class BlossomStore implements StoreWithMeta {
     if (!this.hasReadHistory(bestStats) || !this.hasReadHistory(nextStats)) {
       return false;
     }
-    const now = Date.now();
     return (this.scoreReadServer(best, now) - this.scoreReadServer(next, now)) < READ_SCORE_TIE_DELTA;
   }
 
@@ -481,6 +556,7 @@ export class BlossomStore implements StoreWithMeta {
         signal,
       });
       if (!response.ok) {
+        cancelResponseBody(response);
         if (isBatchUnsupportedStatus(response.status)) {
           this.batchUnsupportedServers.add(server.url);
           for (const list of waiters.values()) {
@@ -503,7 +579,7 @@ export class BlossomStore implements StoreWithMeta {
 
       const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       const count = view.getUint32(8, false);
-      const decodedEntries: Array<{ hashHex: string; data: Uint8Array }> = [];
+      const decodedEntries: Array<{ hashBytes: Uint8Array; hashHex: string; data: Uint8Array }> = [];
       let offset = 12;
       for (let i = 0; i < count; i += 1) {
         if (bytes.length - offset < 40) {
@@ -519,6 +595,7 @@ export class BlossomStore implements StoreWithMeta {
         const entryHex = toHex(entryHash);
         if (waiters.has(entryHex)) {
           decodedEntries.push({
+            hashBytes: entryHash,
             hashHex: entryHex,
             data: bytes.slice(offset, offset + len),
           });
@@ -526,20 +603,20 @@ export class BlossomStore implements StoreWithMeta {
         offset += len;
       }
 
-      const verified = await Promise.all(decodedEntries.map(async ({ hashHex, data }) => {
+      const verified = await Promise.all(decodedEntries.map(async ({ hashBytes, hashHex, data }) => {
         const computed = await sha256(data);
-        return { hashHex, data, valid: toHex(computed) === hashHex };
+        return { hashBytes, hashHex, data, valid: hashEquals(computed, hashBytes) };
       }));
 
       const resolved = new Set<string>();
-      for (const { hashHex, data, valid } of verified) {
+      for (const { hashBytes, hashHex, data, valid } of verified) {
         const list = waiters.get(hashHex);
         if (!list || resolved.has(hashHex)) continue;
         resolved.add(hashHex);
         if (valid) {
           for (let i = 0; i < list.length; i += 1) {
-            const payload = i === 0 ? data : new Uint8Array(data);
-            list[i]!.resolve(markVerifiedBlobData(hashHex, payload));
+            const payload = i === list.length - 1 ? data : new Uint8Array(data);
+            list[i]!.resolve(markVerifiedBlobData(hashBytes, payload));
           }
         } else {
           const err = new Error(`Blossom batch endpoint ${server.url} returned data with a hash mismatch`);
@@ -652,6 +729,9 @@ export class BlossomStore implements StoreWithMeta {
       return response;
     }
 
+    // Cancel the initial 404 body before issuing the cache-bypass retry.
+    cancelResponseBody(response);
+
     // Immutable hash URLs can retain a stale browser/CDN negative cache entry.
     // Retry once while bypassing it before treating the response as a real miss.
     return await fetch(url, {
@@ -661,39 +741,57 @@ export class BlossomStore implements StoreWithMeta {
     });
   }
 
-  private createInFlightReadRequest(
-    server: BlossomServer,
+  private settleSharedServerRead(
+    shared: SharedServerRead,
+    cacheKey: string,
+    hash: Hash,
+    outcome: ReadOutcome,
+  ): void {
+    if (this.inFlightServerReads.get(cacheKey) === shared) {
+      this.inFlightServerReads.delete(cacheKey);
+    }
+    const active = Array.from(shared.waiters);
+    shared.waiters.clear();
+    if (outcome.data) {
+      const data = outcome.data;
+      const lastIndex = active.length - 1;
+      for (let i = 0; i < active.length; i += 1) {
+        const waiter = active[i]!;
+        if (waiter.settled) continue;
+        waiter.settled = true;
+        waiter.cleanup();
+        const payload = i === lastIndex ? data : new Uint8Array(data);
+        waiter.resolve({
+          serverUrl: outcome.serverUrl,
+          data: markVerifiedBlobData(hash, payload),
+        });
+      }
+      return;
+    }
+    for (const waiter of active) {
+      if (waiter.settled) continue;
+      waiter.settled = true;
+      waiter.cleanup();
+      waiter.resolve(outcome);
+    }
+  }
+
+  private startSharedServerRead(
+    shared: SharedServerRead,
+    cacheKey: string,
+    hash: Hash,
     hashHex: string,
-    externalSignal?: AbortSignal,
-  ): InFlightReadRequest {
+  ): void {
+    const { server, controller } = shared;
     const startedAt = Date.now();
     this.recordReadRequest(server.url);
-    const controller = new AbortController();
-    let cancelledByCaller = false;
     let timedOut = false;
-    const onExternalAbort = () => {
-      cancelledByCaller = true;
-      if (!controller.signal.aborted) {
-        controller.abort(externalSignal?.reason ?? new DOMException('Blossom read aborted', 'AbortError'));
-      }
-    };
-    if (externalSignal) {
-      if (externalSignal.aborted) {
-        onExternalAbort();
-      } else {
-        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-      }
-    }
     const timeoutId = setTimeout(() => {
       timedOut = true;
       if (!controller.signal.aborted) {
         controller.abort(new DOMException(`Blossom read timed out after ${this.getTimeoutMs}ms`, 'TimeoutError'));
       }
     }, this.getTimeoutMs);
-    const cleanupSignals = () => {
-      clearTimeout(timeoutId);
-      externalSignal?.removeEventListener('abort', onExternalAbort);
-    };
     const signal = controller.signal;
     let attemptedBatch = false;
     let batchError: Error | undefined;
@@ -707,118 +805,195 @@ export class BlossomStore implements StoreWithMeta {
         return null;
       }
     };
+
+    const run = async (): Promise<ReadOutcome> => {
+      if (server.preferBatchReads) {
+        const preferredBatchData = await tryBatchRead();
+        if (preferredBatchData) {
+          this.log({ operation: 'get', server: server.url, hash: hashHex, success: true, bytes: preferredBatchData.length });
+          this.recordReadSuccess(server.url, Math.max(1, Date.now() - startedAt));
+          return { serverUrl: server.url, data: preferredBatchData };
+        }
+      }
+
+      const response = await this.getRawBlobResponse(server, hashHex, signal);
+      const elapsedMs = Math.max(1, Date.now() - startedAt);
+      if (response.ok) {
+        if (isFetchTransportError(batchError)) {
+          this.batchUnsupportedServers.add(server.url);
+        }
+        const data = await readResponseBytesBounded(response, MAX_BLOSSOM_BLOB_BYTES);
+        const computed = await sha256(data);
+        if (hashEquals(computed, hash)) {
+          this.log({ operation: 'get', server: server.url, hash: hashHex, success: true, bytes: data.length });
+          this.recordReadSuccess(server.url, elapsedMs);
+          return { serverUrl: server.url, data };
+        }
+        this.log({ operation: 'get', server: server.url, hash: hashHex, success: false, error: 'Hash mismatch' });
+        this.recordReadFailure(server.url);
+        return {
+          serverUrl: server.url,
+          data: null,
+          error: new Error(`Blossom server ${server.url} returned data with a hash mismatch`),
+        };
+      }
+
+      cancelResponseBody(response);
+
+      // Never amplify 5xx outages by firing a second POST /blob/batch to the
+      // same failing server; only fall back to batch on 404/403 misses.
+      const shouldTryBatch = !attemptedBatch
+        && !signal.aborted
+        && (response.status === 404 || response.status === 403);
+      const batchData = shouldTryBatch ? await tryBatchRead() : null;
+      if (batchData) {
+        this.log({ operation: 'get', server: server.url, hash: hashHex, success: true, bytes: batchData.length });
+        this.recordReadSuccess(server.url, Math.max(1, Date.now() - startedAt));
+        return { serverUrl: server.url, data: batchData };
+      }
+
+      if (response.status === 404) {
+        // If standard GET succeeded with 404, a transport/CORS error on the
+        // custom POST /blob/batch endpoint means the server does not allow
+        // POST /blob/batch (e.g. standard Blossom CORS allows GET/HEAD/PUT),
+        // not that blob availability is uncertain.
+        if (isFetchTransportError(batchError)) {
+          this.batchUnsupportedServers.add(server.url);
+          batchError = undefined;
+        }
+        this.log({ operation: 'get', server: server.url, hash: hashHex, success: false, error: '404' });
+        this.recordReadMiss(server.url);
+        return { serverUrl: server.url, data: null, error: batchError };
+      }
+
+      this.log({ operation: 'get', server: server.url, hash: hashHex, success: false, error: `${response.status}` });
+      this.recordReadFailure(server.url);
+      return {
+        serverUrl: server.url,
+        data: null,
+        error: new Error(`Blossom server ${server.url} returned HTTP ${response.status}`),
+      };
+    };
+
+    void run()
+      .catch(async (error): Promise<ReadOutcome> => {
+        const abortedByCaller = shared.cancelledByCaller && !timedOut;
+        const shouldTryBatch = !attemptedBatch
+          && !signal.aborted
+          && !abortedByCaller
+          && !this.isTimeoutError(error);
+        const batchData = shouldTryBatch ? await tryBatchRead() : null;
+        if (batchData) {
+          this.log({ operation: 'get', server: server.url, hash: hashHex, success: true, bytes: batchData.length });
+          this.recordReadSuccess(server.url, Math.max(1, Date.now() - startedAt));
+          return { serverUrl: server.url, data: batchData };
+        }
+        if (!abortedByCaller) {
+          this.log({
+            operation: 'get',
+            server: server.url,
+            hash: hashHex,
+            success: false,
+            error: error instanceof Error ? error.message : 'Network error',
+          });
+          if (timedOut || this.isTimeoutError(error)) {
+            this.recordReadTimeout(server.url);
+          } else {
+            this.recordReadFailure(server.url);
+          }
+        }
+        return {
+          serverUrl: server.url,
+          data: null,
+          error: error instanceof Error ? error : new Error(String(error)),
+        };
+      })
+      .then((outcome) => {
+        clearTimeout(timeoutId);
+        this.settleSharedServerRead(shared, cacheKey, hash, outcome);
+      });
+  }
+
+  private createInFlightReadRequest(
+    server: BlossomServer,
+    hash: Hash,
+    hashHex: string,
+    externalSignal?: AbortSignal,
+  ): InFlightReadRequest {
+    const cacheKey = `${server.url}\0${hashHex}`;
+    let shared = this.inFlightServerReads.get(cacheKey);
+    const shouldStart = !shared;
+    if (!shared) {
+      shared = {
+        server,
+        controller: new AbortController(),
+        cancelledByCaller: false,
+        waiters: new Set(),
+      };
+      this.inFlightServerReads.set(cacheKey, shared);
+    }
+    const targetShared = shared;
+
+    let resolveWaiter!: (outcome: ReadOutcome) => void;
+    const promise = new Promise<ReadOutcome>((resolve) => {
+      resolveWaiter = resolve;
+    });
+
+    let onExternalAbort: (() => void) | undefined;
+    const waiter: SharedServerReadWaiter = {
+      settled: false,
+      resolve: resolveWaiter,
+      cleanup: () => {
+        if (onExternalAbort) {
+          externalSignal?.removeEventListener('abort', onExternalAbort);
+        }
+      },
+    };
+    targetShared.waiters.add(waiter);
+
+    const cancelWaiter = (reason: unknown) => {
+      if (waiter.settled) return;
+      waiter.settled = true;
+      waiter.cleanup();
+      targetShared.waiters.delete(waiter);
+      if (targetShared.waiters.size === 0) {
+        if (this.inFlightServerReads.get(cacheKey) === targetShared) {
+          this.inFlightServerReads.delete(cacheKey);
+        }
+        targetShared.cancelledByCaller = true;
+        if (!targetShared.controller.signal.aborted) {
+          targetShared.controller.abort(reason);
+        }
+      }
+      resolveWaiter({
+        serverUrl: server.url,
+        data: null,
+        error: reason instanceof Error ? reason : new DOMException('Blossom read aborted', 'AbortError'),
+      });
+    };
+
+    if (externalSignal) {
+      onExternalAbort = () => {
+        cancelWaiter(externalSignal.reason ?? new DOMException('Blossom read aborted', 'AbortError'));
+      };
+      if (externalSignal.aborted) {
+        onExternalAbort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    if (shouldStart && targetShared.waiters.size > 0) {
+      this.startSharedServerRead(targetShared, cacheKey, hash, hashHex);
+    }
+
     return {
       server,
       settled: false,
       abort: () => {
-        cancelledByCaller = true;
-        if (!controller.signal.aborted) {
-          controller.abort(new DOMException('Blossom read cancelled', 'AbortError'));
-        }
+        cancelWaiter(new DOMException('Blossom read cancelled', 'AbortError'));
       },
-      promise: (server.preferBatchReads ? tryBatchRead() : Promise.resolve(null))
-        .then(async (preferredBatchData) => {
-          if (preferredBatchData) {
-            this.log({ operation: 'get', server: server.url, hash: hashHex, success: true, bytes: preferredBatchData.length });
-            this.recordReadSuccess(server.url, Math.max(1, Date.now() - startedAt));
-            return { serverUrl: server.url, data: preferredBatchData };
-          }
-
-          return this.getRawBlobResponse(server, hashHex, signal);
-        })
-        .then(async (responseOrResult) => {
-          if ('serverUrl' in responseOrResult) {
-            return responseOrResult;
-          }
-          const response = responseOrResult;
-          const elapsedMs = Math.max(1, Date.now() - startedAt);
-          if (response.ok) {
-            if (isFetchTransportError(batchError)) {
-              this.batchUnsupportedServers.add(server.url);
-            }
-            const data = await readResponseBytesBounded(response, MAX_BLOSSOM_BLOB_BYTES);
-            const computed = await sha256(data);
-            if (toHex(computed) === hashHex) {
-              this.log({ operation: 'get', server: server.url, hash: hashHex, success: true, bytes: data.length });
-              this.recordReadSuccess(server.url, elapsedMs);
-              return { serverUrl: server.url, data: markVerifiedBlobData(hashHex, data) };
-            }
-            this.log({ operation: 'get', server: server.url, hash: hashHex, success: false, error: 'Hash mismatch' });
-            this.recordReadFailure(server.url);
-            return {
-              serverUrl: server.url,
-              data: null,
-              error: new Error(`Blossom server ${server.url} returned data with a hash mismatch`),
-            };
-          }
-
-          // Never amplify 5xx outages by firing a second POST /blob/batch to the
-          // same failing server; only fall back to batch on 404/403 misses.
-          const shouldTryBatch = !attemptedBatch
-            && !signal.aborted
-            && (response.status === 404 || response.status === 403);
-          const batchData = shouldTryBatch ? await tryBatchRead() : null;
-          if (batchData) {
-            this.log({ operation: 'get', server: server.url, hash: hashHex, success: true, bytes: batchData.length });
-            this.recordReadSuccess(server.url, Math.max(1, Date.now() - startedAt));
-            return { serverUrl: server.url, data: batchData };
-          }
-
-          if (response.status === 404) {
-            // If standard GET succeeded with 404, a transport/CORS error on the
-            // custom POST /blob/batch endpoint means the server does not allow
-            // POST /blob/batch (e.g. standard Blossom CORS allows GET/HEAD/PUT),
-            // not that blob availability is uncertain.
-            if (isFetchTransportError(batchError)) {
-              this.batchUnsupportedServers.add(server.url);
-              batchError = undefined;
-            }
-            this.log({ operation: 'get', server: server.url, hash: hashHex, success: false, error: '404' });
-            this.recordReadMiss(server.url);
-            return { serverUrl: server.url, data: null, error: batchError };
-          }
-
-          this.log({ operation: 'get', server: server.url, hash: hashHex, success: false, error: `${response.status}` });
-          this.recordReadFailure(server.url);
-          return {
-            serverUrl: server.url,
-            data: null,
-            error: new Error(`Blossom server ${server.url} returned HTTP ${response.status}`),
-          };
-        })
-        .catch(async (error) => {
-          const abortedByCaller = cancelledByCaller && !timedOut;
-          const shouldTryBatch = !attemptedBatch
-            && !signal.aborted
-            && !abortedByCaller
-            && !this.isTimeoutError(error);
-          const batchData = shouldTryBatch ? await tryBatchRead() : null;
-          if (batchData) {
-            this.log({ operation: 'get', server: server.url, hash: hashHex, success: true, bytes: batchData.length });
-            this.recordReadSuccess(server.url, Math.max(1, Date.now() - startedAt));
-            return { serverUrl: server.url, data: batchData };
-          }
-          if (!abortedByCaller) {
-            this.log({
-              operation: 'get',
-              server: server.url,
-              hash: hashHex,
-              success: false,
-              error: error instanceof Error ? error.message : 'Network error',
-            });
-            if (timedOut || this.isTimeoutError(error)) {
-              this.recordReadTimeout(server.url);
-            } else {
-              this.recordReadFailure(server.url);
-            }
-          }
-          return {
-            serverUrl: server.url,
-            data: null,
-            error: error instanceof Error ? error : new Error(String(error)),
-          };
-        })
-        .finally(cleanupSignals),
+      promise,
     };
   }
 
@@ -840,15 +1015,14 @@ export class BlossomStore implements StoreWithMeta {
     if (active.length === 0) {
       return null;
     }
-    const outcomes = active.map((request) => request.promise.then((value) => ({ request, ...value })));
-    let timerId: ReturnType<typeof setTimeout> | undefined;
-    let onAbort: (() => void) | undefined;
     const racers: Array<Promise<{
       request: InFlightReadRequest;
       serverUrl: string;
       data: Uint8Array | null;
       error?: Error;
-    } | null>> = [...outcomes];
+    } | null>> = active.map((request) => request.promise.then((value) => ({ request, ...value })));
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
     if (waitMs !== undefined) {
       racers.push(new Promise<null>((resolve) => {
         timerId = setTimeout(() => resolve(null), waitMs);
@@ -883,19 +1057,37 @@ export class BlossomStore implements StoreWithMeta {
     return result;
   }
 
-  /** Check if we should give up on a hash (too many failures) */
+  /** Check if we should give up on a hash (too many failures within TTL) */
   private shouldGiveUpOnHash(hashHex: string): boolean {
     const attempts = this.hashAttempts.get(hashHex);
     if (!attempts) return false;
+    if (Date.now() - attempts.lastAttempt >= HASH_ATTEMPTS_TTL_MS) {
+      this.hashAttempts.delete(hashHex);
+      return false;
+    }
     return attempts.attempts >= MAX_HASH_ATTEMPTS;
   }
 
-  /** Record a failed attempt for a hash */
+  /** Record a failed attempt for a hash with bounded LRU capacity and TTL reset */
   private recordHashFailure(hashHex: string): void {
-    const existing = this.hashAttempts.get(hashHex) || { attempts: 0, lastAttempt: 0 };
-    existing.attempts++;
-    existing.lastAttempt = Date.now();
-    this.hashAttempts.set(hashHex, existing);
+    const now = Date.now();
+    const existing = this.hashAttempts.get(hashHex);
+    if (existing && now - existing.lastAttempt < HASH_ATTEMPTS_TTL_MS) {
+      existing.attempts += 1;
+      existing.lastAttempt = now;
+      this.hashAttempts.delete(hashHex);
+      this.hashAttempts.set(hashHex, existing);
+      return;
+    }
+    if (existing) {
+      this.hashAttempts.delete(hashHex);
+    }
+    while (this.hashAttempts.size >= MAX_HASH_ATTEMPTS_ENTRIES) {
+      const oldest = this.hashAttempts.keys().next().value;
+      if (oldest === undefined) break;
+      this.hashAttempts.delete(oldest);
+    }
+    this.hashAttempts.set(hashHex, { attempts: 1, lastAttempt: now });
   }
 
   /** Clear hash failure tracking on success */
@@ -912,15 +1104,15 @@ export class BlossomStore implements StoreWithMeta {
    */
   private async createAuthHeader(
     method: string,
-    hash: Hash,
+    hashHex: string,
     _contentType?: string
   ): Promise<string> {
     if (!this.signer) {
       throw new Error('Signer required for authenticated requests');
     }
 
-    const hashHex = toHex(hash);
-    const expiration = Math.floor(Date.now() / 1000) + 300; // 5 min
+    const nowSec = Math.floor(Date.now() / 1000);
+    const expiration = nowSec + 300; // 5 min
 
     const tags: string[][] = [
       ['t', method.toLowerCase()],
@@ -930,7 +1122,7 @@ export class BlossomStore implements StoreWithMeta {
 
     const event = await this.signer({
       kind: 24242,
-      created_at: Math.floor(Date.now() / 1000),
+      created_at: nowSec,
       content: `${method} ${hashHex}`,
       tags,
     });
@@ -939,9 +1131,27 @@ export class BlossomStore implements StoreWithMeta {
   }
 
   async put(hash: Hash, data: Uint8Array, contentType?: string): Promise<boolean> {
+    const hashHex = toValidatedHashHex(hash);
+
+    // Check if we've given up on this hash
+    if (this.shouldGiveUpOnHash(hashHex)) {
+      // Silently return false - we've tried enough times
+      return false;
+    }
+
+    // Verify hash matches data before acquiring a write permit
+    const computed = await sha256(data);
+    if (!hashEquals(computed, hash)) {
+      throw new Error('Hash does not match data');
+    }
+
+    if (this.writeServers.length === 0) {
+      throw new Error('No write-enabled server configured');
+    }
+
     await this.acquireWriteSlot();
     try {
-      return await this.doPut(hash, data, contentType);
+      return await this.doPut(hashHex, data, contentType);
     } finally {
       this.releaseWriteSlot();
     }
@@ -956,44 +1166,49 @@ export class BlossomStore implements StoreWithMeta {
   }
 
   private releaseWriteSlot(): void {
-    const next = this.writeWaiters.shift();
-    if (next) {
-      next();
-      return;
+    while (this.writeWaitersHead < this.writeWaiters.length) {
+      const next = this.writeWaiters[this.writeWaitersHead];
+      this.writeWaiters[this.writeWaitersHead] = undefined;
+      this.writeWaitersHead += 1;
+      if (this.writeWaitersHead >= this.writeWaiters.length) {
+        this.writeWaiters.length = 0;
+        this.writeWaitersHead = 0;
+      } else if (this.writeWaitersHead >= 64 && this.writeWaitersHead * 2 >= this.writeWaiters.length) {
+        this.writeWaiters.splice(0, this.writeWaitersHead);
+        this.writeWaitersHead = 0;
+      }
+      if (next) {
+        next();
+        return;
+      }
     }
     this.activeWrites -= 1;
   }
 
-  private async doPut(hash: Hash, data: Uint8Array, contentType?: string): Promise<boolean> {
-    const hashHex = toValidatedHashHex(hash);
-
-    // Check if we've given up on this hash
-    if (this.shouldGiveUpOnHash(hashHex)) {
-      // Silently return false - we've tried enough times
-      return false;
-    }
-
-    // Verify hash matches data
-    const computed = await sha256(data);
-    if (toHex(computed) !== hashHex) {
-      throw new Error('Hash does not match data');
-    }
-
-    const allWriteServers = this.servers.filter(s => s.write);
-    if (allWriteServers.length === 0) {
-      throw new Error('No write-enabled server configured');
-    }
+  private async doPut(hashHex: string, data: Uint8Array, contentType?: string): Promise<boolean> {
+    const allWriteServers = this.writeServers;
 
     // Filter to write-enabled servers not in backoff
-    let writeServers = allWriteServers.filter(s => !this.isServerInBackoff(s.url));
+    let now = Date.now();
+    let writeServers = allWriteServers.filter(s => !this.isServerInBackoff(s.url, now));
     if (writeServers.length === 0) {
-      const now = Date.now();
-      const retryDelayMs = Math.min(
-        ...allWriteServers.map(s => this.serverBackoffRemainingMs(s.url, now)).filter(ms => ms > 0)
-      );
+      let retryDelayMs = Infinity;
+      for (const s of allWriteServers) {
+        const remaining = this.serverBackoffRemainingMs(s.url, now);
+        if (remaining > 0 && remaining < retryDelayMs) {
+          retryDelayMs = remaining;
+        }
+      }
       if (Number.isFinite(retryDelayMs) && retryDelayMs > 0) {
-        await sleep(Math.min(retryDelayMs, MAX_WRITE_BACKOFF_WAIT_MS));
-        writeServers = allWriteServers.filter(s => !this.isServerInBackoff(s.url));
+        // Release the write permit during backoff sleep so other work is not stalled.
+        this.releaseWriteSlot();
+        try {
+          await sleep(Math.min(retryDelayMs, MAX_WRITE_BACKOFF_WAIT_MS));
+        } finally {
+          await this.acquireWriteSlot();
+        }
+        now = Date.now();
+        writeServers = allWriteServers.filter(s => !this.isServerInBackoff(s.url, now));
       }
     }
     if (writeServers.length === 0) {
@@ -1027,7 +1242,7 @@ export class BlossomStore implements StoreWithMeta {
       }
     }
 
-    const authHeader = await this.createAuthHeader('upload', hash, contentType);
+    const authHeader = await this.createAuthHeader('upload', hashHex, contentType);
 
     // Upload to all remaining available write-enabled servers in parallel
     const results = await Promise.allSettled(
@@ -1058,7 +1273,9 @@ export class BlossomStore implements StoreWithMeta {
           const alreadyExisted = response.status === 200 || response.status === 409;
 
           // Verify blossom received the correct data by checking returned hash
-          if (response.status !== 409) {
+          if (response.status === 409) {
+            cancelResponseBody(response);
+          } else {
             try {
               const result = await response.json();
               if (result.sha256 && result.sha256 !== hashHex) {
@@ -1111,31 +1328,48 @@ export class BlossomStore implements StoreWithMeta {
   }
 
   async get(hash: Hash, signal?: AbortSignal): Promise<Uint8Array | null> {
-    return await this.getFromServers(hash, this.getReadServers().map((server) => server.url), signal);
+    return await this.getFromReadServers(hash, this.readServers, signal);
   }
 
   async getFromServers(hash: Hash, serverUrls: readonly string[], signal?: AbortSignal): Promise<Uint8Array | null> {
     if (signal?.aborted) {
       throw signal.reason instanceof Error ? signal.reason : new DOMException('Blossom read aborted', 'AbortError');
     }
-    const requested = new Set(serverUrls.map((serverUrl) => `${serverUrl}`.trim()).filter(Boolean));
+    const requested = new Set<string>();
+    for (const serverUrl of serverUrls) {
+      const trimmed = `${serverUrl}`.trim();
+      if (trimmed) requested.add(trimmed);
+    }
     if (requested.size === 0) {
       return null;
     }
 
-    const hashHex = toValidatedHashHex(hash);
-    const matchingReadServers = this.getReadServers().filter((server) => requested.has(server.url));
+    const matchingReadServers = this.readServers.filter((server) => requested.has(server.url));
+    return await this.getFromReadServers(hash, matchingReadServers, signal);
+  }
+
+  private async getFromReadServers(
+    hash: Hash,
+    matchingReadServers: BlossomServer[],
+    signal?: AbortSignal,
+  ): Promise<Uint8Array | null> {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new DOMException('Blossom read aborted', 'AbortError');
+    }
     if (matchingReadServers.length === 0) {
       return null;
     }
-    const readServers = matchingReadServers.filter((server) => !this.isServerInBackoff(server.url));
+
+    const hashHex = toValidatedHashHex(hash);
+    const now = Date.now();
+    const readServers = matchingReadServers.filter((server) => !this.isServerInBackoff(server.url, now));
     if (readServers.length === 0) {
       // Preserve uncertainty when servers are configured but temporarily in backoff
       // so routers do not treat server outages as authoritative 404 misses.
       throw new Error('All Blossom read servers are in backoff');
     }
 
-    const orderedServers = this.orderedReadServers(readServers);
+    const orderedServers = this.orderedReadServers(readServers, now);
     const requests: InFlightReadRequest[] = [];
     const errors: Error[] = [];
     let nextServerIndex = 0;
@@ -1148,13 +1382,13 @@ export class BlossomStore implements StoreWithMeta {
 
     const launchNext = (count: number): void => {
       for (let launched = 0; launched < count && nextServerIndex < orderedServers.length; launched += 1) {
-        const server = orderedServers[nextServerIndex];
+        const server = orderedServers[nextServerIndex]!;
         nextServerIndex += 1;
-        requests.push(this.createInFlightReadRequest(server, hashHex, signal));
+        requests.push(this.createInFlightReadRequest(server, hash, hashHex, signal));
       }
     };
 
-    launchNext(this.shouldProbeMultipleReadServers(orderedServers) ? Math.min(2, orderedServers.length) : 1);
+    launchNext(this.shouldProbeMultipleReadServers(orderedServers, now) ? Math.min(2, orderedServers.length) : 1);
 
     try {
       while (this.hasPendingReadRequests(requests) || nextServerIndex < orderedServers.length) {
@@ -1192,39 +1426,78 @@ export class BlossomStore implements StoreWithMeta {
     }
 
     if (errors.length > 0) {
-      throw new AggregateError(errors, `Blossom availability is uncertain: ${errors[0].message}`);
+      throw new AggregateError(errors, `Blossom availability is uncertain: ${errors[0]!.message}`);
     }
     return null;
   }
 
   async has(hash: Hash): Promise<boolean> {
     const hashHex = toValidatedHashHex(hash);
-
-    for (const server of this.servers) {
-      // Skip write-only servers (read defaults to true if not specified)
-      if (server.read === false) {
-        continue;
-      }
-      // Skip servers in backoff
-      if (this.isServerInBackoff(server.url)) {
-        continue;
-      }
-
-      if (await this.hasOnServer(server, hashHex)) {
-        return true;
-      }
+    const now = Date.now();
+    const available = this.readServers.filter((server) => !this.isServerInBackoff(server.url, now));
+    if (available.length === 0) {
+      return false;
+    }
+    const ordered = this.orderedReadServers(available, now);
+    if (ordered.length === 1) {
+      return await this.hasOnServer(ordered[0]!, hashHex);
     }
 
-    return false;
+    const controller = new AbortController();
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      let remaining = ordered.length;
+      for (const server of ordered) {
+        void this.hasOnServer(server, hashHex, controller.signal).then((exists) => {
+          if (settled) return;
+          if (exists) {
+            settled = true;
+            controller.abort();
+            resolve(true);
+            return;
+          }
+          remaining -= 1;
+          if (remaining === 0) {
+            settled = true;
+            resolve(false);
+          }
+        });
+      }
+    });
   }
 
-  private async hasOnServer(server: BlossomServer, hashHex: string): Promise<boolean> {
+  private async hasOnServer(
+    server: BlossomServer,
+    hashHex: string,
+    externalSignal?: AbortSignal,
+  ): Promise<boolean> {
+    const controller = new AbortController();
+    let abortedByExternal = false;
+    const onExternalAbort = () => {
+      abortedByExternal = true;
+      if (!controller.signal.aborted) {
+        controller.abort(externalSignal?.reason);
+      }
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        return false;
+      }
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    const timeoutId = setTimeout(() => {
+      if (!controller.signal.aborted) {
+        controller.abort(new DOMException(`Blossom HEAD timed out after ${HEAD_TIMEOUT_MS}ms`, 'TimeoutError'));
+      }
+    }, HEAD_TIMEOUT_MS);
+
     try {
       const response = await fetch(`${server.url}/${hashHex}.bin`, {
         method: 'HEAD',
         credentials: 'omit',
-        signal: AbortSignal.timeout(HEAD_TIMEOUT_MS),
+        signal: controller.signal,
       });
+      cancelResponseBody(response);
       if (response.ok) {
         this.log({ operation: 'has', server: server.url, hash: hashHex, success: true });
         this.recordSuccess(server.url);
@@ -1236,25 +1509,31 @@ export class BlossomStore implements StoreWithMeta {
         this.recordError(server.url);
       }
     } catch (e) {
-      this.log({ operation: 'has', server: server.url, hash: hashHex, success: false, error: e instanceof Error ? e.message : 'Network error' });
-      this.recordError(server.url);
+      if (!abortedByExternal) {
+        this.log({ operation: 'has', server: server.url, hash: hashHex, success: false, error: e instanceof Error ? e.message : 'Network error' });
+        this.recordError(server.url);
+      }
+    } finally {
+      clearTimeout(timeoutId);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
     }
 
     return false;
   }
 
   async delete(hash: Hash): Promise<boolean> {
-    const writeServer = this.servers.find(s => s.write);
+    const writeServer = this.writeServers[0];
     if (!writeServer) {
       throw new Error('No write-enabled server configured');
     }
 
     const hashHex = toValidatedHashHex(hash);
-    const authHeader = await this.createAuthHeader('delete', hash);
+    const authHeader = await this.createAuthHeader('delete', hashHex);
 
     const response = await fetch(`${writeServer.url}/${hashHex}.bin`, {
       method: 'DELETE',
       credentials: 'omit',
+      signal: AbortSignal.timeout(Math.min(this.putTimeoutMs, MAX_DELETE_TIMEOUT_MS)),
       headers: {
         'Authorization': authHeader,
       },
@@ -1262,12 +1541,14 @@ export class BlossomStore implements StoreWithMeta {
 
     if (!response.ok) {
       if (response.status === 404) {
+        cancelResponseBody(response);
         return false;
       }
       const text = await response.text();
       throw new Error(`Blossom delete failed: ${response.status} ${text}`);
     }
 
+    cancelResponseBody(response);
     return true;
   }
 }

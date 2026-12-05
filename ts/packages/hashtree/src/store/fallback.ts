@@ -12,7 +12,7 @@ import { verifyBlobData } from '../blob-route.js';
 
 /** Minimal interface for read-only fallback sources */
 export interface ReadableStore {
-  get(hash: Hash): Promise<Uint8Array | null>;
+  get(hash: Hash, signal?: AbortSignal): Promise<Uint8Array | null>;
 }
 
 /** Minimal interface for writable stores (optional put for fire-and-forget writes) */
@@ -29,16 +29,26 @@ export interface FallbackStoreConfig {
   timeout?: number;
 }
 
+interface InFlightFallbackRead {
+  waiters: number;
+  promise: Promise<Uint8Array | null>;
+}
+
 export class FallbackStore implements Store {
   private primary: Store;
   private fallbacks: WritableStore[];
   private timeout: number;
-  private inflightReads = new Map<string, Promise<Uint8Array | null>>();
+  private inflightReads = new Map<string, InFlightFallbackRead>();
+  readonly watch?: (hash: Hash, callback: (data: Uint8Array) => void) => () => void;
 
   constructor(config: FallbackStoreConfig) {
     this.primary = config.primary;
     this.fallbacks = config.fallbacks;
     this.timeout = config.timeout ?? 5000;
+    if (typeof config.primary.watch === 'function') {
+      const primaryWatch = config.primary.watch.bind(config.primary);
+      this.watch = (hash, callback) => primaryWatch(hash, callback);
+    }
   }
 
   async put(hash: Hash, data: Uint8Array): Promise<boolean> {
@@ -59,26 +69,39 @@ export class FallbackStore implements Store {
 
   async get(hash: Hash): Promise<Uint8Array | null> {
     // Try primary first
-    let data = await this.primary.get(hash);
-    if (data) return data;
+    const primaryData = await this.primary.get(hash);
+    if (primaryData) return primaryData;
 
     if (this.fallbacks.length === 0) {
       return null;
     }
 
     const key = toHex(hash);
-    let pending = this.inflightReads.get(key);
-    if (!pending) {
-      pending = this.loadFromFallbacks(hash).finally(() => {
-        if (this.inflightReads.get(key) === pending) {
-          this.inflightReads.delete(key);
+    let entry = this.inflightReads.get(key);
+    if (!entry) {
+      const created: InFlightFallbackRead = {
+        waiters: 1,
+        promise: Promise.resolve(null),
+      };
+      created.promise = (async () => {
+        try {
+          return await this.loadFromFallbacks(hash, key);
+        } finally {
+          if (this.inflightReads.get(key) === created) {
+            this.inflightReads.delete(key);
+          }
         }
-      });
-      this.inflightReads.set(key, pending);
+      })();
+      this.inflightReads.set(key, created);
+      entry = created;
+    } else {
+      entry.waiters += 1;
     }
 
-    data = await pending;
-    return data;
+    const data = await entry.promise;
+    if (!data) return null;
+    // Isolate copies when multiple callers coalesce onto the same fallback read.
+    return entry.waiters > 1 ? new Uint8Array(data) : data;
   }
 
   async has(hash: Hash): Promise<boolean> {
@@ -100,53 +123,61 @@ export class FallbackStore implements Store {
     if (idx >= 0) this.fallbacks.splice(idx, 1);
   }
 
-  private async loadFromFallbacks(hash: Hash): Promise<Uint8Array | null> {
-    const pendingFetches = this.fallbacks.map((store) => {
-      const fetchPromise = store.get(hash)
-        .then(async (lateData) => {
-          if (!lateData) return null;
-          const verifiedData = await verifyBlobData(hash, lateData, 'fallback');
-          this.primary.put(hash, verifiedData).catch(() => {
-            // Ignore cache errors for late data
-          });
-          return verifiedData;
-        })
-        .catch(() => null);
-      const timeoutPromise = new Promise<Uint8Array | null>((resolve) =>
-        setTimeout(() => resolve(null), this.timeout)
-      );
+  private loadFromFallbacks(hash: Hash, hashHex: string): Promise<Uint8Array | null> {
+    const fallbacks = this.fallbacks;
+    const controller = new AbortController();
+    let won = false;
 
-      return Promise.race([fetchPromise, timeoutPromise]);
-    });
-
-    const data = await new Promise<Uint8Array | null>((resolve) => {
+    return new Promise<Uint8Array | null>((resolve) => {
       let settled = false;
-      let remaining = pendingFetches.length;
+      let remaining = fallbacks.length;
 
-      for (const fetchPromise of pendingFetches) {
-        fetchPromise
+      const finish = (result: Uint8Array | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        resolve(result);
+      };
+
+      const timeoutId = setTimeout(() => {
+        // Resolve the caller with null on timeout while leaving in-flight
+        // fallbacks uncancelled so late valid responses still populate primary.
+        finish(null);
+      }, this.timeout);
+
+      for (const store of fallbacks) {
+        let getPromise: Promise<Uint8Array | null>;
+        try {
+          getPromise = store.get(hash, controller.signal);
+        } catch {
+          getPromise = Promise.resolve(null);
+        }
+
+        getPromise
+          .then(async (lateData) => {
+            if (!lateData || won) return null;
+            const verifiedData = await verifyBlobData(hash, lateData, 'fallback', hashHex);
+            if (won) return null;
+            won = true;
+            controller.abort();
+            this.primary.put(hash, verifiedData).catch(() => {
+              // Ignore cache errors for late data
+            });
+            return verifiedData;
+          })
+          .catch(() => null)
           .then((result) => {
             if (settled) return;
             if (result) {
-              settled = true;
-              resolve(result);
+              finish(result);
               return;
             }
             remaining -= 1;
             if (remaining === 0) {
-              resolve(null);
-            }
-          })
-          .catch(() => {
-            if (settled) return;
-            remaining -= 1;
-            if (remaining === 0) {
-              resolve(null);
+              finish(null);
             }
           });
       }
     });
-
-    return data;
   }
 }

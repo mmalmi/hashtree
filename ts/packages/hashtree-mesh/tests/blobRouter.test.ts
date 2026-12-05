@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   BLOB_NO_RESULT,
   MemoryStore,
+  StoreBlobRoute,
   blobData,
   sha256,
   type BlobReply,
@@ -256,5 +257,48 @@ describe('BlobRouter', () => {
       await expect(router.get(HASH)).resolves.toEqual(DATA);
     }
     expect(hangingCalls).toBe(1);
+  });
+
+  it('does not busy-spin timers once maxInFlight routes are active', async () => {
+    vi.useFakeTimers();
+    const timeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      const slow = (id: string, ms: number) => route(id, () => new Promise<BlobReply>((resolve) => {
+        setTimeout(() => resolve(blobData(DATA)), ms);
+      }));
+      const router = new BlobRouter([slow('r1', 200), slow('r2', 200)], {
+        hedgeDelayMs: 10,
+        maxInFlight: 2,
+        requestTimeoutMs: 1_000,
+      });
+
+      const pending = router.get(HASH);
+      await vi.advanceTimersByTimeAsync(200);
+      await expect(pending).resolves.toEqual(DATA);
+
+      // 2 route timers + 2 router wait timers (hedge + deadline), no setTimeout(0) spin!
+      expect(timeoutSpy.mock.calls.length).toBeLessThanOrEqual(4);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+  });
+
+  it('skips redundant cache.put writebacks when the winning route is backed by the same cache store', async () => {
+    const backing = new MemoryStore();
+    await backing.put(HASH, DATA);
+    const putSpy = vi.spyOn(backing, 'put');
+    const router = new BlobRouter([
+      new StoreBlobRoute('idb', backing),
+      route('remote', async () => blobData(DATA)),
+    ], { cache: backing });
+
+    await expect(router.getDetailed(HASH, { preferredRouteIds: ['idb'] }))
+      .resolves.toEqual({ data: DATA, routeId: 'idb' });
+    expect(putSpy).not.toHaveBeenCalled();
+
+    // Wins from a different route still populate the cache.
+    await expect(router.getDetailed(HASH, { allowedRouteIds: ['remote'] }))
+      .resolves.toEqual({ data: DATA, routeId: 'remote' });
+    expect(putSpy).toHaveBeenCalledTimes(1);
   });
 });
