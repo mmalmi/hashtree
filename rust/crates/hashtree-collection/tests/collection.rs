@@ -5,10 +5,10 @@ use async_trait::async_trait;
 
 use hashtree_collection::{
     federated_search, load_collection_manifest_metadata, normalize_collection_item,
-    CollectionDefinition, CollectionPublishedSchema, CollectionSchema, CollectionSearchEntry,
-    CollectionSearchIndexDefinition, CollectionSource, CollectionWriteContext, CollectionWriter,
-    FederatedCollectionSource, FederatedSearchOptions, NormalizeCollectionItemOptions,
-    COLLECTION_MANIFEST_METADATA_FILE, MANIFEST_BY_ID,
+    CollectionDefinition, CollectionOptions, CollectionPublishedSchema, CollectionSchema,
+    CollectionSearchEntry, CollectionSearchIndexDefinition, CollectionSource,
+    CollectionWriteContext, CollectionWriter, FederatedCollectionSource, FederatedSearchOptions,
+    NormalizeCollectionItemOptions, COLLECTION_MANIFEST_METADATA_FILE, MANIFEST_BY_ID,
 };
 use hashtree_core::{Cid, Hash, HashTree, HashTreeConfig, MemoryStore, Store, StoreError};
 use hashtree_index::{SearchIndexOptions, SearchOptions};
@@ -1125,4 +1125,97 @@ async fn federated_search_dedupes_hits_and_applies_boosts() {
     );
     assert_eq!(results[0].best_source_id, "self-catalog".to_string());
     assert!(results[0].score > results[1].score);
+}
+
+#[tokio::test]
+async fn parallel_multi_index_batch_matches_serial_roots_and_superseded_nodes() {
+    let definition = CollectionDefinition::new(|song: &Song| song.id.clone())
+        .with_key_index("artist", |song| {
+            vec![format!("artist:{}:{}", song.artist.to_lowercase(), song.id)]
+        })
+        .with_key_index("tag", |song| {
+            song.tags
+                .iter()
+                .map(|tag| format!("tag:{}:{}", tag.to_lowercase(), song.id))
+                .collect()
+        })
+        .with_key_index("title", |song| {
+            vec![format!("title:{}:{}", song.title.to_lowercase(), song.id)]
+        });
+    let serial_store = Arc::new(MemoryStore::new());
+    let parallel_store = Arc::new(MemoryStore::new());
+
+    let mut serial = CollectionWriter::with_options(
+        Arc::clone(&serial_store),
+        definition.clone(),
+        CollectionOptions {
+            btree_order: Some(8),
+            btree_update_concurrency: Some(1),
+            ..CollectionOptions::default()
+        },
+    )
+    .with_read_concurrency(1);
+
+    let mut parallel = CollectionWriter::with_options(
+        Arc::clone(&parallel_store),
+        definition,
+        CollectionOptions {
+            btree_order: Some(8),
+            btree_update_concurrency: Some(16),
+            ..CollectionOptions::default()
+        },
+    )
+    .with_read_concurrency(8);
+
+    // Batch 1: fresh inserts across multiple artists and tags.
+    let batch1_songs: Vec<Song> = (0..120u8)
+        .map(|i| Song {
+            id: format!("song-{i:03}"),
+            title: format!("Title {i}"),
+            artist: format!("Artist {}", i % 11),
+            tags: vec![format!("tag-{}", i % 7), format!("mood-{}", i % 5)],
+        })
+        .collect();
+    let batch1: Vec<(Song, Cid, Option<Song>)> = batch1_songs
+        .iter()
+        .enumerate()
+        .map(|(i, song)| (song.clone(), cid_from_seed(i as u8 + 1), None))
+        .collect();
+
+    let s1 = serial.put_batch(batch1.clone()).await.unwrap();
+    let p1 = parallel.put_batch(batch1).await.unwrap();
+    assert_eq!(p1, s1);
+    assert_eq!(
+        parallel.take_superseded_index_nodes(),
+        serial.take_superseded_index_nodes()
+    );
+
+    // Batch 2: mixed overwrites (changing artist & tags) + new inserts.
+    let batch2: Vec<(Song, Cid, Option<Song>)> = (60..180u8)
+        .map(|i| {
+            let previous = (i < 120).then(|| batch1_songs[i as usize].clone());
+            (
+                Song {
+                    id: format!("song-{i:03}"),
+                    title: format!("Updated Title {i}"),
+                    artist: format!("Artist {}", (i + 3) % 13),
+                    tags: vec![format!("tag-{}", (i + 2) % 9)],
+                },
+                cid_from_seed(i.wrapping_add(100)),
+                previous,
+            )
+        })
+        .collect();
+
+    let s2 = serial.put_batch(batch2.clone()).await.unwrap();
+    let p2 = parallel.put_batch(batch2).await.unwrap();
+    assert_eq!(p2, s2);
+    assert_eq!(
+        parallel.take_superseded_index_nodes(),
+        serial.take_superseded_index_nodes()
+    );
+    assert_eq!(
+        parallel.write_root().await.unwrap(),
+        serial.write_root().await.unwrap()
+    );
 }

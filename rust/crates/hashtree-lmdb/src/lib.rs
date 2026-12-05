@@ -80,7 +80,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -131,6 +131,71 @@ struct StoreTotals {
     pinned_bytes: u64,
 }
 
+const PACK_FD_CACHE_CAPACITY: usize = 256;
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct CachedPackFile {
+    file: File,
+    len: u64,
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct PackFdCacheEntry {
+    pack: Arc<CachedPackFile>,
+    last_used: u64,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Default)]
+struct PackFdCacheInner {
+    clock: u64,
+    entries: HashMap<String, PackFdCacheEntry>,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Default)]
+struct PackFdCache {
+    inner: Mutex<PackFdCacheInner>,
+}
+
+#[cfg(unix)]
+impl PackFdCache {
+    fn get(&self, pack_name: &str) -> Option<Arc<CachedPackFile>> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.clock = inner.clock.wrapping_add(1);
+        let tick = inner.clock;
+        let entry = inner.entries.get_mut(pack_name)?;
+        entry.last_used = tick;
+        Some(Arc::clone(&entry.pack))
+    }
+
+    fn insert(&self, pack_name: String, pack: Arc<CachedPackFile>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.clock = inner.clock.wrapping_add(1);
+        let tick = inner.clock;
+        if inner.entries.len() >= PACK_FD_CACHE_CAPACITY && !inner.entries.contains_key(&pack_name)
+        {
+            if let Some(evict_key) = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            {
+                inner.entries.remove(&evict_key);
+            }
+        }
+        inner.entries.insert(
+            pack_name,
+            PackFdCacheEntry {
+                pack,
+                last_used: tick,
+            },
+        );
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ExternalBlobConfig {
     base_path: PathBuf,
@@ -139,6 +204,8 @@ struct ExternalBlobConfig {
     pack_target_bytes: Option<usize>,
     #[cfg(unix)]
     pinned_root: Option<Arc<PinnedExternalRoot>>,
+    #[cfg(unix)]
+    pack_fd_cache: Arc<PackFdCache>,
 }
 
 #[cfg(unix)]
@@ -192,6 +259,8 @@ impl ExternalBlobConfig {
             pack_target_bytes,
             #[cfg(unix)]
             pinned_root: None,
+            #[cfg(unix)]
+            pack_fd_cache: Arc::new(PackFdCache::default()),
         })
     }
 }
@@ -216,6 +285,8 @@ impl From<ExternalBlobOptions> for ExternalBlobConfig {
             pack_target_bytes: options.pack_target_bytes,
             #[cfg(unix)]
             pinned_root: None,
+            #[cfg(unix)]
+            pack_fd_cache: Arc::new(PackFdCache::default()),
         }
     }
 }
@@ -250,6 +321,22 @@ impl ExternalBlobConfig {
             return root.open_regular(relative);
         }
         File::open(self.base_path.join(relative)).map_err(StoreError::Io)
+    }
+
+    #[cfg(unix)]
+    fn open_pack_cached(&self, pack_name: &str) -> Result<Arc<CachedPackFile>, StoreError> {
+        if let Some(cached) = self.pack_fd_cache.get(pack_name) {
+            return Ok(cached);
+        }
+        let file = self.open_relative(&Self::relative_pack_path(pack_name))?;
+        let len = file
+            .metadata()
+            .map_err(|e| StoreError::Other(format!("stat external pack failed: {e}")))?
+            .len();
+        let pack = Arc::new(CachedPackFile { file, len });
+        self.pack_fd_cache
+            .insert(pack_name.to_string(), Arc::clone(&pack));
+        Ok(pack)
     }
 }
 
@@ -5176,23 +5263,39 @@ impl LmdbBlobStore {
                 "external LMDB pack marker found but external blobs are disabled".into(),
             )
         })?;
-        let file = config.open_relative(&ExternalBlobConfig::relative_pack_path(&pack_ref.name))?;
-        let file_len = file
-            .metadata()
-            .map_err(|e| StoreError::Other(format!("stat external pack failed: {e}")))?
-            .len();
         let end = pack_ref
             .offset
             .checked_add(pack_ref.len)
             .ok_or_else(|| StoreError::Other("external pack range overflow".to_string()))?;
-        if end > file_len {
-            return Err(StoreError::Other(
-                "external pack blob exceeds pack file length".to_string(),
-            ));
+        #[cfg(unix)]
+        {
+            let pack = config.open_pack_cached(&pack_ref.name)?;
+            if end > pack.len {
+                return Err(StoreError::Other(
+                    "external pack blob exceeds pack file length".to_string(),
+                ));
+            }
+            let mut data = vec![0; read_len];
+            read_exact_at_offset(&pack.file, &mut data, pack_ref.offset)?;
+            return Ok(data);
         }
-        let mut data = vec![0; read_len];
-        read_exact_at_offset(&file, &mut data, pack_ref.offset)?;
-        Ok(data)
+        #[cfg(not(unix))]
+        {
+            let file =
+                config.open_relative(&ExternalBlobConfig::relative_pack_path(&pack_ref.name))?;
+            let file_len = file
+                .metadata()
+                .map_err(|e| StoreError::Other(format!("stat external pack failed: {e}")))?
+                .len();
+            if end > file_len {
+                return Err(StoreError::Other(
+                    "external pack blob exceeds pack file length".to_string(),
+                ));
+            }
+            let mut data = vec![0; read_len];
+            read_exact_at_offset(&file, &mut data, pack_ref.offset)?;
+            Ok(data)
+        }
     }
 
     fn read_external_pack_range(
@@ -5215,11 +5318,6 @@ impl LmdbBlobStore {
                 "external LMDB pack marker found but external blobs are disabled".into(),
             )
         })?;
-        let file = config.open_relative(&ExternalBlobConfig::relative_pack_path(&pack_ref.name))?;
-        let file_len = file
-            .metadata()
-            .map_err(|e| StoreError::Other(format!("stat external pack failed: {e}")))?
-            .len();
         let read_offset = pack_ref
             .offset
             .checked_add(start)
@@ -5227,14 +5325,35 @@ impl LmdbBlobStore {
         let end = read_offset
             .checked_add(read_len as u64)
             .ok_or_else(|| StoreError::Other("external pack range overflow".to_string()))?;
-        if end > file_len {
-            return Err(StoreError::Other(
-                "external pack blob range exceeds pack file length".to_string(),
-            ));
+        #[cfg(unix)]
+        {
+            let pack = config.open_pack_cached(&pack_ref.name)?;
+            if end > pack.len {
+                return Err(StoreError::Other(
+                    "external pack blob range exceeds pack file length".to_string(),
+                ));
+            }
+            let mut data = vec![0; read_len];
+            read_exact_at_offset(&pack.file, &mut data, read_offset)?;
+            return Ok(Some(data));
         }
-        let mut data = vec![0; read_len];
-        read_exact_at_offset(&file, &mut data, read_offset)?;
-        Ok(Some(data))
+        #[cfg(not(unix))]
+        {
+            let file =
+                config.open_relative(&ExternalBlobConfig::relative_pack_path(&pack_ref.name))?;
+            let file_len = file
+                .metadata()
+                .map_err(|e| StoreError::Other(format!("stat external pack failed: {e}")))?
+                .len();
+            if end > file_len {
+                return Err(StoreError::Other(
+                    "external pack blob range exceeds pack file length".to_string(),
+                ));
+            }
+            let mut data = vec![0; read_len];
+            read_exact_at_offset(&file, &mut data, read_offset)?;
+            Ok(Some(data))
+        }
     }
 
     fn external_blob_path_for_value(
@@ -5738,6 +5857,8 @@ mod tests {
                         pack_target_bytes: None,
                         #[cfg(unix)]
                         pinned_root: None,
+                        #[cfg(unix)]
+                        pack_fd_cache: Arc::new(PackFdCache::default()),
                     })
                 },
             )?;
@@ -5800,6 +5921,8 @@ mod tests {
                     pack_target_bytes: Some(1024 * 1024),
                     #[cfg(unix)]
                     pinned_root: None,
+                    #[cfg(unix)]
+                    pack_fd_cache: Arc::new(PackFdCache::default()),
                 })
             },
         )?;
@@ -5870,6 +5993,80 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn pack_fd_cache_stays_bounded_and_serves_concurrent_reads() -> Result<(), StoreError> {
+        let temp = TempDir::new().unwrap();
+        let external_dir = temp.path().join("external");
+        let store = Arc::new(LmdbBlobStore::with_map_size_and_settings(
+            temp.path().join("blobs"),
+            64 * 1024 * 1024,
+            EnvFlags::empty(),
+            |_| {
+                Some(ExternalBlobConfig::from(ExternalBlobOptions {
+                    base_path: external_dir.clone(),
+                    min_bytes: 16,
+                    sync: false,
+                    pack_target_bytes: Some(64),
+                }))
+            },
+        )?);
+
+        // Create > PACK_FD_CACHE_CAPACITY distinct packs (each pack holds 1 x 96-byte blob).
+        let total = PACK_FD_CACHE_CAPACITY + 24;
+        let items: Vec<(Hash, Vec<u8>)> = (0..total)
+            .map(|i| {
+                let mut payload = vec![(i % 251) as u8; 96];
+                payload[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                (sha256(&payload), payload)
+            })
+            .collect();
+        assert_eq!(store.put_many_sync(&items)?, total);
+
+        // Read all items concurrently across 8 threads, verifying both full and range reads.
+        let items_ref = &items;
+        std::thread::scope(|scope| {
+            let handles = (0..8)
+                .map(|worker| {
+                    let store = Arc::clone(&store);
+                    scope.spawn(move || {
+                        for (idx, (hash, expected)) in items_ref.iter().enumerate() {
+                            if idx % 8 != worker {
+                                continue;
+                            }
+                            assert_eq!(store.get_sync(hash)?, Some(expected.clone()));
+                            assert_eq!(
+                                store.get_range_sync(hash, 8, 23)?,
+                                Some(expected[8..24].to_vec())
+                            );
+                        }
+                        Ok::<_, StoreError>(())
+                    })
+                })
+                .collect::<Vec<_>>();
+            for handle in handles {
+                handle.join().unwrap()?;
+            }
+            Ok::<_, StoreError>(())
+        })?;
+
+        let cache_len = store
+            .external_blobs
+            .as_ref()
+            .expect("external blobs configured")
+            .pack_fd_cache
+            .inner
+            .lock()
+            .unwrap()
+            .entries
+            .len();
+        assert!(
+            cache_len > 0 && cache_len <= PACK_FD_CACHE_CAPACITY,
+            "pack_fd_cache size {cache_len} must stay within 1..={PACK_FD_CACHE_CAPACITY}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn terminal_member_audit_rejects_truncated_external_pack() -> Result<(), StoreError> {
         let temp = TempDir::new().unwrap();
@@ -5886,6 +6083,8 @@ mod tests {
                     pack_target_bytes: Some(1024 * 1024),
                     #[cfg(unix)]
                     pinned_root: None,
+                    #[cfg(unix)]
+                    pack_fd_cache: Arc::new(PackFdCache::default()),
                 })
             },
         )?;
@@ -6086,6 +6285,8 @@ mod tests {
                     pack_target_bytes: None,
                     #[cfg(unix)]
                     pinned_root: None,
+                    #[cfg(unix)]
+                    pack_fd_cache: Arc::new(PackFdCache::default()),
                 })
             },
         )?;

@@ -189,15 +189,14 @@ fn validate_sources(state: &CatchupState, sources: &[CatchupSourceCoverage]) -> 
     Ok(())
 }
 
-fn persist_with_pubsub(
-    store: &HashtreeStore,
+fn build_receipt_bytes(
     directory: &Path,
     before: &CatchupState,
     after: &CatchupState,
     author: &str,
     sources: Vec<CatchupSourceCoverage>,
     pubsub: Option<super::pubsub::Receipt>,
-) -> Result<String> {
+) -> Result<(String, PathBuf, Vec<u8>)> {
     validate_sources(before, &sources)?;
     validate_pubsub(before, pubsub.as_ref())?;
     ensure!(
@@ -229,6 +228,20 @@ fn persist_with_pubsub(
     ensure!(bytes.len() <= MAX_BYTES, "coverage receipt exceeds limit");
     let head = sha(&bytes);
     let path = receipt_path(directory, &head)?;
+    Ok((head, path, bytes))
+}
+
+fn persist_with_pubsub(
+    store: &HashtreeStore,
+    directory: &Path,
+    before: &CatchupState,
+    after: &CatchupState,
+    author: &str,
+    sources: Vec<CatchupSourceCoverage>,
+    pubsub: Option<super::pubsub::Receipt>,
+) -> Result<String> {
+    let (head, path, bytes) =
+        build_receipt_bytes(directory, before, after, author, sources, pubsub)?;
     persist_bytes(store, directory, &path, &bytes)?;
     Ok(head)
 }
@@ -271,6 +284,7 @@ pub(super) fn commit_batch_with_pubsub(
     ensure!(!batch.is_empty(), "coverage batch must not be empty");
     let total = batch.len();
     let mut step_before = before.clone();
+    let mut files = Vec::with_capacity(total);
     for (index, item) in batch.into_iter().enumerate() {
         let mut step_after = step_before.clone();
         step_after.next_author += 1;
@@ -278,8 +292,7 @@ pub(super) fn commit_batch_with_pubsub(
         if index + 1 == total {
             step_after.root = final_root.clone();
         }
-        let head = persist_with_pubsub(
-            store,
+        let (head, path, bytes) = build_receipt_bytes(
             directory,
             &step_before,
             &step_after,
@@ -287,9 +300,11 @@ pub(super) fn commit_batch_with_pubsub(
             item.sources,
             item.pubsub,
         )?;
+        files.push((path, bytes));
         step_after.coverage_head = Some(head);
         step_before = step_after;
     }
+    persist_bytes_batch(store, directory, &files)?;
     store.admit_checkpoint_write(checkpoint, serde_json::to_vec(&step_before)?.len() + 1)?;
     super::super::persist_json_atomic(checkpoint, &step_before, "Nostr catchup checkpoint")?;
     Ok(step_before)
@@ -349,6 +364,119 @@ fn commit(
     commit_with_pubsub(
         store, directory, checkpoint, before, after, author, sources, None,
     )
+}
+
+/// Persist a batch of content-addressed immutable coverage receipts, syncing
+/// all written files in parallel and issuing one directory + parent directory
+/// barrier before the caller atomically advances `catchup-state.json`.
+fn persist_bytes_batch(
+    store: &HashtreeStore,
+    directory: &Path,
+    files: &[(PathBuf, Vec<u8>)],
+) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    if files.len() == 1 {
+        return persist_bytes(store, directory, &files[0].0, &files[0].1);
+    }
+    check_directory(directory)?;
+    let mut to_create = Vec::new();
+    let mut existing_to_sync = Vec::new();
+    for (path, bytes) in files {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                ensure!(
+                    read_bounded(path, bytes.len())? == *bytes,
+                    "existing immutable checkpoint input differs"
+                );
+                existing_to_sync.push(path.as_path());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                store.admit_checkpoint_write(path, bytes.len())?;
+                to_create.push((path.as_path(), bytes.as_slice()));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if !to_create.is_empty() {
+        std::fs::create_dir_all(directory)?;
+        check_directory(directory)?;
+    }
+
+    let mut staged: Vec<(&Path, tempfile::NamedTempFile)> = Vec::with_capacity(to_create.len());
+    for (path, bytes) in to_create {
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        temporary.write_all(bytes)?;
+        staged.push((path, temporary));
+    }
+
+    // Sync all file descriptors concurrently so the filesystem coalesces
+    // journal commits across the batch instead of paying N serial log flushes.
+    let total_syncs = staged.len() + existing_to_sync.len();
+    if total_syncs > 1 {
+        let workers = total_syncs.min(16);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let staged_ref = &staged;
+        let existing_ref = &existing_to_sync;
+        let results: Vec<Result<()>> = std::thread::scope(|scope| {
+            let next = &next;
+            let handles = (0..workers)
+                .map(|_| {
+                    scope.spawn(move || -> Result<()> {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= total_syncs {
+                                break;
+                            }
+                            if idx < staged_ref.len() {
+                                staged_ref[idx].1.as_file().sync_all()?;
+                            } else {
+                                File::open(existing_ref[idx - staged_ref.len()])?.sync_all()?;
+                            }
+                        }
+                        Ok(())
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        });
+        for res in results {
+            res?;
+        }
+    } else {
+        for (_, temporary) in &staged {
+            temporary.as_file().sync_all()?;
+        }
+        for path in &existing_to_sync {
+            File::open(path)?.sync_all()?;
+        }
+    }
+
+    for (path, temporary) in staged {
+        temporary
+            .persist_noclobber(path)
+            .map_err(|error| error.error)
+            .context("publish immutable catchup coverage")?;
+    }
+    File::open(directory)?
+        .sync_all()
+        .context("sync catchup coverage directory")?;
+    File::open(
+        directory
+            .parent()
+            .context("coverage directory has no parent")?,
+    )?
+    .sync_all()
+    .context("sync catchup coverage directory parent")?;
+    Ok(())
 }
 
 pub(super) fn persist_bytes(
@@ -672,5 +800,56 @@ mod tests {
         assert_eq!(chain[2].before_root, before.root);
         assert_eq!(chain[2].after_root, final_root);
         assert_eq!(chain[2].events_received, 5);
+    }
+
+    #[test]
+    fn commit_batch_parallel_persist_handles_many_authors_and_idempotent_replay() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = store(&temp.path().join("store"));
+        let directory = temp.path().join("coverage");
+        let checkpoint = temp.path().join("catchup-state.json");
+        let mut before = state();
+        let authors: Vec<String> = (0..24u8)
+            .map(|i| format!("{i:02x}{}", "a".repeat(62)))
+            .collect();
+        before.policy.author_count = authors.len();
+        let final_root = hashtree_core::nhash_encode(&[7u8; 32]).unwrap();
+        let make_batch = || {
+            authors
+                .iter()
+                .enumerate()
+                .map(|(i, author)| BatchAuthorCoverage {
+                    author: author.clone(),
+                    received: i as u64,
+                    sources: sources(),
+                    pubsub: None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let first = commit_batch_with_pubsub(
+            &storage,
+            &directory,
+            &checkpoint,
+            &before,
+            final_root.clone(),
+            make_batch(),
+        )
+        .unwrap();
+        assert_eq!(first.next_author, 24);
+        assert_eq!(first.events_received, (0..24u64).sum::<u64>());
+        validate_head(&directory, &first, &authors).unwrap();
+
+        // Idempotent replay of the exact same batch when all receipts already exist on disk.
+        let second = commit_batch_with_pubsub(
+            &storage,
+            &directory,
+            &checkpoint,
+            &before,
+            final_root,
+            make_batch(),
+        )
+        .unwrap();
+        assert_eq!(second, first);
     }
 }

@@ -158,6 +158,18 @@ impl<S: Store> BTree<S> {
         self
     }
 
+    pub fn read_concurrency(&self) -> usize {
+        self.read_child_concurrency
+    }
+
+    pub fn update_concurrency(&self) -> usize {
+        self.update_child_concurrency
+    }
+
+    pub fn order(&self) -> usize {
+        self.max_keys + 1
+    }
+
     pub async fn insert(
         &self,
         root: Option<&Cid>,

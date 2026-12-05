@@ -288,13 +288,15 @@ fn open_shared_lmdb_blob_store_with_audit_and_space_guard(
         return open_configured_lmdb_blob_store(&blob_path, Some(map_size_bytes));
     }
 
-    let pool = PoolStore::open(
-        &pool_path,
-        PoolStoreConfig {
-            physical_space,
-            ..PoolStoreConfig::default()
-        },
-    )?;
+    let mut pool_config = PoolStoreConfig {
+        physical_space: physical_space.clone(),
+        ..PoolStoreConfig::default()
+    };
+    if physical_space.is_some() {
+        pool_config.temperature.enabled = false;
+        pool_config.skip_last_accessed_on_optimistic_put = true;
+    }
+    let pool = PoolStore::open(&pool_path, pool_config)?;
     // Placement capacity is a member guardrail, not the application's quota.
     // Keep bounded staging room so Hashtree can finish and index a raw tree
     // before application-owned retention decides what to evict.

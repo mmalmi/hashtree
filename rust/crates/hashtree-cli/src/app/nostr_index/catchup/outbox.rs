@@ -31,10 +31,10 @@ use transport::{
 const DEFAULT_MAX_TOTAL_RELAYS: usize = 24;
 const DEFAULT_MAX_RELAYS_PER_AUTHOR_LIST: usize = 10;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const RELAY_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const RELAY_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 const NEG_FIRST_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
-const AUTHOR_OUTBOX_TIMEOUT: Duration = Duration::from_secs(6);
+const AUTHOR_OUTBOX_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_SUPPLEMENT_EVENTS_PER_RELAY: usize = 1000;
 
 #[derive(Debug, Clone)]
@@ -145,7 +145,39 @@ impl OutboxSession {
         if plan.relays.is_empty() {
             return None;
         }
-        Some(Arc::new(Self::from_plan(plan, config)))
+        let session = Arc::new(Self::from_plan(plan, config));
+        // Concurrently pre-connect planned supplemental relays once at startup
+        // (while core relays are already prefetching!) so dead write relays are
+        // quarantined in one bounded 2s wave instead of stalling author slots.
+        session.prewarm_connections().await;
+        Some(session)
+    }
+
+    async fn prewarm_connections(&self) {
+        let futs = self.plan.relays.iter().map(|relay| {
+            let relay = relay.clone();
+            async move {
+                let conn_lock = self.relay_conn(&relay);
+                let mut conn = conn_lock.lock().await;
+                if conn.socket.is_some() || self.is_quarantined(&relay) {
+                    return;
+                }
+                #[cfg(test)]
+                let connected = connect_socket(
+                    &relay,
+                    self.config.connect_timeout,
+                    self.config.allow_private_for_test,
+                )
+                .await;
+                #[cfg(not(test))]
+                let connected = connect_socket(&relay, self.config.connect_timeout).await;
+                match connected {
+                    Ok(socket) => conn.socket = Some(socket),
+                    Err(error) => self.quarantine(&relay, error.to_string()),
+                }
+            }
+        });
+        let _ = futures::future::join_all(futs).await;
     }
 
     pub(super) fn from_plan(plan: AuthorRelayPlan, config: OutboxConfig) -> Self {

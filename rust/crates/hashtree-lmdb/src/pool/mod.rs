@@ -119,6 +119,7 @@ pub struct PoolStoreInner {
     member_runtime_paths: HashMap<PoolMemberId, PoolMemberRuntimePaths>,
     expected_manifest_sha256: Option<Hash>,
     physical_space: Option<crate::PhysicalSpaceGuard>,
+    skip_last_accessed_on_optimistic_put: bool,
 }
 
 impl Deref for PoolStore {
@@ -458,6 +459,7 @@ impl PoolStore {
                 member_runtime_paths,
                 expected_manifest_sha256: config.expected_manifest_sha256,
                 physical_space: config.physical_space,
+                skip_last_accessed_on_optimistic_put: config.skip_last_accessed_on_optimistic_put,
             }),
         };
         store.refresh_members()?;
@@ -1151,8 +1153,9 @@ impl PoolStore {
         verified_plans.sort_unstable_by_key(|(hash, _, _)| *hash);
 
         // Prewarm catalog leaf pages in parallel before taking the single write
-        // transaction so locations + by_member + last_accessed commit in one
-        // monotonic pass without cold HDD page faults.
+        // transaction so locations + by_member (+ optional last_accessed) commit
+        // in one monotonic pass without cold HDD page faults.
+        let write_last_accessed = verify_existing || !self.skip_last_accessed_on_optimistic_put;
         if verified_plans.len() >= 128 {
             let workers = (verified_plans.len() / POOL_PREWARM_SLICE_LEN).clamp(2, 64);
             let next = std::sync::atomic::AtomicUsize::new(0);
@@ -1181,9 +1184,13 @@ impl PoolStore {
                                         .get(&rtxn, &member_hash_key(target, hash))
                                         .map_err(map_heed)?;
                                 }
-                                for &(hash, _, _) in chunk {
-                                    let _ =
-                                        self.last_accessed.get(&rtxn, &hash).map_err(map_heed)?;
+                                if write_last_accessed {
+                                    for &(hash, _, _) in chunk {
+                                        let _ = self
+                                            .last_accessed
+                                            .get(&rtxn, &hash)
+                                            .map_err(map_heed)?;
+                                    }
                                 }
                             }
                             Ok(())
@@ -1257,11 +1264,13 @@ impl PoolStore {
                     .map_err(map_heed)?;
             }
         }
-        let access_encoded = AccessRecord::new(unix_timestamp_now()).encode();
-        for &(hash, _) in &committed_plans {
-            self.last_accessed
-                .put(&mut wtxn, &hash, &access_encoded)
-                .map_err(map_heed)?;
+        if write_last_accessed {
+            let access_encoded = AccessRecord::new(unix_timestamp_now()).encode();
+            for &(hash, _) in &committed_plans {
+                self.last_accessed
+                    .put(&mut wtxn, &hash, &access_encoded)
+                    .map_err(map_heed)?;
+            }
         }
         wtxn.commit().map_err(map_heed)?;
 

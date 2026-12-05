@@ -350,6 +350,10 @@ impl<S: Store, T: Clone> CollectionWriter<S, T> {
             return Err(CollectionError::MissingPreviousForOverwrite { id: id.clone() });
         }
 
+        let key_indexes = self.definition.key_indexes();
+        let mut index_jobs: Vec<(usize, Option<Cid>, BTreeMap<String, Option<Cid>>)> =
+            Vec::with_capacity(1 + key_indexes.len());
+
         observe(CollectionBatchPhase::PrepareIndex { index: 0 });
         let mut by_id_changes = BTreeMap::<String, Option<Cid>>::new();
         for (_, _, _, previous) in &normalized_entries {
@@ -360,21 +364,9 @@ impl<S: Store, T: Clone> CollectionWriter<S, T> {
         for (id, _, cid, _) in &normalized_entries {
             by_id_changes.insert(id.clone(), Some(cid.clone()));
         }
+        index_jobs.push((0, self.state.by_id_root.clone(), by_id_changes));
 
-        observe(CollectionBatchPhase::UpdateIndex {
-            index: 0,
-            changes: by_id_changes.len(),
-        });
-        let by_id_update = self
-            .index
-            .update_links_with_superseded(self.state.by_id_root.as_ref(), by_id_changes)
-            .await?;
-        self.state.by_id_root = by_id_update.root;
-        self.superseded_index_nodes
-            .extend(by_id_update.superseded_nodes);
-        observe(CollectionBatchPhase::FlushIndex { index: 0 });
-        self.flush_index_writes().await?;
-        for (ordinal, index) in self.definition.key_indexes().iter().enumerate() {
+        for (ordinal, index) in key_indexes.iter().enumerate() {
             observe(CollectionBatchPhase::PrepareIndex { index: ordinal + 1 });
             let mut changes = BTreeMap::<String, Option<Cid>>::new();
             for (_, _, _, previous) in &normalized_entries {
@@ -389,20 +381,110 @@ impl<S: Store, T: Clone> CollectionWriter<S, T> {
                     changes.insert(key, Some(cid.clone()));
                 }
             }
-            observe(CollectionBatchPhase::UpdateIndex {
-                index: ordinal + 1,
-                changes: changes.len(),
+            index_jobs.push((
+                ordinal + 1,
+                self.state.key_root(index.name()).cloned(),
+                changes,
+            ));
+        }
+
+        let parallel_indexes = self.index.read_concurrency() > 1
+            && self.index.update_concurrency() > 1
+            && index_jobs.len() > 1;
+        if parallel_indexes {
+            for (index_ordinal, _, changes) in &index_jobs {
+                observe(CollectionBatchPhase::UpdateIndex {
+                    index: *index_ordinal,
+                    changes: changes.len(),
+                });
+            }
+            // Run all independent index B-tree updates concurrently within the
+            // caller's bounded worker budget so narrow/tail trees (by-time,
+            // by-kind-time, replaceable) overlap their top-level reads with
+            // wide trees (by-id, by-tag) instead of stalling sequentially.
+            let total_budget = self.index.update_concurrency();
+            let active_trees = index_jobs
+                .iter()
+                .filter(|(_, _, c)| !c.is_empty())
+                .count()
+                .max(1);
+            let total_changes: usize = index_jobs
+                .iter()
+                .map(|(_, _, c)| c.len())
+                .sum::<usize>()
+                .max(1);
+            let order = Some(self.index.order());
+            let read_conc = (self.index.read_concurrency() / active_trees).max(1);
+            let store_ref = &self.store;
+            let update_results: Vec<
+                Result<(usize, hashtree_index::BTreeLinkUpdate), CollectionError>,
+            > = std::thread::scope(|scope| {
+                let handles = index_jobs
+                    .into_iter()
+                    .map(|(index_ordinal, root, changes)| {
+                        let per_tree_update = if changes.is_empty() {
+                            1
+                        } else {
+                            ((total_budget.saturating_mul(changes.len()) + total_changes - 1)
+                                / total_changes)
+                                .clamp(1, total_budget)
+                        };
+                        scope.spawn(move || {
+                            let btree = BTree::new(Arc::clone(store_ref), BTreeOptions { order })
+                                .with_read_concurrency(read_conc)
+                                .with_update_concurrency(per_tree_update);
+                            let update = futures::executor::block_on(
+                                btree.update_links_with_superseded(root.as_ref(), changes),
+                            )?;
+                            Ok::<_, CollectionError>((index_ordinal, update))
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect()
             });
-            let update = self
-                .index
-                .update_links_with_superseded(self.state.key_root(index.name()), changes)
-                .await?;
-            self.state
-                .key_roots
-                .insert(index.name().to_string(), update.root);
-            self.superseded_index_nodes.extend(update.superseded_nodes);
-            observe(CollectionBatchPhase::FlushIndex { index: ordinal + 1 });
+            for result in update_results {
+                let (index_ordinal, update) = result?;
+                if index_ordinal == 0 {
+                    self.state.by_id_root = update.root;
+                } else {
+                    let name = key_indexes[index_ordinal - 1].name().to_string();
+                    self.state.key_roots.insert(name, update.root);
+                }
+                self.superseded_index_nodes.extend(update.superseded_nodes);
+                observe(CollectionBatchPhase::FlushIndex {
+                    index: index_ordinal,
+                });
+            }
             self.flush_index_writes().await?;
+        } else {
+            for (index_ordinal, root, changes) in index_jobs {
+                observe(CollectionBatchPhase::UpdateIndex {
+                    index: index_ordinal,
+                    changes: changes.len(),
+                });
+                let update = self
+                    .index
+                    .update_links_with_superseded(root.as_ref(), changes)
+                    .await?;
+                if index_ordinal == 0 {
+                    self.state.by_id_root = update.root;
+                } else {
+                    let name = key_indexes[index_ordinal - 1].name().to_string();
+                    self.state.key_roots.insert(name, update.root);
+                }
+                self.superseded_index_nodes.extend(update.superseded_nodes);
+                observe(CollectionBatchPhase::FlushIndex {
+                    index: index_ordinal,
+                });
+                self.flush_index_writes().await?;
+            }
         }
 
         Ok(self.snapshot())

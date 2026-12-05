@@ -2563,3 +2563,71 @@ fn put_many_optimistic_member_first_repairs_corrupt_uncatalogued_orphan_and_cata
         .iter()
         .all(|loc| matches!(loc, crate::PoolCatalogLocation::Stored { .. })));
 }
+
+#[test]
+fn put_many_optimistic_skips_last_accessed_when_configured() {
+    let temp = TempDir::new().expect("tempdir");
+    let catalog = temp.path().join("catalog");
+    let member_dir = temp.path().join("member");
+    fs::create_dir_all(&catalog).unwrap();
+    fs::create_dir_all(&member_dir).unwrap();
+
+    let mut cfg = PoolStoreConfig::default();
+    cfg.temperature.enabled = false;
+    cfg.skip_last_accessed_on_optimistic_put = true;
+    let pool = PoolStore::open(&catalog, cfg).expect("open pool");
+    pool.add_member(PoolMemberConfig::new(member_dir, 64 * 1024 * 1024))
+        .expect("add member");
+
+    let items: Vec<(Hash, Vec<u8>)> = (0..200u32)
+        .map(|i| {
+            let data = format!("skip-last-accessed-item-{i:04}").into_bytes();
+            (sha256(&data), data)
+        })
+        .collect();
+    let report = pool
+        .put_many_optimistic_report_sync(&items)
+        .expect("optimistic put_many");
+    assert_eq!(report.inserted, 200);
+
+    // No last_accessed row should be written on optimistic ingest.
+    for (hash, expected) in &items {
+        assert_eq!(
+            pool.last_accessed_at_sync(hash)
+                .expect("last_accessed lookup"),
+            None
+        );
+        assert_eq!(
+            pool.get_sync(hash).expect("get blob").as_deref(),
+            Some(expected.as_slice())
+        );
+    }
+
+    // Drop the writer handle before opening read-only / reader handles in the same process.
+    drop(pool);
+
+    // Read-only pool snapshot and full terminal catalog+payload audit must succeed cleanly.
+    let ro = ReadOnlyPoolStore::open(&catalog).expect("open read-only pool");
+    let audit = ro
+        .validate_committed_catalog()
+        .expect("committed catalog audit");
+    assert_eq!(audit.stored_locations, 200);
+    drop(ro);
+
+    let mut reader_cfg = PoolStoreConfig::default();
+    reader_cfg.temperature.enabled = false;
+    let reader = PoolStoreReader::open(&catalog, reader_cfg).expect("open pool reader");
+    let terminal = reader
+        .validate_terminal_catalog_and_payloads()
+        .expect("pool terminal audit");
+    assert_eq!(terminal.stored_locations, 200);
+    drop(reader);
+
+    // Deleting an item without a last_accessed row must succeed cleanly after reopen.
+    let mut cfg = PoolStoreConfig::default();
+    cfg.temperature.enabled = false;
+    cfg.skip_last_accessed_on_optimistic_put = true;
+    let pool = PoolStore::open(&catalog, cfg).expect("reopen pool");
+    assert!(pool.delete_sync(&items[0].0).expect("delete item"));
+    assert_eq!(pool.get_sync(&items[0].0).expect("deleted get"), None);
+}

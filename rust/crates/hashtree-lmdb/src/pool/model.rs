@@ -224,6 +224,12 @@ pub struct PoolStoreConfig {
     /// SHA-256 of the exact stored manifest bytes authorized for a controlled
     /// process, including generation, ordering, state, and all member config.
     pub expected_manifest_sha256: Option<Hash>,
+    /// Skip reading/writing the catalog `last_accessed` B-tree during
+    /// optimistic bulk writes (`put_many_optimistic*`). Safe when temperature
+    /// balancing is disabled for append-only bulk archive ingestion, because
+    /// all temperature and move readers treat absent `last_accessed` rows as
+    /// fresh placements and pool audits do not read `last_accessed`.
+    pub skip_last_accessed_on_optimistic_put: bool,
 }
 
 /// One durable, non-expiring guard that keeps PoolStore writable while
@@ -254,6 +260,7 @@ impl Default for PoolStoreConfig {
             member_runtime_paths: Vec::new(),
             catalog_lmdb_identity: None,
             expected_manifest_sha256: None,
+            skip_last_accessed_on_optimistic_put: false,
         }
     }
 }
