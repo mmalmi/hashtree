@@ -80,3 +80,52 @@ fn failed_atomic_blob_write_removes_only_its_own_temporary_file() {
         "the failed writer must remove its own temporary file"
     );
 }
+
+#[test]
+fn concurrent_pin_unpin_and_batch_ops_preserve_consistent_state() {
+    const THREADS: usize = 6;
+    const PER_THREAD: usize = 24;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsBlobStore::new(directory.path()).unwrap());
+
+    let blobs: Vec<Vec<(Hash, Vec<u8>)>> = (0..THREADS)
+        .map(|t| {
+            (0..PER_THREAD)
+                .map(|i| {
+                    let data = format!("thread-{t}-item-{i:04}-payload").into_bytes();
+                    (hashtree_core::sha256(&data), data)
+                })
+                .collect()
+        })
+        .collect();
+
+    std::thread::scope(|scope| {
+        for thread_blobs in &blobs {
+            let store = store.clone();
+            scope.spawn(move || {
+                assert_eq!(store.put_many_sync(thread_blobs).unwrap(), PER_THREAD);
+                let hashes: Vec<Hash> = thread_blobs.iter().map(|(h, _)| *h).collect();
+                let present = store.has_many_sync(&hashes).unwrap();
+                assert!(present.iter().all(|&ok| ok));
+                for (hash, _) in &thread_blobs[..4] {
+                    store.pins.pin(hash).unwrap();
+                    store.pins.pin(hash).unwrap();
+                    store.pins.unpin(hash).unwrap();
+                }
+                let loaded = store.get_many_sync(&hashes).unwrap();
+                for ((_, expected), actual) in thread_blobs.iter().zip(loaded) {
+                    assert_eq!(actual.as_ref(), Some(expected));
+                }
+            });
+        }
+    });
+
+    let reopened = FsBlobStore::new(directory.path()).unwrap();
+    assert_eq!(reopened.list().unwrap().len(), THREADS * PER_THREAD);
+    for thread_blobs in &blobs {
+        for (idx, (hash, _)) in thread_blobs.iter().enumerate() {
+            let expected_pins = if idx < 4 { 1 } else { 0 };
+            assert_eq!(reopened.pin_count(hash), expected_pins);
+        }
+    }
+}

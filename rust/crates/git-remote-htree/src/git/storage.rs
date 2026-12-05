@@ -201,13 +201,7 @@ impl LocalStore {
     /// Batched existence check, preserving input order.
     pub async fn has_many(&self, hashes: &[Hash]) -> std::result::Result<Vec<bool>, StoreError> {
         match self {
-            LocalStore::Fs(store) => {
-                let mut present = Vec::with_capacity(hashes.len());
-                for hash in hashes {
-                    present.push(store.has(hash).await?);
-                }
-                Ok(present)
-            }
+            LocalStore::Fs(store) => store.has_many_sync(hashes),
             #[cfg(feature = "lmdb")]
             LocalStore::Lmdb(store) => store.has_many_sync(hashes),
         }
@@ -219,13 +213,7 @@ impl LocalStore {
         hashes: &[Hash],
     ) -> std::result::Result<Vec<Option<Vec<u8>>>, StoreError> {
         match self {
-            LocalStore::Fs(store) => {
-                let mut values = Vec::with_capacity(hashes.len());
-                for hash in hashes {
-                    values.push(store.get(hash).await?);
-                }
-                Ok(values)
-            }
+            LocalStore::Fs(store) => store.get_many_sync(hashes),
             #[cfg(feature = "lmdb")]
             LocalStore::Lmdb(store) => store.get_many_sync(hashes),
         }
@@ -303,6 +291,14 @@ impl Store for LocalStore {
             LocalStore::Fs(store) => store.delete(hash).await,
             #[cfg(feature = "lmdb")]
             LocalStore::Lmdb(store) => store.delete(hash).await,
+        }
+    }
+
+    async fn delete_many(&self, hashes: Vec<Hash>) -> std::result::Result<usize, StoreError> {
+        match self {
+            LocalStore::Fs(store) => store.delete_many(hashes).await,
+            #[cfg(feature = "lmdb")]
+            LocalStore::Lmdb(store) => store.delete_many(hashes).await,
         }
     }
 

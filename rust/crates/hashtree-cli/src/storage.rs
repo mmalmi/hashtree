@@ -1239,21 +1239,7 @@ impl LocalStore {
         items: &[(Hash, Vec<u8>)],
     ) -> Result<PutManyReport, StoreError> {
         match self {
-            LocalStore::Fs(store) => {
-                let mut report = PutManyReport {
-                    total: items.len(),
-                    ..PutManyReport::default()
-                };
-                for (hash, data) in items {
-                    if store.put_sync(*hash, data.as_slice())? {
-                        report.inserted = report.inserted.saturating_add(1);
-                        report.inserted_bytes =
-                            report.inserted_bytes.saturating_add(data.len() as u64);
-                        report.inserted_hashes.push(*hash);
-                    }
-                }
-                Ok(report)
-            }
+            LocalStore::Fs(store) => store.put_many_report_sync(items),
             #[cfg(feature = "lmdb")]
             LocalStore::Lmdb(store) => store.put_many_report_sync(items),
             #[cfg(feature = "lmdb")]
@@ -1442,7 +1428,7 @@ impl LocalStore {
     /// Batch check committed local residency without loading payload bytes.
     pub fn has_committed_many_sync(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
         match self {
-            LocalStore::Fs(store) => Ok(hashes.iter().map(|hash| store.exists(hash)).collect()),
+            LocalStore::Fs(store) => store.has_many_sync(hashes),
             #[cfg(feature = "lmdb")]
             LocalStore::Lmdb(store) => store.existing_hashes_sync(hashes),
             #[cfg(feature = "lmdb")]
@@ -1480,10 +1466,7 @@ impl LocalStore {
         sorted_hashes: &[Hash],
     ) -> Result<Vec<bool>, StoreError> {
         match self {
-            LocalStore::Fs(store) => Ok(sorted_hashes
-                .iter()
-                .map(|hash| store.exists(hash))
-                .collect()),
+            LocalStore::Fs(store) => store.has_many_sync(sorted_hashes),
             #[cfg(feature = "lmdb")]
             LocalStore::Lmdb(store) => store.existing_hashes_in_sorted_candidates(sorted_hashes),
             #[cfg(feature = "lmdb")]
@@ -1511,15 +1494,7 @@ impl LocalStore {
 
     pub fn delete_many_sync(&self, hashes: &[Hash]) -> Result<usize, StoreError> {
         match self {
-            LocalStore::Fs(store) => {
-                let mut deleted = 0usize;
-                for hash in hashes {
-                    if store.delete_sync(hash)? {
-                        deleted += 1;
-                    }
-                }
-                Ok(deleted)
-            }
+            LocalStore::Fs(store) => store.delete_many_sync(hashes),
             #[cfg(feature = "lmdb")]
             LocalStore::Lmdb(store) => store.delete_many_sync(hashes),
             #[cfg(feature = "lmdb")]
@@ -1543,15 +1518,7 @@ impl LocalStore {
 
     pub fn delete_many_writable_sync(&self, hashes: &[Hash]) -> Result<usize, StoreError> {
         match self {
-            LocalStore::Fs(store) => {
-                let mut deleted = 0usize;
-                for hash in hashes {
-                    if store.delete_sync(hash)? {
-                        deleted += 1;
-                    }
-                }
-                Ok(deleted)
-            }
+            LocalStore::Fs(store) => store.delete_many_sync(hashes),
             #[cfg(feature = "lmdb")]
             LocalStore::Lmdb(store) => store.delete_many_sync(hashes),
             #[cfg(feature = "lmdb")]

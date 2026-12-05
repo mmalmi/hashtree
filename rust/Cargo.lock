@@ -4074,6 +4074,7 @@ dependencies = [
  "hashtree-core",
  "hashtree-lmdb",
  "hex",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

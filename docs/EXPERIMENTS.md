@@ -2,6 +2,57 @@
 
 This file records performance and behavior experiments without identifying data. Do not store pubkeys, secrets, IP addresses, private hostnames, exact private repo names, or raw content hashes here unless explicitly requested.
 
+## 2026-12-05 — Filesystem blob adapter (`hashtree-fs`) cross-platform optimization
+
+Profiled `FsBlobStore` (`hashtree-fs`) across single-blob, batch, metadata, directory-scan, pinning, and eviction workloads on macOS ARM64 (APFS), Linux x86_64 (ext4 and tmpfs), and Windows 11 x86_64 (NTFS).
+
+Root causes identified:
+- **Redundant syscalls & heap allocations per blob op**: every `get_sync`, `get_range_sync`, `blob_size_sync`, `last_accessed_at_sync`, `put_sync`, and `delete_sync` called `existing_blob_path()` (`hex::encode` + 3 `PathBuf::join` allocations + `stat`) before opening/statting/removing, then repeated `hex::encode` and path joins on misses; `put_sync` ran `fs::create_dir_all` even for existing shard directories; `get_range_sync` ran `seek` + `read_exact`; `std::fs::read` issued a trailing EOF `read()` syscall.
+- **Triple full-store serial walk on eviction & wasted `stat()` in `list()`**: `evict_if_needed()` walked the entire filesystem three times serially (`stats()` + two `collect_blobs_for_eviction()` passes while holding `pins.read()`); `list()` called `entry.metadata()` (`lstat`) on every blob file and discarded the metadata; directory traversal allocated `PathBuf` and two `String`s per file.
+- **Unconditional `pins.json` disk rewrites & string-keyed pin map**: `Store::delete` acquired a write lock and rewrote `pins.json` non-atomically on every delete even when the blob was unpinned; `pins` used `HashMap<String, u32>`, forcing `hex::encode` heap allocations on every `pin_count` lookup.
+- **Missing parallel batch primitives**: `put_many`, `delete_many`, `has_many`, `get_many`, and `many_last_accessed_at_sync` ran serially (and callers in `git-remote-htree` and `hashtree-cli` looped over `LocalStore::Fs` one hash at a time).
+- **Windows portability bugs**: `test_blob_path_format` hardcoded Unix `/` separators; concurrent Windows writers renaming onto an already-published immutable blob could hit sharing/access errors.
+
+Changes applied:
+- **`hashtree-fs` (`lib.rs`, `paths.rs`, `unix_io.rs`, `walk.rs`, `pins.rs`)**:
+  - Added stack hex encode/decode, thread-local temp-file counters, and a boxed 8 KiB atomic two-level shard-directory cache (`ShardDirCache`) with automatic recovery if shard directories are externally removed; skipped redundant `stat` calls on cold directory creation while keeping 1-syscall duplicate checks on reopened stores.
+  - Added Unix `base_fd` relative I/O (`openat`, `fstatat`, `faccessat`, `mkdirat`, `renameat`, `unlinkat`, `read` / `pread` directly into uninitialized `Vec` capacity, and `fdopendir` directory walks) so hot operations avoid walking parent path components from `/` and avoid `PathBuf` allocations.
+  - Added zero-allocation UTF-8 stack path formatting, `FileExt::seek_read`, Windows-safe immutable blob concurrent `rename` handling, and brief retry backoff for atomic `pins.json` replacement on Windows; added `-p hashtree-fs` to the CI `windows-storage` job.
+  - Switched `PinStore` to `HashMap<Hash, u32>` with an `AtomicBool` fast path, atomic `pins.json` persistence, and zero lock/disk writes when deleting unpinned blobs.
+  - Replaced `list`, `stats`, and `evict_if_needed` with work-stealing parallel top-level shard walks: zero file `stat` calls in `list()`, single-pass eviction scan with parallel hash-partitioned unlinks.
+  - Added hash-sorted, deduplicated parallel batch primitives (`put_many_report_sync`, `put_many_sync`, `has_many_sync`, `get_many_sync`, `delete_many_sync`, `many_last_accessed_at_sync`, and `Store::{put_many, delete_many, has_committed_many}`).
+- **`git-remote-htree` & `hashtree-cli`**:
+  - Wired `LocalStore::Fs` to `FsBlobStore::{put_many_report_sync, has_many_sync, get_many_sync, delete_many_sync}` instead of serial loops.
+
+Before vs after (`--release`, 3-run medians, single-threaded test runner):
+
+```sh
+cargo test --locked --release -p hashtree-fs --lib measure_fs_blob_store_operations -- --ignored --nocapture --test-threads=1
+```
+
+| Workload (4,096 blobs unless noted) | macOS APFS before → after | Linux ext4 before → after | Linux tmpfs before → after | Windows 11 NTFS before → after |
+| --- | ---: | ---: | ---: | ---: |
+| `put_sync` (4,096 × 16 KiB = 64 MiB) | 841.9 → 684.1 ms (1.23×) | 262.1 → 194.6 ms (1.35×) | 105.8 → 85.4 ms (1.24×) | 4,371.1 → 4,463.6 ms (0.98×) |
+| `put_sync` dup (4,096) | 12.25 → 5.15 ms (2.38×) | 10.27 → 4.92 ms (2.09×) | 8.64 → 4.54 ms (1.90×) | 81.02 → 78.67 ms (1.03×) |
+| `Store::put_many` (4,096 × 16 KiB) | 856.2 → 282.2 ms (3.03×) | 209.9 → 35.2 ms (5.96×) | 110.3 → 16.1 ms (6.86×) | 4,308.0 → 1,634.8 ms (2.64×) |
+| `exists` hit / `has_many_sync` hit | 10.69 → 5.59 / 4.07 ms (1.91× / 2.63×) | 9.05 → 5.23 / 1.83 ms (1.73× / 4.95×) | 8.54 → 5.56 / 1.30 ms (1.54× / 6.57×) | 63.55 → 64.41 / 14.46 ms (0.99× / 4.39×) |
+| `exists` miss / `has_many_sync` miss | 19.44 → 14.29 / 7.70 ms (1.36× / 2.52×) | 23.03 → 16.88 / 1.87 ms (1.36× / 12.3×) | 15.72 → 11.24 / 3.64 ms (1.40× / 4.32×) | 66.32 → 63.81 / 14.70 ms (1.04× / 4.51×) |
+| `get_sync` hit / `get_many_sync` hit (64 MiB) | 103.5 → 94.5 / 35.9 ms (1.10× / 2.89×) | 97.3 → 78.5 / 30.6 ms (1.24× / 3.18×) | 33.8 → 24.8 / 31.6 ms (1.36× / 1.07×) | 14,714 → 14,841 / 38.7 ms* |
+| `get_sync` miss (4,096) | 11.64 → 6.92 ms (1.68×) | 10.69 → 8.85 ms (1.21×) | 15.74 → 14.79 ms (1.06×) | 68.52 → 68.66 ms (1.00×) |
+| `blob_size_sync` hit (4,096) | 15.15 → 7.24 ms (2.09×) | 13.70 → 6.04 ms (2.27×) | 12.81 → 7.06 ms (1.81×) | 121.96 → 66.03 ms (1.85×) |
+| `get_range_sync` (4,096 × 4 KiB) | 61.77 → 48.44 ms (1.28×) | 24.29 → 14.76 ms (1.65×) | 23.01 → 15.48 ms (1.49×) | 1,731.0 → 1,794.9 ms (0.96×) |
+| `pin_count` (40,960 calls) | 4.56 → 0.74 ms (6.16×) | 4.20 → 0.76 ms (5.53×) | 4.27 → 0.63 ms (6.78×) | 5.07 → 0.66 ms (7.68×) |
+| `list` (4,096 blobs) | 113.5 → 34.3 ms (3.31×) | 39.7 → 5.53 ms (7.18×) | 28.6 → 3.96 ms (7.21×) | 121.2 → 25.7 ms (4.71×) |
+| `stats` (4,096 blobs, 100 pinned) | 77.6 → 35.8 ms (2.17×) | 33.5 → 4.86 ms (6.88×) | 25.8 → 4.60 ms (5.60×) | 127.3 → 23.8 ms (5.36×) |
+| `evict_if_needed` under limit (4,096) | 75.9 → 34.3 ms (2.21×) | 32.8 → 4.62 ms (7.09×) | 25.4 → 4.44 ms (5.73×) | 119.2 → 25.2 ms (4.74×) |
+| `evict_if_needed` over limit (~2,048 evicted) | 333.3 → 115.1 ms (2.90×) | 121.1 → 8.09 ms (15.0×) | 91.3 → 7.71 ms (11.8×) | 806.2 → 254.9 ms (3.16×) |
+| `Store::delete` unpinned (1,024, 100 pinned) | 96.5 → 71.7 ms (1.35×) | 87.1 → 16.0 ms (5.44×) | 24.6 → 9.71 ms (2.53×) | 318.5 → 299.9 ms (1.06×) |
+| `Store::delete_many` (2,048 blobs) | 220.5 → 83.0 ms (2.66×) | 242.6 → 55.5 ms (4.37×) | 48.1 → 3.61 ms (13.3×) | 939.5 → 214.1 ms (4.39×) |
+
+\* On Windows 11 NTFS, `get_sync` was the first read of 4,096 newly created files under Windows Defender real-time inspection (~14.7 s both before and after); `get_many_sync` immediately after read all 64 MiB in 38.7 ms (1,653 MB/s). On `benches/fs_vs_lmdb.rs` (989 repo files, 847 MiB, macOS ARM64 APFS), `FsBlobStore` write time improved from 1.47 s (576.9 MB/s) to 690 ms (1,226.3 MB/s, 2.13× faster) and sequential read improved from 80 ms to 76 ms.
+
+All 29 `hashtree-fs` unit and concurrency tests plus `cargo clippy --no-deps -p hashtree-fs --all-targets -- -D warnings` pass on macOS ARM64, Linux x86_64, and Windows 11 x86_64.
+
 ## 2026-12-05 — IndexedDB adapter (`@hashtree/dexie`, `IdbBlobStorage`, `@hashtree/core` hex codecs) optimization
 
 Profiled `DexieStore` (`@hashtree/dexie`) and `IdbBlobStorage` (`@hashtree/worker`) against real persistent-disk Chromium 149 IndexedDB on macOS ARM64 across 22 read, write, metadata, eviction, and peer-authorization workloads.

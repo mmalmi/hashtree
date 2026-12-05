@@ -300,8 +300,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-v2-windows-storage-
 
-      - name: Test LMDB storage on Windows
-        run: cargo nextest run --locked -p hashtree-lmdb --lib --no-fail-fast
+      - name: Test LMDB and FS storage on Windows
+        run: cargo nextest run --locked -p hashtree-lmdb -p hashtree-fs --lib --no-fail-fast
 
       - name: Test profile transaction locks on Windows
         run: cargo nextest run --locked -p hashtree-cli --lib -E 'test(socialgraph::profile_lock_tests::)' --no-fail-fast
