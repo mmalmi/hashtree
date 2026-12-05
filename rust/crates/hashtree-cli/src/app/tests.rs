@@ -2050,6 +2050,8 @@ fn test_cli_help_groups_commands_by_purpose() {
     assert!(help.contains("Storage Commands:"));
     assert!(help.contains("mounts       List active hashtree mounts"));
     assert!(help.contains("Publishing & Git Commands:"));
+    assert!(help.contains("pr           Pull request management"));
+    assert!(help.contains("issue        Issue management"));
     assert!(help.contains("Identity & Social Commands:"));
     assert!(help.contains("Wallet Commands:"));
     assert!(help.contains("General Commands:"));
@@ -2805,4 +2807,191 @@ fn test_cli_parses_paid_commands() {
         PaidCommands::Settle
     ));
     assert!(Cli::try_parse_from(["htree", "paid", "clear-block"]).is_err());
+}
+
+#[test]
+fn test_cli_parses_issue_and_pr_commands() {
+    use super::args::{IssueCommands, IssueListState, PrCommands, PrListState};
+
+    match Cli::parse_from([
+        "htree",
+        "issue",
+        "list",
+        "origin",
+        "--state",
+        "all",
+        "--label",
+        "bug",
+        "--relay",
+        "wss://temp.iris.to",
+        "--json",
+    ])
+    .command
+    {
+        Commands::Issue {
+            command:
+                IssueCommands::List {
+                    repo,
+                    state,
+                    label,
+                    relays,
+                    json,
+                },
+        } => {
+            assert_eq!(repo.as_deref(), Some("origin"));
+            assert_eq!(state, IssueListState::All);
+            assert_eq!(label.as_deref(), Some("bug"));
+            assert_eq!(relays, vec!["wss://temp.iris.to"]);
+            assert!(json);
+        }
+        _ => panic!("expected issue list"),
+    }
+
+    match Cli::parse_from([
+        "htree",
+        "issue",
+        "view",
+        "3da81b56ad8b",
+        "--json",
+    ])
+    .command
+    {
+        Commands::Issue {
+            command:
+                IssueCommands::View {
+                    id,
+                    repo,
+                    relays,
+                    json,
+                },
+        } => {
+            assert_eq!(id, "3da81b56ad8b");
+            assert_eq!(repo, None);
+            assert!(relays.is_empty());
+            assert!(json);
+        }
+        _ => panic!("expected issue view"),
+    }
+
+    match Cli::parse_from([
+        "htree",
+        "issue",
+        "create",
+        "--title",
+        "Bug",
+        "--description",
+        "Body",
+        "--label",
+        "bug",
+        "--label",
+        "git",
+        "--json",
+    ])
+    .command
+    {
+        Commands::Issue {
+            command:
+                IssueCommands::Create {
+                    repo,
+                    title,
+                    description,
+                    labels,
+                    json,
+                    ..
+                },
+        } => {
+            assert_eq!(repo, None);
+            assert_eq!(title, "Bug");
+            assert_eq!(description.as_deref(), Some("Body"));
+            assert_eq!(labels, vec!["bug", "git"]);
+            assert!(json);
+        }
+        _ => panic!("expected issue create"),
+    }
+
+    match Cli::parse_from([
+        "htree",
+        "issue",
+        "comment",
+        "3da81b56ad8b",
+        "--body",
+        "Fixed",
+    ])
+    .command
+    {
+        Commands::Issue {
+            command: IssueCommands::Comment { id, body, .. },
+        } => {
+            assert_eq!(id, "3da81b56ad8b");
+            assert_eq!(body, "Fixed");
+        }
+        _ => panic!("expected issue comment"),
+    }
+
+    assert!(matches!(
+        Cli::parse_from(["htree", "issue", "resolve", "3da81b56ad8b", "--reason", "Fixed"]).command,
+        Commands::Issue {
+            command: IssueCommands::Resolve { .. }
+        }
+    ));
+    assert!(matches!(
+        Cli::parse_from(["htree", "issue", "close", "3da81b56ad8b"]).command,
+        Commands::Issue {
+            command: IssueCommands::Close { .. }
+        }
+    ));
+    assert!(matches!(
+        Cli::parse_from(["htree", "issue", "reopen", "3da81b56ad8b"]).command,
+        Commands::Issue {
+            command: IssueCommands::Reopen { .. }
+        }
+    ));
+
+    match Cli::parse_from([
+        "htree",
+        "pr",
+        "list",
+        "--state",
+        "all",
+        "--relay",
+        "wss://temp.iris.to",
+        "--json",
+    ])
+    .command
+    {
+        Commands::Pr {
+            command:
+                PrCommands::List {
+                    state,
+                    relays,
+                    json,
+                    ..
+                },
+        } => {
+            assert_eq!(state, PrListState::All);
+            assert_eq!(relays, vec!["wss://temp.iris.to"]);
+            assert!(json);
+        }
+        _ => panic!("expected pr list"),
+    }
+
+    match Cli::parse_from(["htree", "pr", "view", "abcdef123456", "--json"]).command {
+        Commands::Pr {
+            command: PrCommands::View { id, json, .. },
+        } => {
+            assert_eq!(id, "abcdef123456");
+            assert!(json);
+        }
+        _ => panic!("expected pr view"),
+    }
+
+    match Cli::parse_from(["htree", "pr", "comment", "abcdef123456", "-b", "LGTM"]).command {
+        Commands::Pr {
+            command: PrCommands::Comment { id, body, .. },
+        } => {
+            assert_eq!(id, "abcdef123456");
+            assert_eq!(body, "LGTM");
+        }
+        _ => panic!("expected pr comment"),
+    }
 }

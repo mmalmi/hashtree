@@ -106,10 +106,35 @@ git push mine HEAD
 ```
 
 Share your fork's public URL and branch with the author. They can fetch it, review
-the diff, and merge it with ordinary Git. `htree pr create --help` describes the
-optional pull-request announcement command. Publishing a fork does not grant you
+the diff, and merge it with ordinary Git. Publishing a fork does not grant you
 write access to the original repository. Do not share a signing key between
 writers or force-push to resolve unexpected remote state.
+
+### Issues and pull requests
+
+Hashtree repositories use NIP-34 Nostr events for issues (kind `1621`), pull
+requests (kind `1618`), comments (NIP-22 kind `1111` and kind `1`), and status
+updates (`1630`–`1633`). Inside a repository with an `htree://` remote (or by
+passing an explicit remote alias, `npub/repo`, or `htree://` URL):
+
+```sh
+htree issue list --json
+htree issue view <ID|nevent> --json
+htree issue create --title "Short title" --description "Details" --label bug
+htree issue comment <ID|nevent> --body "Reproduced on master"
+htree issue resolve <ID|nevent> --reason "Fixed in <commit>"   # also: close, reopen
+
+htree pr list --json
+htree pr view <ID|nevent> --json
+htree pr comment <ID|nevent> --body "Looks good"
+htree pr create --help
+```
+
+Pass `--relay wss://...` (repeatable) to override configured relays when
+checking or publishing events. For broader NIP-34 repository workflows (such as
+patches or CI), `ngit` also works with `--repo <naddr>`. For general
+social-graph, offline, or Hashtree-index Nostr queries, use `iris-nostr`; for
+low-level event decoding or rebroadcasting, use `nak`.
 
 ## Choose visibility before publishing
 

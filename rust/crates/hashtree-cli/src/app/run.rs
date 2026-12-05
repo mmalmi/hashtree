@@ -23,9 +23,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::add::{run_add, AddOptions};
 use super::args::{
-    Cli, Commands, MirrorCommands, NostrIndexCommands, PoolCommands, PoolMigrationControllerArgs,
-    PrCommands, PwaCommands, ReleaseCommands, SocialGraphCommands, SocialGraphIndexArgs,
-    StorageCommands,
+    Cli, Commands, IssueCommands, MirrorCommands, NostrIndexCommands, PoolCommands,
+    PoolMigrationControllerArgs, PrCommands, PwaCommands, ReleaseCommands, SocialGraphCommands,
+    SocialGraphIndexArgs, StorageCommands,
 };
 use super::blossom::push_to_blossom;
 use super::cashu_delegate::run_cashu_helper;
@@ -2492,8 +2492,134 @@ fn run_command(
                 )
                 .await?;
             }
-            PrCommands::List { repo, state } => {
-                super::pr::list_prs(repo.as_deref(), state).await?;
+            PrCommands::List {
+                repo,
+                state,
+                relays,
+                json,
+            } => {
+                super::pr::list_prs(repo.as_deref(), state, &relays, json).await?;
+            }
+            PrCommands::View {
+                id,
+                repo,
+                relays,
+                json,
+            } => {
+                super::issue::view_pr(&id, repo.as_deref(), &relays, json).await?;
+            }
+            PrCommands::Comment {
+                id,
+                body,
+                repo,
+                relays,
+                json,
+            } => {
+                super::issue::comment_pr(&id, &body, repo.as_deref(), &relays, json).await?;
+            }
+        }),
+        Commands::Issue { command } => command_future!(match command {
+            IssueCommands::List {
+                repo,
+                state,
+                label,
+                relays,
+                json,
+            } => {
+                super::issue::list_issues(
+                    repo.as_deref(),
+                    state,
+                    label.as_deref(),
+                    &relays,
+                    json,
+                )
+                .await?;
+            }
+            IssueCommands::View {
+                id,
+                repo,
+                relays,
+                json,
+            } => {
+                super::issue::view_issue(&id, repo.as_deref(), &relays, json).await?;
+            }
+            IssueCommands::Create {
+                repo,
+                title,
+                description,
+                labels,
+                relays,
+                json,
+            } => {
+                super::issue::create_issue(
+                    repo.as_deref(),
+                    &title,
+                    description.as_deref(),
+                    &labels,
+                    &relays,
+                    json,
+                )
+                .await?;
+            }
+            IssueCommands::Comment {
+                id,
+                body,
+                repo,
+                relays,
+                json,
+            } => {
+                super::issue::comment_issue(&id, &body, repo.as_deref(), &relays, json).await?;
+            }
+            IssueCommands::Close {
+                id,
+                reason,
+                repo,
+                relays,
+                json,
+            } => {
+                super::issue::set_issue_state(
+                    &id,
+                    git_remote_htree::nostr_client::IssueState::Closed,
+                    reason.as_deref(),
+                    repo.as_deref(),
+                    &relays,
+                    json,
+                )
+                .await?;
+            }
+            IssueCommands::Resolve {
+                id,
+                reason,
+                repo,
+                relays,
+                json,
+            } => {
+                super::issue::set_issue_state(
+                    &id,
+                    git_remote_htree::nostr_client::IssueState::Resolved,
+                    reason.as_deref(),
+                    repo.as_deref(),
+                    &relays,
+                    json,
+                )
+                .await?;
+            }
+            IssueCommands::Reopen {
+                id,
+                reason,
+                repo,
+                relays,
+                json,
+            } => {
+                super::issue::set_issue_state(
+                    &id,
+                    git_remote_htree::nostr_client::IssueState::Open,
+                    reason.as_deref(),
+                    repo.as_deref(),
+                    &relays,
+                    json,
+                )
+                .await?;
             }
         }),
         Commands::Repos { owner } => command_future!({

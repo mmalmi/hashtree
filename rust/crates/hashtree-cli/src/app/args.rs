@@ -1,6 +1,6 @@
 use super::deferred_subcommand::DeferredSubcommand;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use git_remote_htree::nostr_client::PullRequestStateFilter;
+use git_remote_htree::nostr_client::{IssueStateFilter, PullRequestStateFilter};
 use std::path::PathBuf;
 
 const CLI_HELP_TEMPLATE: &str = "\
@@ -45,6 +45,7 @@ Publishing & Git Commands:
   release      Manage published release trees
   repos        List published git repositories for yourself or another user
   pr           Pull request management
+  issue        Issue management
 
 Update Commands:
   install      Install or upgrade an app from a hashtree release
@@ -104,6 +105,7 @@ Publishing & Git Commands:
   release      Manage published release trees
   repos        List published git repositories for yourself or another user
   pr           Pull request management
+  issue        Issue management
 
 Update Commands:
   install      Install or upgrade an app from a hashtree release
@@ -509,6 +511,12 @@ pub(crate) enum Commands {
         command: PrCommands,
     },
 
+    /// Issue management
+    Issue {
+        #[command(subcommand)]
+        command: IssueCommands,
+    },
+
     // ── Identity & Social ───────────────────────────────────
     /// Show or set your nostr identity
     User {
@@ -690,6 +698,160 @@ pub(crate) enum PrCommands {
         /// PR state filter (default: open)
         #[arg(long, value_enum, default_value_t = PrListState::Open)]
         state: PrListState,
+        /// Override Nostr relay URL(s) to query (repeatable)
+        #[arg(long = "relay")]
+        relays: Vec<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// View a pull request and its comment thread
+    View {
+        /// Event ID (nevent1..., note1..., hex ID, or hex prefix)
+        id: String,
+        /// Target repository (optional for exact IDs; used to resolve hex prefixes)
+        repo: Option<String>,
+        /// Override Nostr relay URL(s) to query (repeatable)
+        #[arg(long = "relay")]
+        relays: Vec<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a comment to a pull request (NIP-22 kind 1111)
+    Comment {
+        /// Event ID (nevent1..., note1..., hex ID, or hex prefix)
+        id: String,
+        /// Comment body
+        #[arg(long, short)]
+        body: String,
+        /// Target repository (optional for exact IDs; used to resolve hex prefixes)
+        repo: Option<String>,
+        /// Override Nostr relay URL(s) (repeatable)
+        #[arg(long = "relay")]
+        relays: Vec<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum IssueCommands {
+    /// List issues
+    List {
+        /// Target repository (git remote alias, npub/reponame, or htree:// URL)
+        repo: Option<String>,
+        /// Issue state filter (default: open)
+        #[arg(long, value_enum, default_value_t = IssueListState::Open)]
+        state: IssueListState,
+        /// Filter by label (case-insensitive)
+        #[arg(long)]
+        label: Option<String>,
+        /// Override Nostr relay URL(s) to query (repeatable)
+        #[arg(long = "relay")]
+        relays: Vec<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// View an issue and its comment thread
+    View {
+        /// Event ID (nevent1..., note1..., hex ID, or hex prefix)
+        id: String,
+        /// Target repository (optional for exact IDs; used to resolve hex prefixes)
+        repo: Option<String>,
+        /// Override Nostr relay URL(s) to query (repeatable)
+        #[arg(long = "relay")]
+        relays: Vec<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new issue (NIP-34 kind 1621)
+    Create {
+        /// Target repository (git remote alias, npub/reponame, or htree:// URL)
+        repo: Option<String>,
+        /// Issue title/subject
+        #[arg(long, short, alias = "subject")]
+        title: String,
+        /// Issue body/description
+        #[arg(long, short, alias = "body")]
+        description: Option<String>,
+        /// Label to attach (repeatable)
+        #[arg(long = "label", short = 'l')]
+        labels: Vec<String>,
+        /// Override Nostr relay URL(s) to publish to (repeatable)
+        #[arg(long = "relay")]
+        relays: Vec<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a comment to an issue (NIP-22 kind 1111)
+    Comment {
+        /// Event ID (nevent1..., note1..., hex ID, or hex prefix)
+        id: String,
+        /// Comment body
+        #[arg(long, short)]
+        body: String,
+        /// Target repository (optional for exact IDs; used to resolve hex prefixes)
+        repo: Option<String>,
+        /// Override Nostr relay URL(s) (repeatable)
+        #[arg(long = "relay")]
+        relays: Vec<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Close an issue (NIP-34 kind 1632)
+    Close {
+        /// Event ID (nevent1..., note1..., hex ID, or hex prefix)
+        id: String,
+        /// Optional closing reason
+        #[arg(long)]
+        reason: Option<String>,
+        /// Target repository (optional for exact IDs; used to resolve hex prefixes)
+        repo: Option<String>,
+        /// Override Nostr relay URL(s) (repeatable)
+        #[arg(long = "relay")]
+        relays: Vec<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mark an issue as resolved (NIP-34 kind 1631)
+    #[command(alias = "resolved")]
+    Resolve {
+        /// Event ID (nevent1..., note1..., hex ID, or hex prefix)
+        id: String,
+        /// Optional resolution note
+        #[arg(long)]
+        reason: Option<String>,
+        /// Target repository (optional for exact IDs; used to resolve hex prefixes)
+        repo: Option<String>,
+        /// Override Nostr relay URL(s) (repeatable)
+        #[arg(long = "relay")]
+        relays: Vec<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reopen a closed or resolved issue (NIP-34 kind 1630)
+    Reopen {
+        /// Event ID (nevent1..., note1..., hex ID, or hex prefix)
+        id: String,
+        /// Optional reopen note
+        #[arg(long)]
+        reason: Option<String>,
+        /// Target repository (optional for exact IDs; used to resolve hex prefixes)
+        repo: Option<String>,
+        /// Override Nostr relay URL(s) (repeatable)
+        #[arg(long = "relay")]
+        relays: Vec<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -728,6 +890,27 @@ impl PrListState {
             Self::Closed => PullRequestStateFilter::Closed,
             Self::Draft => PullRequestStateFilter::Draft,
             Self::All => PullRequestStateFilter::All,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum IssueListState {
+    Open,
+    Resolved,
+    Closed,
+    Draft,
+    All,
+}
+
+impl IssueListState {
+    pub(crate) fn to_filter(self) -> IssueStateFilter {
+        match self {
+            Self::Open => IssueStateFilter::Open,
+            Self::Resolved => IssueStateFilter::Resolved,
+            Self::Closed => IssueStateFilter::Closed,
+            Self::Draft => IssueStateFilter::Draft,
+            Self::All => IssueStateFilter::All,
         }
     }
 }

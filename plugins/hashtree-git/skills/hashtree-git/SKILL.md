@@ -67,7 +67,9 @@ read does not prove an independent reader can fetch the repository.
 
 For collaboration, clone the author's public URL, publish a fork to your own
 `htree://self/FORK_NAME`, and share the public fork URL and branch for review.
-`htree pr create --help` documents optional pull-request announcements. Forking
+Use `htree issue` (`list`, `view`, `create`, `comment`, `close`, `resolve`,
+`reopen`) and `htree pr` (`list`, `view`, `comment`, `create`) with `--json` or
+`--relay` to browse and manage NIP-34 issues and pull requests. Forking
 does not grant writes to the original. Do not share signing keys between agents
 or force-push over unexpected remote refs. Fetch by the author's public identity;
 do not use a `self` publish remote as an upstream to pull/rebase from.

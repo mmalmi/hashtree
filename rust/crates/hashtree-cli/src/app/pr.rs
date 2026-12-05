@@ -3,12 +3,14 @@
 use anyhow::{Context, Result};
 #[cfg(test)]
 use git_remote_htree::nostr_client::PullRequestStateFilter;
-use git_remote_htree::nostr_client::{resolve_identity, NostrClient};
+use git_remote_htree::nostr_client::resolve_identity;
 use nostr_sdk::prelude::*;
 use std::process::Command;
 use std::time::Duration;
 
 use super::args::PrListState;
+use super::issue::{format_pr_list_json, pubkey_hex_to_npub, resolve_nip34_relays};
+use git_remote_htree::nostr_client::nip34;
 
 const KIND_PULL_REQUEST: u16 = 1618;
 const KIND_REPO_ANNOUNCEMENT: u16 = 30617;
@@ -228,25 +230,33 @@ pub(crate) async fn create_pr(
 }
 
 /// List pull requests for a repository.
-pub(crate) async fn list_prs(repo: Option<&str>, state: PrListState) -> Result<()> {
+pub(crate) async fn list_prs(
+    repo: Option<&str>,
+    state: PrListState,
+    explicit_relays: &[String],
+    json: bool,
+) -> Result<()> {
     let repo_target = resolve_list_repo_target_input(repo)?;
     let (target_pubkey, repo_name) = parse_repo_target(&repo_target)?;
     let state_filter = state.to_filter();
 
-    let config = hashtree_config::Config::load_or_default();
-    let client = NostrClient::new(&target_pubkey, None, None, false, &config)
-        .context("Failed to initialize Nostr client")?;
+    let relays = resolve_nip34_relays(explicit_relays, &[]);
+    let prs = nip34::fetch_prs(&relays, &target_pubkey, &repo_name, state_filter).await?;
 
-    let prs = client.fetch_prs_async(&repo_name, state_filter).await?;
+    let target_display = pubkey_hex_to_npub(&target_pubkey);
+    if json {
+        println!(
+            "{}",
+            format_pr_list_json(&target_display, &repo_name, state_filter, prs)?
+        );
+        return Ok(());
+    }
+
     if prs.is_empty() {
         println!("No pull requests found.");
         return Ok(());
     }
 
-    let target_display = PublicKey::from_hex(&target_pubkey)
-        .ok()
-        .and_then(|pk| pk.to_bech32().ok())
-        .unwrap_or(target_pubkey.clone());
     println!(
         "Pull requests for {}/{} (state: {})",
         target_display,
@@ -270,7 +280,7 @@ pub(crate) async fn list_prs(repo: Option<&str>, state: PrListState) -> Result<(
     Ok(())
 }
 
-fn resolve_list_repo_target_input(repo: Option<&str>) -> Result<String> {
+pub(super) fn resolve_list_repo_target_input(repo: Option<&str>) -> Result<String> {
     match repo.map(str::trim) {
         Some("") | None => infer_repo_target_from_git_for_list(),
         Some(raw) => resolve_repo_target_from_raw(raw, true),
@@ -366,7 +376,7 @@ fn normalize_create_pr_params(input: CreatePrParamsInput<'_>) -> Result<Normaliz
 
 /// Parse repo target string into (pubkey_hex, repo_name)
 /// Accepts: "npub1.../reponame", "htree://npub1.../reponame", "hex_pubkey/reponame"
-fn parse_repo_target(repo: &str) -> Result<(String, String)> {
+pub(super) fn parse_repo_target(repo: &str) -> Result<(String, String)> {
     let repo = sanitize_repo_target_path(repo);
 
     // Split on first /

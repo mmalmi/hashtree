@@ -44,6 +44,7 @@
 //! Then use: `htree://work/myrepo` or `htree://npub1.../myrepo`
 
 mod identity;
+pub mod nip34;
 mod repo_metadata;
 mod root_lookup;
 
@@ -55,7 +56,7 @@ use hashtree_core::{
     decode_tree_node, decrypt_object, Cid, LinkKeyBytes, LinkType, ObjectKey, TreeNode,
 };
 use nostr_sdk::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
@@ -63,6 +64,10 @@ use tracing::{debug, info, warn};
 
 pub use identity::{
     load_key_lists, load_keys, resolve_identity, resolve_self_identity, StoredKey, StoredKeyLists,
+};
+pub use nip34::{
+    IssueDetail, IssueListItem, IssueState, IssueStateFilter, PullRequestDetail, ThreadComment,
+    KIND_COMMENT, KIND_ISSUE, KIND_TEXT_NOTE,
 };
 use repo_metadata::{
     append_repo_discovery_labels, build_git_repo_list_filter, build_repo_announcement_filter,
@@ -129,7 +134,8 @@ fn local_daemon_query_timeout(request_timeout_secs: u64, local_daemon_only: bool
 }
 
 /// Pull request status derived from trusted NIP-34 status events.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum PullRequestState {
     Open,
     Applied,
@@ -198,7 +204,7 @@ impl PullRequestStateFilter {
 }
 
 /// PR metadata used by listing/filtering consumers.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PullRequestListItem {
     pub event_id: String,
     pub author_pubkey: String,
