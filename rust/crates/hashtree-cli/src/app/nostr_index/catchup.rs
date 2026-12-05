@@ -333,6 +333,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
         .collect();
     let author_commit_batch_size = usize::from(args.author_commit_batch_size);
     let compact_max_depth = usize::from(args.compact_max_depth);
+    let first_author = state.next_author;
     let pipeline_result = pipeline::run(
         sources,
         state.next_author..end,
@@ -342,6 +343,11 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
             let run_sources = run_sources.clone();
             let pubsub_client = pubsub_runtime.as_ref().map(|runtime| runtime.client.clone());
             let outbox_session = outbox_session.clone();
+            let post_relay_peer_grace = if ordinal == first_author {
+                pubsub_timeout
+            } else {
+                std::time::Duration::from_millis(250)
+            };
             async move {
                 let started = Instant::now();
                 let events = async {
@@ -360,8 +366,9 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                         }
                     };
                     tokio::pin!(peer_fetch);
-                    // Run P2P intake alongside relays, but never stall a completed
-                    // relay fetch for seconds waiting on silent/unconnected peers.
+                    // Run P2P intake alongside relays; allow the configured pubsub
+                    // timeout for cold peer discovery on the first author, then cap
+                    // post-relay waiting so silent peers never stall bulk catch-up.
                     let (fetched, peer_report) = {
                         tokio::pin!(relay_fetch);
                         let mut early_peer: Option<Option<_>> = None;
@@ -376,7 +383,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                         let peer_report = match early_peer {
                             Some(rep) => rep,
                             None => tokio::time::timeout(
-                                std::time::Duration::from_millis(250),
+                                post_relay_peer_grace,
                                 &mut peer_fetch,
                             )
                             .await
