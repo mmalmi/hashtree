@@ -59,7 +59,7 @@ impl Relay {
             authors,
             barrier_enabled: AtomicBool::new(true),
             barrier_seen: Mutex::new(BTreeSet::new()),
-            barrier: Barrier::new(4),
+            barrier: Barrier::new(8),
             fail_second: AtomicBool::new(false),
             failed_socket_dropped: Notify::new(),
             filters: Mutex::new(Vec::new()),
@@ -91,10 +91,10 @@ impl Relay {
                                 state.filters.lock().unwrap().push(filter.clone());
                                 let _active = ActiveQuery::new(&state);
                                 let at_barrier = state.barrier_enabled.load(Ordering::SeqCst)
-                                    && state.authors[..4].iter().any(|key| key == author)
+                                    && state.authors[..8].iter().any(|key| key == author)
                                     && state.barrier_seen.lock().unwrap().insert(author.to_owned());
                                 if at_barrier {
-                                    // All four slots must query before any initial EOSE.
+                                    // All eight slots must query before any initial EOSE.
                                     state.barrier.wait().await;
                                 }
                                 let fail = state.fail_second.load(Ordering::SeqCst);
@@ -278,7 +278,7 @@ fn sorted_filters(mut filters: Vec<Value>) -> Vec<Value> {
 }
 
 fn fixture() -> (Vec<String>, Vec<Event>, Vec<Event>) {
-    let keys = (1..=6)
+    let keys = (1..=10)
         .map(|key| Keys::parse(&format!("{key:064x}")).unwrap())
         .collect::<Vec<_>>();
     let authors = keys.iter().map(|keys| keys.public_key().to_hex()).collect();
@@ -292,8 +292,8 @@ fn fixture() -> (Vec<String>, Vec<Event>, Vec<Event>) {
         .enumerate()
         .flat_map(|(i, keys)| {
             [
-                event(keys, 20 + i as u64 * 10, "older new note"),
-                event(keys, 21 + i as u64 * 10, "newer new note"),
+                event(keys, 20 + i as u64 * 6, "older new note"),
+                event(keys, 21 + i as u64 * 6, "newer new note"),
             ]
         })
         .collect();
@@ -376,22 +376,22 @@ async fn cli_fetches_four_authors_concurrently_with_sequential_root_and_history(
 
     let completed = success(output(catchup(&parallel, &root, &relay)).await);
     assert_eq!(completed["complete"], true);
-    assert_eq!(completed["next_author"], 6);
-    assert_eq!(completed["events_received"], 12);
-    assert_eq!(relay.state.barrier_seen.lock().unwrap().len(), 4);
-    assert_eq!(relay.state.max_active.load(Ordering::SeqCst), 4);
-    assert_eq!(relay.state.connections.load(Ordering::SeqCst), 4);
+    assert_eq!(completed["next_author"], 10);
+    assert_eq!(completed["events_received"], 20);
+    assert_eq!(relay.state.barrier_seen.lock().unwrap().len(), 8);
+    assert_eq!(relay.state.max_active.load(Ordering::SeqCst), 8);
+    assert_eq!(relay.state.connections.load(Ordering::SeqCst), 8);
     let parallel_filters = relay.filters();
     assert_eq!(
         parallel_filters.len(),
-        18,
+        30,
         "one broad, boundary, and empty page per author"
     );
 
     relay.disable_barrier();
     relay.state.filters.lock().unwrap().clear();
     let mut serial_result = Value::Null;
-    for ordinal in 1..=6 {
+    for ordinal in 1..=10 {
         let mut cmd = catchup(&sequential, &root, &relay);
         cmd.args(["--max-authors-per-run", "1"]);
         serial_result = success(output(cmd).await);
@@ -445,17 +445,17 @@ async fn cli_later_author_failure_keeps_prior_checkpoint_and_resumes_exactly() {
     );
     assert_eq!(checkpoint(&parallel)["next_author"], 1);
     assert_eq!(checkpoint(&parallel)["events_received"], 2);
-    assert_eq!(relay.state.max_active.load(Ordering::SeqCst), 4);
-    assert_eq!(relay.state.connections.load(Ordering::SeqCst), 4);
+    assert_eq!(relay.state.max_active.load(Ordering::SeqCst), 8);
+    assert_eq!(relay.state.connections.load(Ordering::SeqCst), 8);
     assert!(
-        relay.filters().iter().all(|filter| !authors[4..]
+        relay.filters().iter().all(|filter| !authors[8..]
             .iter()
             .any(|author| filter["authors"][0] == *author)),
-        "known failure must stop admission beyond the four occupied slots"
+        "known failure must stop admission beyond the eight occupied slots"
     );
     assert!(
-        (6..=10).contains(&relay.filters().len()),
-        "prior author completes three pages, failed author one; two later slots are cancelled"
+        (10..=26).contains(&relay.filters().len()),
+        "prior author completes three pages, failed author one; six later slots are cancelled"
     );
     let durable = checkpoint_bytes(&parallel);
 
@@ -473,7 +473,7 @@ async fn cli_later_author_failure_keeps_prior_checkpoint_and_resumes_exactly() {
         query(&parallel, first["root"].as_str().unwrap()).await,
         query(&sequential, first["root"].as_str().unwrap()).await
     );
-    for _ in 1..6 {
+    for _ in 1..10 {
         let mut cmd = catchup(&sequential, &root, &relay);
         cmd.args(["--max-authors-per-run", "1"]);
         success(output(cmd).await);
@@ -484,7 +484,7 @@ async fn cli_later_author_failure_keeps_prior_checkpoint_and_resumes_exactly() {
     assert_eq!(resumed["pass_since"], 10);
     assert_eq!(resumed["pass_until"], 100);
     assert_eq!(checkpoint_bytes(&parallel), checkpoint_bytes(&sequential));
-    assert_eq!(relay.filters().len(), 15);
+    assert_eq!(relay.filters().len(), 27);
     assert!(
         relay
             .filters()

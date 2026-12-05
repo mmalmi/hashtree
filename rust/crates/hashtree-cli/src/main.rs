@@ -36,26 +36,20 @@ fn env_usize(name: &str) -> Option<usize> {
         .filter(|value| *value > 0)
 }
 
-#[cfg(windows)]
-const WINDOWS_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
+const MAIN_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
 
 fn main() -> Result<()> {
-    #[cfg(windows)]
-    {
-        // Windows defaults to a 1 MiB main-thread stack (vs 8 MiB on Unix),
-        // which debug builds of the CLI/daemon future tree can overflow.
-        let handle = std::thread::Builder::new()
-            .name("htree-main".to_string())
-            .stack_size(WINDOWS_STACK_SIZE_BYTES)
-            .spawn(run_main)?;
-        match handle.join() {
-            Ok(result) => result,
-            Err(payload) => std::panic::resume_unwind(payload),
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        run_main()
+    // Run CLI parsing and daemon startup on an explicit 8 MiB stack so small
+    // OS main-thread stacks (1 MiB default on Windows or `ulimit -s 1024` on
+    // Unix) cannot overflow during unoptimized debug builds. The initial
+    // thread only waits in `join()` while `run_main` applies any startup env.
+    let handle = std::thread::Builder::new()
+        .name("htree-main".to_string())
+        .stack_size(MAIN_STACK_SIZE_BYTES)
+        .spawn(run_main)?;
+    match handle.join() {
+        Ok(result) => result,
+        Err(payload) => std::panic::resume_unwind(payload),
     }
 }
 
@@ -68,15 +62,13 @@ fn run_main() -> Result<()> {
         return Ok(());
     }
 
-    // Parse arguments and apply process-wide settings first, while this is
-    // still the only thread: some commands adjust environment variables.
+    // Parse arguments and apply process-wide settings first, before starting
+    // the Tokio worker threads: some commands adjust environment variables.
     let command = app::run()?;
 
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     runtime.enable_all();
-
-    #[cfg(windows)]
-    runtime.thread_stack_size(WINDOWS_STACK_SIZE_BYTES);
+    runtime.thread_stack_size(MAIN_STACK_SIZE_BYTES);
 
     if let Some(worker_threads) = env_usize(WORKER_THREADS_ENV) {
         runtime.worker_threads(worker_threads);

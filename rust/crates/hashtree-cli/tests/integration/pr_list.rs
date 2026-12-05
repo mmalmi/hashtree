@@ -729,6 +729,7 @@ fn test_pr_list_surfaces_fetch_failure_instead_of_empty_results() {
     );
     assert!(
         stderr.contains("Failed to connect to any relay")
+            || stderr.contains("Failed to query any relay")
             || stderr.contains("Failed to fetch PR events from relays")
             || stderr.contains("Timed out fetching PR events from relays"),
         "stderr missing fetch/connect failure message.\nstderr:\n{stderr}"

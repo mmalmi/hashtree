@@ -197,8 +197,8 @@ async fn query(temp: &TempDir, root: &str) -> Value {
     success(output(cmd).await)
 }
 
-fn fixture() -> (Vec<String>, Vec<Event>, Vec<Event>, Vec<Event>) {
-    let keys = (1..=5)
+fn fixture_with_authors(count: usize) -> (Vec<String>, Vec<Event>, Vec<Event>, Vec<Event>) {
+    let keys = (1..=count)
         .map(|key| Keys::parse(&format!("{key:064x}")).unwrap())
         .collect::<Vec<_>>();
     let authors = keys.iter().map(|key| key.public_key().to_hex()).collect();
@@ -218,6 +218,10 @@ fn fixture() -> (Vec<String>, Vec<Event>, Vec<Event>, Vec<Event>) {
         .map(|(i, key)| event(key, i as u64 + 40, "incomplete source must be discarded"))
         .collect();
     (authors, old, healthy, partial)
+}
+
+fn fixture() -> (Vec<String>, Vec<Event>, Vec<Event>, Vec<Event>) {
+    fixture_with_authors(5)
 }
 
 fn coverage_chain(temp: &TempDir) -> Vec<Value> {
@@ -243,7 +247,7 @@ fn coverage_chain(temp: &TempDir) -> Vec<Value> {
         let receipt: Value = serde_json::from_slice(&bytes).unwrap();
         head = receipt["previous_head"].as_str().map(str::to_owned);
         records.push(receipt);
-        assert!(records.len() <= 5);
+        assert!(records.len() <= 16);
     }
     records.reverse();
     records
@@ -251,19 +255,19 @@ fn coverage_chain(temp: &TempDir) -> Vec<Value> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_unavailable_source_is_quarantined_while_complete_source_advances_all_authors() {
-    let (authors, old, healthy, partial) = fixture();
+    let (authors, old, healthy, partial) = fixture_with_authors(10);
     let temp = TempDir::new().unwrap();
     let root = seed(&temp, &old, &authors).await;
     let good = Relay::new(healthy.clone(), false).await;
     let bad = Relay::new(partial, true).await;
     let result = success(output(catchup(&temp, &root, &[&good, &bad])).await);
-    assert_eq!(result["next_author"], 5);
-    assert_eq!(result["events_received"], 5);
+    assert_eq!(result["next_author"], 10);
+    assert_eq!(result["events_received"], 10);
     assert_eq!(checkpoint(&temp)["policy"]["source_mode"], "best-effort");
     let attempts = bad.requests.load(Ordering::SeqCst);
     assert!(
-        (1..=4).contains(&attempts),
-        "failed source gets at most four already-in-flight attempts, got {attempts}"
+        (1..=8).contains(&attempts),
+        "failed source gets at most eight already-in-flight attempts, got {attempts}"
     );
     let found = query(&temp, result["root"].as_str().unwrap()).await;
     let actual = found["events"]
@@ -283,11 +287,11 @@ async fn cli_unavailable_source_is_quarantined_while_complete_source_advances_al
     );
     assert_eq!(
         query(&temp, &root).await["count"],
-        5,
+        10,
         "original root remains readable"
     );
     let records = coverage_chain(&temp);
-    assert_eq!(records.len(), 5);
+    assert_eq!(records.len(), 10);
     for (ordinal, receipt) in records.iter().enumerate() {
         assert_eq!(receipt["ordinal"], ordinal);
         assert_eq!(receipt["author"], authors[ordinal]);
