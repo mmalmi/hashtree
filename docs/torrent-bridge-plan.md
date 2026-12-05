@@ -73,6 +73,10 @@ The piece cache limit excludes libtorrent metadata/network buffers and the calle
 
 ## Library integration
 
+The bridge exchanges standard torrent pieces with ordinary clients. The
+[paid retrieval design](paid-retrieval.md#bittorrent-interoperability) proposes
+an opt-in extension and a mixed-swarm test for paid piece delivery.
+
 `hashtree-bittorrent` has no default features. Enable its `libtorrent` feature to use `Metadata`, `Torrent`, `Seed` and `TorrentRoute`. `Snapshot` validates hashtree content and plaintext-export permission independently of the native engine.
 
 `TorrentRoute` implements the existing opaque `BlobRoute` interface. Applications explicitly supply `BlobMapping` entries from a hashtree hash to a torrent file/range and register the route alongside other providers. Every returned range must match the requested hashtree SHA-256, in addition to libtorrent's piece verification. Absent mappings return `NoResult`; network failures and expired deadlines return errors. No daemon route is registered automatically, and public HTTP behavior is unchanged.

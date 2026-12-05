@@ -17,6 +17,20 @@ The wire protocol is specified, with vectors, as a draft in the Hashtree
 specification: [Paid retrieval](https://github.com/mmalmi/hashtree-spec/blob/main/specs/paid-retrieval.md).
 This document is the design rationale and the state of the implementation.
 
+## What a stranger can buy
+
+| Purchase | What the buyer can verify | Who bears the remaining risk |
+|---|---|---|
+| One retrieval, implemented | The bytes received hash to the requested digest. A funded read takes one round trip. The first Cashu payment can travel with the second request. | A prepaid provider can disappear with the balance. With zero grace the seller requires funds before serving. Both parties must accept the mint. |
+| Reserved storage, proposed | The host issues a receipt for a byte limit and expiry. The buyer can check their claims and restore from that host. | The host can disappear tomorrow. A successful read proves availability to that buyer at that moment. A receipt records the promise for the rest of the term. |
+
+Use Cashu prepayment with small top-ups and zero grace as the starting point
+for strangers. The buyer can verify delivery locally without trusting the
+seller's balance report. Payment and delivery are separate events. The
+[peer-credit mode](#peer-credit-over-fips) lets a seller deliberately extend
+credit and collect later. A signed receipt establishes who owes whom.
+Collection still depends on the debtor or a funded route.
+
 ## What the retired design got wrong
 
 The 2026-03 DataQuote/DataPayment/DataChunk protocol (removed 2026-07-17) is not
@@ -117,8 +131,8 @@ bytes are never returned or cached and are never counted as a delivery.
   and never redeems or credits twice.
 - The provider remembers token hashes, so one token cannot be credited under a
   second payment id or account; a token being redeemed is refused meanwhile.
-- A redemption runs to completion even when the connection drops, so a redeemed
-  token is always credited.
+- A redemption continues when the connection drops while the provider stays
+  running. Recovery across a process crash depends on the receiving wallet.
 - Payment ids and token hashes are on disk before `paid` is sent, so neither
   guard is lost by a restart; see [Provider ledger](#provider-ledger).
 - The account id is a bearer secret. Carry it only over an encrypted transport,
@@ -145,8 +159,9 @@ bytes are never returned or cached and are never counted as a delivery.
   that is counted as a loss, like a charge without a delivery.
 - **The client crashes around a payment.** Before the wallet is asked, the
   client saves a payment intent with a fresh id; the token is saved before it
-  is sent. After a restart an intent without a token makes the client ask the
-  wallet for that id again (`recover`) instead of paying a second time.
+  is sent. After a restart the client asks the wallet for that id again
+  (`recover`). The daemon's current Cashu helper cannot look up that id. An
+  intent alone therefore cannot rule out a second wallet operation.
 - **The provider restarts.** The balance, the credited payment ids and the
   token hashes are restored. The same `pay` is answered from the record. A
   blob that was charged but not delivered is not free again: the window of
@@ -154,11 +169,12 @@ bytes are never returned or cached and are never counted as a delivery.
 - **The provider crashes while it redeems.** The redemption was recorded
   before the mint was asked. When the client sends its `pay` again, the token
   is redeemed, or, if the mint already counts it as spent, credited once the
-  provider's wallet confirms that it received it.
-- **The provider keeps the money.** Nothing recovers it. One top-up never puts
-  more than `max_prepaid_msat` at risk, the ledger comparison above detects the
-  loss, and past `max_loss_msat` the provider is not paid again until the
-  application clears the block.
+  provider's wallet confirms that it received it. The daemon's current Cashu
+  receiver cannot supply that confirmation.
+- **The provider keeps the money.** An unresponsive provider can strand the
+  prepaid balance. A provider that reports an unexplained shortfall while
+  requests settle can trigger the loss block. Restart reconciliation and the
+  exact top-up ceiling have limitations described below.
 
 ### Spending caps
 
@@ -173,6 +189,45 @@ Three independent bounds, all on the client:
 
 Unresolved tokens count against `max_prepaid_msat`, so a provider cannot
 collect more by leaving payments unanswered.
+
+### Priorities before real-money use
+
+1. Make Cashu operations recoverable end to end. Persist a wallet operation
+   under the buyer's payment id, and let the receiver look up a redemption
+   by token fingerprint at the accepted mint. Today the adapter maps even an
+   inconclusive helper error to rejection, which can close the redemption.
+   Keep unknown outcomes pending. Exercise the daemon's helper boundary with a
+   test mint. Stop each process immediately after its wallet commits and
+   before its local ledger records the result. Retrying the same payment must
+   converge on one wallet spend and one durable credit.
+2. Make spending ceilings exact in both buyers. Today Rust and TypeScript
+   round the remaining prepaid room **up** to whole sats. With 999 msat of
+   room they can offer a 1-sat token. Round available room down and required
+   funds up. Test both sides of the 1,000 msat boundary, including outstanding
+   tokens. The daemon wallet also learns its sending fee after issuing a
+   token. Enforce the fee ceiling at issuance before promising a hard
+   lifetime cap including fees.
+3. Bound what a restart can write off. Today the first eligible balance a
+   provider reports after restart becomes the baseline. Persist enough of
+   the last confirmed balance and outstanding debit authorizations to bound
+   the adjustment. A restart followed by a lower balance and no outstanding
+   read must preserve the buyer's loss accounting. Keep checkpoints bounded
+   and measure the cost on funded reads before requiring a disk sync per blob.
+4. Scope and bound unpaid work. The daemon currently offers its local store
+   to the seller. `PaidBlobProvider::get` loads the whole body before it can
+   quote a price. Select a saleable read route explicitly and quote from its
+   size metadata. Open the body only for an authorized delivery. Release any
+   debit reservation if the body disappeared. Give mint verification a bounded
+   work queue. Test that quoting reads zero body bytes, that private-only
+   data produces no offer, and that a funded read can finish under quote load.
+
+The current boundaries are visible in the [Cashu adapters](../rust/crates/hashtree-paid-retrieval/src/cashu.rs),
+the [seller settlement path](../rust/crates/hashtree-paid-retrieval/src/seller.rs),
+the [Rust buyer](../rust/crates/hashtree-paid-retrieval/src/funding.rs) and
+the [TypeScript buyer](../ts/packages/hashtree-paid-retrieval/src/funding.ts).
+The [daemon integration tests](../rust/crates/hashtree-cli/src/paid_retrieval/tests.rs)
+exercise FIPS and HTTP with a test wallet and mint. They verify the network
+exchange. Crash recovery through the real helper needs its own test.
 
 ### What the client keeps
 
@@ -249,7 +304,7 @@ one request and one reply:
   own TCP/FIPS service on port `39020` with the capability
   `hashtree.paid-blob/1`, beside the free blob service (`hashtree.blob/1`,
   port `39018`), which is untouched. See [Over FIPS](#over-fips).
-- **BitTorrent (BEP 10)**: advertise `ht_pay` in the extended handshake `m`
+- **BitTorrent (proposed BEP 10 extension)**: advertise `ht_pay` in the extended handshake `m`
   dictionary; each message is the payload of one extended message, which
   already has the same length prefix. Two uses:
   - *Blob mode*: `get`/`data` carry any hash-named block. A BitTorrent v2
@@ -367,22 +422,57 @@ amount, verify the hash, and count a payment without valid data as a loss
 against that server. There is no account and nothing to recover; the loss is
 at most one blob's price per attempt.
 
-## Paying for availability, not for retrieval
+## Selling storage quota
 
-Pay-to-retrieve rewards serving what is asked for. It does not reward keeping
-data that nobody asks for. Durabit (2023, not built) addresses that for
-torrents: a sponsor locks bitcoin in pre-signed, timelocked payouts to a
-Chaumian mint, and the mint issues ecash each period to the seeders it finds
-serving the torrent. Its weak point is the mint, which must be trusted to pay
-out and to judge who really seeds.
+**Proposed first product.** A host could sell an uploader 10 GiB of logical
+capacity for seven days at one quoted price. The buyer can fill, release and
+reuse that space during the term. The host can price idle capacity into the
+offer. Billing actual retained byte-hours would instead need a durable usage
+history, rules for partial periods and a bill the buyer can reconcile.
+Start with fixed terms and revisit metering when a buyer needs it.
 
-The closest fit here needs no new exchange. An account id is a bearer
-credential, so a publisher can fund an account at a provider and hand the id
-to readers: retrieval is then paid by the publisher. And a sponsor who wants
-data kept can do what the Durabit mint does without being a mint: fetch
-randomly chosen blobs of the tree through a paid route now and then. Each
-hash-verified reply is a proof that the provider still has that blob, and the
-payment for it is the reward. Neither is built or tested as such.
+- **Purchase.** Bind a quote to the provider, uploader, allocation, byte
+  limit, price, validity, term and restore terms. Reserve the offered
+  capacity before accepting funds, including capacity sold but still unused.
+  Record a purchase id before settlement. Replays return the original grant
+  and expiry. A crash after redemption must resume activation of that same
+  grant. Renewals require a new authorization for the quoted price.
+- **Upload.** A paid grant authorizes ordinary signed Blossom uploads. Each
+  distinct hash consumes its full logical size once in that grant. Concurrent
+  uploads reserve quota before admission. A retry of an existing claim costs
+  zero additional bytes. Two grants can retain the same ciphertext in one
+  physical store. Each keeps its full logical usage when the other releases
+  its claim. The host accounts for physical headroom separately. A newly
+  discovered duplicate must never change a customer's bill.
+- **Restore and expiry.** State the included restore allowance and any
+  egress price before purchase. A short first term limits prepaid exposure.
+  Verify restores directly from this provider with an empty client cache.
+  At expiry, close admission and honor the quoted restore grace period.
+  After grace, release only this grant's claims. Other grants and local pins
+  continue to protect their bytes. Read audiences remain an endpoint policy.
+- **Ownership.** Put grant admission, quota reservations, expiry and retention
+  in reusable Hashtree code above the storage adapters. The node connects a
+  settled purchase to a grant and exposes its terms and usage. Implement
+  durable wallet operations and fee enforcement in `cashu-service`.
+  Reuse payment and recovery interfaces where their guarantees match. Lease
+  purchases have their own operation ids and accounting. Silently debiting a
+  retrieval balance for a lease would appear to the buyer as money lost on
+  undelivered blobs. Drive owns plan selection, renewal consent, reminders,
+  keys and restoration. Another storefront can use the same node interface.
+
+An acceptance test sells two grants backed by one store, retries a purchase
+after a lost reply, and uploads the same ciphertext from both accounts. Check
+one payment for that purchase, one physical body, and independent quota use.
+Expire one grant while the node is stopped. After restart the other buyer
+can restore, the expired grant obeys its grace terms, and an over-capacity
+sale fails before consuming funds.
+
+A sponsor could also pay for occasional verified reads, or give readers a
+dedicated, bounded bearer balance on a carrier that accepts it. These are
+proposed ways to subsidize retrieval. A sample demonstrates service at that
+instant, even if the provider fetched upstream. It cannot establish storage
+throughout a lease or an independent backup copy. The client keeps its keys
+and chooses independently operated replicas. See the [Blossom retention contract](blossom-reconciliation-and-large-fetch-plan.md#backup-retention-on-an-htree-node).
 
 ## Provider ledger
 
@@ -407,7 +497,7 @@ What a crash leaves, by the point it hits:
 |---|---|
 | before the redemption is recorded | nothing happened; the token is unspent |
 | after that, before the mint redeemed | the client's `pay` redeems it |
-| after the mint redeemed, before the credit is written | the mint refuses the token; the provider asks its wallet (`PaymentReceiver::already_received`) and credits what it received |
+| after the mint redeemed, before the credit is written | a receiver with durable receipt lookup can recover the credit. The current daemon adapter cannot confirm the receipt. |
 | after the credit is written | the client's `pay` is answered from the record |
 
 A token with an open redemption stays with the payment that started it; no
@@ -450,7 +540,8 @@ side for browsers and workers: the same messages, `PaidBuyer`, `PaidBlobRoute`,
 wallet interface, `SpendingLimit` and `LimitedWallet`, with a transport
 interface that carries one request and one reply and `HttpPaidBlobTransport`
 as its first carrier. It has no selling side and is not in the worker's
-default route set.
+default route set. A TypeScript caller sequences free reads before paid reads
+explicitly. The automatic paid tier described above is part of the Rust router.
 
 It carries a fresh token with the next `get`, names no account on a carrier
 that authenticates it, passes the hop budget on and hands a quote's lock key
@@ -492,22 +583,39 @@ Hashtree glue, about 300 lines: `PaidBlobProvider` (reads blobs from a
 buyer, sends `get`, checks SHA-256). `tests/gate_mode.rs` drives the seller and
 buyer with SHA-1 names and no `BlobRoute` at all.
 
-A BitTorrent v1 implementation is better done as its own task. It would add:
+### BitTorrent interoperability
 
-- A BEP 10 extension in the libtorrent bridge of `hashtree-bittorrent`, which
-  has no peer-plugin hooks today: advertise `ht_pay`, pass extended messages to
-  and from the seller and buyer.
-- Seeder glue: keep a peer choked until `PaidSeller::charge` says `Charged`,
-  with one account per connection. Charge per piece, not per 16 KiB request,
-  because SHA-1 verifies only whole pieces.
-- Downloader glue: answer a `quote` through `PaidBuyer`, call `delivered` when
-  a piece passes its hash check and `undelivered` when it fails. A v1 piece can
-  come from several peers, so a failed piece must be attributed to the peer
-  that sent the bad blocks before anyone is blamed.
-- A decision on account secrecy: BitTorrent connections are not authenticated,
-  so balances should stay small, with no grace.
-- Interoperability tests against an ordinary client that ignores the
-  extension.
+The optional libtorrent bridge already reads and seeds v1, v2 and hybrid
+torrents with ordinary clients. Its reference-client tests exercise real
+piece transfers. The payment crate's gate-mode test uses an in-process
+payment channel and synthetic SHA-1 piece names. Negotiating a paid
+transfer between two BitTorrent peers is still proposed. See the
+[adapter](torrent-bridge-plan.md), [reference-client tests](../rust/crates/hashtree-bittorrent/tests/interop.rs)
+and [gate-mode test](../rust/crates/hashtree-paid-retrieval/tests/gate_mode.rs).
+
+- Keep payment optional per peer. Advertise `ht_pay` through the BEP 10
+  extended handshake. Send payment messages only after the peer advertises
+  support, using the extension id it chose. Free seeding and downloading
+  continue with ordinary clients. A paid-only seeder can leave a legacy
+  peer choked. Preserve torrent metadata, infohashes and standard
+  `request`/`piece` messages. [BEP 10](https://www.bittorrent.org/beps/bep_0010.html)
+- Start with one complete v1 piece from one paid seeder, verified against the
+  torrent's SHA-1 piece hash. A buyer can then attribute that delivery and
+  debit to the same seller. The seeder must admit requests only for purchased
+  pieces, since unchoking a connection permits requests for other pieces too.
+  A v2 extension can sell a block if the buyer
+  verifies its SHA-256 leaf against the torrent's trusted Merkle root.
+  Bind the offer to its torrent, piece or block, length and seller. A torrent
+  peer id alone authenticates neither a wallet nor a creditor. Require a
+  protected payment channel before sending a bearer credential and use zero
+  grace for strangers. [BEP 3](https://www.bittorrent.org/beps/bep_0003.html)
+  and [BEP 52](https://www.bittorrent.org/beps/bep_0052.html)
+- Keep the stock-client transfer tests as a release check. Add a mixed swarm
+  with two extension-aware peers and a stock client. The aware peers must
+  complete one negotiated, hash-verified paid piece and recover a lost
+  reply with one debit. The stock client must complete a free transfer
+  without payment messages. Exercise both outcomes on the wire before
+  advertising paid BitTorrent support.
 
 ## Shared with fips pay-to-relay
 
@@ -714,8 +822,8 @@ runs, instead of racing it: stop the daemon first.
 - A wallet that can say what it received earlier. `CashuReceiver` cannot:
   `cashu_service::CashuPaymentClient` has no such call. Until it has one, a
   token that the mint redeemed right before a provider crash is not credited
-  after the restart; the open redemption stays in the ledger for the operator
-  to settle by hand.
+  after restart. A rejected retry can close the pending redemption. Operator
+  investigation may need the wallet's records.
 - Discovery of paid providers beyond the same host, and selection among
   several of them.
 - The HTTP 402 face ([Over HTTP](#over-http)). It waits for the rework of the
