@@ -1009,6 +1009,61 @@ pub(crate) enum StorageCommands {
         #[command(subcommand)]
         command: PoolCommands,
     },
+    /// Show configured storage buckets and physical store capacity
+    Buckets {
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage operator-issued storage quota grants
+    Grant {
+        #[command(subcommand)]
+        command: GrantCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum GrantCommands {
+    /// Issue an operator-authorized logical quota grant for a Blossom uploader
+    Issue {
+        /// Uploader npub or 64-char hex pubkey
+        #[arg(long)]
+        npub: String,
+        /// Logical byte quota allocated to this grant
+        #[arg(long)]
+        quota_bytes: u64,
+        /// Target hosted bucket name (default: hosted)
+        #[arg(long, default_value = "hosted")]
+        bucket: String,
+        /// Optional explicit grant ID
+        #[arg(long)]
+        grant_id: Option<String>,
+        /// Optional fixed term in seconds from now (omit for non-expiring operator grant)
+        #[arg(long)]
+        term_secs: Option<u64>,
+        /// Restore grace period in seconds after expiry (default: 86400)
+        #[arg(long, default_value_t = 86_400)]
+        grace_secs: u64,
+        /// Optional operator note
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// List storage quota grants
+    List {
+        /// Filter by uploader npub or 64-char hex pubkey
+        #[arg(long)]
+        npub: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke an existing storage quota grant
+    Revoke {
+        /// Grant ID to revoke
+        grant_id: String,
+    },
+    /// Sweep expired/revoked grants past grace and release unclaimed blobs
+    Sweep,
 }
 
 #[derive(Subcommand)]

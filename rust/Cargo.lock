@@ -3697,6 +3697,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "hashtree-buckets"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "hashtree-core",
+ "hex",
+ "libc",
+ "rand 0.8.6",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "hashtree-cashu-cli"
 version = "0.3.3"
 dependencies = [
@@ -3727,6 +3743,7 @@ dependencies = [
  "git-remote-htree",
  "hashtree-bittorrent",
  "hashtree-blossom",
+ "hashtree-buckets",
  "hashtree-config",
  "hashtree-core",
  "hashtree-fips-credit-link",

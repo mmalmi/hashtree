@@ -241,6 +241,7 @@ impl HashtreeServer {
         Self {
             state: AppState {
                 store,
+                buckets: None,
                 auth: None,
                 daemon_started_at: current_unix_secs(),
                 peer_mode: crate::config::ServerMode::Normal,
@@ -366,6 +367,11 @@ impl HashtreeServer {
     ) -> Self {
         self.state.paid_reads = paid.http_read_router();
         self.state.paid_retrieval = Some(paid);
+        self
+    }
+
+    pub fn with_buckets(mut self, buckets: Arc<hashtree_buckets::BucketManager>) -> Self {
+        self.state.buckets = Some(buckets);
         self
     }
 

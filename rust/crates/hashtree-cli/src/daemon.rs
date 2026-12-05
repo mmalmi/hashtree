@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 use tower_http::cors::CorsLayer;
 
 use crate::config::{ensure_keys, ensure_keys_in, parse_npub, pubkey_bytes, Config};
-use crate::eviction::{spawn_background_eviction_task, BACKGROUND_EVICTION_INTERVAL};
+use crate::eviction::BACKGROUND_EVICTION_INTERVAL;
 use crate::nostr_relay::{NostrRelay, NostrRelayConfig};
 use crate::server::{AppState, HashtreeServer};
 use crate::socialgraph;
@@ -715,6 +715,19 @@ pub async fn start_embedded(opts: EmbeddedDaemonOptions) -> Result<EmbeddedDaemo
     )
     .await?;
 
+    let buckets = if store.is_pool_audit_read_only() {
+        None
+    } else {
+        let manager = Arc::new(crate::storage_buckets::open_bucket_manager(
+            &opts.data_dir,
+            &config.storage,
+        )?);
+        let _ = crate::storage_buckets::run_bucket_expiry_sweep(
+            manager.as_ref(),
+            store.as_ref(),
+        )?;
+        Some(manager)
+    };
     let mut server = HashtreeServer::new(Arc::clone(&store), opts.bind_address.clone())
         .with_server_mode(config.server.mode)
         .with_hash_get_enabled(config.server.mode.hash_get_enabled())
@@ -761,6 +774,9 @@ pub async fn start_embedded(opts: EmbeddedDaemonOptions) -> Result<EmbeddedDaemo
     if let Some(paid) = &paid_retrieval {
         server = server.with_paid_retrieval(paid.clone());
     }
+    if let Some(buckets) = &buckets {
+        server = server.with_buckets(Arc::clone(buckets));
+    }
 
     if let Some(extra) = opts.extra_routes {
         server = server.with_extra_routes(extra);
@@ -774,8 +790,9 @@ pub async fn start_embedded(opts: EmbeddedDaemonOptions) -> Result<EmbeddedDaemo
             "Pool audit-serving read-only mode: embedded background eviction remains stopped"
         );
     } else {
-        spawn_background_eviction_task(
+        crate::eviction::spawn_background_eviction_task_with_buckets(
             Arc::clone(&store),
+            buckets.clone(),
             BACKGROUND_EVICTION_INTERVAL,
             "embedded daemon",
         );

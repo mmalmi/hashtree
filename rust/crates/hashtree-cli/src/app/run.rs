@@ -5,7 +5,7 @@ use hashtree_cli::config::{
     pubkey_bytes,
 };
 use hashtree_cli::{
-    spawn_background_eviction_task, Config, FetchConfig, FetchProgress, Fetcher, HashtreeServer,
+    Config, FetchConfig, FetchProgress, Fetcher, HashtreeServer,
     HashtreeStore, NostrKeys, NostrResolverConfig, NostrRootResolver, NostrToBech32, RootResolver,
     BACKGROUND_EVICTION_INTERVAL, PRIORITY_OTHER,
 };
@@ -23,7 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::add::{run_add, AddOptions};
 use super::args::{
-    Cli, Commands, IssueCommands, MirrorCommands, NostrIndexCommands, PoolCommands,
+    Cli, Commands, GrantCommands, IssueCommands, MirrorCommands, NostrIndexCommands, PoolCommands,
     PoolMigrationControllerArgs, PrCommands, PwaCommands, ReleaseCommands, SocialGraphCommands,
     SocialGraphIndexArgs, StorageCommands,
 };
@@ -684,6 +684,20 @@ fn run_command(
             )
             .await?;
 
+            let buckets = if pool_audit_read_only {
+                None
+            } else {
+                let manager = Arc::new(hashtree_cli::storage_buckets::open_bucket_manager(
+                    &data_dir,
+                    &config.storage,
+                )?);
+                let _ = hashtree_cli::storage_buckets::run_bucket_expiry_sweep(
+                    manager.as_ref(),
+                    store.as_ref(),
+                )?;
+                Some(manager)
+            };
+
             // Set up server with allowed pubkeys for blossom write access
             let mut server = HashtreeServer::new(Arc::clone(&store), bind_address.clone())
                 .with_server_mode(config.server.mode)
@@ -733,6 +747,9 @@ fn run_command(
             }
             if let Some(paid) = &paid_retrieval {
                 server = server.with_paid_retrieval(paid.clone());
+            }
+            if let Some(buckets) = &buckets {
+                server = server.with_buckets(Arc::clone(buckets));
             }
 
             let background_services_controller = match (graph_store, social_graph_store.as_ref()) {
@@ -880,11 +897,14 @@ fn run_command(
                 );
                 None
             } else {
-                Some(spawn_background_eviction_task(
-                    Arc::clone(&store),
-                    BACKGROUND_EVICTION_INTERVAL,
-                    "daemon",
-                ))
+                Some(
+                    hashtree_cli::eviction::spawn_background_eviction_task_with_buckets(
+                        Arc::clone(&store),
+                        buckets.clone(),
+                        BACKGROUND_EVICTION_INTERVAL,
+                        "daemon",
+                    ),
+                )
             };
 
             match server_handle.await {
@@ -2461,6 +2481,136 @@ fn run_command(
                 }
                 StorageCommands::Pool { command } => {
                     run_pool_command(&data_dir, command)?;
+                }
+                StorageCommands::Buckets { json } => {
+                    let buckets = hashtree_cli::storage_buckets::open_bucket_manager(
+                        &data_dir,
+                        &config.storage,
+                    )?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &hashtree_cli::storage_buckets::buckets_status_json(&buckets)
+                            )?
+                        );
+                    } else {
+                        println!("Physical stores:");
+                        for store in buckets.list_stores() {
+                            let avail = store
+                                .available_sellable_bytes
+                                .map(format_bytes)
+                                .unwrap_or_else(|| "unbounded".to_string());
+                            println!(
+                                "  - {}  cap={}  allocated={}  quoted={}  available={}",
+                                store.store_id,
+                                if store.capacity_bytes == 0 {
+                                    "unbounded".to_string()
+                                } else {
+                                    format_bytes(store.capacity_bytes)
+                                },
+                                format_bytes(store.allocated_grant_bytes),
+                                format_bytes(store.quoted_reserved_bytes),
+                                avail,
+                            );
+                        }
+                        println!("Buckets:");
+                        for bucket in buckets.list_buckets() {
+                            println!(
+                                "  - {}  store={}  role={:?}  audience={:?}  encrypted={}  used={}  allocated={}  active_grants={}",
+                                bucket.name,
+                                bucket.store_id,
+                                bucket.role,
+                                bucket.read_audience,
+                                bucket.require_encrypted,
+                                format_bytes(bucket.logical_used_bytes),
+                                format_bytes(bucket.allocated_quota_bytes),
+                                bucket.active_grants,
+                            );
+                        }
+                    }
+                }
+                StorageCommands::Grant { command } => {
+                    let buckets = hashtree_cli::storage_buckets::open_bucket_manager(
+                        &data_dir,
+                        &config.storage,
+                    )?;
+                    match command {
+                        GrantCommands::Issue {
+                            npub,
+                            quota_bytes,
+                            bucket,
+                            grant_id,
+                            term_secs,
+                            grace_secs,
+                            note,
+                        } => {
+                            let owner = hashtree_cli::storage_buckets::parse_pubkey_32(&npub)?;
+                            let now = buckets.now_unix_secs();
+                            let expires_at = term_secs.map(|secs| now.saturating_add(secs));
+                            let terms = hashtree_buckets::RestoreTerms {
+                                grace_secs,
+                                ..hashtree_buckets::RestoreTerms::default()
+                            };
+                            let grant = buckets.issue_operator_grant(
+                                grant_id,
+                                &bucket,
+                                owner,
+                                quota_bytes,
+                                expires_at,
+                                terms,
+                                note,
+                            )?;
+                            println!("{}", serde_json::to_string_pretty(&grant)?);
+                        }
+                        GrantCommands::List { npub, json } => {
+                            let owner = npub
+                                .as_deref()
+                                .map(hashtree_cli::storage_buckets::parse_pubkey_32)
+                                .transpose()?;
+                            let grants = buckets.list_grants(owner);
+                            if json {
+                                println!("{}", serde_json::to_string_pretty(&grants)?);
+                            } else if grants.is_empty() {
+                                println!("No storage grants.");
+                            } else {
+                                for grant in grants {
+                                    println!(
+                                        "{}  bucket={}  owner={}  state={:?}  used={}/{}  claims={}  expires={:?}",
+                                        grant.grant_id,
+                                        grant.bucket,
+                                        &grant.owner_pubkey[..16],
+                                        grant.state,
+                                        format_bytes(grant.used_bytes),
+                                        format_bytes(grant.quota_bytes),
+                                        grant.claim_count,
+                                        grant.expires_at,
+                                    );
+                                }
+                            }
+                        }
+                        GrantCommands::Revoke { grant_id } => {
+                            let grant = buckets.revoke_grant(&grant_id)?;
+                            println!("Revoked grant {}", grant.grant_id);
+                        }
+                        GrantCommands::Sweep => {
+                            let max_size_bytes = config.storage.max_size_gb * 1024 * 1024 * 1024;
+                            let store = HashtreeStore::with_options(
+                                &data_dir,
+                                config.storage.s3.as_ref(),
+                                max_size_bytes,
+                            )?;
+                            let report = hashtree_cli::storage_buckets::run_bucket_expiry_sweep(
+                                &buckets, &store,
+                            )?;
+                            println!(
+                                "Swept {} expired grant(s), released {} owner claim(s), {} unclaimed hash(es)",
+                                report.expired_grant_ids.len(),
+                                report.released_owner_hashes.len(),
+                                report.unclaimed_hashes.len(),
+                            );
+                        }
+                    }
                 }
             }
         }),

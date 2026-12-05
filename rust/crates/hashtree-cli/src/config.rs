@@ -256,6 +256,20 @@ pub struct StorageConfig {
     /// Optional S3/R2 backend for blob storage
     #[serde(default)]
     pub s3: Option<S3Config>,
+    /// Physical headroom reserved for non-hosted (`own` / `cache`) buckets in GB.
+    #[serde(default)]
+    pub reserved_non_hosted_gb: u64,
+    /// Optional explicit physical stores beyond `"default"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stores: Vec<hashtree_buckets::PhysicalStoreConfig>,
+    /// Optional named logical allocations (`cache`, `own`, `hosted`) pointing
+    /// at physical stores. When empty, defaults map onto `"default"` in place.
+    /// Broad general policy DSLs remain deferred beyond v1.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buckets: Vec<hashtree_buckets::BucketConfig>,
+    /// Optional fixed-term prepaid logical storage lease plans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leases: Option<hashtree_buckets::LeaseOfferConfig>,
 }
 
 /// S3-compatible storage configuration (works with AWS S3, Cloudflare R2, MinIO, etc.)
@@ -802,6 +816,10 @@ impl Default for StorageConfig {
             max_size_gb: default_max_size_gb(),
             evict_orphans: default_storage_evict_orphans(),
             s3: None,
+            reserved_non_hosted_gb: 0,
+            stores: Vec::new(),
+            buckets: Vec::new(),
+            leases: None,
         }
     }
 }

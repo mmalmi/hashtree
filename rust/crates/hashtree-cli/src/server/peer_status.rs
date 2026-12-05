@@ -171,10 +171,12 @@ pub(super) async fn daemon_status(
     #[cfg(feature = "lmdb")]
     let storage = json!({
         "pool_read_fallback": state.store.pool_read_fallback_status(),
+        "buckets": state.buckets.as_deref().map(crate::storage_buckets::buckets_status_json),
     });
     #[cfg(not(feature = "lmdb"))]
     let storage = json!({
         "pool_read_fallback": Value::Null,
+        "buckets": state.buckets.as_deref().map(crate::storage_buckets::buckets_status_json),
     });
 
     Json(json!({

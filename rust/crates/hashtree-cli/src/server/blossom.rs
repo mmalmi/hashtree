@@ -467,6 +467,42 @@ fn sanitize_reason_header(reason: &str) -> String {
         .collect()
 }
 
+fn bucket_error_response(error: hashtree_buckets::BucketError) -> Response<Body> {
+    let status = match &error {
+        hashtree_buckets::BucketError::QuotaExceeded { .. }
+        | hashtree_buckets::BucketError::PhysicalCapacityExceeded { .. } => {
+            StatusCode::INSUFFICIENT_STORAGE
+        }
+        hashtree_buckets::BucketError::GrantInGrace
+        | hashtree_buckets::BucketError::GrantExpired
+        | hashtree_buckets::BucketError::NoActiveGrant => StatusCode::FORBIDDEN,
+        hashtree_buckets::BucketError::EncryptionRequired => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    blossom_json_error(status, error.to_string())
+}
+
+pub(super) fn optional_blossom_get_caller(headers: &HeaderMap, sha256_hex: &str) -> Option<[u8; 32]> {
+    if !headers.contains_key(header::AUTHORIZATION) {
+        return None;
+    }
+    let auth = verify_blossom_auth(headers, "get", Some(sha256_hex)).ok()?;
+    from_hex(&auth.pubkey).ok()
+}
+
+fn bucket_allows_blossom_read(
+    state: &AppState,
+    hash: &[u8; 32],
+    headers: Option<&HeaderMap>,
+    sha256_hex: &str,
+) -> bool {
+    let Some(buckets) = state.buckets.as_deref() else {
+        return true;
+    };
+    let caller = headers.and_then(|h| optional_blossom_get_caller(h, sha256_hex));
+    buckets.allows_read(hash, caller, hashtree_buckets::ReadEndpoint::Blossom)
+}
+
 fn blossom_json_error(status: StatusCode, reason: impl Into<String>) -> Response<Body> {
     let reason = reason.into();
     let header_reason = sanitize_reason_header(&reason);
@@ -1011,7 +1047,12 @@ pub async fn upload_check(
     let present_unique: HashSet<[u8; 32]> = unique
         .into_iter()
         .zip(existing)
-        .filter_map(|(hash, present)| present.then_some(hash))
+        .filter_map(|(hash, present)| {
+            let readable = state.buckets.as_deref().is_none_or(|buckets| {
+                buckets.allows_read(&hash, None, hashtree_buckets::ReadEndpoint::Blossom)
+            });
+            (present && readable).then_some(hash)
+        })
         .collect();
     let present_bits: Vec<bool> = requested
         .iter()
@@ -1038,7 +1079,7 @@ pub async fn head_blob(
     Path(id): Path<String>,
     _: axum::extract::ConnectInfo<std::net::SocketAddr>,
 ) -> impl IntoResponse {
-    head_blob_response(state, id, false).await
+    head_blob_response(state, id, None, false).await
 }
 
 /// HEAD /<sha256> - Check if blob exists. Source diagnostics are included
@@ -1050,10 +1091,15 @@ pub async fn head_blob_with_headers(
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
 ) -> impl IntoResponse {
     let show_source = super::local_access::is_direct_loopback(peer.ip(), &headers);
-    head_blob_response(state, id, show_source).await
+    head_blob_response(state, id, Some(headers), show_source).await
 }
 
-async fn head_blob_response(state: AppState, id: String, show_source: bool) -> impl IntoResponse {
+async fn head_blob_response(
+    state: AppState,
+    id: String,
+    headers: Option<axum::http::HeaderMap>,
+    show_source: bool,
+) -> impl IntoResponse {
     let (hash_part, ext) = parse_hash_and_extension(&id);
 
     if !is_valid_sha256(hash_part) {
@@ -1077,6 +1123,16 @@ async fn head_blob_response(state: AppState, id: String, show_source: bool) -> i
                 .unwrap();
         }
     };
+
+    if !bucket_allows_blossom_read(&state, &sha256_bytes, headers.as_ref(), &sha256_hex) {
+        return Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(header::CACHE_CONTROL, NOT_FOUND_CACHE_CONTROL)
+            .header("X-Reason", "Blob not found")
+            .body(Body::empty())
+            .unwrap();
+    }
 
     // Blossom HEAD only needs metadata; avoid reading the full blob body just to
     // answer cache probes and CDN revalidation. The read permit keeps CDN probe
@@ -1745,9 +1801,53 @@ pub async fn upload_blob(
         .unwrap_or("application/octet-stream")
         .to_string();
 
-    // Check write access: either in allowed_npubs/social graph OR public_writes is enabled.
+    // Convert pubkey hex to bytes early so bucket grants can participate in admission.
+    let pubkey_bytes = match from_hex(&auth.pubkey) {
+        Ok(b) => b,
+        Err(_) => {
+            return Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header("X-Reason", "Invalid pubkey format")
+                .body(Body::empty())
+                .unwrap();
+        }
+    };
+
+    let preferred_bucket = first_header_value(&headers, "x-hashtree-bucket");
+    let has_active_grant = state
+        .buckets
+        .as_deref()
+        .is_some_and(|b| b.has_active_grant(&pubkey_bytes));
+    let has_any_grant = state
+        .buckets
+        .as_deref()
+        .is_some_and(|b| b.has_any_grant(&pubkey_bytes));
+
+    // Check write access: allowed_npubs/social graph, active storage grant, or public_writes.
     let is_allowed_author = is_allowed_write_author(&state, &auth.pubkey);
-    let can_upload = can_accept_upload_author(&state, &auth.pubkey);
+    let use_grant_quota = state.buckets.is_some()
+        && (has_any_grant || preferred_bucket.is_some());
+    let track_ownership = is_allowed_author || has_active_grant;
+
+    if !is_allowed_author && has_any_grant && !has_active_grant {
+        // Reserve-check returns exact GrantInGrace / GrantExpired reason rather than
+        // silently downgrading a backup uploader into disposable cache.
+        if let Some(buckets) = state.buckets.as_deref() {
+            if let Err(err) = buckets.reserve_upload(
+                pubkey_bytes,
+                [0u8; 32],
+                body.len() as u64,
+                preferred_bucket.as_deref(),
+                true,
+            ) {
+                return bucket_error_response(err);
+            }
+        }
+        return blossom_json_error(StatusCode::FORBIDDEN, "Storage grant is not active");
+    }
+
+    let can_upload = track_ownership || can_accept_upload_author(&state, &auth.pubkey);
     if !can_upload {
         let _ = check_write_access(&state, &auth.pubkey);
         return Response::builder()
@@ -1787,20 +1887,27 @@ pub async fn upload_blob(
             .unwrap();
     }
 
-    // Convert pubkey hex to bytes
-    let pubkey_bytes = match from_hex(&auth.pubkey) {
-        Ok(b) => b,
-        Err(_) => {
-            return Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                .header("X-Reason", "Invalid pubkey format")
-                .body(Body::empty())
-                .unwrap();
+    let size = body.len() as u64;
+    let is_encrypted_payload =
+        is_chk_content_type(&content_type) && validate_untrusted_blob(&body, true).is_ok();
+    let grant_reservation = if use_grant_quota {
+        let Some(buckets) = state.buckets.as_deref() else {
+            return blossom_json_error(StatusCode::INTERNAL_SERVER_ERROR, "Bucket manager missing");
+        };
+        match buckets.reserve_upload(
+            pubkey_bytes,
+            sha256_hash,
+            size,
+            preferred_bucket.as_deref(),
+            is_encrypted_payload,
+        ) {
+            Ok(reservation) => Some(reservation),
+            Err(err) => return bucket_error_response(err),
         }
+    } else {
+        None
     };
 
-    let size = body.len() as u64;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -1809,7 +1916,7 @@ pub async fn upload_blob(
 
     // A backup receipt covers the writer's retention claim as well as the bytes.
     // Only disposable cache uploads can share a hash-only background write.
-    if state.optimistic_blossom_uploads && !is_allowed_author {
+    if state.optimistic_blossom_uploads && !track_ownership {
         if optimistic_upload_is_inflight(&sha256_hex) {
             return upload_descriptor_response(StatusCode::ACCEPTED, &descriptor);
         }
@@ -1889,12 +1996,25 @@ pub async fn upload_blob(
         &state,
         body.clone(),
         pubkey_bytes,
-        is_allowed_author,
+        track_ownership,
     )
     .await;
 
     match store_result {
         Ok(inserted) => {
+            if let (Some(buckets), Some(reservation)) =
+                (state.buckets.as_deref(), grant_reservation)
+            {
+                if let Err(err) = buckets.commit_upload(reservation) {
+                    let keep_bytes = buckets.has_any_claim(&sha256_hash);
+                    let _ = state.store.delete_blossom_blob_preserving(
+                        &sha256_hash,
+                        &pubkey_bytes,
+                        keep_bytes,
+                    );
+                    return bucket_error_response(err);
+                }
+            }
             if inserted {
                 if let Some(replication) = prepare_blossom_upload_replication(&state, body.len()) {
                     let replication_item = replica_item(
@@ -2092,17 +2212,35 @@ async fn upload_decoded_blob_batch(
 
     let auth_ms = started_at.elapsed().as_millis();
 
-    let is_allowed_author = is_allowed_write_author(&state, &auth.pubkey);
-    let can_upload = can_accept_upload_author(&state, &auth.pubkey);
-    if !can_upload {
-        let _ = check_write_access(&state, &auth.pubkey);
-        return blossom_json_error(StatusCode::FORBIDDEN, "Write access denied");
-    }
-
     let pubkey_bytes = match from_hex(&auth.pubkey) {
         Ok(bytes) => bytes,
         Err(_) => return blossom_json_error(StatusCode::BAD_REQUEST, "Invalid pubkey format"),
     };
+
+    let preferred_bucket = first_header_value(&headers, "x-hashtree-bucket");
+    let has_active_grant = state
+        .buckets
+        .as_deref()
+        .is_some_and(|b| b.has_active_grant(&pubkey_bytes));
+    let has_any_grant = state
+        .buckets
+        .as_deref()
+        .is_some_and(|b| b.has_any_grant(&pubkey_bytes));
+
+    let is_allowed_author = is_allowed_write_author(&state, &auth.pubkey);
+    let use_grant_quota = state.buckets.is_some()
+        && (has_any_grant || preferred_bucket.is_some());
+    let track_ownership = is_allowed_author || has_active_grant;
+
+    if !is_allowed_author && has_any_grant && !has_active_grant {
+        return blossom_json_error(StatusCode::FORBIDDEN, "Storage grant is not active");
+    }
+
+    let can_upload = track_ownership || can_accept_upload_author(&state, &auth.pubkey);
+    if !can_upload {
+        let _ = check_write_access(&state, &auth.pubkey);
+        return blossom_json_error(StatusCode::FORBIDDEN, "Write access denied");
+    }
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2198,10 +2336,34 @@ async fn upload_decoded_blob_batch(
     }
     let prepare_ms = started_at.elapsed().as_millis();
 
+    let grant_reservations = if use_grant_quota {
+        let Some(buckets) = state.buckets.as_deref() else {
+            return blossom_json_error(StatusCode::INTERNAL_SERVER_ERROR, "Bucket manager missing");
+        };
+        let all_encrypted = items.iter().zip(replica_specs.iter()).all(|((_, data), (_, ct))| {
+            is_chk_content_type(ct) && validate_untrusted_blob(data, true).is_ok()
+        });
+        let sizes: Vec<([u8; 32], u64)> = items
+            .iter()
+            .map(|(hash, data)| (*hash, data.len() as u64))
+            .collect();
+        match buckets.reserve_upload_batch(
+            pubkey_bytes,
+            &sizes,
+            preferred_bucket.as_deref(),
+            all_encrypted,
+        ) {
+            Ok(reservations) => Some(reservations),
+            Err(err) => return bucket_error_response(err),
+        }
+    } else {
+        None
+    };
+
     let store = state.store.clone();
     let store_started = Instant::now();
     let stored = run_blob_write(move || {
-        let report = if is_allowed_author {
+        let report = if track_ownership {
             store.put_owned_blobs_report(&items, &pubkey_bytes)
         } else {
             store.put_cached_blobs_report(&items)
@@ -2215,6 +2377,13 @@ async fn upload_decoded_blob_batch(
 
     match stored {
         Ok(Ok((report, items))) => {
+            if let (Some(buckets), Some(reservations)) =
+                (state.buckets.as_deref(), grant_reservations)
+            {
+                if let Err(err) = buckets.commit_upload_batch(reservations) {
+                    return bucket_error_response(err);
+                }
+            }
             for ((sha256_hex, _), (_, data)) in replica_specs.iter().zip(&items) {
                 state
                     .blob_cache
@@ -2438,10 +2607,22 @@ pub async fn delete_blob(
         }
     }
 
-    // Remove this user's ownership (blob only deleted when no owners remain)
+    // Remove this user's ownership and bucket grant claim (blob only deleted
+    // when no owners, grants, local pins, or indexed tree refs remain).
     let store = state.store.clone();
+    let buckets = state.buckets.clone();
     let blob_cache = state.blob_cache.clone();
-    match run_blob_write(move || store.delete_blossom_blob(&sha256_bytes, &pubkey_bytes)).await {
+    match run_blob_write(move || {
+        let keep_bytes = if let Some(buckets) = buckets.as_deref() {
+            buckets.release_owner_claim(pubkey_bytes, sha256_bytes, None)?;
+            buckets.has_any_claim(&sha256_bytes)
+        } else {
+            false
+        };
+        store.delete_blossom_blob_preserving(&sha256_bytes, &pubkey_bytes, keep_bytes)
+    })
+    .await
+    {
         Ok(Ok(fully_deleted)) => {
             if fully_deleted {
                 blob_cache.remove(&sha256_hex);
@@ -2777,6 +2958,7 @@ mod tests {
     fn test_app_state(store: Arc<HashtreeStore>) -> AppState {
         AppState {
             store,
+            buckets: None,
             auth: None,
             daemon_started_at: 1_700_000_000,
             peer_mode: crate::config::ServerMode::Normal,

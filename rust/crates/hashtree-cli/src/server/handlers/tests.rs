@@ -251,6 +251,7 @@ async fn serve_blob_batch_with_request_log_for_test(
 fn test_app_state(store: Arc<HashtreeStore>, upstream_blossom: Vec<String>) -> AppState {
     AppState {
         store,
+        buckets: None,
         auth: None,
         daemon_started_at: 1_700_000_000,
         peer_mode: crate::config::ServerMode::Normal,

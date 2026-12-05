@@ -3529,9 +3529,21 @@ impl HashtreeStore {
     }
 
     /// Remove a user's ownership of a blossom blob
-    /// Only deletes the actual blob when no owners remain
+    /// Only deletes the actual blob when no owners, pins, or tree refs remain
     /// Returns true if the blob was actually deleted (no owners left)
     pub fn delete_blossom_blob(&self, sha256: &[u8; 32], pubkey: &[u8; 32]) -> Result<bool> {
+        self.delete_blossom_blob_preserving(sha256, pubkey, false)
+    }
+
+    /// Same as [`Self::delete_blossom_blob`], additionally preserving the
+    /// physical blob bytes whenever `keep_bytes` is true (e.g., when another
+    /// bucket grant or private allocation still claims the hash).
+    pub fn delete_blossom_blob_preserving(
+        &self,
+        sha256: &[u8; 32],
+        pubkey: &[u8; 32],
+        keep_bytes: bool,
+    ) -> Result<bool> {
         let _claim_guard = self.lock_blossom_claims(blossom_claims::Access::Release)?;
         let key = Self::blob_owner_key(sha256, pubkey);
         let mut wtxn = self.env.write_txn()?;
@@ -3580,12 +3592,24 @@ impl HashtreeStore {
             }
         }
 
-        if has_other_owners {
+        let is_locally_pinned = self.pins.get(&wtxn, sha256.as_slice())?.is_some();
+        let has_tree_ref = self
+            .blob_trees
+            .prefix_iter(&wtxn, sha256.as_slice())?
+            .next()
+            .transpose()?
+            .is_some();
+
+        if keep_bytes || has_other_owners || is_locally_pinned || has_tree_ref {
             wtxn.commit()?;
             tracing::debug!(
-                "Removed {} from blob {} owners, other owners remain",
+                "Removed {} from blob {} owners, retaining bytes (keep_bytes={}, other_owners={}, pinned={}, tree_ref={})",
                 &to_hex(pubkey)[..8],
-                &sha256_hex[..8]
+                &sha256_hex[..8],
+                keep_bytes,
+                has_other_owners,
+                is_locally_pinned,
+                has_tree_ref
             );
             return Ok(false);
         }

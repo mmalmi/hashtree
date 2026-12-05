@@ -19,6 +19,7 @@ pub mod pwa;
 pub mod runtime_config;
 pub mod server;
 pub mod storage;
+pub mod storage_buckets;
 pub mod sync;
 
 pub mod root_events;

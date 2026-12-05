@@ -242,6 +242,8 @@ impl WsRelayState {
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<HashtreeStore>,
+    /// Reusable bucket, quota grant, and fixed-term storage lease manager.
+    pub buckets: Option<Arc<hashtree_buckets::BucketManager>>,
     pub auth: Option<Arc<AuthCredentials>>,
     /// Unix timestamp when this daemon state was created.
     pub daemon_started_at: u64,

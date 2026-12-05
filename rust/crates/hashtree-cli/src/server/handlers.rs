@@ -1258,6 +1258,14 @@ async fn serve_raw_blob_with_range(
         };
     }
 
+    if let Some(buckets) = state.buckets.as_deref() {
+        let hash_hex = to_hex(&hash);
+        let caller = super::blossom::optional_blossom_get_caller(&headers, &hash_hex);
+        if !buckets.allows_read(&hash, caller, hashtree_buckets::ReadEndpoint::Blossom) {
+            return not_found_response("Not found");
+        }
+    }
+
     let mut source = BlobSource::Local;
     let mut fetched_body = None;
     let mut local_read_error = false;
