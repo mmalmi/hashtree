@@ -1513,6 +1513,9 @@ fn test_handle_list_command() {
 
 #[test]
 fn test_handle_list_for_push_command() {
+    let _env_lock = ENV_LOCK.lock().expect("env lock");
+    // Local rebuild mode refuses force_upload, so keep it off here.
+    let _mode = EnvGuard::clear("HTREE_GIT_REBUILD_FROM_LOCAL");
     let mut config = Config::default();
     config.blossom.force_upload = true;
     let Some(mut helper) = create_test_helper_with_config(config) else {
@@ -1572,6 +1575,9 @@ fn test_unobserved_listing_does_not_skip_pre_push_remote_state_check() {
 
 #[test]
 fn test_for_push_allows_normal_push_to_replace_missing_remote_root() {
+    let _env_lock = ENV_LOCK.lock().expect("env lock");
+    // Local rebuild tests set this variable while holding ENV_LOCK.
+    let _mode = EnvGuard::clear("HTREE_GIT_REBUILD_FROM_LOCAL");
     let Some(mut helper) = create_test_helper() else {
         return;
     };
@@ -1605,6 +1611,9 @@ fn test_for_push_allows_normal_push_to_replace_missing_remote_root() {
 
 #[test]
 fn test_for_push_still_rejects_ambiguous_remote_read_failure() {
+    let _env_lock = ENV_LOCK.lock().expect("env lock");
+    // Local rebuild tests set this variable while holding ENV_LOCK.
+    let _mode = EnvGuard::clear("HTREE_GIT_REBUILD_FROM_LOCAL");
     let Some(mut helper) = create_test_helper() else {
         return;
     };
