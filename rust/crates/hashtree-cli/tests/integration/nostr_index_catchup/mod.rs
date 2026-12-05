@@ -669,7 +669,7 @@ async fn cli_exact_count_detects_hidden_tied_event_and_preserves_exact_checkpoin
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_capacity_probe_is_cached_and_excludes_witness_events_from_author_index() {
     let temp = TempDir::new().unwrap();
-    let authors: Vec<Keys> = (0..8).map(|_| Keys::generate()).collect();
+    let authors: Vec<Keys> = (0..16).map(|_| Keys::generate()).collect();
     let witness = Keys::generate();
     let old = event(&authors[0], 1, "retained archive");
     let root = import(&temp, &old);
@@ -680,7 +680,7 @@ async fn cli_capacity_probe_is_cached_and_excludes_witness_events_from_author_in
     std::fs::write(temp.path().join("authors.txt"), authors_txt).unwrap();
     let mut incoming = Vec::new();
     for (idx, author) in authors.iter().enumerate() {
-        let ts = 20 + (idx as u64) * 5;
+        let ts = 20 + (idx as u64) * 3;
         incoming.push(event(author, ts, &format!("author {idx} one")));
         incoming.push(event(author, ts, &format!("author {idx} two")));
     }
@@ -699,29 +699,29 @@ async fn cli_capacity_probe_is_cached_and_excludes_witness_events_from_author_in
             .output()
             .unwrap(),
     );
-    assert_eq!(completed["next_author"], 8);
+    assert_eq!(completed["next_author"], 16);
     assert_eq!(completed["complete"], true);
     assert_eq!(
-        completed["events_received"], 16,
+        completed["events_received"], 32,
         "probe events must not count as author results"
     );
     assert_eq!(completed["pass_until"], 100);
     assert_eq!(
         *relay.capacity_filters.lock().unwrap(),
-        vec![json!({"kinds": [1, 5], "since": 10, "until": 100, "limit": 4}); 4],
-        "each of four source workers reuses its exact pass/kinds/limit probe across two authors",
+        vec![json!({"kinds": [1, 5], "since": 10, "until": 100, "limit": 4}); 8],
+        "each of eight source workers reuses its exact pass/kinds/limit probe across two authors",
     );
     assert!(
         relay.count_filters.lock().unwrap().is_empty(),
         "observed capacity above the unsaturated tie must avoid unavailable COUNT"
     );
-    assert_eq!(relay.connections.load(Ordering::Relaxed), 4);
+    assert_eq!(relay.connections.load(Ordering::Relaxed), 8);
     let next_root = completed["root"].as_str().unwrap();
     assert_eq!(query_id_count(&temp, &root, &[old.id.to_hex()]), 1);
     let wanted = std::iter::once(old.id.to_hex())
         .chain(incoming.iter().map(|event| event.id.to_hex()))
         .collect::<Vec<_>>();
-    assert_eq!(query_id_count(&temp, next_root, &wanted), 17);
+    assert_eq!(query_id_count(&temp, next_root, &wanted), 33);
     let excluded = witnesses
         .iter()
         .map(|event| event.id.to_hex())
