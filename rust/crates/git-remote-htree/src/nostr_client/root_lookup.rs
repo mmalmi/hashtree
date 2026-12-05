@@ -11,7 +11,7 @@ use hashtree_nostr_pubsub::{
 use nostr_pubsub::*;
 use nostr_pubsub_relay::RelayEventBus;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -199,6 +199,8 @@ impl RootLookup {
             observe_relays(relays, filters.clone(), window),
         );
         let mut failures = Vec::new();
+        let live_relays_observed =
+            !relays.is_empty() && matches!(&live, Ok(observation) if !observation.incomplete);
         let mut observed = match live {
             Ok(observation) => {
                 if observation.incomplete {
@@ -225,18 +227,34 @@ impl RootLookup {
         match local {
             Ok((store, cache, _)) => {
                 let mut router = NostrPubsubRouter::new(Arc::new(VerifiedSources));
-                let mut queried = HashSet::new();
-                for (name, root) in index_roots(observed.clone()) {
-                    if !queried.insert((root.hash, root.key)) {
+                let mut queried = HashMap::<_, String>::new();
+                let mut author_datasets = HashSet::<String>::new();
+                let requested_author = |publisher: &PublicKey| {
+                    filter
+                        .authors
+                        .as_ref()
+                        .is_some_and(|authors| authors.contains(publisher))
+                };
+                for (name, (publisher, root)) in index_roots(observed.clone()) {
+                    let key = (root.hash, root.key);
+                    if let Some(existing_dataset) = queried.get(&key) {
+                        if requested_author(&publisher) {
+                            author_datasets.insert(existing_dataset.clone());
+                        }
                         continue;
                     }
+                    let dataset_id = format!("index:{name}");
+                    if requested_author(&publisher) {
+                        author_datasets.insert(dataset_id.clone());
+                    }
+                    queried.insert(key, dataset_id.clone());
                     let bus = Arc::new(HashtreeNostrIndexEventBus::new(
                         store.clone(),
                         Some(root),
                         EventSource::local_index(&name),
                     ));
                     router = router.with_query_source(RouterQuerySource::new(
-                        bus.source_route(format!("index:{name}"))?,
+                        bus.source_route(dataset_id)?,
                         Arc::new(BoundedReader {
                             bus,
                             window,
@@ -258,7 +276,15 @@ impl RootLookup {
                     .await?;
                 for attempt in report.attempts {
                     if let RouteAttemptOutcome::Failure { message } = attempt.outcome {
-                        failures.push(message);
+                        if author_datasets.contains(&attempt.dataset_id) || !live_relays_observed {
+                            failures.push(message);
+                        } else {
+                            warn!(
+                                error = %message,
+                                dataset = %attempt.dataset_id,
+                                "Third-party repository event index unavailable; skipping"
+                            );
+                        }
                     }
                 }
                 observed.extend(report.events.into_iter().map(|e| e.event.into_event()));
@@ -319,8 +345,8 @@ fn index_filters(limit: usize) -> Vec<Filter> {
     ]
 }
 
-fn index_roots(events: Vec<Event>) -> BTreeMap<String, Cid> {
-    let mut latest = BTreeMap::<String, (Timestamp, EventId, Cid)>::new();
+fn index_roots(events: Vec<Event>) -> BTreeMap<String, (PublicKey, Cid)> {
+    let mut latest = BTreeMap::<String, (Timestamp, EventId, PublicKey, Cid)>::new();
     for event in events {
         let Ok(Some(parsed)) = parse_verified_hashtree_root_event(&event) else {
             continue;
@@ -334,15 +360,18 @@ fn index_roots(events: Vec<Event>) -> BTreeMap<String, Cid> {
             continue;
         }
         let id = format!("{}/{}", event.pubkey, parsed.tree_name);
-        if latest.get(&id).is_none_or(|(time, previous, _)| {
+        if latest.get(&id).is_none_or(|(time, previous, _, _)| {
             event.created_at > *time || (event.created_at == *time && event.id < *previous)
         }) {
-            latest.insert(id, (event.created_at, event.id, parsed.root_cid));
+            latest.insert(
+                id,
+                (event.created_at, event.id, event.pubkey, parsed.root_cid),
+            );
         }
     }
     latest
         .into_iter()
-        .map(|(name, (_, _, root))| (name, root))
+        .map(|(name, (_, _, publisher, root))| (name, (publisher, root)))
         .collect()
 }
 

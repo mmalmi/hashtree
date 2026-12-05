@@ -163,3 +163,229 @@ async fn unavailable_cached_index_is_an_incomplete_lookup_not_an_empty_repositor
     assert!(error.downcast_ref::<RootObservationIncomplete>().is_some());
     assert!(error.downcast_ref::<RootNotObserved>().is_none());
 }
+
+async fn spawn_event_relay(events: Vec<Event>) -> (String, tokio::task::JoinHandle<()>) {
+    use futures::{SinkExt, StreamExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("ws://127.0.0.1:{}", addr.port());
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let events = events.clone();
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                while let Some(Ok(msg)) = ws.next().await {
+                    let tokio_tungstenite::tungstenite::Message::Text(text) = msg else {
+                        continue;
+                    };
+                    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) else {
+                        continue;
+                    };
+                    if parsed.get(0).and_then(|v| v.as_str()) == Some("REQ") {
+                        if let Some(sub_id) = parsed.get(1).and_then(|v| v.as_str()) {
+                            let filters: Vec<Filter> = parsed
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .skip(2)
+                                .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                                .collect();
+                            for event in &events {
+                                if filters.is_empty()
+                                    || filters
+                                        .iter()
+                                        .any(|f| f.match_event(event, Default::default()))
+                                {
+                                    let frame = serde_json::json!(["EVENT", sub_id, event]);
+                                    let _ = ws
+                                        .send(tokio_tungstenite::tungstenite::Message::Text(
+                                            frame.to_string().into(),
+                                        ))
+                                        .await;
+                                }
+                            }
+                            let eose = serde_json::json!(["EOSE", sub_id]);
+                            let _ = ws
+                                .send(tokio_tungstenite::tungstenite::Message::Text(
+                                    eose.to_string().into(),
+                                ))
+                                .await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (url, handle)
+}
+
+fn build_index_announcement(publisher: &Keys, missing_hash: [u8; 32]) -> Event {
+    EventBuilder::new(Kind::Custom(KIND_HASHTREE_ROOT), "")
+        .tags([
+            Tag::identifier("nostr-event-index"),
+            Tag::parse(["l", "hashtree"]).unwrap(),
+            Tag::parse(["hash", &hex::encode(missing_hash)]).unwrap(),
+        ])
+        .sign_with_keys(publisher)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn unreadable_third_party_index_does_not_block_new_repo_when_relay_succeeded() {
+    let directory = tempfile::tempdir().unwrap();
+    let repo_owner = Keys::generate();
+    let third_party = Keys::generate();
+    let bad_index_event = build_index_announcement(&third_party, [0x99; 32]);
+    let (relay_url, handle) = spawn_event_relay(vec![bad_index_event]).await;
+
+    let mut config = Config::default();
+    config.storage.data_dir = directory.path().to_string_lossy().into_owned();
+    config.blossom.servers.clear();
+    config.blossom.read_servers.clear();
+    config.blossom.write_servers.clear();
+    let lookup = root_lookup::RootLookup::new(&config, None, false);
+
+    let events = tokio::time::timeout(
+        Duration::from_secs(5),
+        lookup.query(
+            build_repo_event_filter(repo_owner.public_key(), "brand-new-repo"),
+            &[relay_url],
+            Duration::from_millis(250),
+        ),
+    )
+    .await
+    .unwrap()
+    .expect("unreadable third-party index must not fail new-repo lookup when relays succeeded");
+    assert!(events.is_empty());
+    handle.abort();
+}
+
+#[tokio::test]
+async fn unreadable_author_index_still_marks_lookup_incomplete() {
+    let directory = tempfile::tempdir().unwrap();
+    let repo_owner = Keys::generate();
+    let bad_author_index = build_index_announcement(&repo_owner, [0x88; 32]);
+    let (relay_url, handle) = spawn_event_relay(vec![bad_author_index]).await;
+
+    let mut config = Config::default();
+    config.storage.data_dir = directory.path().to_string_lossy().into_owned();
+    config.blossom.servers.clear();
+    config.blossom.read_servers.clear();
+    config.blossom.write_servers.clear();
+    let lookup = root_lookup::RootLookup::new(&config, None, false);
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        lookup.query(
+            build_repo_event_filter(repo_owner.public_key(), "existing-or-new"),
+            &[relay_url],
+            Duration::from_millis(250),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        error.downcast_ref::<RootObservationIncomplete>().is_some(),
+        "expected RootObservationIncomplete for author's own unreadable index, got: {error:#}"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn unreadable_third_party_index_marks_lookup_incomplete_without_live_relays() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("git-root-events");
+    let store = Arc::new(FsBlobStore::new(cache.join("blobs")).unwrap());
+    let events = NostrEventStore::new(store);
+    let repo_owner = Keys::generate();
+    let third_party = Keys::generate();
+    let bad_index_event = build_index_announcement(&third_party, [0x77; 32]);
+    let head = events
+        .build(
+            None,
+            vec![VerifiedEvent::try_from(bad_index_event)
+                .unwrap()
+                .to_stored_event()
+                .into_stored()],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::write(
+        cache.join("head.nhash"),
+        nhash_encode_full(&NHashData {
+            hash: head.hash,
+            decrypt_key: head.key,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut config = Config::default();
+    config.storage.data_dir = directory.path().to_string_lossy().into_owned();
+    config.blossom.servers.clear();
+    config.blossom.read_servers.clear();
+    config.blossom.write_servers.clear();
+    let lookup = root_lookup::RootLookup::new(&config, None, false);
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        lookup.query(
+            build_repo_event_filter(repo_owner.public_key(), "brand-new-repo"),
+            &[],
+            Duration::from_millis(100),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        error.downcast_ref::<RootObservationIncomplete>().is_some(),
+        "expected RootObservationIncomplete when no live relays observed, got: {error:#}"
+    );
+}
+
+#[tokio::test]
+async fn shared_unreadable_cid_between_third_party_and_author_still_marks_incomplete() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut keys = [Keys::generate(), Keys::generate()];
+    keys.sort_by_key(|k| k.public_key().to_hex());
+    // Ensure third_party sorts before repo_owner so deduplication sees third_party first.
+    let [third_party, repo_owner] = keys;
+    let shared_missing_hash = [0xaa; 32];
+    let (relay_url, handle) = spawn_event_relay(vec![
+        build_index_announcement(&third_party, shared_missing_hash),
+        build_index_announcement(&repo_owner, shared_missing_hash),
+    ])
+    .await;
+
+    let mut config = Config::default();
+    config.storage.data_dir = directory.path().to_string_lossy().into_owned();
+    config.blossom.servers.clear();
+    config.blossom.read_servers.clear();
+    config.blossom.write_servers.clear();
+    let lookup = root_lookup::RootLookup::new(&config, None, false);
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        lookup.query(
+            build_repo_event_filter(repo_owner.public_key(), "brand-new-repo"),
+            &[relay_url],
+            Duration::from_millis(250),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        error.downcast_ref::<RootObservationIncomplete>().is_some(),
+        "shared unreadable CID announced by author must still fail lookup: {error:#}"
+    );
+    handle.abort();
+}
