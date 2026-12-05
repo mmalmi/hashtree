@@ -562,4 +562,87 @@ describe('BlossomStore', () => {
     expect(batchCalls).toHaveLength(1);
     expect(batchCalls[0]).toHaveLength(items.length + 1);
   });
+
+  it.each([400, 401, 403, 404, 405, 501])(
+    'stays compatible with standard Blossom servers returning HTTP %i on POST /blob/batch',
+    async (batchStatus) => {
+      const presentData = new Uint8Array([11, 22, 33, 44]);
+      const presentHash = await makeHashFor(presentData);
+      const presentHex = toHex(presentHash);
+      const missing1 = await makeHashFor(new Uint8Array([55, 66, 77]));
+      const missing2 = await makeHashFor(new Uint8Array([88, 99, 111]));
+
+      let batchPosts = 0;
+      const fetchMock = vi.fn(async (input: string | URL | RequestInfo, init?: RequestInit) => {
+        const url = String(input);
+        if (url === 'https://standard.example/blob/batch' && init?.method === 'POST') {
+          batchPosts += 1;
+          return makeResponse(batchStatus);
+        }
+        if (url === `https://standard.example/${presentHex}.bin`) {
+          return makeResponse(200, presentData);
+        }
+        return makeResponse(404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      // Even if preferBatchReads is enabled against a standard Blossom server,
+      // reads fall back to standard GET /{hash}.bin and remember batch is unsupported.
+      const preferredStore = new BlossomStore({
+        servers: [{ url: 'https://standard.example', read: true, preferBatchReads: true }],
+      });
+      await expect(preferredStore.get(presentHash)).resolves.toEqual(presentData);
+      await expect(preferredStore.get(missing1)).resolves.toBeNull();
+      await expect(preferredStore.get(missing2)).resolves.toBeNull();
+      expect(batchPosts).toBe(1);
+
+      // Default (preferBatchReads: false): 404 miss probes once, returns null (not error),
+      // and skips POST /blob/batch on subsequent misses.
+      batchPosts = 0;
+      const defaultStore = new BlossomStore({
+        servers: [{ url: 'https://standard.example', read: true }],
+      });
+      await expect(defaultStore.get(missing1)).resolves.toBeNull();
+      await expect(defaultStore.get(missing2)).resolves.toBeNull();
+      expect(batchPosts).toBe(1);
+    },
+  );
+
+  it('treats CORS-blocked POST /blob/batch as unsupported when standard GET succeeds', async () => {
+    const presentData = new Uint8Array([12, 34, 56]);
+    const presentHash = await makeHashFor(presentData);
+    const presentHex = toHex(presentHash);
+    const missing1 = await makeHashFor(new Uint8Array([78, 90]));
+    const missing2 = await makeHashFor(new Uint8Array([90, 78]));
+
+    let batchPosts = 0;
+    const fetchMock = vi.fn(async (input: string | URL | RequestInfo, init?: RequestInit) => {
+      const url = String(input);
+      if (url === 'https://cors-standard.example/blob/batch' && init?.method === 'POST') {
+        batchPosts += 1;
+        throw new TypeError('Failed to fetch');
+      }
+      if (url === `https://cors-standard.example/${presentHex}.bin`) {
+        return makeResponse(200, presentData);
+      }
+      return makeResponse(404);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const store = new BlossomStore({
+      servers: [{ url: 'https://cors-standard.example', read: true }],
+    });
+    await expect(store.get(missing1)).resolves.toBeNull();
+    await expect(store.get(missing2)).resolves.toBeNull();
+    await expect(store.get(presentHash)).resolves.toEqual(presentData);
+    expect(batchPosts).toBe(1);
+
+    batchPosts = 0;
+    const preferredStore = new BlossomStore({
+      servers: [{ url: 'https://cors-standard.example', read: true, preferBatchReads: true }],
+    });
+    await expect(preferredStore.get(presentHash)).resolves.toEqual(presentData);
+    await expect(preferredStore.get(missing1)).resolves.toBeNull();
+    expect(batchPosts).toBe(1);
+  });
 });

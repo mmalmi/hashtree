@@ -226,6 +226,16 @@ function defaultReadStats(): ReadServerStats {
   };
 }
 
+const BATCH_UNSUPPORTED_STATUSES = new Set([400, 401, 403, 404, 405, 501]);
+
+function isBatchUnsupportedStatus(status: number): boolean {
+  return BATCH_UNSUPPORTED_STATUSES.has(status);
+}
+
+function isFetchTransportError(error: unknown): boolean {
+  return error instanceof TypeError;
+}
+
 export class BlossomStore implements StoreWithMeta {
   private servers: BlossomServer[];
   private signer?: BlossomSigner;
@@ -238,6 +248,7 @@ export class BlossomStore implements StoreWithMeta {
   private serverHealth: Map<string, ServerHealth> = new Map();
   private readStats: Map<string, ReadServerStats> = new Map();
   private pendingBatchReads: Map<string, PendingBatchGroup> = new Map();
+  private batchUnsupportedServers: Set<string> = new Set();
   private hashAttempts: Map<string, HashAttempts> = new Map();
   private activeWrites = 0;
   private readonly writeWaiters: Array<() => void> = [];
@@ -449,7 +460,8 @@ export class BlossomStore implements StoreWithMeta {
         signal,
       });
       if (!response.ok) {
-        if (response.status === 404) {
+        if (isBatchUnsupportedStatus(response.status)) {
+          this.batchUnsupportedServers.add(server.url);
           for (const list of waiters.values()) {
             for (const w of list) w.resolve(null);
           }
@@ -532,6 +544,9 @@ export class BlossomStore implements StoreWithMeta {
     hashHex: string,
     signal: AbortSignal
   ): Promise<Uint8Array | null> {
+    if (this.batchUnsupportedServers.has(server.url)) {
+      return Promise.resolve(null);
+    }
     if (signal.aborted) {
       return Promise.reject(
         signal.reason instanceof Error ? signal.reason : new Error('Blossom batch read aborted'),
@@ -644,6 +659,9 @@ export class BlossomStore implements StoreWithMeta {
           const response = responseOrResult;
           const elapsedMs = Math.max(1, Date.now() - startedAt);
           if (response.ok) {
+            if (isFetchTransportError(batchError)) {
+              this.batchUnsupportedServers.add(server.url);
+            }
             const data = await readResponseBytesBounded(response, MAX_BLOSSOM_BLOB_BYTES);
             const computed = await sha256(data);
             if (toHex(computed) === hashHex) {
@@ -668,6 +686,14 @@ export class BlossomStore implements StoreWithMeta {
           }
 
           if (response.status === 404) {
+            // If standard GET succeeded with 404, a transport/CORS error on the
+            // custom POST /blob/batch endpoint means the server does not allow
+            // POST /blob/batch (e.g. standard Blossom CORS allows GET/HEAD/PUT),
+            // not that blob availability is uncertain.
+            if (isFetchTransportError(batchError)) {
+              this.batchUnsupportedServers.add(server.url);
+              batchError = undefined;
+            }
             this.log({ operation: 'get', server: server.url, hash: hashHex, success: false, error: '404' });
             this.recordReadMiss(server.url);
             return { serverUrl: server.url, data: null, error: batchError };
