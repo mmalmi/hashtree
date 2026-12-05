@@ -92,6 +92,8 @@ async function createBrowserProvider(options, { relays, webSocketTransport }) {
         discoveredHtl: options.discoveredHtl ?? (useBuiltinRouter ? DEFAULT_P2P_BLOB_HTL : 0),
         allowIncomingPeer: options.allowIncomingPeer,
         candidatePeerIds: listConnectedPeerIds,
+        skipLocalLookup: options.skipLocalLookup,
+        skipLocalCacheWrite: options.skipLocalCacheWrite,
     });
     const removePeerListener = node.on('peer', (data) => {
         const event = data;

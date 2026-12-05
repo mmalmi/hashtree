@@ -100,6 +100,7 @@ interface ReadServerStats {
 interface InFlightReadRequest {
   server: BlossomServer;
   settled: boolean;
+  abort: () => void;
   promise: Promise<{ serverUrl: string; data: Uint8Array | null; error?: Error }>;
 }
 
@@ -129,6 +130,8 @@ const HASH_HEX_64_RE = /^[0-9a-f]{64}$/;
 interface PendingBatchGroup {
   server: BlossomServer;
   hashes: string[];
+  activeWaiters: number;
+  abortController?: AbortController;
   waiters: Map<string, Array<{
     resolve: (data: Uint8Array | null) => void;
     reject: (error: Error) => void;
@@ -274,6 +277,16 @@ export class BlossomStore implements StoreWithMeta {
   /** Get read-enabled servers in configured order. */
   getReadServers(): BlossomServer[] {
     return this.servers.filter((server) => server.read !== false);
+  }
+
+  /** Check whether a configured server URL is currently in error backoff. */
+  isReadServerInBackoff(serverUrl: string): boolean {
+    return this.isServerInBackoff(serverUrl);
+  }
+
+  /** True when at least one configured read server is not currently in error backoff. */
+  hasAvailableReadServer(): boolean {
+    return this.getReadServers().some((server) => !this.isServerInBackoff(server.url));
   }
 
   /** Check if server is in backoff period */
@@ -447,7 +460,15 @@ export class BlossomStore implements StoreWithMeta {
 
   private async fetchBatchGroup(group: PendingBatchGroup): Promise<void> {
     const { server, hashes, waiters } = group;
-    const signal = AbortSignal.timeout(this.getTimeoutMs);
+    if (group.activeWaiters <= 0) {
+      return;
+    }
+    const controller = new AbortController();
+    group.abortController = controller;
+    const timeoutId = setTimeout(() => {
+      controller.abort(new DOMException(`Blossom batch read timed out after ${this.getTimeoutMs}ms`, 'TimeoutError'));
+    }, this.getTimeoutMs);
+    const signal = controller.signal;
     try {
       const response = await fetch(`${server.url}/blob/batch`, {
         method: 'POST',
@@ -536,6 +557,9 @@ export class BlossomStore implements StoreWithMeta {
       for (const list of waiters.values()) {
         for (const w of list) w.reject(err);
       }
+    } finally {
+      clearTimeout(timeoutId);
+      group.abortController = undefined;
     }
   }
 
@@ -555,30 +579,9 @@ export class BlossomStore implements StoreWithMeta {
 
     return new Promise<Uint8Array | null>((resolve, reject) => {
       let settled = false;
-      const onAbort = () => {
-        if (settled) return;
-        settled = true;
-        reject(signal.reason instanceof Error ? signal.reason : new Error('Blossom batch read aborted'));
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
-      const waiter = {
-        resolve: (data: Uint8Array | null) => {
-          if (settled) return;
-          settled = true;
-          signal.removeEventListener('abort', onAbort);
-          resolve(data);
-        },
-        reject: (error: Error) => {
-          if (settled) return;
-          settled = true;
-          signal.removeEventListener('abort', onAbort);
-          reject(error);
-        },
-      };
-
       let group = this.pendingBatchReads.get(server.url);
       if (!group) {
-        group = { server, hashes: [], waiters: new Map() };
+        group = { server, hashes: [], activeWaiters: 0, waiters: new Map() };
         this.pendingBatchReads.set(server.url, group);
         const scheduledGroup = group;
         queueMicrotask(() => {
@@ -588,18 +591,52 @@ export class BlossomStore implements StoreWithMeta {
           }
         });
       }
+      const targetGroup = group;
+      targetGroup.activeWaiters += 1;
 
-      let list = group.waiters.get(hashHex);
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        targetGroup.activeWaiters = Math.max(0, targetGroup.activeWaiters - 1);
+        if (targetGroup.activeWaiters === 0) {
+          if (this.pendingBatchReads.get(server.url) === targetGroup) {
+            this.pendingBatchReads.delete(server.url);
+          }
+          targetGroup.abortController?.abort(
+            signal.reason instanceof Error ? signal.reason : new Error('Blossom batch read aborted'),
+          );
+        }
+        reject(signal.reason instanceof Error ? signal.reason : new Error('Blossom batch read aborted'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      const waiter = {
+        resolve: (data: Uint8Array | null) => {
+          if (settled) return;
+          settled = true;
+          targetGroup.activeWaiters = Math.max(0, targetGroup.activeWaiters - 1);
+          signal.removeEventListener('abort', onAbort);
+          resolve(data);
+        },
+        reject: (error: Error) => {
+          if (settled) return;
+          settled = true;
+          targetGroup.activeWaiters = Math.max(0, targetGroup.activeWaiters - 1);
+          signal.removeEventListener('abort', onAbort);
+          reject(error);
+        },
+      };
+
+      let list = targetGroup.waiters.get(hashHex);
       if (!list) {
         list = [];
-        group.waiters.set(hashHex, list);
-        group.hashes.push(hashHex);
+        targetGroup.waiters.set(hashHex, list);
+        targetGroup.hashes.push(hashHex);
       }
       list.push(waiter);
 
-      if (group.hashes.length >= MAX_COALESCED_BATCH_HASHES) {
+      if (targetGroup.hashes.length >= MAX_COALESCED_BATCH_HASHES) {
         this.pendingBatchReads.delete(server.url);
-        void this.fetchBatchGroup(group);
+        void this.fetchBatchGroup(targetGroup);
       }
     });
   }
@@ -624,13 +661,44 @@ export class BlossomStore implements StoreWithMeta {
     });
   }
 
-  private createInFlightReadRequest(server: BlossomServer, hashHex: string): InFlightReadRequest {
+  private createInFlightReadRequest(
+    server: BlossomServer,
+    hashHex: string,
+    externalSignal?: AbortSignal,
+  ): InFlightReadRequest {
     const startedAt = Date.now();
     this.recordReadRequest(server.url);
-    const signal = AbortSignal.timeout(this.getTimeoutMs);
+    const controller = new AbortController();
+    let cancelledByCaller = false;
+    let timedOut = false;
+    const onExternalAbort = () => {
+      cancelledByCaller = true;
+      if (!controller.signal.aborted) {
+        controller.abort(externalSignal?.reason ?? new DOMException('Blossom read aborted', 'AbortError'));
+      }
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        onExternalAbort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      if (!controller.signal.aborted) {
+        controller.abort(new DOMException(`Blossom read timed out after ${this.getTimeoutMs}ms`, 'TimeoutError'));
+      }
+    }, this.getTimeoutMs);
+    const cleanupSignals = () => {
+      clearTimeout(timeoutId);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    };
+    const signal = controller.signal;
     let attemptedBatch = false;
     let batchError: Error | undefined;
     const tryBatchRead = async (): Promise<Uint8Array | null> => {
+      if (signal.aborted) return null;
       attemptedBatch = true;
       try {
         return await this.getFromBatchEndpoint(server, hashHex, signal);
@@ -642,6 +710,12 @@ export class BlossomStore implements StoreWithMeta {
     return {
       server,
       settled: false,
+      abort: () => {
+        cancelledByCaller = true;
+        if (!controller.signal.aborted) {
+          controller.abort(new DOMException('Blossom read cancelled', 'AbortError'));
+        }
+      },
       promise: (server.preferBatchReads ? tryBatchRead() : Promise.resolve(null))
         .then(async (preferredBatchData) => {
           if (preferredBatchData) {
@@ -678,7 +752,12 @@ export class BlossomStore implements StoreWithMeta {
             };
           }
 
-          const batchData = attemptedBatch ? null : await tryBatchRead();
+          // Never amplify 5xx outages by firing a second POST /blob/batch to the
+          // same failing server; only fall back to batch on 404/403 misses.
+          const shouldTryBatch = !attemptedBatch
+            && !signal.aborted
+            && (response.status === 404 || response.status === 403);
+          const batchData = shouldTryBatch ? await tryBatchRead() : null;
           if (batchData) {
             this.log({ operation: 'get', server: server.url, hash: hashHex, success: true, bytes: batchData.length });
             this.recordReadSuccess(server.url, Math.max(1, Date.now() - startedAt));
@@ -708,30 +787,38 @@ export class BlossomStore implements StoreWithMeta {
           };
         })
         .catch(async (error) => {
-          const batchData = attemptedBatch ? null : await tryBatchRead();
+          const abortedByCaller = cancelledByCaller && !timedOut;
+          const shouldTryBatch = !attemptedBatch
+            && !signal.aborted
+            && !abortedByCaller
+            && !this.isTimeoutError(error);
+          const batchData = shouldTryBatch ? await tryBatchRead() : null;
           if (batchData) {
             this.log({ operation: 'get', server: server.url, hash: hashHex, success: true, bytes: batchData.length });
             this.recordReadSuccess(server.url, Math.max(1, Date.now() - startedAt));
             return { serverUrl: server.url, data: batchData };
           }
-          this.log({
-            operation: 'get',
-            server: server.url,
-            hash: hashHex,
-            success: false,
-            error: error instanceof Error ? error.message : 'Network error',
-          });
-          if (this.isTimeoutError(error)) {
-            this.recordReadTimeout(server.url);
-          } else {
-            this.recordReadFailure(server.url);
+          if (!abortedByCaller) {
+            this.log({
+              operation: 'get',
+              server: server.url,
+              hash: hashHex,
+              success: false,
+              error: error instanceof Error ? error.message : 'Network error',
+            });
+            if (timedOut || this.isTimeoutError(error)) {
+              this.recordReadTimeout(server.url);
+            } else {
+              this.recordReadFailure(server.url);
+            }
           }
           return {
             serverUrl: server.url,
             data: null,
             error: error instanceof Error ? error : new Error(String(error)),
           };
-        }),
+        })
+        .finally(cleanupSignals),
     };
   }
 
@@ -742,6 +829,7 @@ export class BlossomStore implements StoreWithMeta {
   private async waitForNextReadResult(
     requests: InFlightReadRequest[],
     waitMs?: number,
+    externalSignal?: AbortSignal,
   ): Promise<{
     request: InFlightReadRequest;
     serverUrl: string;
@@ -753,14 +841,41 @@ export class BlossomStore implements StoreWithMeta {
       return null;
     }
     const outcomes = active.map((request) => request.promise.then((value) => ({ request, ...value })));
-    const result = waitMs === undefined
-      ? await Promise.race(outcomes)
-      : await Promise.race([
-        new Promise<null>((resolve) => {
-          setTimeout(() => resolve(null), waitMs);
-        }),
-        ...outcomes,
-      ]);
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const racers: Array<Promise<{
+      request: InFlightReadRequest;
+      serverUrl: string;
+      data: Uint8Array | null;
+      error?: Error;
+    } | null>> = [...outcomes];
+    if (waitMs !== undefined) {
+      racers.push(new Promise<null>((resolve) => {
+        timerId = setTimeout(() => resolve(null), waitMs);
+      }));
+    }
+    if (externalSignal) {
+      racers.push(new Promise<null>((resolve) => {
+        if (externalSignal.aborted) {
+          resolve(null);
+          return;
+        }
+        onAbort = () => resolve(null);
+        externalSignal.addEventListener('abort', onAbort, { once: true });
+      }));
+    }
+    let result: {
+      request: InFlightReadRequest;
+      serverUrl: string;
+      data: Uint8Array | null;
+      error?: Error;
+    } | null;
+    try {
+      result = await Promise.race(racers);
+    } finally {
+      if (timerId !== undefined) clearTimeout(timerId);
+      if (onAbort) externalSignal?.removeEventListener('abort', onAbort);
+    }
     if (!result) {
       return null;
     }
@@ -995,25 +1110,29 @@ export class BlossomStore implements StoreWithMeta {
     return successes.some(r => (r as PromiseFulfilledResult<boolean>).value);
   }
 
-  async get(hash: Hash): Promise<Uint8Array | null> {
-    return await this.getFromServers(hash, this.getReadServers().map((server) => server.url));
+  async get(hash: Hash, signal?: AbortSignal): Promise<Uint8Array | null> {
+    return await this.getFromServers(hash, this.getReadServers().map((server) => server.url), signal);
   }
 
-  async getFromServers(hash: Hash, serverUrls: readonly string[]): Promise<Uint8Array | null> {
+  async getFromServers(hash: Hash, serverUrls: readonly string[], signal?: AbortSignal): Promise<Uint8Array | null> {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new DOMException('Blossom read aborted', 'AbortError');
+    }
     const requested = new Set(serverUrls.map((serverUrl) => `${serverUrl}`.trim()).filter(Boolean));
     if (requested.size === 0) {
       return null;
     }
 
     const hashHex = toValidatedHashHex(hash);
-    const readServers = this.getReadServers().filter((server) => {
-      if (!requested.has(server.url)) return false;
-      if (this.isServerInBackoff(server.url)) return false;
-      return true;
-    });
-
-    if (readServers.length === 0) {
+    const matchingReadServers = this.getReadServers().filter((server) => requested.has(server.url));
+    if (matchingReadServers.length === 0) {
       return null;
+    }
+    const readServers = matchingReadServers.filter((server) => !this.isServerInBackoff(server.url));
+    if (readServers.length === 0) {
+      // Preserve uncertainty when servers are configured but temporarily in backoff
+      // so routers do not treat server outages as authoritative 404 misses.
+      throw new Error('All Blossom read servers are in backoff');
     }
 
     const orderedServers = this.orderedReadServers(readServers);
@@ -1021,34 +1140,55 @@ export class BlossomStore implements StoreWithMeta {
     const errors: Error[] = [];
     let nextServerIndex = 0;
 
+    const abortPending = (): void => {
+      for (const req of requests) {
+        if (!req.settled) req.abort();
+      }
+    };
+
     const launchNext = (count: number): void => {
       for (let launched = 0; launched < count && nextServerIndex < orderedServers.length; launched += 1) {
         const server = orderedServers[nextServerIndex];
         nextServerIndex += 1;
-        requests.push(this.createInFlightReadRequest(server, hashHex));
+        requests.push(this.createInFlightReadRequest(server, hashHex, signal));
       }
     };
 
     launchNext(this.shouldProbeMultipleReadServers(orderedServers) ? Math.min(2, orderedServers.length) : 1);
 
-    while (this.hasPendingReadRequests(requests) || nextServerIndex < orderedServers.length) {
-      const result = await this.waitForNextReadResult(
-        requests,
-        nextServerIndex < orderedServers.length ? GET_HEDGE_INTERVAL_MS : undefined,
-      );
-      if (result?.data) {
-        return result.data;
+    try {
+      while (this.hasPendingReadRequests(requests) || nextServerIndex < orderedServers.length) {
+        if (signal?.aborted) {
+          abortPending();
+          throw signal.reason instanceof Error ? signal.reason : new DOMException('Blossom read aborted', 'AbortError');
+        }
+        const result = await this.waitForNextReadResult(
+          requests,
+          nextServerIndex < orderedServers.length ? GET_HEDGE_INTERVAL_MS : undefined,
+          signal,
+        );
+        if (signal?.aborted) {
+          abortPending();
+          throw signal.reason instanceof Error ? signal.reason : new DOMException('Blossom read aborted', 'AbortError');
+        }
+        if (result?.data) {
+          abortPending();
+          return result.data;
+        }
+        if (result?.error) {
+          errors.push(result.error);
+        }
+        if (result === null && nextServerIndex < orderedServers.length) {
+          launchNext(1);
+          continue;
+        }
+        if (nextServerIndex < orderedServers.length && !this.hasPendingReadRequests(requests)) {
+          launchNext(1);
+        }
       }
-      if (result?.error) {
-        errors.push(result.error);
-      }
-      if (result === null && nextServerIndex < orderedServers.length) {
-        launchNext(1);
-        continue;
-      }
-      if (nextServerIndex < orderedServers.length && !this.hasPendingReadRequests(requests)) {
-        launchNext(1);
-      }
+    } catch (error) {
+      abortPending();
+      throw error;
     }
 
     if (errors.length > 0) {

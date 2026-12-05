@@ -645,4 +645,56 @@ describe('BlossomStore', () => {
     await expect(preferredStore.get(missing1)).resolves.toBeNull();
     expect(batchPosts).toBe(1);
   });
+
+  it('aborts in-flight read fetches immediately when caller AbortSignal fires', async () => {
+    const hash = await makeHashFor(new Uint8Array([1, 2, 3, 4]));
+    let observedSignal: AbortSignal | undefined;
+    const fetchMock = vi.fn((_input: string | URL | RequestInfo, init?: RequestInit) => {
+      observedSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        const onAbort = () => reject(observedSignal?.reason ?? new DOMException('Aborted', 'AbortError'));
+        if (observedSignal?.aborted) {
+          onAbort();
+          return;
+        }
+        observedSignal?.addEventListener('abort', onAbort, { once: true });
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const store = new BlossomStore({
+      servers: [{ url: 'https://hanging.example', read: true }],
+      getTimeoutMs: 10_000,
+    });
+    const caller = new AbortController();
+    const pending = store.get(hash, caller.signal);
+    await Promise.resolve();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(observedSignal?.aborted).toBe(false);
+
+    caller.abort(new Error('hedged route won'));
+    await expect(pending).rejects.toThrow(/hedged route won|abort/i);
+    expect(observedSignal?.aborted).toBe(true);
+  });
+
+  it('throws instead of returning null when all read servers are in backoff and skips batch on 503', async () => {
+    const hash1 = await makeHashFor(new Uint8Array([9, 8, 7]));
+    const hash2 = await makeHashFor(new Uint8Array([6, 5, 4]));
+    const fetchMock = vi.fn(async () => makeResponse(503));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const store = new BlossomStore({
+      servers: [{ url: 'https://down.example', read: true }],
+    });
+
+    await expect(store.get(hash1)).rejects.toThrow();
+    // 503 must NOT fall back to POST /blob/batch.
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/blob/batch'))).toBe(false);
+    expect(store.isReadServerInBackoff('https://down.example')).toBe(true);
+    expect(store.hasAvailableReadServer()).toBe(false);
+
+    const callsBefore = fetchMock.mock.calls.length;
+    await expect(store.get(hash2)).rejects.toThrow(/backoff/i);
+    expect(fetchMock.mock.calls.length).toBe(callsBefore);
+  });
 });

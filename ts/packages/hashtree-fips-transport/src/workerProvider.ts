@@ -50,6 +50,10 @@ export interface FipsWorkerP2PProviderOptions {
   discoveredHtl?: number;
   /** Authorize an authenticated FIPS identity before serving local blobs. */
   allowIncomingPeer?: (peerId: string) => boolean | Promise<boolean>;
+  /** Skip localStore.get() on outgoing fetches when the caller already checked local cache. */
+  skipLocalLookup?: boolean;
+  /** Skip localStore.put() on outgoing fetches when the caller owns local cache persistence. */
+  skipLocalCacheWrite?: boolean;
 }
 
 /**
@@ -78,6 +82,8 @@ export class FipsWorkerP2PProvider implements HashtreeWorkerP2PProvider {
       getUploadLimitBytesPerSecond: options.getUploadLimitBytesPerSecond,
       timeoutMs: options.requestTimeoutMs,
       allowIncomingPeer: options.allowIncomingPeer,
+      skipLocalLookup: options.skipLocalLookup,
+      skipLocalCacheWrite: options.skipLocalCacheWrite,
     });
   }
 
@@ -96,11 +102,19 @@ export class FipsWorkerP2PProvider implements HashtreeWorkerP2PProvider {
     requestedHtl?: number,
     signal?: AbortSignal,
   ): Promise<Uint8Array | null> {
-    const routes = await this.routes();
     if (peerId) {
+      const routes = await this.routes(false);
       const known = routes.find((route) => route.peerId === peerId);
       return this.transport.get(hash, [peerId], effectiveHtl(known, requestedHtl), signal);
     }
+    // Use already admitted/probed routes immediately without stalling every fetch
+    // behind a 1s probe timeout against non-blob peers (e.g. WebSocket seeds).
+    const existing = await this.routes(false);
+    if (existing.length > 0) {
+      void this.discoverProviders();
+      return this.fetchRoutes(hash, existing, requestedHtl, signal);
+    }
+    const routes = await this.routes(true);
     return this.fetchRoutes(hash, routes, requestedHtl, signal);
   }
 

@@ -47,7 +47,9 @@ const DEFAULT_CONNECTIVITY_PROBE_INTERVAL_MS = 20_000;
 const P2P_FETCH_TIMEOUT_MS = 20_000;
 const P2P_PEER_LIST_TIMEOUT_MS = 5_000;
 const RAW_BLOCK_UPLOAD_CONCURRENCY = 6;
-const ROUTE_HEDGE_DELAY_MS = 250;
+const ROUTE_HEDGE_DELAY_MS = 120;
+const ROUTE_INITIAL_COOLDOWN_MS = 500;
+const ROUTE_MAX_COOLDOWN_MS = 30_000;
 
 export interface HashtreeWorkerMessageEndpoint {
   postMessage(message: unknown, transfer?: Transferable[]): void;
@@ -308,7 +310,11 @@ const EMPTY_BLOSSOM_BANDWIDTH: BlossomBandwidthState = {
 
 let blossomBandwidth: BlossomBandwidthState = { ...EMPTY_BLOSSOM_BANDWIDTH };
 
-function respond(message: WorkerResponse): void {
+function respond(message: WorkerResponse, transfer?: Transferable[]): void {
+  if (transfer && transfer.length > 0) {
+    endpoint?.postMessage(message, transfer);
+    return;
+  }
   endpoint?.postMessage(message);
 }
 
@@ -685,8 +691,8 @@ function createBlobRouter(primary: Store): BlobRouter {
   const blossomRoute: BlobRoute = {
     id: 'blossom',
     isAvailable: () => !!blossom?.getReadServers().length,
-    read: async (request) => blossom
-      ? blobReplyFromNullable(await blossom.fetch(toHex(request.hash)))
+    read: async (request, context) => blossom
+      ? blobReplyFromNullable(await blossom.fetch(toHex(request.hash), context?.signal))
       : BLOB_NO_RESULT,
   };
   return new BlobRouter([
@@ -696,6 +702,8 @@ function createBlobRouter(primary: Store): BlobRouter {
   ], {
     requestTimeoutMs: BLOB_READ_TIMEOUT_MS,
     hedgeDelayMs: ROUTE_HEDGE_DELAY_MS,
+    initialCooldownMs: ROUTE_INITIAL_COOLDOWN_MS,
+    maxCooldownMs: ROUTE_MAX_COOLDOWN_MS,
     maxInFlight: 2,
   });
 }
@@ -1610,7 +1618,11 @@ async function handleRequest(req: WorkerRequest, nostrSubscribe?: RootNostrSubsc
         });
         return;
       }
-      respond({ type: 'blob', id: req.id, data: loaded.data, source: loaded.source });
+      const transferable = cloneTransferableBytes(loaded.data);
+      respond(
+        { type: 'blob', id: req.id, data: transferable, source: loaded.source },
+        [transferable.buffer],
+      );
       return;
     }
 

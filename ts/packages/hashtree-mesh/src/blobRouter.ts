@@ -79,6 +79,7 @@ type AttemptOutcome =
 interface Attempt {
   route: BlobRoute;
   controller: AbortController;
+  startedMs: number;
   promise: Promise<AttemptOutcome>;
 }
 
@@ -324,7 +325,7 @@ export class BlobRouter implements BlobRoute {
           : { type: 'no-result', route })
         .catch((error: unknown): AttemptOutcome => ({ type: 'failure', route, error: asError(error) }))
         .finally(() => outerSignal?.removeEventListener('abort', abort));
-      attempts.set(route.id, { route, controller, promise });
+      attempts.set(route.id, { route, controller, startedMs: started, promise });
     };
 
     const abortPending = (): void => {
@@ -364,11 +365,26 @@ export class BlobRouter implements BlobRoute {
         continue;
       }
 
+      const winnerAttempt = attempts.get(winner.route.id);
       attempts.delete(winner.route.id);
       if (winner.type === 'data') {
         try {
           const data = await verifyBlobData(request.hash, winner.data, winner.route.id);
+          const settledAt = Date.now();
           this.recordSuccess(winner.route.id, winner.elapsedMs);
+          if (this.config.hedgeDelayMs > 0 && winnerAttempt) {
+            // A pending route launched before the winning hedged sibling that
+            // stalled past the hedge delay enters cooldown so hanging routes do
+            // not repeatedly stall subsequent reads.
+            for (const other of attempts.values()) {
+              if (
+                other.startedMs <= winnerAttempt.startedMs
+                && settledAt - other.startedMs >= this.config.hedgeDelayMs
+              ) {
+                this.recordTimeout(other.route.id);
+              }
+            }
+          }
           abortPending();
           clearCancellation();
           if (this.cache) void this.cache.put(request.hash, data).catch(() => false);
@@ -428,15 +444,16 @@ export class BlobRouter implements BlobRoute {
       }
       const leftOutcome = this.outcome(left.id);
       const rightOutcome = this.outcome(right.id);
+      const cooldownDiff = Number((leftOutcome.cooldownUntilMs ?? 0) > now)
+        - Number((rightOutcome.cooldownUntilMs ?? 0) > now);
+      if (cooldownDiff !== 0) return cooldownDiff;
       if (explore) {
         const attemptDiff = (leftOutcome.lastAttemptMs ?? 0) - (rightOutcome.lastAttemptMs ?? 0);
         return attemptDiff || left.id.localeCompare(right.id);
       }
-      const cooldownDiff = Number((leftOutcome.cooldownUntilMs ?? 0) > now)
-        - Number((rightOutcome.cooldownUntilMs ?? 0) > now);
       const scoreDiff = score(rightOutcome) - score(leftOutcome);
       const attemptDiff = (leftOutcome.lastAttemptMs ?? 0) - (rightOutcome.lastAttemptMs ?? 0);
-      return cooldownDiff || scoreDiff || attemptDiff || left.id.localeCompare(right.id);
+      return scoreDiff || attemptDiff || left.id.localeCompare(right.id);
     });
   }
 

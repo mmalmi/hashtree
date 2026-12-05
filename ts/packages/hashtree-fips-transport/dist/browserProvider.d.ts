@@ -32,6 +32,10 @@ interface BrowserHashtreeFipsProviderBaseOptions {
     allowIncomingPeer?: WebRtcTransportConfig['allowIncomingPeer'];
     forwarding?: boolean;
     logger?: Logger;
+    /** Skip localStore.get() on outgoing fetches when the worker already checked IDB. */
+    skipLocalLookup?: boolean;
+    /** Skip localStore.put() on outgoing fetches when the worker already persists verified blobs. */
+    skipLocalCacheWrite?: boolean;
 }
 export type BrowserHashtreeFipsProviderOptions = BrowserHashtreeFipsProviderBaseOptions & ({
     identity: FipsIdentity;

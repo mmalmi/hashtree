@@ -996,6 +996,7 @@ function createTrackedBlossomStore(servers) {
     return new BlossomStore({
         servers,
         signer: createBlossomSigner(),
+        getTimeoutMs: 8_000,
         onUploadProgress: updateBlossomProgress,
         logger: (entry) => {
             blossomBandwidthTracker.apply(entry);
@@ -1012,13 +1013,15 @@ function createBlobRouter(primary) {
         {
             id: 'blossom',
             isAvailable: () => !!blossomStore?.getReadServers().length,
-            read: async (request) => blossomStore
-                ? blobReplyFromNullable(await blossomStore.get(request.hash))
+            read: async (request, context) => blossomStore
+                ? blobReplyFromNullable(await blossomStore.get(request.hash, context?.signal))
                 : BLOB_NO_RESULT,
         },
     ], {
         cache: primary,
         requestTimeoutMs: REMOTE_READ_TIMEOUT_MS,
+        initialCooldownMs: 500,
+        maxCooldownMs: 30_000,
     });
 }
 /**

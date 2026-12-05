@@ -57,6 +57,10 @@ interface BrowserHashtreeFipsProviderBaseOptions {
   allowIncomingPeer?: WebRtcTransportConfig['allowIncomingPeer'];
   forwarding?: boolean;
   logger?: Logger;
+  /** Skip localStore.get() on outgoing fetches when the worker already checked IDB. */
+  skipLocalLookup?: boolean;
+  /** Skip localStore.put() on outgoing fetches when the worker already persists verified blobs. */
+  skipLocalCacheWrite?: boolean;
 }
 
 export type BrowserHashtreeFipsProviderOptions = BrowserHashtreeFipsProviderBaseOptions & (
@@ -160,6 +164,8 @@ async function createBrowserProvider(
     discoveredHtl: options.discoveredHtl ?? (useBuiltinRouter ? DEFAULT_P2P_BLOB_HTL : 0),
     allowIncomingPeer: options.allowIncomingPeer,
     candidatePeerIds: listConnectedPeerIds,
+    skipLocalLookup: options.skipLocalLookup,
+    skipLocalCacheWrite: options.skipLocalCacheWrite,
   });
   const removePeerListener = node.on('peer', (data) => {
     const event = data as PeerEvent & { peerId?: string };

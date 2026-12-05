@@ -2,6 +2,44 @@
 
 This file records performance and behavior experiments without identifying data. Do not store pubkeys, secrets, IP addresses, private hostnames, exact private repo names, or raw content hashes here unless explicitly requested.
 
+## 2026-12-05 — P2P peer download & Blossom-unavailable fallback optimization (`hashtree-ts-runtime-v0.5.66`)
+
+We profiled TypeScript P2P downloads over TCP/FIPS and `BlobRouter` + `BlossomStore` fallback when Blossom CDN servers are unavailable (empty, HTTP 503, network error, or blackholed/hanging) on macOS ARM64.
+
+Changes applied:
+- **`@hashtree/fips-transport` TCP/FIPS Blob v2 multiplexed transport + `@fips/tcp` 0.2.8**:
+  - Added backwards-compatible TCP/FIPS Blob v2 persistent multiplexed framing on port `39018` (`GET`/`CANCEL` client frames, `MISSING`/`DATA`+`FIN`/`ERROR` server frames with 32 KiB fair round-robin chunk interleaving, up to 4 lazy persistent connections per peer, 32 concurrent requests per connection, idle keep-alive without background polling timers, and automatic v1 fallback + caching for legacy/Rust peers).
+  - Adopted `@fips/tcp` 0.2.8 with RFC 7323 window scaling (`receiveBuffer: 512 KiB`), IW10 (`initialCwndSegments: 10`), Clark's SWS (`windowUpdateMinBytes: 64 KiB`), delayed ACK coalescing (`ackEverySegments: 2`), per-peer non-blocking send queues, and randomized ISN seeds.
+  - Added progress-refreshed idle timeouts for streaming reads/writes, microtask-coalesced peer wakeups, optional `skipLocalLookup`/`skipLocalCacheWrite` flags, and non-blocking `discoverProviders()` in `FipsWorkerP2PProvider` when admitted routes already exist.
+- **`@hashtree/core`, `@hashtree/mesh`, and `@hashtree/worker` Blossom-unavailable fast fallback**:
+  - Propagated caller `AbortSignal` end-to-end through `worker.ts`, `relay/worker.ts`, `BlossomTransport` (with ref-counted deduplicated abort and `getTimeoutMs` alignment), and `BlossomStore` (aborting losing server requests immediately).
+  - Made `BlossomStore.getFromServers` throw when all configured read servers are in backoff instead of returning `null` (which previously wiped `BlobRouter` cooldown as a no-result), skipped `POST /blob/batch` fallback on HTTP 5xx and timeouts, and made `BlossomTransport.stat()` skip backed-off servers.
+  - Updated `BlobRouter` to place slow/hanging routes into cooldown when beaten by a hedged sibling after `hedgeDelayMs`, respected active cooldowns during periodic `explore`, lowered worker `ROUTE_HEDGE_DELAY_MS` to `120 ms` with `500 ms`–`30 s` cooldowns, enabled zero-copy `getBlob` buffer transfer, and skipped peer-share IDB scans on no-op evictions.
+
+Before vs after (`TcpBlobTransport` + `@fips/tcp` simulated virtual FIPS bus across RTTs, Node.js on macOS ARM64):
+
+| Workload | RTT | Before | After | Improvement |
+| --- | ---: | ---: | ---: | --- |
+| `48 × 4 KiB` (conc=8) | 40 ms | 780.0 ms (1,336 dgrams) | 301.3 ms (492 dgrams) | 2.59× faster, 2.72× fewer dgrams |
+| `48 × 4 KiB` (conc=8) | 80 ms | 1,485.7 ms (1,336 dgrams) | 594.5 ms (492 dgrams) | 2.50× faster, 2.72× fewer dgrams |
+| `4 × 256 KiB` (conc=4) | 40 ms | 422.4 ms (2.37 MiB/s, 3,260 dgrams) | 138.8 ms (7.21 MiB/s, 1,576 dgrams) | 3.04× faster, 2.07× fewer dgrams |
+| `4 × 256 KiB` (conc=4) | 80 ms | 829.1 ms (1.21 MiB/s, 3,260 dgrams) | 263.3 ms (3.80 MiB/s, 1,576 dgrams) | 3.15× faster, 2.07× fewer dgrams |
+| `1 × 2 MiB` (warm) | 40 ms | 1,576.6 ms (1.27 MiB/s, 6,361 dgrams) | 215.3 ms (9.29 MiB/s, 3,163 dgrams) | 7.32× faster, 2.01× fewer dgrams |
+| `1 × 2 MiB` (warm) | 80 ms | 3,100.6 ms (0.65 MiB/s, 6,361 dgrams) | 419.2 ms (4.77 MiB/s, 3,163 dgrams) | 7.40× faster, 2.01× fewer dgrams |
+| `1 × 2 MiB` (cold, default 5.5 s timeout) | 40 ms | 2,608.0 ms | 427.3 ms | 6.10× faster |
+| `1 × 2 MiB` (cold, default 5.5 s timeout) | 80 ms | failed at 5,502.4 ms | 832.1 ms (ok) | eliminated timeout failure |
+
+Before vs after (`BlobRouter` + `BlossomStore`, 4 waves × 8 × 4 KiB blobs, 20 ms P2P RTT):
+
+| Blossom mode | Before | After | Blossom calls (aborted) | Router cooldown |
+| --- | ---: | ---: | --- | --- |
+| `empty` | 88.9 ms | 87.4 ms | 0 (0) | false |
+| `503` | 111.8 ms | 110.2 ms | 9 → 8 (0) | false → true |
+| `network-error` | 85.1 ms | 85.7 ms | 9 → 9 (0) | false → true |
+| `hang` (blackholed CDN) | 839.6 ms | 208.5 ms (4.03× faster) | 10 → 8 (0 → 8 aborted) | false → true |
+
+Verification: `@hashtree/core` (408 tests), `@hashtree/mesh` (12 tests), `@hashtree/worker` (321 tests), `@hashtree/fips-transport` (84 tests including live Rust interop + eslint `--max-warnings 0`), `@hashtree/dexie`, `@hashtree/index`, and `@hashtree/nostr` (85 tests) all passed.
+
 ## 2026-12-05 — Blossom backup retention with two uploaders
 
 Two authorized uploaders sent the same encrypted tree to a loopback Blossom server with optimistic uploads enabled. The regression test checks one stored payload per hash, both owner listings, deletion by the first uploader, cache eviction and a restore by the second uploader from a restarted server. A separate test interleaves a last-owner release with both single and batch publication through independent store handles.

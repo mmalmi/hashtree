@@ -11,7 +11,7 @@ import {
   type BlossomBandwidthStats,
   type BlossomBandwidthUpdateHandler,
 } from './blossomBandwidthTracker.js';
-import { InFlightReads, copyBlobBytes } from '../inFlightReads.js';
+import { copyBlobBytes } from '../inFlightReads.js';
 
 export const DEFAULT_BLOSSOM_SERVERS: BlossomServerConfig[] = [];
 
@@ -20,7 +20,7 @@ const MAX_CONCURRENT_HEAD_FETCHES = 64;
 const DEFAULT_FETCH_TIMEOUT_MS = 6_000;
 
 let activeReadFetches = 0;
-const pendingReadFetchWaiters: Array<() => void> = [];
+const pendingReadFetchWaiters: Array<{ start: () => void; cancelled: boolean }> = [];
 let activeHeadFetches = 0;
 const pendingHeadFetchWaiters: Array<() => void> = [];
 
@@ -74,12 +74,42 @@ function createEphemeralSigner(): BlossomSigner {
 
 function releaseReadFetchSlot(): void {
   activeReadFetches = Math.max(0, activeReadFetches - 1);
-  pendingReadFetchWaiters.shift()?.();
+  while (pendingReadFetchWaiters.length > 0) {
+    const next = pendingReadFetchWaiters.shift()!;
+    if (!next.cancelled) {
+      next.start();
+      return;
+    }
+  }
 }
 
-function withReadFetchSlot<T>(loader: () => Promise<T>): Promise<T> {
+function abortError(signal?: AbortSignal): Error {
+  return signal?.reason instanceof Error
+    ? signal.reason
+    : new DOMException('Blossom read aborted', 'AbortError');
+}
+
+function withReadFetchSlot<T>(
+  loader: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(abortError(signal));
+  }
   return new Promise<T>((resolve, reject) => {
+    let entry: { start: () => void; cancelled: boolean } | null = null;
+    const onAbortWhileQueued = () => {
+      if (entry && !entry.cancelled) {
+        entry.cancelled = true;
+        reject(abortError(signal));
+      }
+    };
     const start = () => {
+      signal?.removeEventListener('abort', onAbortWhileQueued);
+      if (signal?.aborted) {
+        reject(abortError(signal));
+        return;
+      }
       activeReadFetches += 1;
       let pending: Promise<T>;
       try {
@@ -102,7 +132,9 @@ function withReadFetchSlot<T>(loader: () => Promise<T>): Promise<T> {
       return;
     }
 
-    pendingReadFetchWaiters.push(start);
+    entry = { start, cancelled: false };
+    pendingReadFetchWaiters.push(entry);
+    signal?.addEventListener('abort', onAbortWhileQueued, { once: true });
   });
 }
 
@@ -126,11 +158,20 @@ function withHeadFetchSlot<T>(loader: () => Promise<T>): Promise<T> {
   });
 }
 
+interface SharedBlossomFetch {
+  controller: AbortController;
+  waiters: Set<{
+    resolve: (data: Uint8Array | null) => void;
+    reject: (error: unknown) => void;
+    cleanup: () => void;
+  }>;
+}
+
 export class BlossomTransport {
   private servers: BlossomServerConfig[];
   private readonly signer: BlossomSigner;
   private readonly bandwidthTracker: BlossomBandwidthTracker;
-  private readonly inflightFetches = new InFlightReads(copyBlobBytes);
+  private readonly inflightFetches = new Map<string, SharedBlossomFetch>();
   private readonly fetchTimeoutMs: number;
   private store: BlossomStore;
 
@@ -171,6 +212,7 @@ export class BlossomTransport {
     return new BlossomStore({
       servers,
       signer: this.signer,
+      getTimeoutMs: this.fetchTimeoutMs,
       onUploadProgress,
       logger: (entry) => {
         this.bandwidthTracker.apply(entry);
@@ -199,25 +241,31 @@ export class BlossomTransport {
     await this.store.put(fromHex(hashHex), data, uploadMimeType);
   }
 
-  fetch(hashHex: string): Promise<Uint8Array | null> {
-    return this.inflightFetches.read(
+  fetch(hashHex: string, signal?: AbortSignal): Promise<Uint8Array | null> {
+    return this.readShared(
       hashHex,
-      () => this.fetchInternal(() => this.store.get(fromHex(hashHex))),
+      (sharedSignal) => this.fetchInternal((s) => this.store.get(fromHex(hashHex), s), sharedSignal),
+      signal,
     );
   }
 
-  async fetchFromServer(hashHex: string, serverUrl: string): Promise<Uint8Array | null> {
+  async fetchFromServer(hashHex: string, serverUrl: string, signal?: AbortSignal): Promise<Uint8Array | null> {
     const normalizedServerUrl = normalizeServerUrl(serverUrl.trim());
     if (!normalizedServerUrl) {
       return null;
     }
-    return await this.inflightFetches.read(
+    return await this.readShared(
       `${normalizedServerUrl}::${hashHex}`,
-      () => this.fetchInternal(() => (
+      (sharedSignal) => this.fetchInternal((s) => (
         this.store as BlossomStore & {
-          getFromServers(hash: ReturnType<typeof fromHex>, serverUrls: readonly string[]): Promise<Uint8Array | null>;
+          getFromServers(
+            hash: ReturnType<typeof fromHex>,
+            serverUrls: readonly string[],
+            signal?: AbortSignal,
+          ): Promise<Uint8Array | null>;
         }
-      ).getFromServers(fromHex(hashHex), [normalizedServerUrl])),
+      ).getFromServers(fromHex(hashHex), [normalizedServerUrl], s), sharedSignal),
+      signal,
     );
   }
 
@@ -227,6 +275,9 @@ export class BlossomTransport {
     }
     const normalizedHashHex = hashHex.toLowerCase();
     for (const server of this.getReadServers()) {
+      if (this.store.isReadServerInBackoff(server.url)) {
+        continue;
+      }
       try {
         const response = await withHeadFetchSlot(async () => await fetch(
           `${server.url}/${normalizedHashHex}.bin`,
@@ -246,28 +297,136 @@ export class BlossomTransport {
     return null;
   }
 
-  private fetchInternal(loader: () => Promise<Uint8Array | null>): Promise<Uint8Array | null> {
+  private readShared(
+    key: string,
+    load: (signal: AbortSignal) => Promise<Uint8Array | null>,
+    callerSignal?: AbortSignal,
+  ): Promise<Uint8Array | null> {
+    if (callerSignal?.aborted) {
+      return Promise.reject(abortError(callerSignal));
+    }
+    return new Promise<Uint8Array | null>((resolve, reject) => {
+      let entry = this.inflightFetches.get(key);
+      let isStarter = false;
+      if (!entry) {
+        entry = {
+          controller: new AbortController(),
+          waiters: new Set(),
+        };
+        this.inflightFetches.set(key, entry);
+        isStarter = true;
+      }
+      const target = entry;
+      const waiter = {
+        resolve,
+        reject,
+        cleanup: () => {
+          callerSignal?.removeEventListener('abort', onCallerAbort);
+        },
+      };
+      const onCallerAbort = () => {
+        if (!target.waiters.delete(waiter)) return;
+        waiter.cleanup();
+        if (target.waiters.size === 0) {
+          if (this.inflightFetches.get(key) === target) {
+            this.inflightFetches.delete(key);
+          }
+          if (!target.controller.signal.aborted) {
+            target.controller.abort(abortError(callerSignal));
+          }
+        }
+        reject(abortError(callerSignal));
+      };
+      target.waiters.add(waiter);
+      callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+
+      if (!isStarter) return;
+
+      let pending: Promise<Uint8Array | null>;
+      try {
+        pending = load(target.controller.signal);
+      } catch (error) {
+        pending = Promise.reject(error);
+      }
+
+      pending.then(
+        (value) => {
+          if (this.inflightFetches.get(key) === target) {
+            this.inflightFetches.delete(key);
+          }
+          const waiters = [...target.waiters];
+          target.waiters.clear();
+          waiters.forEach((w, index) => {
+            w.cleanup();
+            try {
+              w.resolve(index === 0 ? value : copyBlobBytes(value));
+            } catch (error) {
+              w.reject(error);
+            }
+          });
+        },
+        (error: unknown) => {
+          if (this.inflightFetches.get(key) === target) {
+            this.inflightFetches.delete(key);
+          }
+          const waiters = [...target.waiters];
+          target.waiters.clear();
+          for (const w of waiters) {
+            w.cleanup();
+            w.reject(error);
+          }
+        },
+      );
+    });
+  }
+
+  private fetchInternal(
+    loader: (signal: AbortSignal) => Promise<Uint8Array | null>,
+    callerSignal?: AbortSignal,
+  ): Promise<Uint8Array | null> {
     return withReadFetchSlot(() => new Promise<Uint8Array | null>((resolve, reject) => {
+      if (callerSignal?.aborted) {
+        reject(abortError(callerSignal));
+        return;
+      }
       let settled = false;
-      const timeoutId = setTimeout(() => {
+      const controller = new AbortController();
+      const onCallerAbort = () => {
+        if (!controller.signal.aborted) {
+          controller.abort(abortError(callerSignal));
+        }
         if (settled) return;
         settled = true;
-        reject(new Error(`Blossom read timed out after ${this.fetchTimeoutMs}ms`));
+        clearTimeout(timeoutId);
+        reject(abortError(callerSignal));
+      };
+      callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+      const timeoutId = setTimeout(() => {
+        const timeoutError = new Error(`Blossom read timed out after ${this.fetchTimeoutMs}ms`);
+        if (!controller.signal.aborted) {
+          controller.abort(timeoutError);
+        }
+        if (settled) return;
+        settled = true;
+        callerSignal?.removeEventListener('abort', onCallerAbort);
+        reject(timeoutError);
       }, this.fetchTimeoutMs);
 
-      loader()
+      loader(controller.signal)
         .then((data) => {
           if (settled) return;
           settled = true;
           clearTimeout(timeoutId);
+          callerSignal?.removeEventListener('abort', onCallerAbort);
           resolve(data);
         })
         .catch((error) => {
           if (settled) return;
           settled = true;
           clearTimeout(timeoutId);
+          callerSignal?.removeEventListener('abort', onCallerAbort);
           reject(error);
         });
-    }));
+    }), callerSignal);
   }
 }

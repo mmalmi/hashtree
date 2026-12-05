@@ -36,6 +36,10 @@ export interface FipsWorkerP2PProviderOptions {
     discoveredHtl?: number;
     /** Authorize an authenticated FIPS identity before serving local blobs. */
     allowIncomingPeer?: (peerId: string) => boolean | Promise<boolean>;
+    /** Skip localStore.get() on outgoing fetches when the caller already checked local cache. */
+    skipLocalLookup?: boolean;
+    /** Skip localStore.put() on outgoing fetches when the caller owns local cache persistence. */
+    skipLocalCacheWrite?: boolean;
 }
 /**
  * Bridges a running FIPS node into HashtreeWorkerClient.setP2PProvider().

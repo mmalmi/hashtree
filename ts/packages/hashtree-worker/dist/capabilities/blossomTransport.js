@@ -1,7 +1,7 @@
 import { BlossomStore, fromHex, } from '@hashtree/core';
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure';
 import { BlossomBandwidthTracker, } from './blossomBandwidthTracker.js';
-import { InFlightReads, copyBlobBytes } from '../inFlightReads.js';
+import { copyBlobBytes } from '../inFlightReads.js';
 export const DEFAULT_BLOSSOM_SERVERS = [];
 const MAX_CONCURRENT_READ_FETCHES = 32;
 const MAX_CONCURRENT_HEAD_FETCHES = 64;
@@ -52,11 +52,37 @@ function createEphemeralSigner() {
 }
 function releaseReadFetchSlot() {
     activeReadFetches = Math.max(0, activeReadFetches - 1);
-    pendingReadFetchWaiters.shift()?.();
+    while (pendingReadFetchWaiters.length > 0) {
+        const next = pendingReadFetchWaiters.shift();
+        if (!next.cancelled) {
+            next.start();
+            return;
+        }
+    }
 }
-function withReadFetchSlot(loader) {
+function abortError(signal) {
+    return signal?.reason instanceof Error
+        ? signal.reason
+        : new DOMException('Blossom read aborted', 'AbortError');
+}
+function withReadFetchSlot(loader, signal) {
+    if (signal?.aborted) {
+        return Promise.reject(abortError(signal));
+    }
     return new Promise((resolve, reject) => {
+        let entry = null;
+        const onAbortWhileQueued = () => {
+            if (entry && !entry.cancelled) {
+                entry.cancelled = true;
+                reject(abortError(signal));
+            }
+        };
         const start = () => {
+            signal?.removeEventListener('abort', onAbortWhileQueued);
+            if (signal?.aborted) {
+                reject(abortError(signal));
+                return;
+            }
             activeReadFetches += 1;
             let pending;
             try {
@@ -77,7 +103,9 @@ function withReadFetchSlot(loader) {
             start();
             return;
         }
-        pendingReadFetchWaiters.push(start);
+        entry = { start, cancelled: false };
+        pendingReadFetchWaiters.push(entry);
+        signal?.addEventListener('abort', onAbortWhileQueued, { once: true });
     });
 }
 function withHeadFetchSlot(loader) {
@@ -103,7 +131,7 @@ export class BlossomTransport {
     servers;
     signer;
     bandwidthTracker;
-    inflightFetches = new InFlightReads(copyBlobBytes);
+    inflightFetches = new Map();
     fetchTimeoutMs;
     store;
     constructor(servers, onBandwidthUpdate, fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS) {
@@ -133,6 +161,7 @@ export class BlossomTransport {
         return new BlossomStore({
             servers,
             signer: this.signer,
+            getTimeoutMs: this.fetchTimeoutMs,
             onUploadProgress,
             logger: (entry) => {
                 this.bandwidthTracker.apply(entry);
@@ -153,15 +182,15 @@ export class BlossomTransport {
         }
         await this.store.put(fromHex(hashHex), data, uploadMimeType);
     }
-    fetch(hashHex) {
-        return this.inflightFetches.read(hashHex, () => this.fetchInternal(() => this.store.get(fromHex(hashHex))));
+    fetch(hashHex, signal) {
+        return this.readShared(hashHex, (sharedSignal) => this.fetchInternal((s) => this.store.get(fromHex(hashHex), s), sharedSignal), signal);
     }
-    async fetchFromServer(hashHex, serverUrl) {
+    async fetchFromServer(hashHex, serverUrl, signal) {
         const normalizedServerUrl = normalizeServerUrl(serverUrl.trim());
         if (!normalizedServerUrl) {
             return null;
         }
-        return await this.inflightFetches.read(`${normalizedServerUrl}::${hashHex}`, () => this.fetchInternal(() => this.store.getFromServers(fromHex(hashHex), [normalizedServerUrl])));
+        return await this.readShared(`${normalizedServerUrl}::${hashHex}`, (sharedSignal) => this.fetchInternal((s) => this.store.getFromServers(fromHex(hashHex), [normalizedServerUrl], s), sharedSignal), signal);
     }
     async stat(hashHex) {
         if (!/^[0-9a-f]{64}$/i.test(hashHex)) {
@@ -169,6 +198,9 @@ export class BlossomTransport {
         }
         const normalizedHashHex = hashHex.toLowerCase();
         for (const server of this.getReadServers()) {
+            if (this.store.isReadServerInBackoff(server.url)) {
+                continue;
+            }
             try {
                 const response = await withHeadFetchSlot(async () => await fetch(`${server.url}/${normalizedHashHex}.bin`, { method: 'HEAD', credentials: 'omit', signal: AbortSignal.timeout(this.fetchTimeoutMs) }));
                 if (!response.ok) {
@@ -185,21 +217,119 @@ export class BlossomTransport {
         }
         return null;
     }
-    fetchInternal(loader) {
+    readShared(key, load, callerSignal) {
+        if (callerSignal?.aborted) {
+            return Promise.reject(abortError(callerSignal));
+        }
+        return new Promise((resolve, reject) => {
+            let entry = this.inflightFetches.get(key);
+            let isStarter = false;
+            if (!entry) {
+                entry = {
+                    controller: new AbortController(),
+                    waiters: new Set(),
+                };
+                this.inflightFetches.set(key, entry);
+                isStarter = true;
+            }
+            const target = entry;
+            const waiter = {
+                resolve,
+                reject,
+                cleanup: () => {
+                    callerSignal?.removeEventListener('abort', onCallerAbort);
+                },
+            };
+            const onCallerAbort = () => {
+                if (!target.waiters.delete(waiter))
+                    return;
+                waiter.cleanup();
+                if (target.waiters.size === 0) {
+                    if (this.inflightFetches.get(key) === target) {
+                        this.inflightFetches.delete(key);
+                    }
+                    if (!target.controller.signal.aborted) {
+                        target.controller.abort(abortError(callerSignal));
+                    }
+                }
+                reject(abortError(callerSignal));
+            };
+            target.waiters.add(waiter);
+            callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+            if (!isStarter)
+                return;
+            let pending;
+            try {
+                pending = load(target.controller.signal);
+            }
+            catch (error) {
+                pending = Promise.reject(error);
+            }
+            pending.then((value) => {
+                if (this.inflightFetches.get(key) === target) {
+                    this.inflightFetches.delete(key);
+                }
+                const waiters = [...target.waiters];
+                target.waiters.clear();
+                waiters.forEach((w, index) => {
+                    w.cleanup();
+                    try {
+                        w.resolve(index === 0 ? value : copyBlobBytes(value));
+                    }
+                    catch (error) {
+                        w.reject(error);
+                    }
+                });
+            }, (error) => {
+                if (this.inflightFetches.get(key) === target) {
+                    this.inflightFetches.delete(key);
+                }
+                const waiters = [...target.waiters];
+                target.waiters.clear();
+                for (const w of waiters) {
+                    w.cleanup();
+                    w.reject(error);
+                }
+            });
+        });
+    }
+    fetchInternal(loader, callerSignal) {
         return withReadFetchSlot(() => new Promise((resolve, reject) => {
+            if (callerSignal?.aborted) {
+                reject(abortError(callerSignal));
+                return;
+            }
             let settled = false;
-            const timeoutId = setTimeout(() => {
+            const controller = new AbortController();
+            const onCallerAbort = () => {
+                if (!controller.signal.aborted) {
+                    controller.abort(abortError(callerSignal));
+                }
                 if (settled)
                     return;
                 settled = true;
-                reject(new Error(`Blossom read timed out after ${this.fetchTimeoutMs}ms`));
+                clearTimeout(timeoutId);
+                reject(abortError(callerSignal));
+            };
+            callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+            const timeoutId = setTimeout(() => {
+                const timeoutError = new Error(`Blossom read timed out after ${this.fetchTimeoutMs}ms`);
+                if (!controller.signal.aborted) {
+                    controller.abort(timeoutError);
+                }
+                if (settled)
+                    return;
+                settled = true;
+                callerSignal?.removeEventListener('abort', onCallerAbort);
+                reject(timeoutError);
             }, this.fetchTimeoutMs);
-            loader()
+            loader(controller.signal)
                 .then((data) => {
                 if (settled)
                     return;
                 settled = true;
                 clearTimeout(timeoutId);
+                callerSignal?.removeEventListener('abort', onCallerAbort);
                 resolve(data);
             })
                 .catch((error) => {
@@ -207,9 +337,10 @@ export class BlossomTransport {
                     return;
                 settled = true;
                 clearTimeout(timeoutId);
+                callerSignal?.removeEventListener('abort', onCallerAbort);
                 reject(error);
             });
-        }));
+        }), callerSignal);
     }
 }
 //# sourceMappingURL=blossomTransport.js.map

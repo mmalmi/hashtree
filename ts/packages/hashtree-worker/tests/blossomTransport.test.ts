@@ -232,4 +232,54 @@ describe('BlossomTransport.fetch', () => {
     expect(requestedUrls.filter((url) => url === `${slowBase}/${hashHex}.bin`)).toHaveLength(1);
     expect(requestedUrls.filter((url) => url === `${fastBase}/${hashHex}.bin`)).toHaveLength(3);
   });
+
+  it('aborts upstream fetch only when all deduplicated callers abort and skips backed-off servers in stat()', async () => {
+    const data = new TextEncoder().encode('refcounted-abort-blob');
+    const hashHex = toHex(await sha256(data));
+    const downBase = 'https://down.example';
+    let upstreamSignal: AbortSignal | undefined;
+    let resolveFetch!: (value: Response) => void;
+
+    const fetchMock = vi.fn((_input: string | URL, init?: RequestInit) => {
+      if (init?.method === 'HEAD') {
+        return Promise.resolve({ ok: true, status: 200, headers: new Headers({ 'content-length': '12' }) } as Response);
+      }
+      upstreamSignal = init?.signal ?? undefined;
+      return new Promise<Response>((resolve, reject) => {
+        resolveFetch = resolve;
+        upstreamSignal?.addEventListener('abort', () => {
+          reject(upstreamSignal?.reason ?? new DOMException('Aborted', 'AbortError'));
+        }, { once: true });
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const transport = new BlossomTransport([{ url: downBase, read: true, write: false }], undefined, 5_000);
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const p1 = transport.fetch(hashHex, c1.signal);
+    const p2 = transport.fetch(hashHex, c2.signal);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Aborting only the first waiter must keep the shared upstream request alive.
+    c1.abort(new Error('first cancelled'));
+    await expect(p1).rejects.toThrow(/first cancelled/i);
+    expect(upstreamSignal?.aborted).toBe(false);
+
+    // Aborting the final waiter aborts the upstream fetch immediately.
+    c2.abort(new Error('second cancelled'));
+    await expect(p2).rejects.toThrow(/second cancelled/i);
+    expect(upstreamSignal?.aborted).toBe(true);
+    expect(resolveFetch).toBeTypeOf('function');
+
+    // Trigger 503 backoff, then verify stat() skips the backed-off server without sending HEAD.
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue({ ok: false, status: 503, arrayBuffer: async () => new ArrayBuffer(0) } as Response);
+    await expect(transport.fetch(hashHex)).rejects.toThrow();
+    const callsAfter503 = fetchMock.mock.calls.length;
+    await expect(transport.stat(hashHex)).resolves.toBeNull();
+    expect(fetchMock.mock.calls.length).toBe(callsAfter503);
+  });
 });

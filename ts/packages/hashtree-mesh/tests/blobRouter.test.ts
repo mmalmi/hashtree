@@ -222,4 +222,39 @@ describe('BlobRouter', () => {
     expect(router.outcomes().provider?.coolingDown).toBe(false);
     await expect(router.get(HASH, ['provider'])).resolves.toEqual(DATA);
   });
+
+  it('cools down a hanging route beaten by a hedged sibling and aborts it', async () => {
+    let hangingCalls = 0;
+    let hangingAborted = 0;
+    const hanging = route('blossom', (ctx) => new Promise((_resolve, reject) => {
+      hangingCalls += 1;
+      const onAbort = () => {
+        hangingAborted += 1;
+        reject(ctx?.signal?.reason ?? new Error('aborted'));
+      };
+      if (ctx?.signal?.aborted) {
+        onAbort();
+        return;
+      }
+      ctx?.signal?.addEventListener('abort', onAbort, { once: true });
+    }));
+    const healthy = route('p2p', async () => blobData(DATA));
+    const router = new BlobRouter([hanging, healthy], {
+      hedgeDelayMs: 25,
+      initialCooldownMs: 5_000,
+      maxCooldownMs: 30_000,
+    });
+
+    await expect(router.get(HASH)).resolves.toEqual(DATA);
+    expect(hangingCalls).toBe(1);
+    expect(hangingAborted).toBe(1);
+    expect(router.outcomes().blossom?.coolingDown).toBe(true);
+    expect((router.outcomes().blossom?.timeoutWeight ?? 0)).toBeGreaterThan(0);
+
+    // Next 20 reads (crossing the 16th explore interval) must stay on healthy p2p while blossom cools down.
+    for (let i = 0; i < 20; i += 1) {
+      await expect(router.get(HASH)).resolves.toEqual(DATA);
+    }
+    expect(hangingCalls).toBe(1);
+  });
 });

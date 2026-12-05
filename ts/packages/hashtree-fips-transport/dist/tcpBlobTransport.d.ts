@@ -20,6 +20,10 @@ export interface TcpBlobTransportOptions {
     getUploadLimitBytesPerSecond?: () => number | null;
     /** Authorize the authenticated FIPS identity before serving a blob request. */
     allowIncomingPeer?: (peerId: string) => boolean | Promise<boolean>;
+    /** Skip localStore.get() on outgoing get() when the caller already checked local cache. */
+    skipLocalLookup?: boolean;
+    /** Skip localStore.put() on outgoing get() when the caller owns local cache persistence. */
+    skipLocalCacheWrite?: boolean;
 }
 /** Hash-verified Hashtree blobs carried by one reliable TCP/FIPS stream per request. */
 export declare class TcpBlobTransport {
@@ -32,7 +36,9 @@ export declare class TcpBlobTransport {
     private polling;
     private readonly peerActivitySeq;
     private readonly waitersByPeer;
-    private waiterCount;
+    private readonly scheduledWakePeers;
+    private activeWaiterCount;
+    private activeServingCount;
     private readonly lifetime;
     private readonly outgoing;
     private closing?;
@@ -40,6 +46,7 @@ export declare class TcpBlobTransport {
     private readonly serving;
     private readonly corruptPeers;
     private readonly uploadRateLimiter;
+    private readonly v2Pool;
     constructor(options: TcpBlobTransportOptions);
     get(hash: Hash, peerIds: readonly string[], htl?: number, signal?: AbortSignal): Promise<Uint8Array | null>;
     close(): Promise<void>;
@@ -48,7 +55,9 @@ export declare class TcpBlobTransport {
     private whileOpen;
     /** A valid authenticated response proves the peer implements the blob service. */
     probe(peerId: string): Promise<boolean>;
+    private createMuxHost;
     private fetchFromPeer;
+    private fetchFromPeerV1;
     private onPeerActivity;
     private wakePeerWaiters;
     private wakeWaiters;

@@ -169,8 +169,10 @@ export class IdbBlobStorage {
 
     this.evictionPromise = this.store
       .evict(this.maxBytes)
-      .then(async () => {
-        await this.loadPeerShareAuthorizations();
+      .then(async (evictedCount) => {
+        if (evictedCount > 0) {
+          await this.loadPeerShareAuthorizations();
+        }
       })
       .finally(() => {
         this.evictionPromise = null;

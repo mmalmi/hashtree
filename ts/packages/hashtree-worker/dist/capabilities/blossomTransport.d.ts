@@ -19,11 +19,12 @@ export declare class BlossomTransport {
     private createStore;
     createUploadStore(onUploadProgress?: BlossomUploadCallback): BlossomStore;
     upload(hashHex: string, data: Uint8Array, _mimeType?: string, onUploadProgress?: BlossomUploadCallback): Promise<void>;
-    fetch(hashHex: string): Promise<Uint8Array | null>;
-    fetchFromServer(hashHex: string, serverUrl: string): Promise<Uint8Array | null>;
+    fetch(hashHex: string, signal?: AbortSignal): Promise<Uint8Array | null>;
+    fetchFromServer(hashHex: string, serverUrl: string, signal?: AbortSignal): Promise<Uint8Array | null>;
     stat(hashHex: string): Promise<{
         size: number | null;
     } | null>;
+    private readShared;
     private fetchInternal;
 }
 //# sourceMappingURL=blossomTransport.d.ts.map

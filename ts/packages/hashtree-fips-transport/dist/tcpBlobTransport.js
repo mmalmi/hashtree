@@ -1,4 +1,5 @@
 import { UploadRateLimiter } from './uploadRateLimiter.js';
+import { TCP_BLOB_V2_VERSION, TcpBlobV2ClientPool, V2UnsupportedError, serveV2Connection, } from './tcpBlobMux.js';
 import { FipsTcpEndpoint, State, } from '@fips/tcp';
 import { BLOB_DEFAULT_HTL, BLOB_MAX_HTL, sha256, } from '@hashtree/core';
 export const TCP_BLOB_SERVICE_PORT = 39_018;
@@ -30,7 +31,9 @@ export class TcpBlobTransport {
     polling = false;
     peerActivitySeq = new Map();
     waitersByPeer = new Map();
-    waiterCount = 0;
+    scheduledWakePeers = new Set();
+    activeWaiterCount = 0;
+    activeServingCount = 0;
     lifetime = new AbortController();
     outgoing = new Set();
     closing;
@@ -38,6 +41,7 @@ export class TcpBlobTransport {
     serving = new Set();
     corruptPeers = new Map();
     uploadRateLimiter;
+    v2Pool;
     constructor(options) {
         this.options = options;
         this.timeoutMs = options.timeoutMs ?? 5_500;
@@ -45,16 +49,22 @@ export class TcpBlobTransport {
         const notifying = new NotifyingEndpoint(options.endpoint, (peer) => this.onPeerActivity(peer));
         this.tcp = new FipsTcpEndpoint(notifying, TCP_BLOB_SERVICE_PORT, {
             sendBuffer: 1024 * 1024,
-            receiveBuffer: 0xffff,
-        });
+            receiveBuffer: 512 * 1024,
+            initialCwndSegments: 10,
+            windowUpdateMinBytes: 64 * 1024,
+            ackEverySegments: 2,
+        }, randomIsnSeed());
+        this.v2Pool = new TcpBlobV2ClientPool(this.createMuxHost());
     }
     async get(hash, peerIds, htl = TCP_BLOB_DEFAULT_HTL, signal) {
         this.lifetime.signal.throwIfAborted();
         signal?.throwIfAborted();
         checkHtl(htl);
-        const local = await this.whileOpen(() => this.verifiedGet(hash), signal);
-        if (local)
-            return local;
+        if (!this.options.skipLocalLookup) {
+            const local = await this.whileOpen(() => this.verifiedGet(hash), signal);
+            if (local)
+                return local;
+        }
         const allPeers = [...new Set(peerIds.map((peer) => peer.trim()).filter(Boolean))];
         if (allPeers.length === 0)
             throw new Error('no TCP/FIPS blob providers are available');
@@ -117,6 +127,8 @@ export class TcpBlobTransport {
             return this.closing;
         const reason = new Error('TCP/FIPS transport is closed');
         this.lifetime.abort(reason);
+        const connectionsToAbort = [...this.outgoing];
+        this.v2Pool.close();
         for (const controller of this.serving)
             controller.abort(reason);
         if (this.fallbackTimer !== undefined) {
@@ -124,7 +136,7 @@ export class TcpBlobTransport {
             this.fallbackTimer = undefined;
         }
         this.wakeWaiters();
-        this.closing = Promise.all([...this.outgoing].map((connection) => (this.tcp.abort(connection).catch(() => undefined)))).then(() => this.tcp.dispose());
+        this.closing = Promise.all(connectionsToAbort.map((connection) => (this.tcp.abort(connection).catch(() => undefined)))).then(() => this.tcp.dispose());
         return this.closing;
     }
     selectPeers(allPeers, failures) {
@@ -185,8 +197,63 @@ export class TcpBlobTransport {
             return false;
         }
     }
+    createMuxHost() {
+        return {
+            tcp: this.tcp,
+            lifetime: this.lifetime.signal,
+            maxBytes: TCP_BLOB_MAX_BYTES,
+            defaultTimeoutMs: this.timeoutMs,
+            hashMismatchError: () => new PeerBlobHashMismatch(),
+            getPeerActivitySeq: (peerKey) => this.peerActivitySeq.get(peerKey) ?? 0,
+            waitForPeerActivity: (peerKey, sinceSeq, maxMs, signal, idle) => (this.waitForPeerActivity(peerKey, sinceSeq, maxMs, signal, idle)),
+            ensureFallbackTimer: () => this.ensureFallbackTimer(),
+            trackOutgoing: (connection) => { this.outgoing.add(connection); },
+            untrackOutgoing: (connection) => { this.outgoing.delete(connection); },
+            setServingActive: (delta) => {
+                this.activeServingCount = Math.max(0, this.activeServingCount + delta);
+                if (delta > 0)
+                    this.ensureFallbackTimer();
+            },
+            writeAll: (connection, data, deadline, response, signal, peerKey, idleTimeoutMs) => (this.writeAll(connection, data, deadline, response, signal, peerKey, idleTimeoutMs)),
+            readExact: (connection, size, deadline, signal, peerKey, idleTimeoutMs) => (this.readExact(connection, size, deadline, signal, peerKey, idleTimeoutMs)),
+            serveBlob: (hash, peerId, signal, htl) => withAbort(this.options.serveBlob
+                ? this.options.serveBlob(hash, peerId, signal, htl)
+                : this.options.localStore.get(hash), signal),
+            cacheFetchedBlob: async (hash, data, signal) => {
+                if (this.options.skipLocalCacheWrite)
+                    return;
+                await this.whileOpen(() => this.options.localStore.put(hash, data.slice()).catch(() => false), signal);
+            },
+            normalizePeerKey,
+        };
+    }
     async fetchFromPeer(peer, hash, attemptTimeoutMs, htl, signal) {
-        const deadline = Date.now() + attemptTimeoutMs;
+        const peerKey = normalizePeerKey(peer);
+        if (!this.v2Pool.isV1Only(peerKey)) {
+            try {
+                return await this.whileOpen(() => this.v2Pool.fetch(peer, hash, attemptTimeoutMs, htl, signal), signal);
+            }
+            catch (error) {
+                if (!(error instanceof V2UnsupportedError)) {
+                    throw error;
+                }
+                this.v2Pool.markV1Only(peerKey);
+                try {
+                    return await this.fetchFromPeerV1(peer, hash, attemptTimeoutMs, htl, signal);
+                }
+                catch (v1Error) {
+                    // If v1 also fails, the peer may have transiently disconnected or rejected
+                    // admission rather than being a legacy v1-only daemon.
+                    this.v2Pool.clearV1Only(peerKey);
+                    throw v1Error;
+                }
+            }
+        }
+        return this.fetchFromPeerV1(peer, hash, attemptTimeoutMs, htl, signal);
+    }
+    async fetchFromPeerV1(peer, hash, attemptTimeoutMs, htl, signal) {
+        const idleTimeoutMs = Math.max(250, attemptTimeoutMs);
+        const deadline = Date.now() + idleTimeoutMs;
         const connection = await this.whileOpen(() => this.tcp.connect(peer).then((id) => {
             if (this.closed || signal?.aborted) {
                 // A connect already queued in TCP can finish after transport shutdown.
@@ -202,17 +269,20 @@ export class TcpBlobTransport {
         try {
             await this.waitEstablished(connection, peerKey, deadline, signal);
             const request = encodeTcpBlobRequest(hash, htl);
-            await this.writeAll(connection, request, deadline, false, signal, peerKey);
-            const header = await this.readExact(connection, HEADER_BYTES, deadline, signal, peerKey);
+            await this.writeAll(connection, request, Date.now() + idleTimeoutMs, false, signal, peerKey, idleTimeoutMs);
+            const header = await this.readExact(connection, HEADER_BYTES, Date.now() + idleTimeoutMs, signal, peerKey, idleTimeoutMs);
             const response = decodeTcpBlobResponseHeader(header);
             if (!response.found) {
                 completed = true;
                 return null;
             }
-            const data = await this.readExact(connection, response.size, deadline, signal, peerKey);
+            const streamIdleMs = Math.max(idleTimeoutMs, this.timeoutMs);
+            const data = await this.readExact(connection, response.size, Date.now() + streamIdleMs, signal, peerKey, streamIdleMs);
             if (!bytesEqual(await this.whileOpen(() => sha256(data), signal), hash))
                 throw new PeerBlobHashMismatch();
-            await this.whileOpen(() => this.options.localStore.put(hash, data.slice()).catch(() => false), signal);
+            if (!this.options.skipLocalCacheWrite) {
+                await this.whileOpen(() => this.options.localStore.put(hash, data.slice()).catch(() => false), signal);
+            }
             completed = true;
             return data;
         }
@@ -228,7 +298,16 @@ export class TcpBlobTransport {
             return;
         const key = normalizePeerKey(peer);
         this.peerActivitySeq.set(key, (this.peerActivitySeq.get(key) ?? 0) + 1);
-        this.wakePeerWaiters(key);
+        // Coalesce back-to-back segments arriving in the same turn so readers drain
+        // buffered bursts in one tcp.read() instead of emitting one window-update ACK per segment.
+        if (!this.scheduledWakePeers.has(key)) {
+            this.scheduledWakePeers.add(key);
+            queueMicrotask(() => {
+                this.scheduledWakePeers.delete(key);
+                if (!this.closed)
+                    this.wakePeerWaiters(key);
+            });
+        }
         this.scheduleAccept();
     }
     wakePeerWaiters(peerKey) {
@@ -254,7 +333,7 @@ export class TcpBlobTransport {
             wake();
     }
     hasActiveWork() {
-        return this.outgoing.size > 0 || this.serving.size > 0 || this.waiterCount > 0;
+        return this.outgoing.size > 0 || this.activeServingCount > 0 || this.activeWaiterCount > 0;
     }
     ensureFallbackTimer() {
         if (this.closed || this.fallbackTimer !== undefined || !this.hasActiveWork())
@@ -319,31 +398,52 @@ export class TcpBlobTransport {
             return;
         }
         const peerKey = normalizePeerKey(peerId);
-        const deadline = Date.now() + this.timeoutMs;
         const controller = new AbortController();
         this.serving.add(controller);
+        this.activeServingCount += 1;
         this.ensureFallbackTimer();
-        const timeout = setTimeout(() => controller.abort(new Error('TCP/FIPS serving timed out')), this.timeoutMs);
         try {
-            const request = await this.readExact(connection, REQUEST_BYTES, deadline, undefined, peerKey);
-            const { hash, htl } = decodeTcpBlobRequest(request);
-            if (this.closed)
-                controller.abort(new Error('TCP/FIPS transport is closed'));
-            controller.signal.throwIfAborted();
-            const data = await withAbort(this.options.serveBlob
-                ? this.options.serveBlob(hash, peerId, controller.signal, htl)
-                : this.options.localStore.get(hash), controller.signal);
-            if (data && !bytesEqual(await sha256(data), hash))
-                throw new Error('local blob hash mismatch');
-            const header = encodeTcpBlobResponseHeader(Boolean(data), data?.byteLength ?? 0);
-            await this.writeAll(connection, header, deadline, true, controller.signal, peerKey);
-            if (data)
-                await this.writeAll(connection, data, deadline, true, controller.signal, peerKey);
-            await this.tcp.close(connection).catch(() => undefined);
+            const prefix = await this.readExact(connection, 2, Date.now() + this.timeoutMs, controller.signal, peerKey, this.timeoutMs);
+            if (prefix[0] !== TCP_BLOB_MAGIC) {
+                throw new Error('invalid TCP/FIPS blob request');
+            }
+            if (prefix[1] === TCP_BLOB_V2_VERSION) {
+                await serveV2Connection(this.createMuxHost(), connection, peerId, peerKey, controller);
+                return;
+            }
+            if (prefix[1] !== TCP_BLOB_VERSION) {
+                throw new Error('invalid TCP/FIPS blob request');
+            }
+            const timeout = setTimeout(() => controller.abort(new Error('TCP/FIPS serving timed out')), this.timeoutMs);
+            try {
+                const rest = await this.readExact(connection, REQUEST_BYTES - 2, Date.now() + this.timeoutMs, controller.signal, peerKey, this.timeoutMs);
+                const request = new Uint8Array(REQUEST_BYTES);
+                request.set(prefix, 0);
+                request.set(rest, 2);
+                const { hash, htl } = decodeTcpBlobRequest(request);
+                if (this.closed)
+                    controller.abort(new Error('TCP/FIPS transport is closed'));
+                controller.signal.throwIfAborted();
+                const data = await withAbort(this.options.serveBlob
+                    ? this.options.serveBlob(hash, peerId, controller.signal, htl)
+                    : this.options.localStore.get(hash), controller.signal);
+                clearTimeout(timeout);
+                if (data && !bytesEqual(await sha256(data), hash))
+                    throw new Error('local blob hash mismatch');
+                const header = encodeTcpBlobResponseHeader(Boolean(data), data?.byteLength ?? 0);
+                await this.writeAll(connection, header, Date.now() + this.timeoutMs, true, controller.signal, peerKey, this.timeoutMs);
+                if (data) {
+                    await this.writeAll(connection, data, Date.now() + this.timeoutMs, true, controller.signal, peerKey, this.timeoutMs);
+                }
+                await this.tcp.close(connection).catch(() => undefined);
+            }
+            finally {
+                clearTimeout(timeout);
+            }
         }
         finally {
-            clearTimeout(timeout);
             this.serving.delete(controller);
+            this.activeServingCount = Math.max(0, this.activeServingCount - 1);
         }
     }
     async verifiedGet(hash) {
@@ -354,7 +454,7 @@ export class TcpBlobTransport {
             throw new Error('local blob hash mismatch');
         return data;
     }
-    waitForPeerActivity(peerKey, sinceSeq, maxMs, signal) {
+    waitForPeerActivity(peerKey, sinceSeq, maxMs, signal, idle = false) {
         if ((this.peerActivitySeq.get(peerKey) ?? 0) !== sinceSeq) {
             this.lifetime.signal.throwIfAborted();
             signal?.throwIfAborted();
@@ -381,7 +481,9 @@ export class TcpBlobTransport {
                     if (set.size === 0)
                         this.waitersByPeer.delete(peerKey);
                 }
-                this.waiterCount = Math.max(0, this.waiterCount - 1);
+                if (!idle) {
+                    this.activeWaiterCount = Math.max(0, this.activeWaiterCount - 1);
+                }
                 this.lifetime.signal.removeEventListener('abort', abort);
                 signal?.removeEventListener('abort', abort);
             };
@@ -394,14 +496,19 @@ export class TcpBlobTransport {
                 reject(this.lifetime.signal.aborted ? this.lifetime.signal.reason : signal.reason);
             };
             const timer = setTimeout(wake, Math.max(1, maxMs));
+            if (idle) {
+                timer.unref?.();
+            }
             let set = this.waitersByPeer.get(peerKey);
             if (!set) {
                 set = new Set();
                 this.waitersByPeer.set(peerKey, set);
             }
             set.add(wake);
-            this.waiterCount += 1;
-            this.ensureFallbackTimer();
+            if (!idle) {
+                this.activeWaiterCount += 1;
+                this.ensureFallbackTimer();
+            }
             this.lifetime.signal.addEventListener('abort', abort, { once: true });
             signal?.addEventListener('abort', abort, { once: true });
         });
@@ -415,9 +522,13 @@ export class TcpBlobTransport {
         }
         throw new Error('TCP/FIPS connect timed out');
     }
-    async writeAll(connection, data, deadline, response = false, signal, peerKey = '') {
+    async writeAll(connection, data, deadline, response = false, signal, peerKey = '', idleTimeoutMs) {
         let offset = 0;
-        while (offset < data.byteLength && Date.now() < deadline) {
+        const hardDeadline = idleTimeoutMs !== undefined
+            ? Date.now() + Math.max(idleTimeoutMs * 8, this.timeoutMs * 6, 60_000)
+            : deadline;
+        let currentDeadline = deadline;
+        while (offset < data.byteLength && Date.now() < currentDeadline) {
             this.lifetime.signal.throwIfAborted();
             signal?.throwIfAborted();
             const limited = response && this.options.getUploadLimitBytesPerSecond !== undefined;
@@ -429,7 +540,7 @@ export class TcpBlobTransport {
             if (limited) {
                 const reservation = this.uploadRateLimiter.reserve(size);
                 if (!reservation.allowed) {
-                    await sleep(Math.min(reservation.delayMs, POLL_INTERVAL_MS, Math.max(1, deadline - Date.now())), this.lifetime.signal, signal);
+                    await sleep(Math.min(reservation.delayMs, POLL_INTERVAL_MS, Math.max(1, currentDeadline - Date.now())), this.lifetime.signal, signal);
                     continue;
                 }
             }
@@ -443,27 +554,37 @@ export class TcpBlobTransport {
                     this.uploadRateLimiter.refund(size - accepted);
             }
             offset += accepted;
+            if (accepted > 0 && idleTimeoutMs !== undefined) {
+                currentDeadline = Math.min(hardDeadline, Date.now() + idleTimeoutMs);
+            }
             if (accepted === 0) {
-                await this.waitForPeerActivity(peerKey, seq, Math.min(POLL_INTERVAL_MS, Math.max(1, deadline - Date.now())), signal);
+                await this.waitForPeerActivity(peerKey, seq, Math.min(POLL_INTERVAL_MS, Math.max(1, currentDeadline - Date.now())), signal);
             }
         }
         if (offset !== data.byteLength)
             throw new Error('TCP/FIPS write timed out');
     }
-    async readExact(connection, size, deadline, signal, peerKey = '') {
+    async readExact(connection, size, deadline, signal, peerKey = '', idleTimeoutMs) {
         const chunks = [];
         let received = 0;
-        while (received < size && Date.now() < deadline) {
+        const hardDeadline = idleTimeoutMs !== undefined
+            ? Date.now() + Math.max(idleTimeoutMs * 8, this.timeoutMs * 6, 60_000)
+            : deadline;
+        let currentDeadline = deadline;
+        while (received < size && Date.now() < currentDeadline) {
             const seq = this.peerActivitySeq.get(peerKey) ?? 0;
             const chunk = await this.whileOpen(() => this.tcp.read(connection, Math.min(IO_CHUNK_BYTES, size - received)), signal);
             if (chunk.byteLength > 0) {
                 chunks.push(chunk);
                 received += chunk.byteLength;
+                if (idleTimeoutMs !== undefined) {
+                    currentDeadline = Math.min(hardDeadline, Date.now() + idleTimeoutMs);
+                }
             }
             else {
                 if (await this.whileOpen(() => this.tcp.isReadClosed(connection), signal))
                     break;
-                await this.waitForPeerActivity(peerKey, seq, Math.min(POLL_INTERVAL_MS, Math.max(1, deadline - Date.now())), signal);
+                await this.waitForPeerActivity(peerKey, seq, Math.min(POLL_INTERVAL_MS, Math.max(1, currentDeadline - Date.now())), signal);
             }
         }
         if (received !== size)
@@ -620,6 +741,17 @@ function normalizePeerKey(peer) {
         return trimmed.slice(2);
     }
     return trimmed;
+}
+function randomIsnSeed() {
+    if (typeof globalThis.crypto?.getRandomValues === 'function') {
+        const bytes = new Uint32Array(2);
+        globalThis.crypto.getRandomValues(bytes);
+        const seed = (BigInt(bytes[0]) << 32n) | BigInt(bytes[1]);
+        if (seed > 0n)
+            return seed;
+    }
+    const fallback = (BigInt(Date.now()) << 16n) | BigInt(Math.floor(Math.random() * 0xffff) + 1);
+    return fallback > 0n ? fallback : 1n;
 }
 function combineSignals(primary, secondary) {
     if (typeof AbortSignal.any === 'function')
