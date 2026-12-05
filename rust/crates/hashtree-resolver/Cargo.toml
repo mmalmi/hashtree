@@ -1,6 +1,6 @@
 [package]
 name = "hashtree-resolver"
-version = "0.3.4"
+version = "0.3.5"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -15,7 +15,7 @@ features = ["nostr"]
 hashtree-core.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, features = ["sync", "time", "macros"] }
 serde_json.workspace = true
 hex.workspace = true
 
