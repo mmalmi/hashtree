@@ -5,6 +5,7 @@ mod basic;
 mod diff_push;
 mod formal_git_props;
 mod identity_alias;
+mod keep_head;
 mod missing_old_chunks;
 mod nff_push;
 mod p2p_git;

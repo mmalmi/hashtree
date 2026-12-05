@@ -1050,6 +1050,71 @@ impl RemoteHelper {
         Ok(())
     }
 
+    /// Whether a pushed branch should become HEAD: only when the repository
+    /// has no HEAD yet, its HEAD names a branch that no longer exists, or its
+    /// HEAD is detached. Pushing another branch keeps the default branch.
+    fn head_needs_target(&self) -> Result<bool> {
+        Ok(match self.storage.read_ref("HEAD")? {
+            Some(Ref::Symbolic(target)) => self.storage.read_ref(&target)?.is_none(),
+            Some(Ref::Direct(_)) | None => true,
+        })
+    }
+
+    /// The pusher's checked-out branch, preferred as HEAD of a repository
+    /// that needs one.
+    fn local_current_branch() -> Option<String> {
+        let output = Command::new("git")
+            .args(["symbolic-ref", "-q", "HEAD"])
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    /// Point HEAD at the pushed branch when it needs a target, and return the
+    /// commit whose files the root will show. When HEAD keeps another branch,
+    /// that is its tip, whose objects this push must import as well; if that
+    /// commit is not available locally, the pushed branch becomes HEAD, as
+    /// before.
+    fn update_head_for_push(&self, dst_ref: &str, sha: &str) -> Result<String> {
+        if !dst_ref.starts_with("refs/heads/") {
+            return Ok(sha.to_string());
+        }
+        if !self.head_needs_target()? {
+            let head_tip = match self.storage.default_branch()? {
+                Some(branch) if branch != dst_ref => match self.storage.read_ref(&branch)? {
+                    Some(Ref::Direct(oid)) => Some((branch, oid.to_hex())),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match head_tip {
+                None => return Ok(sha.to_string()),
+                Some((_, tip)) if Self::commit_available_locally(&tip) => return Ok(tip),
+                Some((branch, tip)) => eprintln!(
+                    "  Warning: HEAD's branch {} is at {}, which is not in this repository; {} becomes HEAD",
+                    branch,
+                    &tip[..12.min(tip.len())],
+                    dst_ref
+                ),
+            }
+        }
+        self.storage
+            .write_ref("HEAD", &Ref::Symbolic(dst_ref.to_string()))?;
+        debug!("Set HEAD -> {}", dst_ref);
+        Ok(sha.to_string())
+    }
+
+    fn commit_available_locally(sha: &str) -> bool {
+        Command::new("git")
+            .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
     /// Execute queued push operations
     pub(super) fn execute_push(&mut self) -> Result<Option<Vec<String>>> {
         let rebuild = Self::local_rebuild_requested();
@@ -1702,11 +1767,17 @@ impl RemoteHelper {
             .ok_or_else(|| anyhow::anyhow!("Invalid object id: {}", sha))?;
         self.storage.write_ref(dst_ref, &Ref::Direct(oid))?;
 
-        if !rebuild && dst_ref.starts_with("refs/heads/") {
-            self.storage
-                .write_ref("HEAD", &Ref::Symbolic(dst_ref.to_string()))?;
-            debug!("Set HEAD -> {}", dst_ref);
-        }
+        // The published root's files are those of the branch HEAD names: its
+        // tip before this push is the old tree they are built against.
+        let prev_head_tip = self
+            .storage
+            .default_branch()?
+            .and_then(|branch| self.remote_refs.get(&branch).cloned());
+        let worktree_sha = if rebuild {
+            sha.to_string()
+        } else {
+            self.update_head_for_push(dst_ref, sha)?
+        };
 
         let mut root_cid = if rebuild {
             self.ensure_push_signing_key()?;
@@ -1732,7 +1803,7 @@ impl RemoteHelper {
                 }
             };
             let current_tree_trees = if base_has_pack_checkpoint {
-                Some(Self::current_tree_tree_object_ids(sha)?)
+                Some(Self::current_tree_tree_object_ids(&worktree_sha)?)
             } else {
                 None
             };
@@ -1747,13 +1818,18 @@ impl RemoteHelper {
                 checkpoint_covered.extend(inherited_pack_covered.iter().cloned());
             }
 
-            let objects_to_import = self.select_objects_to_import_for_push_with_trees(
-                sha,
+            let mut objects_to_import = self.select_objects_to_import_for_push_with_trees(
+                &worktree_sha,
                 &objects,
                 &checkpoint_covered,
                 base_has_pack_checkpoint,
                 current_tree_trees.as_ref(),
             )?;
+            if worktree_sha != sha && !objects_to_import.contains(&worktree_sha) {
+                // The root takes its files from HEAD's commit, which is not
+                // among the objects listed for the pushed branch.
+                objects_to_import.push(worktree_sha.clone());
+            }
             if checkpoint_covered.is_empty() && !inherited_pack_covered.is_empty() {
                 self.storage
                     .set_pack_checkpoint_files(BTreeMap::new(), inherited_pack_covered)?;
@@ -1776,7 +1852,7 @@ impl RemoteHelper {
             if let Some(base) = delta_base.as_deref() {
                 match self.build_tree_with_cached_remote_root(
                     "Merging delta with cached remote root",
-                    Some(base),
+                    Some(prev_head_tip.as_deref().unwrap_or(base)),
                 ) {
                     Ok(Some(root_cid)) => root_cid,
                     Ok(None) => match self.build_tree_with_progress("Building repo tree") {
@@ -1882,9 +1958,51 @@ impl RemoteHelper {
         for (dst_ref, oid) in parsed_refs {
             self.storage.write_ref(dst_ref, &Ref::Direct(oid))?;
         }
+        // A repository that needs a HEAD takes the pusher's checked-out
+        // branch when it is pushed, otherwise the last branch of the push.
+        let new_head = Self::local_current_branch()
+            .and_then(|current| {
+                updates
+                    .iter()
+                    .find(|(_, dst_ref, _)| *dst_ref == current)
+                    .map(|(sha, _, _)| (current, sha.to_string()))
+            })
+            .or(head_branch);
+        let kept_branch = if self.head_needs_target()? {
+            None
+        } else {
+            self.storage.default_branch()?
+        };
+        // The working tree follows HEAD's branch: at its pushed commit when it
+        // is part of this push, otherwise at its current tip (prev_head_tip).
+        let mut import_head_tip = false;
+        head_branch = match kept_branch.clone() {
+            Some(branch) => {
+                if let Some((sha, _, _)) = updates.iter().find(|(_, d, _)| *d == branch) {
+                    Some((branch, sha.to_string()))
+                } else if prev_head_tip
+                    .as_deref()
+                    .is_some_and(Self::commit_available_locally)
+                {
+                    import_head_tip = true;
+                    None
+                } else {
+                    if let Some((ref pushed, _)) = new_head {
+                        eprintln!(
+                            "  Warning: HEAD's branch {} is not in this repository; {} becomes HEAD",
+                            branch, pushed
+                        );
+                    }
+                    new_head
+                }
+            }
+            None => new_head,
+        };
         if let Some((ref branch, _)) = head_branch {
-            self.storage
-                .write_ref("HEAD", &Ref::Symbolic(branch.clone()))?;
+            if Some(branch) != kept_branch.as_ref() {
+                self.storage
+                    .write_ref("HEAD", &Ref::Symbolic(branch.clone()))?;
+            }
         }
 
         let head_sha = head_branch
@@ -1906,13 +2024,18 @@ impl RemoteHelper {
             HashSet::new()
         };
 
-        let objects_to_import = self.select_objects_to_import_for_push_with_trees(
+        let mut objects_to_import = self.select_objects_to_import_for_push_with_trees(
             head_sha,
             &objects,
             &HashSet::new(),
             base_has_pack_checkpoint,
             current_tree_trees.as_ref(),
         )?;
+        if import_head_tip && !objects_to_import.iter().any(|oid| oid == head_sha) {
+            // HEAD's commit is not among the pushed objects; the root takes its
+            // files from it.
+            objects_to_import.push(head_sha.to_string());
+        }
         if !inherited_pack_covered.is_empty() {
             self.storage
                 .set_pack_checkpoint_files(BTreeMap::new(), inherited_pack_covered)?;
