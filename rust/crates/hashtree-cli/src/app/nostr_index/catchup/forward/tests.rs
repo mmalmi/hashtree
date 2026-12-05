@@ -543,3 +543,48 @@ async fn replacement_uses_existing_first_nonempty_d_tag_semantics() {
     assert_eq!(receipt.events[0].retained_id, f.events[1].id);
     assert_eq!(receipt.events[1].status, "indexed");
 }
+
+#[test]
+fn append_forward_args_accept_index_write_buffer_up_to_512_mib() {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AppendForwardArgs,
+    }
+    let sha = "a".repeat(64);
+    let parsed = Wrapper::try_parse_from([
+        "htree",
+        "--batch",
+        "b.json",
+        "--batch-sha256",
+        &sha,
+        "--config-sha256",
+        &sha,
+        "--since",
+        "10",
+        "--authors-file",
+        "authors.txt",
+        "--index-write-buffer-mib",
+        "512",
+    ])
+    .expect("512 MiB write buffer must parse");
+    assert_eq!(parsed.args.index_write_buffer_mib, 512);
+
+    assert!(Wrapper::try_parse_from([
+        "htree",
+        "--batch",
+        "b.json",
+        "--batch-sha256",
+        &sha,
+        "--config-sha256",
+        &sha,
+        "--since",
+        "10",
+        "--authors-file",
+        "authors.txt",
+        "--index-write-buffer-mib",
+        "513",
+    ])
+    .is_err());
+}

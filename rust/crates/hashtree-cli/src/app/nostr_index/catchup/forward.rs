@@ -43,7 +43,7 @@ pub(crate) struct AppendForwardArgs {
     #[arg(long, default_value_t = 128, value_parser = clap::value_parser!(u16).range(0..=2048))]
     read_cache_mib: u16,
     /// Coalesce index projection writes below this MiB threshold (0 disables; runtime tuning only).
-    #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u16).range(0..=256))]
+    #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u16).range(0..=512))]
     index_write_buffer_mib: u16,
     #[arg(long, default_value_t = 10 * 1024 * 1024 * 1024u64)]
     min_free_bytes: u64,
