@@ -85,12 +85,16 @@ export class TcpBlobTransport {
     this.timeoutMs = options.timeoutMs ?? 5_500;
     this.uploadRateLimiter = new UploadRateLimiter({ bytesPerSecond: options.getUploadLimitBytesPerSecond?.() });
     const notifying = new NotifyingEndpoint(options.endpoint, (peer) => this.onPeerActivity(peer));
+    // Cap receiveBuffer at 256 KiB: Chromium's WebRTC RTCDataChannel / dcsctp
+    // unreliable buffer drops bursts above ~256 KiB and triggers TCP Reno RTO
+    // stalls (~12 s on a 3 MiB blob), whereas 256 KiB streams cleanly without
+    // packet-loss collapse while still providing 4x legacy 64 KiB WAN BDP.
     this.tcp = new FipsTcpEndpoint(notifying, TCP_BLOB_SERVICE_PORT, {
       sendBuffer: 1024 * 1024,
-      receiveBuffer: 512 * 1024,
+      receiveBuffer: 256 * 1024,
       maxReassemblySegments: 512,
       initialCwndSegments: 10,
-      windowUpdateMinBytes: 64 * 1024,
+      windowUpdateMinBytes: 32 * 1024,
       ackEverySegments: 2,
     }, randomIsnSeed());
     this.v2Pool = new TcpBlobV2ClientPool(this.createMuxHost());

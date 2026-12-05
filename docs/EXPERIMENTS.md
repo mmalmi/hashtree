@@ -2,14 +2,16 @@
 
 This file records performance and behavior experiments without identifying data. Do not store pubkeys, secrets, IP addresses, private hostnames, exact private repo names, or raw content hashes here unless explicitly requested.
 
-## 2026-12-05 — P2P peer download & Blossom-unavailable fallback optimization (`hashtree-ts-runtime-v0.5.66`)
+## 2026-12-05 — P2P peer download & Blossom-unavailable fallback optimization (`hashtree-ts-runtime-v0.5.66`..`v0.5.68`)
 
-We profiled TypeScript P2P downloads over TCP/FIPS and `BlobRouter` + `BlossomStore` fallback when Blossom CDN servers are unavailable (empty, HTTP 503, network error, or blackholed/hanging) on macOS ARM64.
+We profiled TypeScript P2P downloads over TCP/FIPS (both simulated WAN RTTs and real Chromium WebRTC `RTCDataChannel`) and `BlobRouter` + `BlossomStore` fallback when Blossom CDN servers are unavailable (empty, HTTP 503, network error, or blackholed/hanging) on macOS ARM64.
+
+Note on real WebRTC `receiveBuffer` sizing (`v0.5.68`): testing a 3.33 MiB preloaded catalog audio track over real Chromium WebRTC (`maxRetransmits: 0`, unreliable `RTCDataChannel`) revealed that `receiveBuffer: 512 KiB` (even with `maxReassemblySegments: 512` and `windowUpdateMinBytes: 32 KiB`) overflows Chromium's unreliable SCTP/UDP buffer and collapses to ~11.8–13.0 s of repeated TCP Reno RTO stalls, whereas `receiveBuffer: 256 KiB` (`windowUpdateMinBytes: 32 KiB`, `maxReassemblySegments: 512`) streams the same 3.33 MiB track cleanly in **211–251 ms** (~13–15.8 MiB/s, 10× faster than the 2,250 ms baseline and >50× faster than 512 KiB) while still delivering 4× the legacy 64 KiB WAN BDP per connection (`733 ms` / `2.73 MiB/s` for 2 MiB at 80 ms RTT; `251 ms` / `3.98 MiB/s` for 4×256 KiB at 80 ms RTT).
 
 Changes applied:
 - **`@hashtree/fips-transport` TCP/FIPS Blob v2 multiplexed transport + `@fips/tcp` 0.2.8**:
   - Added backwards-compatible TCP/FIPS Blob v2 persistent multiplexed framing on port `39018` (`GET`/`CANCEL` client frames, `MISSING`/`DATA`+`FIN`/`ERROR` server frames with 32 KiB fair round-robin chunk interleaving, up to 4 lazy persistent connections per peer, 32 concurrent requests per connection, idle keep-alive without background polling timers, and automatic v1 fallback + caching for legacy/Rust peers).
-  - Adopted `@fips/tcp` 0.2.8 with RFC 7323 window scaling (`receiveBuffer: 512 KiB`), IW10 (`initialCwndSegments: 10`), Clark's SWS (`windowUpdateMinBytes: 64 KiB`), delayed ACK coalescing (`ackEverySegments: 2`), per-peer non-blocking send queues, and randomized ISN seeds.
+  - Adopted `@fips/tcp` 0.2.8 with RFC 7323 window scaling (`receiveBuffer: 256 KiB`, `maxReassemblySegments: 512`), IW10 (`initialCwndSegments: 10`), Clark's SWS (`windowUpdateMinBytes: 32 KiB`), delayed ACK coalescing (`ackEverySegments: 2`), per-peer non-blocking send queues, and randomized ISN seeds.
   - Added progress-refreshed idle timeouts for streaming reads/writes, microtask-coalesced peer wakeups, optional `skipLocalLookup`/`skipLocalCacheWrite` flags, and non-blocking `discoverProviders()` in `FipsWorkerP2PProvider` when admitted routes already exist.
 - **`@hashtree/core`, `@hashtree/mesh`, and `@hashtree/worker` Blossom-unavailable fast fallback**:
   - Propagated caller `AbortSignal` end-to-end through `worker.ts`, `relay/worker.ts`, `BlossomTransport` (with ref-counted deduplicated abort and `getTimeoutMs` alignment), and `BlossomStore` (aborting losing server requests immediately).
@@ -20,14 +22,14 @@ Before vs after (`TcpBlobTransport` + `@fips/tcp` simulated virtual FIPS bus acr
 
 | Workload | RTT | Before | After | Improvement |
 | --- | ---: | ---: | ---: | --- |
-| `48 × 4 KiB` (conc=8) | 40 ms | 780.0 ms (1,336 dgrams) | 301.3 ms (492 dgrams) | 2.59× faster, 2.72× fewer dgrams |
-| `48 × 4 KiB` (conc=8) | 80 ms | 1,485.7 ms (1,336 dgrams) | 594.5 ms (492 dgrams) | 2.50× faster, 2.72× fewer dgrams |
-| `4 × 256 KiB` (conc=4) | 40 ms | 422.4 ms (2.37 MiB/s, 3,260 dgrams) | 138.8 ms (7.21 MiB/s, 1,576 dgrams) | 3.04× faster, 2.07× fewer dgrams |
-| `4 × 256 KiB` (conc=4) | 80 ms | 829.1 ms (1.21 MiB/s, 3,260 dgrams) | 263.3 ms (3.80 MiB/s, 1,576 dgrams) | 3.15× faster, 2.07× fewer dgrams |
-| `1 × 2 MiB` (warm) | 40 ms | 1,576.6 ms (1.27 MiB/s, 6,361 dgrams) | 215.3 ms (9.29 MiB/s, 3,163 dgrams) | 7.32× faster, 2.01× fewer dgrams |
-| `1 × 2 MiB` (warm) | 80 ms | 3,100.6 ms (0.65 MiB/s, 6,361 dgrams) | 419.2 ms (4.77 MiB/s, 3,163 dgrams) | 7.40× faster, 2.01× fewer dgrams |
-| `1 × 2 MiB` (cold, default 5.5 s timeout) | 40 ms | 2,608.0 ms | 427.3 ms | 6.10× faster |
-| `1 × 2 MiB` (cold, default 5.5 s timeout) | 80 ms | failed at 5,502.4 ms | 832.1 ms (ok) | eliminated timeout failure |
+| `48 × 4 KiB` (conc=8) | 40 ms | 780.0 ms (1,336 dgrams) | 306.4 ms (492 dgrams) | 2.55× faster, 2.72× fewer dgrams |
+| `48 × 4 KiB` (conc=8) | 80 ms | 1,485.7 ms (1,336 dgrams) | 577.2 ms (492 dgrams) | 2.57× faster, 2.72× fewer dgrams |
+| `4 × 256 KiB` (conc=4) | 40 ms | 422.4 ms (2.37 MiB/s, 3,260 dgrams) | 133.2 ms (7.51 MiB/s, 1,576 dgrams) | 3.17× faster, 2.07× fewer dgrams |
+| `4 × 256 KiB` (conc=4) | 80 ms | 829.1 ms (1.21 MiB/s, 3,260 dgrams) | 251.4 ms (3.98 MiB/s, 1,576 dgrams) | 3.30× faster, 2.07× fewer dgrams |
+| `1 × 2 MiB` (warm) | 40 ms | 1,576.6 ms (1.27 MiB/s, 6,361 dgrams) | 376.7 ms (5.31 MiB/s, 3,184 dgrams) | 4.19× faster, 2.00× fewer dgrams |
+| `1 × 2 MiB` (warm) | 80 ms | 3,100.6 ms (0.65 MiB/s, 6,361 dgrams) | 733.2 ms (2.73 MiB/s, 3,184 dgrams) | 4.23× faster, 2.00× fewer dgrams |
+| `1 × 2 MiB` (cold, default 5.5 s timeout) | 40 ms | 2,608.0 ms | 550.3 ms | 4.74× faster |
+| `1 × 2 MiB` (cold, default 5.5 s timeout) | 80 ms | failed at 5,502.4 ms | 1,062.6 ms (ok) | eliminated timeout failure |
 
 Before vs after (`BlobRouter` + `BlossomStore`, 4 waves × 8 × 4 KiB blobs, 20 ms P2P RTT):
 
