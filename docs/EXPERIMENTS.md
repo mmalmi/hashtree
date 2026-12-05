@@ -2,6 +2,58 @@
 
 This file records performance and behavior experiments without identifying data. Do not store pubkeys, secrets, IP addresses, private hostnames, exact private repo names, or raw content hashes here unless explicitly requested.
 
+## 2026-12-05 — FUSE filesystem (`hashtree-fuse`) caching, chunked write-back, Merkle root diff, and batched commits
+
+Profiled `hashtree-fuse` across read, write, truncate, directory traversal, negative lookup, rename, and remote `replace_root` workloads on macOS ARM64, Linux x86_64 (including real unprivileged `/dev/fuse` mounts), and Windows 11 x86_64 (default non-FUSE core).
+
+Root causes identified:
+- **O(N²) encrypted file reads**: `read_file` called `tree.get(&entry.cid, None)` on every FUSE read of an encrypted file, fetching and decrypting the entire file from byte 0 to EOF for every 128 KiB kernel read (128× read amplification on a 16 MiB file).
+- **O(N²) writes and storage bloat**: every FUSE `write` / `truncate_file` read and decrypted the entire existing file, re-chunked/re-encrypted/re-hashed the whole file, computed a second full SHA-256 for `whole_file_hash`, rebuilt every ancestor directory, and called `RootPublisher::publish` on every chunk (`truncate(0)` also read the full file before discarding it).
+- **No metadata or directory caching & O(N²) inode scans**: every `lookup`, `getattr`, `read_file`, and `readdir` walked from `ROOT_INODE` and re-decoded full directories (and fetched 0-byte blobs on every `stat`); `find_inode_by_path` linearly scanned all known inodes on every new child and negative lookup; negative lookups allocated and dropped inodes under six write locks.
+- **Unpruned O(N²) `replace_root` diff**: `changed_known_entries_for_root` iterated every known inode (including files) and called `resolve_entry_at_root` / `list_directory` per child even when directory CIDs were identical.
+- **FUSE protocol overhead**: missing `flush`/`fsync`/`release` write-back lifecycle, missing `opendir`/`releasedir` pagination snapshots, `FOPEN_KEEP_CACHE` unset on `open`/`create`, `blksize: 512`, and per-`file_attr` `geteuid`/`getegid` syscalls; same-directory `rename` rebuilt directories twice and ancestor updates issued one `store.put` per level.
+
+Changes applied (split `rust/crates/fuse/src/` into `lib.rs`, `inodes.rs`, `cache.rs`, `tree_io.rs`, `write_buffer.rs`, `diff.rs`, `fuse_impl.rs`, `tests.rs`):
+- **Consolidated O(1) `InodeTable`** (`inodes.rs`): single `RwLock`, nested `(parent, &str)` map for zero-allocation lookups, root-versioned `CachedResolution`, O(1) rename with cycle detection and overwritten-subtree cleanup, O(|subtree|) removal, and existence check before inode allocation on `lookup_child`.
+- **Bounded content-addressed LRU caches** (`cache.rs`, `tree_io.rs`): safe zero-dependency `ByteLru` caches keyed by immutable `Cid` for decoded directories (16 MiB), file sizes, file tree nodes with prefix-sum binary search (8 MiB), and decrypted leaf chunks (64 MiB).
+- **Chunked streaming write buffer & batched commits** (`write_buffer.rs`, `tree_io.rs`, `lib.rs`): `ChunkedFileBuffer` buffers FUSE open-handle writes (`open`/`create`/`write`/`setattr`/`flush`/`fsync`/`release`/`destroy`), computes `whole_file_hash` incrementally via `Sha256` on sequential appends, spills full 2 MiB chunks above 16 MiB to bound RAM, reuses untouched chunks on patches/shrinks, skips all reads on `truncate(0)`, guards `replace_root_if_current` against unflushed dirty buffers, and batches dirty chunks, file tree nodes, and ancestor directory nodes into one `store.put_many` call.
+- **Merkle top-down `replace_root` diff** (`diff.rs`): prunes identical directory CID subtrees in O(1), compares changed directories in memory, preserves exact `Entry`-before-`Delete` invalidation ordering and directory inode stability, and dispatches FUSE notifications after releasing `modify_lock`.
+- **FUSE protocol tuning** (`fuse_impl.rs`): cached `uid`/`gid`, `blksize: 131_072`, `FOPEN_KEEP_CACHE` on real files (safe because remote changes allocate a new inode + `inval_entry`), and `opendir`/`readdir`/`releasedir` directory snapshots with rewind refresh on root change.
+
+Before vs after — real Linux x86_64 `/dev/fuse` mount (`cargo run --release --locked -p hashtree-fuse --features fuse --example bench_linux_mount`):
+
+| Workload | Before | After | Speedup |
+| --- | ---: | ---: | ---: |
+| `mount_read_enc_8mib_cold` | 769.48 ms (10.4 MiB/s) | 20.26 ms (394.8 MiB/s) | 38.0× |
+| `mount_read_enc_8mib_warm` (`FOPEN_KEEP_CACHE`) | 621.51 ms (12.9 MiB/s) | 3.86 ms (2,074.9 MiB/s) | 161.0× |
+| `mount_write_enc_4mib` (`fs::write`) | 226.81 ms (17.6 MiB/s, 33 pub) | 13.04 ms (306.8 MiB/s, 2 pub) | 17.4× |
+| `mount_overwrite_enc_4mib` (`O_TRUNC` + write) | 219.52 ms (18.2 MiB/s, 33 pub) | 12.76 ms (313.6 MiB/s, 1 pub) | 17.2× |
+| `mount_ls_stat_300_depth3` | 114.34 ms | 5.28 ms | 21.7× |
+| `mount_negative_stat_300` | 81.39 ms | 8.58 ms | 9.5× |
+| `mount_replace_root_500inodes_1change` | 549.53 ms | 0.06 ms | 9,159× |
+
+Before vs after — direct API & store I/O (`cargo run --release -p hashtree-fuse --features fuse --example bench_fuse`):
+
+| Workload | macOS ARM64 Before → After | Linux x86_64 Before → After | Store I/O Before → After |
+| --- | ---: | ---: | --- |
+| `seq_read_encrypted_16mib` | 1,857.67 ms → 15.10 ms (123×) | 2,469.04 ms → 27.29 ms (90×) | 1,280 gets (2,048 MiB) → 9 gets (16 MiB) |
+| `random_read_encrypted_64x4k` | 920.89 ms → 13.47 ms (68×) | 1,218.68 ms → 28.33 ms (43×) | 640 gets (1,024 MiB) → 9 gets (16 MiB) |
+| `truncate_to_zero_16mib` | 14.18 ms → 0.01 ms (1,418×) | 20.04 ms → 0.01 ms (2,004×) | 11 gets (16 MiB) → 0 gets |
+| `truncate_shrink_16mib_to_8mib` | 26.94 ms → 22.19 ms | 33.53 ms → 15.50 ms | 6 puts (8 MiB) → 2 puts / 1 tx (0 MiB) |
+| `ls_stat_nested_500_flat` | 164.52 ms → 0.42 ms (392×) | 215.93 ms → 0.48 ms (450×) | 8,008 gets → 4 gets |
+| `ls_stat_nested_500_fanout` | 214.82 ms → 0.47 ms (457×) | 282.18 ms → 0.48 ms (588×) | 39,039 gets → 35 gets |
+| `negative_lookups_500_in_500dir` | 81.65 ms → 0.05 ms (1,633×) | 102.66 ms → 0.05 ms (2,053×) | 2,000 gets → 0 gets |
+| `stat_empty_files_5x200` | 66.02 ms → 0.11 ms (600×) | 87.35 ms → 0.09 ms (971×) | 4,000 gets → 1 get |
+| `hot_small_file_reads_500x4k` | 7.86 ms → 0.14 ms (56×) | 8.99 ms → 0.13 ms (69×) | 5,500 gets → 1 get |
+| `replace_root_1000inodes_1change` | 226.37 ms → 0.04 ms (5,659×) | 329.62 ms → 0.05 ms (6,592×) | 21,231 gets → 3 gets |
+| `same_dir_rename_100_depth3` | 20.11 ms → 3.91 ms (5.1×) | 25.88 ms → 4.23 ms (6.1×) | 2,500 gets, 800 puts → 0 gets, 400 puts (100 tx) |
+| `create_write_small_100x4k_depth3` | 29.99 ms → 9.89 ms (3.0×) | 43.54 ms → 9.94 ms (4.4×) | 3,100 gets, 1,000 puts → 1 get, 901 puts (201 tx) |
+
+Cross-platform verification:
+- **Linux x86_64 (`/dev/fuse`)**: 20/20 default unit tests, 27/27 `--features fuse` unit tests, `real_mount_crud_remote_root_and_remount`, `real_mount_encrypted_large_file_pagination_and_cache_coherence`, 4/4 `hashtree-cli --features fuse --test fuse_mount_smoke`, and 6/6 `test_fuse_platform_features.sh` checks passed.
+- **macOS ARM64** (host and macOS 26.5 VM with macFUSE 5.5.0 / `libfuse 2.9.9`): 20/20 default unit tests, 27/27 `--features fuse` unit tests, 6/6 `test_fuse_platform_features.sh` checks, and `hashtree-cli --features fuse` smoke build passed.
+- **Windows 11 x86_64** (default features): 20/20 unit tests and `--release` `bench_fuse` passed (`seq_read_encrypted_16mib` 57.68 ms / 9 gets, `replace_root_1000inodes_1change` 0.11 ms / 3 gets, `negative_lookups_500_in_500dir` 0.10 ms / 0 gets).
+
 ## 2026-12-05 — `PoolStore` lock-free catalog open, batched verified `get_many_sync`, and parallel/sorted `delete_many_sync`
 
 Ported the remaining LMDB catalog-layer optimizations from `LmdbBlobStore` (`78f2f12b`) to `PoolStore` (`rust/crates/hashtree-lmdb/src/pool/`):
