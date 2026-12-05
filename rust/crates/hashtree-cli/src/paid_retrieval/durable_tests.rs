@@ -24,12 +24,6 @@ use crate::cashu_helper::DurableCashuHelperClient;
 use crate::storage_buckets::BucketScopedRoute;
 
 pub(crate) fn find_htree_cashu_binary() -> PathBuf {
-    if let Ok(path) = std::env::var("CASHU_SERVICE_HELPER") {
-        let p = PathBuf::from(path);
-        if p.is_file() {
-            return p;
-        }
-    }
     let exe = std::env::current_exe().expect("current_exe");
     let target_dir = exe
         .parent()
@@ -40,12 +34,19 @@ pub(crate) fn find_htree_cashu_binary() -> PathBuf {
     } else {
         "htree-cashu"
     });
-    assert!(
-        candidate.is_file(),
+    if candidate.is_file() {
+        return candidate;
+    }
+    if let Ok(path) = std::env::var("CASHU_SERVICE_HELPER") {
+        let p = PathBuf::from(path);
+        if p.is_file() {
+            return p;
+        }
+    }
+    panic!(
         "expected compiled htree-cashu binary at {} (run `cargo build -p hashtree-cashu-cli` first)",
         candidate.display()
     );
-    candidate
 }
 
 pub(crate) async fn fund_local_wallet(
