@@ -2465,8 +2465,8 @@ fn put_many_optimistic_chunks_large_batch_across_pool_commits() {
         })
         .collect();
     let report = pool
-        .put_many_optimistic_report_sync(&items)
-        .expect("chunked put_many_optimistic_report_sync");
+        .put_many_report_sync_with_chunk_size(&items, false, 1024)
+        .expect("chunked put_many_report_sync_with_chunk_size");
     assert_eq!(report.total, 4300);
     assert_eq!(report.inserted, 4300);
     assert_eq!(report.inserted_hashes.len(), 4300);
@@ -2487,4 +2487,79 @@ fn put_many_optimistic_chunks_large_batch_across_pool_commits() {
         pool.get_sync(&items[4299].0).expect("get tail").as_deref(),
         Some(items[4299].1.as_slice())
     );
+    // Parallel committed_hashes_sync (>= 128 hashes) reports Stored entries
+    // in caller order without reading member payloads.
+    let mut query_hashes: Vec<Hash> = items[..200].iter().map(|(h, _)| *h).collect();
+    let missing = sha256(b"not-stored-in-pool");
+    query_hashes.push(missing);
+    let committed = pool
+        .committed_hashes_sync(&query_hashes)
+        .expect("parallel committed_hashes_sync");
+    assert_eq!(committed.len(), 201);
+    assert!(committed[..200].iter().all(|present| *present));
+    assert!(!committed[200]);
+}
+
+#[test]
+fn put_many_optimistic_member_first_repairs_corrupt_uncatalogued_orphan_and_catalogues_valid_orphan(
+) {
+    let temp = TempDir::new().expect("tempdir");
+    let catalog = temp.path().join("catalog");
+    let member_dir = temp.path().join("member");
+    fs::create_dir_all(&catalog).unwrap();
+    fs::create_dir_all(&member_dir).unwrap();
+
+    let mut cfg = PoolStoreConfig::default();
+    cfg.temperature.enabled = false;
+    let pool = PoolStore::open(&catalog, cfg).expect("open pool");
+    let member_id = pool
+        .add_member(PoolMemberConfig::new(member_dir, 64 * 1024 * 1024))
+        .expect("add member");
+    let member = pool.get_member(member_id).expect("member store");
+
+    let valid_orphan = b"valid orphan from interrupted member-first write".to_vec();
+    let valid_hash = sha256(&valid_orphan);
+    let corrupt_target = b"expected bytes for corrupt orphan repair".to_vec();
+    let corrupt_hash = sha256(&corrupt_target);
+    let fresh_blob = b"fresh blob in same batch".to_vec();
+    let fresh_hash = sha256(&fresh_blob);
+
+    // Seed an uncatalogued valid orphan and an uncatalogued corrupt orphan directly on the member.
+    member
+        .put_sync(valid_hash, &valid_orphan)
+        .expect("seed valid orphan");
+    member
+        .put_sync(corrupt_hash, b"corrupted member bytes")
+        .expect("seed corrupt orphan");
+
+    let batch = vec![
+        (valid_hash, valid_orphan.clone()),
+        (corrupt_hash, corrupt_target.clone()),
+        (fresh_hash, fresh_blob.clone()),
+    ];
+    let report = pool
+        .put_many_optimistic_report_sync(&batch)
+        .expect("member-first batch repairs corrupt orphan and catalogues all");
+    assert_eq!(report.inserted, 3);
+    assert_eq!(
+        pool.get_sync(&valid_hash).unwrap().as_deref(),
+        Some(valid_orphan.as_slice())
+    );
+    assert_eq!(
+        pool.get_sync(&corrupt_hash).unwrap().as_deref(),
+        Some(corrupt_target.as_slice())
+    );
+    assert_eq!(
+        pool.get_sync(&fresh_hash).unwrap().as_deref(),
+        Some(fresh_blob.as_slice())
+    );
+    // All catalog entries are immediately terminal Stored (never Pending).
+    let mut sorted = vec![valid_hash, corrupt_hash, fresh_hash];
+    sorted.sort_unstable();
+    let locs = pool
+        .catalog_locations_in_sorted_candidates(&sorted)
+        .expect("catalog locations");
+    assert!(locs
+        .iter()
+        .all(|loc| matches!(loc, crate::PoolCatalogLocation::Stored { .. })));
 }

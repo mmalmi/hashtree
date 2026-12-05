@@ -1238,6 +1238,12 @@ impl LmdbBlobReader {
             .collect()
     }
 
+    /// Mark candidate hashes present in caller order, deduplicating and sorting
+    /// before executing bounded/parallel LMDB lookups.
+    pub fn existing_hashes_sync(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        self.store.existing_hashes_sync(hashes)
+    }
+
     /// Mark candidate hashes present using one read transaction.
     pub fn existing_hashes_in_sorted_candidates(
         &self,
@@ -2380,6 +2386,37 @@ impl LmdbBlobStore {
         let mut unique_idx = 0usize;
         for (hash, orig_index) in indexed {
             while unique_hashes[unique_idx] != hash {
+                unique_idx += 1;
+            }
+            results[orig_index] = unique_present[unique_idx];
+        }
+        Ok(results)
+    }
+
+    /// Mark which caller-ordered hashes already exist in this LMDB store,
+    /// deduplicating and sorting before running parallel lookup workers.
+    pub fn existing_hashes_sync(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut indexed: Vec<(Hash, usize)> = hashes
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, hash)| (hash, index))
+            .collect();
+        indexed.sort_unstable_by_key(|(hash, _)| *hash);
+        let mut unique = Vec::with_capacity(indexed.len());
+        for (hash, _) in &indexed {
+            if unique.last() != Some(hash) {
+                unique.push(*hash);
+            }
+        }
+        let unique_present = self.existing_hashes_in_sorted_candidates(&unique)?;
+        let mut results = vec![false; hashes.len()];
+        let mut unique_idx = 0usize;
+        for (hash, orig_index) in indexed {
+            while unique[unique_idx] != hash {
                 unique_idx += 1;
             }
             results[orig_index] = unique_present[unique_idx];
@@ -4935,6 +4972,23 @@ impl LmdbBlobStore {
             return Ok(Vec::new());
         }
 
+        const PACK_WRITE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+        let flush_pack_buffer = |file: &mut File,
+                                 buffer: &mut Vec<u8>,
+                                 guard: Option<&PhysicalSpaceGuard>|
+         -> Result<(), StoreError> {
+            if buffer.is_empty() {
+                return Ok(());
+            }
+            if let Some(guard) = guard {
+                guard.write_all(file, buffer)?;
+            } else {
+                file.write_all(buffer).map_err(StoreError::Io)?;
+            }
+            buffer.clear();
+            Ok(())
+        };
+
         let pack_name = Self::external_pack_name(&entries[0].1);
         #[cfg(unix)]
         if let Some(root) = &config.pinned_root {
@@ -4946,12 +5000,31 @@ impl LmdbBlobStore {
                 |file| {
                     let mut markers = Vec::with_capacity(entries.len());
                     let mut offset = 0u64;
+                    let total_bytes: usize = entries
+                        .iter()
+                        .map(|(_, _, data)| data.len())
+                        .fold(0usize, usize::saturating_add);
+                    let mut write_buf =
+                        Vec::with_capacity(total_bytes.min(PACK_WRITE_BUFFER_BYTES));
                     for (index, _, data) in entries {
                         let len = data.len() as u64;
-                        if let Some(guard) = &self.physical_space {
-                            guard.write_all(file, data)?;
+                        if data.len() >= PACK_WRITE_BUFFER_BYTES {
+                            flush_pack_buffer(file, &mut write_buf, self.physical_space.as_ref())?;
+                            if let Some(guard) = &self.physical_space {
+                                guard.write_all(file, data)?;
+                            } else {
+                                file.write_all(data).map_err(StoreError::Io)?;
+                            }
                         } else {
-                            file.write_all(data).map_err(StoreError::Io)?;
+                            if write_buf.len().saturating_add(data.len()) > PACK_WRITE_BUFFER_BYTES
+                            {
+                                flush_pack_buffer(
+                                    file,
+                                    &mut write_buf,
+                                    self.physical_space.as_ref(),
+                                )?;
+                            }
+                            write_buf.extend_from_slice(data);
                         }
                         markers.push((
                             *index,
@@ -4959,6 +5032,7 @@ impl LmdbBlobStore {
                         ));
                         offset = offset.saturating_add(len);
                     }
+                    flush_pack_buffer(file, &mut write_buf, self.physical_space.as_ref())?;
                     Ok(markers)
                 },
             );
@@ -4981,12 +5055,25 @@ impl LmdbBlobStore {
                 .create_new(true)
                 .open(&temp_path)?;
             let mut offset = 0u64;
+            let total_bytes: usize = entries
+                .iter()
+                .map(|(_, _, data)| data.len())
+                .fold(0usize, usize::saturating_add);
+            let mut write_buf = Vec::with_capacity(total_bytes.min(PACK_WRITE_BUFFER_BYTES));
             for (index, _, data) in entries {
                 let len = data.len() as u64;
-                if let Some(guard) = &self.physical_space {
-                    guard.write_all(&mut file, data)?;
+                if data.len() >= PACK_WRITE_BUFFER_BYTES {
+                    flush_pack_buffer(&mut file, &mut write_buf, self.physical_space.as_ref())?;
+                    if let Some(guard) = &self.physical_space {
+                        guard.write_all(&mut file, data)?;
+                    } else {
+                        file.write_all(data)?;
+                    }
                 } else {
-                    file.write_all(data)?;
+                    if write_buf.len().saturating_add(data.len()) > PACK_WRITE_BUFFER_BYTES {
+                        flush_pack_buffer(&mut file, &mut write_buf, self.physical_space.as_ref())?;
+                    }
+                    write_buf.extend_from_slice(data);
                 }
                 markers.push((
                     *index,
@@ -4994,6 +5081,7 @@ impl LmdbBlobStore {
                 ));
                 offset = offset.saturating_add(len);
             }
+            flush_pack_buffer(&mut file, &mut write_buf, self.physical_space.as_ref())?;
             if config.sync {
                 file.sync_all()?;
             }
@@ -5320,6 +5408,10 @@ impl Store for LmdbBlobStore {
 
     async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
         self.exists(hash)
+    }
+
+    async fn has_committed_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        self.existing_hashes_sync(hashes)
     }
 
     async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {

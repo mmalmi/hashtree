@@ -67,6 +67,14 @@ impl ConfiguredLmdbBlobStore {
         }
     }
 
+    pub fn has_committed_many_sync(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        match self {
+            Self::Single(store) => store.existing_hashes_sync(hashes),
+            Self::Pool(store) => store.committed_hashes_sync(hashes),
+            Self::ReadOnlyPool(store) => store.committed_hashes_sync(hashes),
+        }
+    }
+
     pub fn exists(&self, hash: &Hash) -> Result<bool, StoreError> {
         match self {
             Self::Single(store) => store.exists(hash),
@@ -106,6 +114,14 @@ impl Store for ConfiguredLmdbBlobStore {
         self.put_many_sync(&items)
     }
 
+    async fn put_many_optimistic(&self, items: Vec<(Hash, Vec<u8>)>) -> Result<usize, StoreError> {
+        match self {
+            Self::Single(store) => store.put_many_sync(&items),
+            Self::Pool(store) => store.put_many_optimistic_sync(&items),
+            Self::ReadOnlyPool(_) => Err(pool_audit_read_only_error()),
+        }
+    }
+
     async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
         self.get_sync(hash)
     }
@@ -125,6 +141,10 @@ impl Store for ConfiguredLmdbBlobStore {
 
     async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
         self.exists(hash)
+    }
+
+    async fn has_committed_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        self.has_committed_many_sync(hashes)
     }
 
     async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {

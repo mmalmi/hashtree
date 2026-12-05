@@ -1767,8 +1767,11 @@ impl<S: Store> NostrEventStore<S> {
             observe(NostrAppendPhase::ReadPreviousEvents);
             let mut pending_existing: Vec<(usize, StoredNostrEvent, Option<Cid>)> =
                 Vec::with_capacity(normalized_events.len());
+            let mut existing_non_replaceable: Vec<(usize, Cid)> = Vec::new();
             let mut existing_cids_to_load: Vec<(usize, Cid)> = Vec::new();
             for (sequence, normalized) in normalized_events {
+                let is_replaceable = is_replaceable_kind(normalized.kind)
+                    || is_parameterized_replaceable_kind(normalized.kind);
                 let existing_cid = if is_replaceable_kind(normalized.kind) {
                     existing_replaceable
                         .get(&replaceable_key(&normalized.pubkey, normalized.kind))
@@ -1785,9 +1788,39 @@ impl<S: Store> NostrEventStore<S> {
                     existing_by_id.get(&normalized.id).cloned()
                 };
                 if let Some(cid) = existing_cid.as_ref() {
-                    existing_cids_to_load.push((pending_existing.len(), cid.clone()));
+                    if is_replaceable {
+                        existing_cids_to_load.push((pending_existing.len(), cid.clone()));
+                    } else {
+                        existing_non_replaceable.push((pending_existing.len(), cid.clone()));
+                    }
                 }
                 pending_existing.push((sequence, normalized, existing_cid));
+            }
+            let mut skip_committed_non_replaceable = vec![false; pending_existing.len()];
+            if !existing_non_replaceable.is_empty() {
+                // Non-replaceable events whose CID is already durably committed
+                // in the backing store need no payload read or msgpack decode;
+                // missing or Pending entries still fall through to repair.
+                let hashes: Vec<Hash> = existing_non_replaceable
+                    .iter()
+                    .map(|(_, cid)| cid.hash)
+                    .collect();
+                let committed =
+                    buffered_store
+                        .has_committed_many(&hashes)
+                        .await
+                        .map_err(|err| {
+                            NostrEventStoreError::HashTree(HashTreeError::Store(err.to_string()))
+                        })?;
+                for ((slot, cid), is_committed) in
+                    existing_non_replaceable.into_iter().zip(committed)
+                {
+                    if is_committed {
+                        skip_committed_non_replaceable[slot] = true;
+                    } else {
+                        existing_cids_to_load.push((slot, cid));
+                    }
+                }
             }
             let mut loaded_existing: Vec<Option<Result<StoredNostrEvent, NostrEventStoreError>>> =
                 if existing_cids_to_load.is_empty() {
@@ -1799,15 +1832,56 @@ impl<S: Store> NostrEventStore<S> {
                             .take(pending_existing.len())
                             .collect();
                     let writer_ref = &buffered_writer;
-                    let fetched = stream::iter(existing_cids_to_load.into_iter().map(
-                        |(slot, cid)| async move {
-                            let res = writer_ref.read_stored_event(&cid).await;
-                            (slot, res)
-                        },
-                    ))
-                    .buffer_unordered(EVENT_BLOB_WRITE_CONCURRENCY)
-                    .collect::<Vec<_>>()
-                    .await;
+                    let fetched: Vec<(usize, Result<StoredNostrEvent, NostrEventStoreError>)> =
+                        if self.index_read_concurrency > 1 && existing_cids_to_load.len() > 1 {
+                            let worker_count =
+                                self.index_read_concurrency.min(existing_cids_to_load.len());
+                            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                            let items = &existing_cids_to_load;
+                            let per_worker = std::thread::scope(|scope| {
+                                let next_idx = &next_idx;
+                                let handles = (0..worker_count)
+                                    .map(|_| {
+                                        scope.spawn(move || {
+                                            let mut local = Vec::new();
+                                            loop {
+                                                let idx = next_idx.fetch_add(
+                                                    1,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                                let Some((slot, cid)) = items.get(idx) else {
+                                                    break;
+                                                };
+                                                let res = futures::executor::block_on(
+                                                    writer_ref.read_stored_event(cid),
+                                                );
+                                                local.push((*slot, res));
+                                            }
+                                            local
+                                        })
+                                    })
+                                    .collect::<Vec<_>>();
+                                handles
+                                    .into_iter()
+                                    .map(|handle| {
+                                        handle.join().unwrap_or_else(|panic| {
+                                            std::panic::resume_unwind(panic)
+                                        })
+                                    })
+                                    .collect::<Vec<_>>()
+                            });
+                            per_worker.into_iter().flatten().collect()
+                        } else {
+                            stream::iter(existing_cids_to_load.into_iter().map(
+                                |(slot, cid)| async move {
+                                    let res = writer_ref.read_stored_event(&cid).await;
+                                    (slot, res)
+                                },
+                            ))
+                            .buffer_unordered(EVENT_BLOB_WRITE_CONCURRENCY)
+                            .collect::<Vec<_>>()
+                            .await
+                        };
                     for (slot, res) in fetched {
                         results[slot] = Some(res);
                     }
@@ -1818,6 +1892,9 @@ impl<S: Store> NostrEventStore<S> {
             for (slot, (sequence, normalized, existing_cid)) in
                 pending_existing.into_iter().enumerate()
             {
+                if skip_committed_non_replaceable[slot] {
+                    continue;
+                }
                 let previous = match existing_cid {
                     Some(existing_cid) => {
                         match loaded_existing[slot].take().expect("loaded existing event") {

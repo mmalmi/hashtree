@@ -136,6 +136,20 @@ pub trait Store: Send + Sync {
     /// Check if hash exists
     async fn has(&self, hash: &Hash) -> Result<bool, StoreError>;
 
+    /// Batch check whether each hash is already durably committed (or buffered
+    /// in a write-back layer) without requiring full payload reads.
+    ///
+    /// Backends that track transient states (such as pool `Pending` writes)
+    /// must return `false` for uncommitted/transient entries so repair paths
+    /// still run. Defaults to calling `has` per hash.
+    async fn has_committed_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        let mut results = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            results.push(self.has(hash).await?);
+        }
+        Ok(results)
+    }
+
     /// Delete by hash
     /// Returns true if deleted, false if didn't exist
     async fn delete(&self, hash: &Hash) -> Result<bool, StoreError>;
@@ -392,6 +406,33 @@ impl<S: Store> Store for BufferedStore<S> {
         self.base.has(hash).await
     }
 
+    async fn has_committed_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results = vec![false; hashes.len()];
+        let mut missing_indices = Vec::new();
+        let mut missing_hashes = Vec::new();
+        {
+            let inner = self.inner.read().unwrap();
+            for (idx, hash) in hashes.iter().enumerate() {
+                if inner.pending.contains_key(hash) {
+                    results[idx] = true;
+                } else {
+                    missing_indices.push(idx);
+                    missing_hashes.push(*hash);
+                }
+            }
+        }
+        if !missing_hashes.is_empty() {
+            let base_results = self.base.has_committed_many(&missing_hashes).await?;
+            for (idx, present) in missing_indices.into_iter().zip(base_results) {
+                results[idx] = present;
+            }
+        }
+        Ok(results)
+    }
+
     async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {
         let removed = {
             let mut inner = self.inner.write().unwrap();
@@ -616,6 +657,14 @@ impl Store for MemoryStore {
     async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
         let key = to_hex(hash);
         Ok(self.inner.read().unwrap().data.contains_key(&key))
+    }
+
+    async fn has_committed_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        let inner = self.inner.read().unwrap();
+        Ok(hashes
+            .iter()
+            .map(|hash| inner.data.contains_key(&to_hex(hash)))
+            .collect())
     }
 
     async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {

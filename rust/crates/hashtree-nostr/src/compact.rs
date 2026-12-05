@@ -138,18 +138,73 @@ impl<S: Store> NostrEventStore<S> {
             btree = btree.with_update_concurrency(concurrency);
         }
 
+        let present_trees: Vec<(NostrEventIndex, Cid)> = NostrEventIndex::ALL
+            .into_iter()
+            .filter_map(|index| {
+                manifest_index_root(&before_manifest, index).map(|cid| (index, cid.clone()))
+            })
+            .collect();
+
+        // Probe all present index trees concurrently when local parallel reads
+        // are enabled so startup no-op compaction checks run in ~1 tree latency
+        // instead of 9 sequential scans.
+        let probed_trees: Vec<(
+            NostrEventIndex,
+            Cid,
+            hashtree_index::LinkTreeDepthProbe,
+            u128,
+        )> = if self.index_read_concurrency > 1 && present_trees.len() > 1 {
+            let per_tree_concurrency = (self.index_read_concurrency / present_trees.len()).max(1);
+            let store_ref = &self.store;
+            let btree_order = self.options.btree_order;
+            let probe_results = std::thread::scope(|scope| {
+                let handles = present_trees
+                    .into_iter()
+                    .map(|(index, tree_root)| {
+                        scope.spawn(move || -> Result<_, NostrEventStoreError> {
+                            let started = Instant::now();
+                            let probe_btree = BTree::new(
+                                Arc::clone(store_ref),
+                                BTreeOptions { order: btree_order },
+                            )
+                            .with_read_concurrency(per_tree_concurrency);
+                            let probe = futures::executor::block_on(
+                                probe_btree.probe_link_tree_depth(&tree_root),
+                            )?;
+                            Ok((index, tree_root, probe, started.elapsed().as_millis()))
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let mut out = Vec::with_capacity(probe_results.len());
+            for res in probe_results {
+                out.push(res?);
+            }
+            out
+        } else {
+            let mut out = Vec::with_capacity(present_trees.len());
+            for (index, tree_root) in present_trees {
+                let started = Instant::now();
+                let probe = btree.probe_link_tree_depth(&tree_root).await?;
+                out.push((index, tree_root, probe, started.elapsed().as_millis()));
+            }
+            out
+        };
+
         let mut compacted_any = false;
-        let mut trees = Vec::with_capacity(NostrEventIndex::ALL.len());
+        let mut trees = Vec::with_capacity(probed_trees.len());
 
-        for index in NostrEventIndex::ALL {
-            let Some(tree_root) = manifest_index_root(&before_manifest, index) else {
-                continue;
-            };
-            let started = Instant::now();
-
+        for (index, tree_root, probe, probe_elapsed_ms) in probed_trees {
             // Small trees (<= 100k entries) compact down to leaves quickly; large trees
             // use the configured preserve_height so compaction avoids cold leaf scans.
-            let probe = btree.probe_link_tree_depth(tree_root).await?;
             let is_small = probe
                 .total_entries
                 .is_some_and(|count| count <= SMALL_TREE_FULL_LEAF_PRESERVE_THRESHOLD);
@@ -175,18 +230,61 @@ impl<S: Store> NostrEventStore<S> {
                 verify_max_depth: 256,
             };
 
-            let wave_observer = |progress: CompactWaveProgress| {
-                if let Some(callback) = on_wave {
-                    callback(index, progress);
-                }
+            let report_if_noop = if probe.max_depth <= 1 {
+                Some(BTreeCompactReport {
+                    root: tree_root.clone(),
+                    before_depth: probe.max_depth,
+                    after_depth: probe.max_depth,
+                    before_max_consecutive_unary: 0,
+                    after_max_consecutive_unary: 0,
+                    entry_count: probe.total_entries.unwrap_or(0),
+                    nodes_read: probe.nodes_read,
+                    kept_subtrees: 1,
+                    nodes_written: 0,
+                    opaque_verified_subtrees: 0,
+                    compacted: false,
+                })
+            } else {
+                let has_threshold = compact_options.min_depth_to_compact > 0
+                    || compact_options.min_consecutive_unary_to_compact > 0;
+                let depth_exceeded = compact_options.min_depth_to_compact > 0
+                    && probe.max_depth > compact_options.min_depth_to_compact;
+                let unary_exceeded = compact_options.min_consecutive_unary_to_compact > 0
+                    && probe.max_consecutive_unary
+                        >= compact_options.min_consecutive_unary_to_compact;
+                (has_threshold && !depth_exceeded && !unary_exceeded).then(|| BTreeCompactReport {
+                    root: tree_root.clone(),
+                    before_depth: probe.max_depth,
+                    after_depth: probe.max_depth,
+                    before_max_consecutive_unary: probe.max_consecutive_unary,
+                    after_max_consecutive_unary: probe.max_consecutive_unary,
+                    entry_count: probe.total_entries.unwrap_or(0),
+                    nodes_read: probe.nodes_read,
+                    kept_subtrees: 0,
+                    nodes_written: 0,
+                    opaque_verified_subtrees: 0,
+                    compacted: false,
+                })
             };
-            let report = btree
-                .compact_links_with_progress(
-                    tree_root,
-                    compact_options,
-                    on_wave.map(|_| &wave_observer as &dyn Fn(CompactWaveProgress)),
-                )
-                .await?;
+
+            let (report, elapsed_ms) = if let Some(report) = report_if_noop {
+                (report, probe_elapsed_ms)
+            } else {
+                let started = Instant::now();
+                let wave_observer = |progress: CompactWaveProgress| {
+                    if let Some(callback) = on_wave {
+                        callback(index, progress);
+                    }
+                };
+                let report = btree
+                    .compact_links_with_progress(
+                        &tree_root,
+                        compact_options,
+                        on_wave.map(|_| &wave_observer as &dyn Fn(CompactWaveProgress)),
+                    )
+                    .await?;
+                (report, probe_elapsed_ms + started.elapsed().as_millis())
+            };
             if report.compacted {
                 compacted_any = true;
                 set_manifest_index_root(&mut next_manifest, index, report.root.clone());
@@ -194,7 +292,7 @@ impl<S: Store> NostrEventStore<S> {
             let entry = NostrIndexTreeCompactReport {
                 index,
                 report,
-                elapsed_ms: started.elapsed().as_millis(),
+                elapsed_ms,
             };
             if let Some(callback) = on_tree {
                 callback(&entry);

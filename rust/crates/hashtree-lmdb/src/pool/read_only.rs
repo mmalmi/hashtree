@@ -240,6 +240,131 @@ impl ReadOnlyPoolStore {
         Ok(self.inner.manifest_snapshot.clone())
     }
 
+    /// Batch check committed catalog residency (`Stored` or `Moving`) in caller
+    /// order without reading member payloads. Verifies the opened manifest pin
+    /// and returns `false` for absent or `Pending` records.
+    pub fn committed_hashes_sync(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut indexed: Vec<(Hash, usize)> = hashes
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, hash)| (hash, index))
+            .collect();
+        indexed.sort_unstable_by_key(|(hash, _)| *hash);
+        let mut unique = Vec::with_capacity(indexed.len());
+        for (hash, _) in &indexed {
+            if unique.last() != Some(hash) {
+                unique.push(*hash);
+            }
+        }
+        let unique_committed = if unique.len() >= 128 {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            const LOOKUP_SLICE_LEN: usize = 16;
+            let workers = (unique.len() / LOOKUP_SLICE_LEN).clamp(2, 64);
+            let next = AtomicUsize::new(0);
+            let flags: Vec<AtomicBool> =
+                (0..unique.len()).map(|_| AtomicBool::new(false)).collect();
+            std::thread::scope(|scope| {
+                let next = &next;
+                let flags = &flags;
+                let unique = &unique;
+                let handles = (0..workers)
+                    .map(|_| {
+                        scope.spawn(move || -> Result<(), StoreError> {
+                            let rtxn = self.inner._env.read_txn().map_err(map_heed)?;
+                            let manifest = self
+                                .inner
+                                .manifest
+                                .get(&rtxn, MANIFEST_KEY)
+                                .map_err(map_heed)?
+                                .ok_or_else(|| {
+                                    StoreError::Other("pool manifest is missing".into())
+                                })?;
+                            require_opened_manifest(
+                                manifest,
+                                &self.inner.opened_manifest_bytes,
+                                &self.inner.opened_manifest_sha256,
+                            )?;
+                            loop {
+                                let start = next.fetch_add(LOOKUP_SLICE_LEN, Ordering::Relaxed);
+                                if start >= unique.len() {
+                                    break;
+                                }
+                                let end = (start + LOOKUP_SLICE_LEN).min(unique.len());
+                                for (offset, hash) in unique[start..end].iter().enumerate() {
+                                    if let Some(encoded) =
+                                        self.inner.locations.get(&rtxn, hash).map_err(map_heed)?
+                                    {
+                                        let location = LocationRecord::decode(encoded)?;
+                                        if !matches!(location, LocationRecord::Pending { .. }) {
+                                            flags[start + offset].store(true, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(())
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let mut first_err = None;
+                for handle in handles {
+                    if let Err(err) = handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    {
+                        first_err.get_or_insert(err);
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                Ok(())
+            })?;
+            flags.into_iter().map(AtomicBool::into_inner).collect()
+        } else {
+            let rtxn = self.inner._env.read_txn().map_err(map_heed)?;
+            let manifest = self
+                .inner
+                .manifest
+                .get(&rtxn, MANIFEST_KEY)
+                .map_err(map_heed)?
+                .ok_or_else(|| StoreError::Other("pool manifest is missing".into()))?;
+            require_opened_manifest(
+                manifest,
+                &self.inner.opened_manifest_bytes,
+                &self.inner.opened_manifest_sha256,
+            )?;
+            unique
+                .iter()
+                .map(|hash| {
+                    self.inner
+                        .locations
+                        .get(&rtxn, hash)
+                        .map_err(map_heed)?
+                        .map(LocationRecord::decode)
+                        .transpose()
+                        .map(|location| {
+                            location.is_some_and(|location| {
+                                !matches!(location, LocationRecord::Pending { .. })
+                            })
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut results = vec![false; hashes.len()];
+        let mut unique_idx = 0usize;
+        for (hash, orig_index) in indexed {
+            while unique[unique_idx] != hash {
+                unique_idx += 1;
+            }
+            results[orig_index] = unique_committed[unique_idx];
+        }
+        Ok(results)
+    }
+
     /// Return exact catalog state for many hashes in one read transaction.
     ///
     /// `Pending` and `Moving` are deliberately preserved so crash recovery
@@ -590,6 +715,10 @@ impl Store for ReadOnlyPoolStore {
 
     async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
         Ok(self.get_sync(hash)?.is_some())
+    }
+
+    async fn has_committed_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        self.committed_hashes_sync(hashes)
     }
 
     async fn delete(&self, _hash: &Hash) -> Result<bool, StoreError> {

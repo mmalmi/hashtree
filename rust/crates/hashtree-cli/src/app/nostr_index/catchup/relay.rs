@@ -137,6 +137,7 @@ impl RelaySource {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn query_inner(
         &mut self,
         relay: &str,
@@ -144,20 +145,48 @@ impl RelaySource {
         budget: &mut QueryBudget,
         filter_author: bool,
     ) -> std::result::Result<CompletedPage, QueryFailure> {
+        let single_author = [query.author.clone()];
+        let authors = filter_author.then_some(single_author.as_slice());
+        self.query_inner_with_authors(
+            relay,
+            &query.kinds,
+            query.since,
+            query.until,
+            query.limit,
+            authors,
+            budget,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn query_inner_with_authors(
+        &mut self,
+        relay: &str,
+        kinds: &[u16],
+        since: u64,
+        until: u64,
+        limit: usize,
+        authors: Option<&[String]>,
+        budget: &mut QueryBudget,
+    ) -> std::result::Result<CompletedPage, QueryFailure> {
         self.ensure_connected(relay).await?;
         self.sequence += 1;
         let subscription = format!("catchup-{}", self.sequence);
         let socket = self.sockets.get_mut(relay).expect("connected source");
         let mut filter = serde_json::json!({
-            "since": query.since,
-            "until": query.until, "limit": query.limit,
+            "since": since,
+            "until": until, "limit": limit,
         });
-        if !query.kinds.is_empty() {
-            filter["kinds"] = serde_json::json!(query.kinds);
+        if !kinds.is_empty() {
+            filter["kinds"] = serde_json::json!(kinds);
         }
-        if filter_author {
-            filter["authors"] = serde_json::json!([query.author]);
+        if let Some(authors) = authors {
+            filter["authors"] = serde_json::json!(authors);
         }
+        let author_set: Option<std::collections::HashSet<&str>> = authors
+            .filter(|list| list.len() > 1)
+            .map(|list| list.iter().map(String::as_str).collect());
         socket
             .send(Message::Text(
                 serde_json::json!(["REQ", subscription, filter]).to_string(),
@@ -176,7 +205,7 @@ impl RelaySource {
                 })?
                 .map_err(|err| QueryFailure::transport("socket before EOSE", err))?;
             budget.messages += 1;
-            if budget.messages > query.limit.saturating_mul(4).saturating_add(100) {
+            if budget.messages > limit.saturating_mul(4).saturating_add(100) {
                 return Err(
                     CatchupError("source message budget exhausted before EOSE".into()).into(),
                 );
@@ -231,10 +260,15 @@ impl RelaySource {
                     event
                         .verify()
                         .map_err(|err| CatchupError(format!("event verification: {err}")))?;
-                    if (filter_author && event.pubkey.to_hex() != query.author)
-                        || event.created_at.as_secs() < query.since
-                        || event.created_at.as_secs() > query.until
-                        || (!query.kinds.is_empty() && !query.kinds.contains(&event.kind.as_u16()))
+                    let author_matches = match (authors, &author_set) {
+                        (None, _) => true,
+                        (_, Some(set)) => set.contains(event.pubkey.to_hex().as_str()),
+                        (Some(list), None) => list.len() == 1 && event.pubkey.to_hex() == list[0],
+                    };
+                    if !author_matches
+                        || event.created_at.as_secs() < since
+                        || event.created_at.as_secs() > until
+                        || (!kinds.is_empty() && !kinds.contains(&event.kind.as_u16()))
                     {
                         return Err(CatchupError(
                             "signed event does not match requested filter".into(),
@@ -242,7 +276,7 @@ impl RelaySource {
                         .into());
                     }
                     events.insert(event.id, stored_event_from_nostr_sdk_event(&event));
-                    if events.len() > query.limit {
+                    if events.len() > limit {
                         return Err(
                             CatchupError("source exceeded requested event limit".into()).into()
                         );
@@ -293,18 +327,29 @@ impl RelaySource {
 }
 
 impl RelaySource {
-    async fn query_page(
+    async fn query_page_with_authors(
         &mut self,
         relay: &str,
-        query: &CatchupQuery,
-        filter_author: bool,
+        kinds: &[u16],
+        since: u64,
+        until: u64,
+        limit: usize,
+        authors: Option<&[String]>,
     ) -> Result<Vec<StoredNostrEvent>> {
         let deadline = Instant::now() + self.timeout;
         let mut budget = QueryBudget::default();
         let result = tokio::time::timeout_at(deadline, async {
             for attempt in 0..=1 {
                 match self
-                    .query_inner(relay, query, &mut budget, filter_author)
+                    .query_inner_with_authors(
+                        relay,
+                        kinds,
+                        since,
+                        until,
+                        limit,
+                        authors,
+                        &mut budget,
+                    )
                     .await
                 {
                     Ok(page) => return Ok(page),
@@ -338,6 +383,38 @@ impl RelaySource {
                 Err(error)
             }
         }
+    }
+
+    async fn query_page(
+        &mut self,
+        relay: &str,
+        query: &CatchupQuery,
+        filter_author: bool,
+    ) -> Result<Vec<StoredNostrEvent>> {
+        let single_author = [query.author.clone()];
+        let authors = filter_author.then_some(single_author.as_slice());
+        self.query_page_with_authors(
+            relay,
+            &query.kinds,
+            query.since,
+            query.until,
+            query.limit,
+            authors,
+        )
+        .await
+    }
+
+    pub(super) async fn query_authors_page(
+        &mut self,
+        relay: &str,
+        authors: &[String],
+        kinds: &[u16],
+        since: u64,
+        until: u64,
+        limit: usize,
+    ) -> Result<Vec<StoredNostrEvent>> {
+        self.query_page_with_authors(relay, kinds, since, until, limit, Some(authors))
+            .await
     }
 }
 

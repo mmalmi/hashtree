@@ -950,6 +950,141 @@ async fn cli_physical_capacity_stops_tag_replacement_and_resumes_exact_checkpoin
     println!("capacity acceptance: floor={FLOOR}, free_after_resume={}, previous_checkpoint_preserved=true", available(&fixture));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catchup_relay_fetch_batch_size_fetches_multi_author_and_falls_back_on_saturation() {
+    let temp = TempDir::new().unwrap();
+    let authors: Vec<Keys> = (0..8).map(|_| Keys::generate()).collect();
+    let old = event(&authors[0], 1, "retained history");
+    let root = import(&temp, &old);
+    let authors_txt = authors
+        .iter()
+        .map(|k| format!("{}\n", k.public_key().to_hex()))
+        .collect::<String>();
+    std::fs::write(temp.path().join("authors.txt"), authors_txt).unwrap();
+
+    // First 4 authors have 1 note each (fits under page_size=5 in one batched REQ).
+    // Next 4 authors have 2 notes each (8 > page_size=5 -> triggers saturation fallback!).
+    let mut all_events = Vec::new();
+    for (idx, author) in authors.iter().enumerate() {
+        all_events.push(event(author, 20 + idx as u64 * 2, &format!("a-{idx}-0")));
+        if idx >= 4 {
+            all_events.push(event(author, 21 + idx as u64 * 2, &format!("a-{idx}-1")));
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let relay_events = Arc::new(all_events.clone());
+    let multi_author_reqs = Arc::new(AtomicUsize::new(0));
+    let single_author_reqs = Arc::new(AtomicUsize::new(0));
+    let task = {
+        let relay_events = relay_events.clone();
+        let multi_author_reqs = multi_author_reqs.clone();
+        let single_author_reqs = single_author_reqs.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let relay_events = relay_events.clone();
+                let multi_author_reqs = multi_author_reqs.clone();
+                let single_author_reqs = single_author_reqs.clone();
+                tokio::spawn(async move {
+                    let mut socket = accept_async(stream).await.unwrap();
+                    while let Some(Ok(Message::Text(text))) = socket.next().await {
+                        let message: Value = serde_json::from_str(&text).unwrap();
+                        if message[0] != "REQ" {
+                            continue;
+                        }
+                        let sub = &message[1];
+                        let filter = &message[2];
+                        let req_authors: Vec<String> = filter["authors"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if req_authors.len() > 1 {
+                            multi_author_reqs.fetch_add(1, Ordering::SeqCst);
+                        } else if req_authors.len() == 1 {
+                            single_author_reqs.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let since = filter["since"].as_u64().unwrap();
+                        let until = filter["until"].as_u64().unwrap();
+                        let limit = filter["limit"].as_u64().unwrap() as usize;
+                        let mut matched: Vec<Event> = relay_events
+                            .iter()
+                            .filter(|e| {
+                                (req_authors.is_empty() || req_authors.contains(&e.pubkey.to_hex()))
+                                    && e.created_at.as_secs() >= since
+                                    && e.created_at.as_secs() <= until
+                            })
+                            .cloned()
+                            .collect();
+                        matched.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+                        matched.truncate(limit);
+                        for ev in matched {
+                            let _ = socket
+                                .send(Message::Text(json!(["EVENT", sub, ev]).to_string()))
+                                .await;
+                        }
+                        let _ = socket
+                            .send(Message::Text(json!(["EOSE", sub]).to_string()))
+                            .await;
+                    }
+                });
+            }
+        })
+    };
+
+    let mut cmd = command(&temp);
+    cmd.args(["nostr-index", "catch-up", "--root", &root, "--authors-file"])
+        .arg(temp.path().join("authors.txt"))
+        .args([
+            "--min-free-bytes",
+            "0",
+            "--since",
+            "10",
+            "--until",
+            "100",
+            "--relay",
+            &url,
+            "--kind",
+            "1",
+            "--kind",
+            "5",
+            "--page-size",
+            "5",
+            "--relay-fetch-batch-size",
+            "4",
+            "--author-commit-batch-size",
+            "8",
+            "--fetch-timeout-secs",
+            "5",
+        ]);
+    let completed = success(cmd.output().unwrap());
+    task.abort();
+
+    assert_eq!(completed["next_author"], 8);
+    assert_eq!(completed["complete"], true);
+    assert_eq!(completed["events_received"], all_events.len());
+    assert!(
+        multi_author_reqs.load(Ordering::SeqCst) >= 2,
+        "expected multi-author batched REQs"
+    );
+    assert!(
+        single_author_reqs.load(Ordering::SeqCst) >= 4,
+        "expected per-author fallback REQs on the saturated second chunk"
+    );
+    let next_root = completed["root"].as_str().unwrap();
+    let wanted: Vec<String> = std::iter::once(old.id.to_hex())
+        .chain(all_events.iter().map(|e| e.id.to_hex()))
+        .collect();
+    assert_eq!(
+        query_id_count(&temp, next_root, &wanted),
+        wanted.len() as u64
+    );
+}
+
 mod forward;
 mod pubsub;
 mod rollback;

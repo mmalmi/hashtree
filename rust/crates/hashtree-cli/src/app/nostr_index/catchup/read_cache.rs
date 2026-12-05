@@ -13,11 +13,13 @@ use hashtree_core::store::StoreStats;
 use hashtree_core::{verify, Hash, Store, StoreError};
 use lru::LruCache;
 
-const MAX_ENTRIES: usize = 262_144;
+const MAX_ENTRIES: usize = 524_288;
+const MAX_WRITE_THROUGH_ITEM_BYTES: usize = 128 * 1024;
 
 struct Cache {
     entries: LruCache<Hash, Vec<u8>>,
     bytes: usize,
+    max_entries: usize,
 }
 
 pub(super) struct CatchupReadCache<S: Store> {
@@ -32,12 +34,18 @@ pub(super) struct CatchupReadCache<S: Store> {
 
 impl<S: Store> CatchupReadCache<S> {
     pub(super) fn new(base: Arc<S>, maximum_bytes: usize) -> Self {
+        Self::with_max_entries(base, maximum_bytes, MAX_ENTRIES)
+    }
+
+    pub(super) fn with_max_entries(base: Arc<S>, maximum_bytes: usize, max_entries: usize) -> Self {
+        let max_entries = max_entries.max(1);
         Self {
             base,
             maximum_bytes,
             cache: Mutex::new(Cache {
-                entries: LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap()),
+                entries: LruCache::new(NonZeroUsize::new(max_entries).unwrap()),
                 bytes: 0,
+                max_entries,
             }),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -79,6 +87,58 @@ impl<S: Store> CatchupReadCache<S> {
             }
         }
     }
+
+    fn insert_verified_locked(cache: &mut Cache, maximum_bytes: usize, hash: Hash, bytes: Vec<u8>) {
+        if maximum_bytes == 0 || bytes.len() > maximum_bytes || !verify(&hash, &bytes) {
+            return;
+        }
+        if let Some(previous) = cache.entries.pop(&hash) {
+            cache.bytes -= previous.len();
+        }
+        while cache.bytes + bytes.len() > maximum_bytes || cache.entries.len() == cache.max_entries
+        {
+            let (_, removed) = cache.entries.pop_lru().expect("nonempty full cache");
+            cache.bytes -= removed.len();
+        }
+        cache.bytes += bytes.len();
+        cache.entries.put(hash, bytes);
+    }
+
+    /// Snapshot bounded, verified items eligible for write-through caching after
+    /// the backing store commits them. Only keeps the tail up to `maximum_bytes`
+    /// so a large flush never exceeds the cache budget.
+    fn collect_write_through_candidates(&self, items: &[(Hash, Vec<u8>)]) -> Vec<(Hash, Vec<u8>)> {
+        if self.maximum_bytes == 0 {
+            return Vec::new();
+        }
+        let max_item = self.maximum_bytes.min(MAX_WRITE_THROUGH_ITEM_BYTES);
+        let mut kept = Vec::new();
+        let mut kept_bytes = 0usize;
+        for (hash, data) in items.iter().rev() {
+            if data.len() > max_item {
+                continue;
+            }
+            if kept_bytes + data.len() > self.maximum_bytes {
+                break;
+            }
+            if verify(hash, data) {
+                kept_bytes += data.len();
+                kept.push((*hash, data.clone()));
+            }
+        }
+        kept.reverse();
+        kept
+    }
+
+    fn remember_committed(&self, items: Vec<(Hash, Vec<u8>)>) {
+        if self.maximum_bytes == 0 || items.is_empty() {
+            return;
+        }
+        let mut cache = self.cache.lock().unwrap();
+        for (hash, bytes) in items {
+            Self::insert_verified_locked(&mut cache, self.maximum_bytes, hash, bytes);
+        }
+    }
 }
 
 #[async_trait]
@@ -98,35 +158,71 @@ impl<S: Store> Store for CatchupReadCache<S> {
         if let Some(bytes) = &result {
             if self.maximum_bytes > 0 && bytes.len() <= self.maximum_bytes && verify(hash, bytes) {
                 let mut cache = self.cache.lock().unwrap();
-                if let Some(previous) = cache.entries.pop(hash) {
-                    cache.bytes -= previous.len();
-                }
-                while cache.bytes + bytes.len() > self.maximum_bytes
-                    || cache.entries.len() == MAX_ENTRIES
-                {
-                    let (_, removed) = cache.entries.pop_lru().expect("nonempty full cache");
-                    cache.bytes -= removed.len();
-                }
-                cache.bytes += bytes.len();
-                cache.entries.put(*hash, bytes.clone());
+                Self::insert_verified_locked(&mut cache, self.maximum_bytes, *hash, bytes.clone());
             }
         }
         Ok(result)
     }
     async fn put(&self, hash: Hash, data: Vec<u8>) -> Result<bool, StoreError> {
         self.record_write(data.len());
-        self.forget(&[hash]);
-        self.base.put(hash, data).await
+        let cached = if self.maximum_bytes > 0
+            && data.len() <= self.maximum_bytes.min(MAX_WRITE_THROUGH_ITEM_BYTES)
+            && verify(&hash, &data)
+        {
+            Some(data.clone())
+        } else {
+            None
+        };
+        let result = self.base.put(hash, data).await;
+        match result {
+            Ok(inserted) => {
+                if let Some(bytes) = cached {
+                    let mut cache = self.cache.lock().unwrap();
+                    Self::insert_verified_locked(&mut cache, self.maximum_bytes, hash, bytes);
+                } else {
+                    self.forget(&[hash]);
+                }
+                Ok(inserted)
+            }
+            Err(err) => {
+                self.forget(&[hash]);
+                Err(err)
+            }
+        }
     }
     async fn put_many(&self, items: Vec<(Hash, Vec<u8>)>) -> Result<usize, StoreError> {
         self.record_write(items.iter().map(|(_, data)| data.len()).sum());
-        self.forget(&items.iter().map(|(hash, _)| *hash).collect::<Vec<_>>());
-        self.base.put_many(items).await
+        let hashes: Vec<Hash> = items.iter().map(|(hash, _)| *hash).collect();
+        let candidates = self.collect_write_through_candidates(&items);
+        let result = self.base.put_many(items).await;
+        match result {
+            Ok(inserted) => {
+                self.forget(&hashes);
+                self.remember_committed(candidates);
+                Ok(inserted)
+            }
+            Err(err) => {
+                self.forget(&hashes);
+                Err(err)
+            }
+        }
     }
     async fn put_many_optimistic(&self, items: Vec<(Hash, Vec<u8>)>) -> Result<usize, StoreError> {
         self.record_write(items.iter().map(|(_, data)| data.len()).sum());
-        self.forget(&items.iter().map(|(hash, _)| *hash).collect::<Vec<_>>());
-        self.base.put_many_optimistic(items).await
+        let hashes: Vec<Hash> = items.iter().map(|(hash, _)| *hash).collect();
+        let candidates = self.collect_write_through_candidates(&items);
+        let result = self.base.put_many_optimistic(items).await;
+        match result {
+            Ok(inserted) => {
+                self.forget(&hashes);
+                self.remember_committed(candidates);
+                Ok(inserted)
+            }
+            Err(err) => {
+                self.forget(&hashes);
+                Err(err)
+            }
+        }
     }
     async fn flush_pending(&self) -> Result<usize, StoreError> {
         self.base.flush_pending().await
@@ -143,7 +239,39 @@ impl<S: Store> Store for CatchupReadCache<S> {
         self.base.blob_size(hash).await
     }
     async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
+        if self.maximum_bytes > 0 && self.cache.lock().unwrap().entries.contains(hash) {
+            return Ok(true);
+        }
         self.base.has(hash).await
+    }
+    async fn has_committed_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.maximum_bytes == 0 {
+            return self.base.has_committed_many(hashes).await;
+        }
+        let mut results = vec![false; hashes.len()];
+        let mut missing_indices = Vec::new();
+        let mut missing_hashes = Vec::new();
+        {
+            let cache = self.cache.lock().unwrap();
+            for (idx, hash) in hashes.iter().enumerate() {
+                if cache.entries.contains(hash) {
+                    results[idx] = true;
+                } else {
+                    missing_indices.push(idx);
+                    missing_hashes.push(*hash);
+                }
+            }
+        }
+        if !missing_hashes.is_empty() {
+            let base_results = self.base.has_committed_many(&missing_hashes).await?;
+            for (idx, present) in missing_indices.into_iter().zip(base_results) {
+                results[idx] = present;
+            }
+        }
+        Ok(results)
     }
     async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {
         self.forget(&[*hash]);

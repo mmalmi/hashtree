@@ -886,6 +886,23 @@ impl PoolStore {
         items: &[(Hash, Vec<u8>)],
         verify_existing: bool,
     ) -> Result<PutManyReport, StoreError> {
+        // Coalesce up to 32,768 sorted blobs per member+catalog commit so one
+        // index flush sweeps each B-tree monotonically once (instead of 6x
+        // chunked commits) while keeping dirty LMDB pages bounded (~500 MiB).
+        const POOL_PUT_MANY_COMMIT_CHUNK: usize = 32_768;
+        self.put_many_report_sync_with_chunk_size(
+            items,
+            verify_existing,
+            POOL_PUT_MANY_COMMIT_CHUNK,
+        )
+    }
+
+    pub(crate) fn put_many_report_sync_with_chunk_size(
+        &self,
+        items: &[(Hash, Vec<u8>)],
+        verify_existing: bool,
+        chunk_size: usize,
+    ) -> Result<PutManyReport, StoreError> {
         let mut seen = HashSet::new();
         let mut unique = Vec::with_capacity(items.len());
         let mut ordered = Vec::with_capacity(items.len());
@@ -904,12 +921,9 @@ impl PoolStore {
         // write walks B-tree pages monotonically left-to-right.
         unique.sort_unstable_by_key(|(hash, _)| *hash);
 
-        // Process large batches in bounded chunks so pages prewarmed in
-        // parallel stay hot in the OS page cache across Pending -> member
-        // write -> verify -> Stored commits even under concurrent host I/O.
-        const POOL_PUT_MANY_COMMIT_CHUNK: usize = 4096;
+        let chunk_size = chunk_size.max(1);
         let mut inserted = HashSet::new();
-        for chunk in unique.chunks(POOL_PUT_MANY_COMMIT_CHUNK) {
+        for chunk in unique.chunks(chunk_size) {
             self.put_many_unique_chunk(chunk, verify_existing, &mut inserted)?;
         }
         Ok(put_many_report(items.len(), &ordered, &inserted))
@@ -1001,16 +1015,150 @@ impl PoolStore {
             return Ok(());
         }
 
+        // Write and SHA-256 verify blobs on target members BEFORE publishing
+        // their `Stored` locations in one single catalog transaction. This
+        // eliminates the intermediate `Pending` catalog commit + fdatasync and
+        // never leaves stale `Pending` records on member failure or crash.
         let assignments = self.choose_write_members_for_batch(&missing)?;
+        let mut by_target: BTreeMap<PoolMemberId, Vec<(Hash, &Vec<u8>)>> = BTreeMap::new();
+        for (hash, data, target) in assignments {
+            by_target.entry(target).or_default().push((hash, data));
+        }
 
-        // Prewarm cold by_member and last_accessed leaf pages with dynamic
-        // work-stealing before acquiring the single-threaded write txn.
-        if assignments.len() >= 128 {
-            let workers = (assignments.len() / POOL_PREWARM_SLICE_LEN).clamp(2, 64);
+        let mut verified_plans: Vec<(Hash, &Vec<u8>, PoolMemberId)> =
+            Vec::with_capacity(missing.len());
+        let mut fallback_items: Vec<(Hash, &Vec<u8>)> = Vec::new();
+        for (target, items) in by_target {
+            let (store, gate) = self.get_member_and_gate(target, true)?;
+            let permit = gate.acquire()?;
+            // `missing` is strictly sorted by hash, so `batch` is strictly sorted.
+            let batch: Vec<(Hash, &[u8])> = items
+                .iter()
+                .map(|(hash, data)| (*hash, data.as_slice()))
+                .collect();
+            let sorted_hashes: Vec<Hash> = batch.iter().map(|(hash, _)| *hash).collect();
+            let started = Instant::now();
+            let result = store.put_many_refs_report_sync(&batch);
+            let bytes = batch.iter().map(|(_, data)| data.len()).sum::<usize>();
+            self.record_write(target, started.elapsed(), bytes, result.is_ok());
+            let mut report = match result {
+                Ok(report) => report,
+                Err(error)
+                    if self
+                        .physical_space
+                        .as_ref()
+                        .is_some_and(|guard| guard.stop_after_write_error(&error)) =>
+                {
+                    return Err(self.physical_space.as_ref().unwrap().refusal_error().into())
+                }
+                Err(_) => {
+                    drop(permit);
+                    fallback_items.extend(items);
+                    continue;
+                }
+            };
+
+            let read_gate = self.member_gate(target, false)?;
+            let _read_permit = read_gate.acquire()?;
+            let mut verify_started = Instant::now();
+            let mut verify_outcome = store.verify_many_committed_sync(&sorted_hashes);
+
+            // If some hashes were already uncatalogued on the member and at
+            // least one pre-existing copy was corrupt, repair only those
+            // pre-existing orphans and retry once.
+            if matches!(verify_outcome, Ok(VerifyBatchOutcome::Corrupt))
+                && report.inserted < batch.len()
+            {
+                let newly_inserted: HashSet<Hash> =
+                    report.inserted_hashes.iter().copied().collect();
+                let mut repaired_any = false;
+                for hash in &sorted_hashes {
+                    if !newly_inserted.contains(hash)
+                        && store
+                            .get_sync(hash)?
+                            .is_some_and(|existing| sha256(&existing) != *hash)
+                    {
+                        store.delete_sync(hash)?;
+                        repaired_any = true;
+                    }
+                }
+                if repaired_any {
+                    let retry_started = Instant::now();
+                    let retry_result = store.put_many_refs_report_sync(&batch);
+                    self.record_write(target, retry_started.elapsed(), bytes, retry_result.is_ok());
+                    report = match retry_result {
+                        Ok(report) => report,
+                        Err(error)
+                            if self
+                                .physical_space
+                                .as_ref()
+                                .is_some_and(|guard| guard.stop_after_write_error(&error)) =>
+                        {
+                            return Err(self
+                                .physical_space
+                                .as_ref()
+                                .unwrap()
+                                .refusal_error()
+                                .into())
+                        }
+                        Err(_) => {
+                            drop(_read_permit);
+                            drop(permit);
+                            fallback_items.extend(items);
+                            continue;
+                        }
+                    };
+                    verify_started = Instant::now();
+                    verify_outcome = store.verify_many_committed_sync(&sorted_hashes);
+                }
+            }
+
+            match verify_outcome {
+                Ok(VerifyBatchOutcome::Verified) => {
+                    self.record_read(target, verify_started.elapsed(), true);
+                    let _ = report;
+                    for (hash, data) in items {
+                        verified_plans.push((hash, data, target));
+                    }
+                }
+                Ok(VerifyBatchOutcome::Missing) => {
+                    self.record_read(target, verify_started.elapsed(), true);
+                    return Err(StoreError::Other(format!(
+                        "pool member {target} lost a committed batch write"
+                    )));
+                }
+                Ok(VerifyBatchOutcome::Corrupt) => {
+                    self.record_read(target, verify_started.elapsed(), false);
+                    return Err(StoreError::Other(format!(
+                        "pool member {target} returned corrupt bytes"
+                    )));
+                }
+                Err(error) => {
+                    self.record_read(target, verify_started.elapsed(), false);
+                    return Err(error);
+                }
+            }
+        }
+
+        for (hash, data) in fallback_items {
+            if self.put_hash_checked_input(hash, data)? {
+                inserted.insert(hash);
+            }
+        }
+        if verified_plans.is_empty() {
+            return Ok(());
+        }
+        verified_plans.sort_unstable_by_key(|(hash, _, _)| *hash);
+
+        // Prewarm catalog leaf pages in parallel before taking the single write
+        // transaction so locations + by_member + last_accessed commit in one
+        // monotonic pass without cold HDD page faults.
+        if verified_plans.len() >= 128 {
+            let workers = (verified_plans.len() / POOL_PREWARM_SLICE_LEN).clamp(2, 64);
             let next = std::sync::atomic::AtomicUsize::new(0);
             std::thread::scope(|scope| {
                 let next = &next;
-                let assignments = &assignments;
+                let verified_plans = &verified_plans;
                 let handles = (0..workers)
                     .map(|_| {
                         scope.spawn(move || -> Result<(), StoreError> {
@@ -1018,11 +1166,15 @@ impl PoolStore {
                             loop {
                                 let start =
                                     next.fetch_add(POOL_PREWARM_SLICE_LEN, Ordering::Relaxed);
-                                if start >= assignments.len() {
+                                if start >= verified_plans.len() {
                                     break;
                                 }
-                                let end = (start + POOL_PREWARM_SLICE_LEN).min(assignments.len());
-                                let chunk = &assignments[start..end];
+                                let end =
+                                    (start + POOL_PREWARM_SLICE_LEN).min(verified_plans.len());
+                                let chunk = &verified_plans[start..end];
+                                for &(hash, _, _) in chunk {
+                                    let _ = self.locations.get(&rtxn, &hash).map_err(map_heed)?;
+                                }
                                 for &(hash, _, target) in chunk {
                                     let _ = self
                                         .by_member
@@ -1055,25 +1207,47 @@ impl PoolStore {
         }
 
         let mut wtxn = self.env.write_txn().map_err(map_heed)?;
-        let mut plans = Vec::with_capacity(assignments.len());
+        let manifest = self.manifest_from_txn(&wtxn)?;
+        let mut target_still_present = BTreeMap::new();
+        let mut all_targets_present = true;
+        for &(_, _, target) in &verified_plans {
+            let present = *target_still_present
+                .entry(target)
+                .or_insert_with(|| manifest.members.iter().any(|member| member.id == target));
+            if !present {
+                all_targets_present = false;
+                break;
+            }
+        }
+        if !all_targets_present {
+            drop(wtxn);
+            for (hash, data, _) in verified_plans {
+                if self.put_hash_checked_input(hash, data)? {
+                    inserted.insert(hash);
+                }
+            }
+            return Ok(());
+        }
+
+        let mut committed_plans = Vec::with_capacity(verified_plans.len());
         let mut raced = Vec::new();
-        for (hash, data, target) in assignments {
-            let pending = LocationRecord::Pending {
+        for (hash, data, target) in verified_plans {
+            let stored = LocationRecord::Stored {
                 member: target,
                 size: data.len() as u64,
-            };
-            let encoded = pending.encode();
+            }
+            .encode();
             match self
                 .locations
-                .put_with_flags(&mut wtxn, PutFlags::NO_OVERWRITE, &hash, &encoded)
+                .put_with_flags(&mut wtxn, PutFlags::NO_OVERWRITE, &hash, &stored)
             {
-                Ok(()) => plans.push((hash, data, target, pending)),
+                Ok(()) => committed_plans.push((hash, target)),
                 Err(HeedError::Mdb(MdbError::KeyExist)) => raced.push((hash, data)),
                 Err(err) => return Err(map_heed(err)),
             }
         }
         let mut by_member_plans: BTreeMap<PoolMemberId, Vec<Hash>> = BTreeMap::new();
-        for &(hash, _, target, _) in &plans {
+        for &(hash, target) in &committed_plans {
             by_member_plans.entry(target).or_default().push(hash);
         }
         for (target, hashes) in by_member_plans {
@@ -1084,154 +1258,21 @@ impl PoolStore {
             }
         }
         let access_encoded = AccessRecord::new(unix_timestamp_now()).encode();
-        for &(hash, _, _, _) in &plans {
+        for &(hash, _) in &committed_plans {
             self.last_accessed
                 .put(&mut wtxn, &hash, &access_encoded)
                 .map_err(map_heed)?;
         }
         wtxn.commit().map_err(map_heed)?;
 
+        for (hash, _) in committed_plans {
+            inserted.insert(hash);
+        }
         for (hash, data) in raced {
             if self.put_hash_checked_input(hash, data)? {
                 inserted.insert(hash);
             }
         }
-
-        let mut by_target: HashMap<PoolMemberId, Vec<(Hash, &[u8])>> = HashMap::new();
-        for (hash, data, target, _) in &plans {
-            by_target
-                .entry(*target)
-                .or_default()
-                .push((*hash, data.as_slice()));
-        }
-        for (target, batch) in by_target {
-            let (store, gate) = self.get_member_and_gate(target, true)?;
-            let permit = gate.acquire()?;
-            // `plans` is already sorted by hash, so `batch` is strictly sorted.
-            let sorted_hashes = batch.iter().map(|(hash, _)| *hash).collect::<Vec<_>>();
-            let existing = store.existing_hashes_in_sorted_candidates(&sorted_hashes)?;
-            for (hash, is_present) in sorted_hashes.iter().zip(existing) {
-                if is_present
-                    && store
-                        .get_sync(hash)?
-                        .is_some_and(|existing| sha256(&existing) != *hash)
-                {
-                    store.delete_sync(hash)?;
-                }
-            }
-            let started = Instant::now();
-            let result = store.put_many_refs_report_sync(&batch);
-            let success = result.is_ok();
-            let bytes = batch.iter().map(|(_, data)| data.len()).sum::<usize>();
-            self.record_write(target, started.elapsed(), bytes, success);
-            let report = match result {
-                Ok(report) => report,
-                Err(error)
-                    if self
-                        .physical_space
-                        .as_ref()
-                        .is_some_and(|guard| guard.stop_after_write_error(&error)) =>
-                {
-                    return Err(self.physical_space.as_ref().unwrap().refusal_error().into())
-                }
-                Err(_) => {
-                    drop(permit);
-                    for (hash, data) in batch {
-                        if self.put_hash_checked_input(hash, data)? {
-                            inserted.insert(hash);
-                        }
-                    }
-                    continue;
-                }
-            };
-            inserted.extend(report.inserted_hashes);
-            let read_gate = self.member_gate(target, false)?;
-            let _read_permit = read_gate.acquire()?;
-            let verify_started = Instant::now();
-            match store.verify_many_committed_sync(&sorted_hashes) {
-                Ok(VerifyBatchOutcome::Verified) => {
-                    self.record_read(target, verify_started.elapsed(), true);
-                }
-                Ok(VerifyBatchOutcome::Missing) => {
-                    self.record_read(target, verify_started.elapsed(), true);
-                    return Err(StoreError::Other(format!(
-                        "pool member {target} lost a committed batch write"
-                    )));
-                }
-                Ok(VerifyBatchOutcome::Corrupt) => {
-                    self.record_read(target, verify_started.elapsed(), false);
-                    return Err(StoreError::Other(format!(
-                        "pool member {target} returned corrupt bytes"
-                    )));
-                }
-                Err(error) => {
-                    self.record_read(target, verify_started.elapsed(), false);
-                    return Err(error);
-                }
-            }
-        }
-
-        if plans.len() >= 128 {
-            // Re-prewarm `locations` leaf pages with dynamic work-stealing if
-            // the member write pushed catalog pages out of the OS page cache.
-            let workers = (plans.len() / POOL_PREWARM_SLICE_LEN).clamp(2, 64);
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            std::thread::scope(|scope| {
-                let next = &next;
-                let plans = &plans;
-                let handles = (0..workers)
-                    .map(|_| {
-                        scope.spawn(move || -> Result<(), StoreError> {
-                            let rtxn = self.env.read_txn().map_err(map_heed)?;
-                            loop {
-                                let start =
-                                    next.fetch_add(POOL_PREWARM_SLICE_LEN, Ordering::Relaxed);
-                                if start >= plans.len() {
-                                    break;
-                                }
-                                let end = (start + POOL_PREWARM_SLICE_LEN).min(plans.len());
-                                for &(hash, _, _, _) in &plans[start..end] {
-                                    let _ = self.locations.get(&rtxn, &hash).map_err(map_heed)?;
-                                }
-                            }
-                            Ok(())
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                let mut first_err = None;
-                for handle in handles {
-                    if let Err(err) = handle
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                    {
-                        first_err.get_or_insert(err);
-                    }
-                }
-                if let Some(err) = first_err {
-                    return Err(err);
-                }
-                Ok(())
-            })?;
-        }
-
-        let mut wtxn = self.env.write_txn().map_err(map_heed)?;
-        for (hash, _, target, pending) in plans {
-            let pending_encoded = pending.encode();
-            let Some(current) = self.locations.get(&wtxn, &hash).map_err(map_heed)? else {
-                continue;
-            };
-            if current == pending_encoded.as_slice() {
-                let stored = LocationRecord::Stored {
-                    member: target,
-                    size: pending.size(),
-                }
-                .encode();
-                self.locations
-                    .put(&mut wtxn, &hash, &stored)
-                    .map_err(map_heed)?;
-            }
-        }
-        wtxn.commit().map_err(map_heed)?;
         Ok(())
     }
 
@@ -1523,6 +1564,57 @@ impl PoolStore {
         &self,
         sorted_hashes: &[Hash],
     ) -> Result<Vec<bool>, StoreError> {
+        if sorted_hashes.len() >= 128 {
+            const LOOKUP_SLICE_LEN: usize = 16;
+            let workers = (sorted_hashes.len() / LOOKUP_SLICE_LEN).clamp(2, 64);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let flags: Vec<std::sync::atomic::AtomicBool> = (0..sorted_hashes.len())
+                .map(|_| std::sync::atomic::AtomicBool::new(false))
+                .collect();
+            std::thread::scope(|scope| {
+                let next = &next;
+                let flags = &flags;
+                let handles = (0..workers)
+                    .map(|_| {
+                        scope.spawn(move || -> Result<(), StoreError> {
+                            let rtxn = self.env.read_txn().map_err(map_heed)?;
+                            loop {
+                                let start = next.fetch_add(LOOKUP_SLICE_LEN, Ordering::Relaxed);
+                                if start >= sorted_hashes.len() {
+                                    break;
+                                }
+                                let end = (start + LOOKUP_SLICE_LEN).min(sorted_hashes.len());
+                                for (offset, hash) in sorted_hashes[start..end].iter().enumerate() {
+                                    if let Some(encoded) =
+                                        self.locations.get(&rtxn, hash).map_err(map_heed)?
+                                    {
+                                        let location = LocationRecord::decode(encoded)?;
+                                        if !matches!(location, LocationRecord::Pending { .. }) {
+                                            flags[start + offset].store(true, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(())
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let mut first_err = None;
+                for handle in handles {
+                    if let Err(err) = handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    {
+                        first_err.get_or_insert(err);
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                Ok(())
+            })?;
+            return Ok(flags.into_iter().map(|flag| flag.into_inner()).collect());
+        }
         let rtxn = self.env.read_txn().map_err(map_heed)?;
         sorted_hashes
             .iter()
@@ -1539,6 +1631,37 @@ impl PoolStore {
                     })
             })
             .collect()
+    }
+
+    /// Batch check committed pool catalog residency in caller order without
+    /// reading member payloads. Pending records return `false`.
+    pub fn committed_hashes_sync(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut indexed: Vec<(Hash, usize)> = hashes
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, hash)| (hash, index))
+            .collect();
+        indexed.sort_unstable_by_key(|(hash, _)| *hash);
+        let mut unique = Vec::with_capacity(indexed.len());
+        for (hash, _) in &indexed {
+            if unique.last() != Some(hash) {
+                unique.push(*hash);
+            }
+        }
+        let unique_committed = self.committed_hashes_in_sorted_candidates(&unique)?;
+        let mut results = vec![false; hashes.len()];
+        let mut unique_idx = 0usize;
+        for (hash, orig_index) in indexed {
+            while unique[unique_idx] != hash {
+                unique_idx += 1;
+            }
+            results[orig_index] = unique_committed[unique_idx];
+        }
+        Ok(results)
     }
 
     /// Return the exact catalog state for one sorted source page using a
@@ -2954,6 +3077,10 @@ impl Store for PoolStore {
 
     async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
         self.exists(hash)
+    }
+
+    async fn has_committed_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        self.committed_hashes_sync(hashes)
     }
 
     async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {

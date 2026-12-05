@@ -23,6 +23,7 @@ mod progress;
 mod pubsub;
 mod read_cache;
 mod relay;
+mod relay_batch;
 mod repair_witness;
 
 #[derive(clap::Args, Debug)]
@@ -70,14 +71,19 @@ pub(crate) struct CatchupArgs {
     index_commit_batch_size: usize,
     /// Commit up to this many consecutive authors together in one index build when
     /// their combined events fit within `--index-commit-batch-size` (runtime tuning only).
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=64))]
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=256))]
     author_commit_batch_size: u16,
+    /// Query up to this many consecutive authors per batched REQ on independent
+    /// per-relay workers with automatic per-author fallback on saturation or
+    /// error (`1` uses single-author per-slot queries; runtime tuning only).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=64))]
+    relay_fetch_batch_size: u16,
     /// Immutable read-cache payload budget in MiB (0 disables; not resume policy).
     #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u16).range(0..=2048))]
     read_cache_mib: u16,
     /// Coalesce index projection writes below this MiB threshold (0 disables).
     /// Runtime tuning only; every event commit still flushes before checkpointing.
-    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u16).range(0..=256))]
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u16).range(0..=512))]
     index_write_buffer_mib: u16,
     /// Query up to this many NIP-65 (kind 10002, falling back to legacy kind 3)
     /// public write relays per author as best-effort supplemental sources
@@ -291,44 +297,73 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     let pubsub_timeout =
         std::time::Duration::from_millis(config.server.fips_request_timeout_ms.max(250))
             .min(std::time::Duration::from_secs(policy.fetch_timeout_secs));
-    let pubsub_runtime = if state.next_author < end {
-        match pubsub::Runtime::start(&config, &policy.relays, pubsub_timeout).await {
-            Ok(runtime) => Some(runtime),
-            Err(error) => {
-                tracing::warn!(%error, "P2P intake unavailable; continuing relay catch-up");
+    let relay_fetch_batch_size = usize::from(args.relay_fetch_batch_size);
+    let relay_batch_prefetcher = if relay_fetch_batch_size > 1 && state.next_author < end {
+        let timeout_secs = policy.fetch_timeout_secs;
+        let max_bytes = policy.max_bytes_per_author;
+        Some(relay_batch::RelayBatchPrefetcher::start(
+            policy.clone(),
+            run_sources.clone(),
+            authors.clone(),
+            state.next_author..end,
+            pass_since,
+            pass_until,
+            relay_fetch_batch_size,
+            move || relay::RelaySource::new(timeout_secs, max_bytes),
+        ))
+    } else {
+        None
+    };
+    let relay_batch_handle = relay_batch_prefetcher.as_ref().map(|p| p.handle());
+    let (pubsub_runtime, outbox_session) = if state.next_author < end {
+        let pubsub_fut = async {
+            match pubsub::Runtime::start(&config, &policy.relays, pubsub_timeout).await {
+                Ok(runtime) => Some(runtime),
+                Err(error) => {
+                    tracing::warn!(%error, "P2P intake unavailable; continuing relay catch-up");
+                    None
+                }
+            }
+        };
+        let outbox_fut = async {
+            if args.author_write_relays > 0 {
+                outbox::OutboxSession::discover(
+                    &policy.relays,
+                    &authors[state.next_author..end],
+                    outbox::OutboxConfig::new(usize::from(args.author_write_relays)),
+                )
+                .await
+            } else {
                 None
             }
-        }
+        };
+        tokio::join!(pubsub_fut, outbox_fut)
     } else {
-        None
-    };
-    let outbox_session = if args.author_write_relays > 0 && state.next_author < end {
-        outbox::OutboxSession::discover(
-            &policy.relays,
-            &authors[state.next_author..end],
-            outbox::OutboxConfig::new(usize::from(args.author_write_relays)),
-        )
-        .await
-    } else {
-        None
+        (None, None)
     };
     // Use 8 parallel author fetch slots (matching pubsub max_active_subscriptions).
-    // Each worker owns one persistent connection per relay so relays paginate in parallel.
+    // When `--relay-fetch-batch-size 1`, each slot owns one persistent connection
+    // per relay; when `> 1`, independent per-relay workers feed `relay_batch_handle`
+    // while these 8 slots overlap pubsub/outbox supplementation with commits.
     let sources: Vec<_> = (0..8)
         .map(|_| {
-            policy
-                .relays
-                .iter()
-                .map(|relay| {
-                    (
-                        relay.clone(),
-                        relay::RelaySource::new(
-                            policy.fetch_timeout_secs,
-                            policy.max_bytes_per_author,
-                        ),
-                    )
-                })
-                .collect::<Vec<_>>()
+            if relay_batch_handle.is_some() {
+                Vec::new()
+            } else {
+                policy
+                    .relays
+                    .iter()
+                    .map(|relay| {
+                        (
+                            relay.clone(),
+                            relay::RelaySource::new(
+                                policy.fetch_timeout_secs,
+                                policy.max_bytes_per_author,
+                            ),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }
         })
         .collect();
     let author_commit_batch_size = usize::from(args.author_commit_batch_size);
@@ -343,6 +378,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
             let run_sources = run_sources.clone();
             let pubsub_client = pubsub_runtime.as_ref().map(|runtime| runtime.client.clone());
             let outbox_session = outbox_session.clone();
+            let relay_batch_handle = relay_batch_handle.clone();
             let post_relay_peer_grace = if ordinal == first_author {
                 pubsub_timeout
             } else {
@@ -352,9 +388,21 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                 let started = Instant::now();
                 let events = async {
                     let filter = pubsub::filter(&policy, &authors[ordinal], pass_since, pass_until)?;
-                    let relay_fetch = fetch_catchup_author_with_coverage_parallel(
-                        &mut source, &policy, &run_sources, &authors[ordinal], pass_since, pass_until,
-                    );
+                    let relay_fetch = async {
+                        if let Some(handle) = relay_batch_handle.as_ref() {
+                            handle.take_author(ordinal).await
+                        } else {
+                            fetch_catchup_author_with_coverage_parallel(
+                                &mut source,
+                                &policy,
+                                &run_sources,
+                                &authors[ordinal],
+                                pass_since,
+                                pass_until,
+                            )
+                            .await
+                        }
+                    };
                     let peer_fetch = async {
                         match pubsub_client.as_ref() {
                             Some(client) => pubsub::query(
@@ -661,6 +709,9 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
         },
     )
     .await;
+    if let Some(prefetcher) = relay_batch_prefetcher {
+        prefetcher.shutdown().await;
+    }
     if let Some(runtime) = pubsub_runtime {
         runtime.shutdown().await;
     }

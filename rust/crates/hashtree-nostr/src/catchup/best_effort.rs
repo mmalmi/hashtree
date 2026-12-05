@@ -40,14 +40,14 @@ pub struct CatchupAuthorResult {
 pub struct CatchupRunSources(Arc<Mutex<BTreeMap<String, String>>>);
 
 impl CatchupRunSources {
-    fn reason(&self, relay: &str) -> Option<String> {
+    pub fn reason(&self, relay: &str) -> Option<String> {
         self.0
             .lock()
             .expect("catchup source lock poisoned")
             .get(relay)
             .cloned()
     }
-    fn fail(&self, relay: &str, error: String) {
+    pub fn fail(&self, relay: &str, error: String) {
         self.0
             .lock()
             .expect("catchup source lock poisoned")

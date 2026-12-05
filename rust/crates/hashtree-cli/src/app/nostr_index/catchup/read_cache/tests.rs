@@ -77,6 +77,11 @@ async fn failures_and_unverified_bytes_are_not_reused_and_writes_keep_their_guar
         .is_err());
     assert_eq!(base.optimistic_calls.load(Ordering::Relaxed), 1);
     assert!(cache.get(&hash).await.unwrap().is_none());
+    assert_eq!(
+        base.reads.load(Ordering::Relaxed),
+        3,
+        "errors, invalid bytes, and misses after failed write each require a new read"
+    );
     base.fail_writes.store(false, Ordering::Relaxed);
     cache
         .put_many_optimistic(vec![(hash, bytes.clone())])
@@ -87,24 +92,37 @@ async fn failures_and_unverified_bytes_are_not_reused_and_writes_keep_their_guar
     assert_eq!(cache.get(&hash).await.unwrap(), Some(bytes));
     assert_eq!(
         base.reads.load(Ordering::Relaxed),
+        3,
+        "committed verified batch writes warm the positive read cache"
+    );
+    // Unverified payload bytes passed through put_many_optimistic must never enter cache.
+    let bad_hash = sha256(&[9, 9, 9]);
+    cache
+        .put_many_optimistic(vec![(bad_hash, vec![1, 2, 3])])
+        .await
+        .unwrap();
+    assert_eq!(cache.get(&bad_hash).await.unwrap(), Some(vec![1, 2, 3]));
+    assert_eq!(
+        base.reads.load(Ordering::Relaxed),
         4,
-        "errors, invalid bytes and misses each require a new read"
+        "unverified bytes written to base must not be served from cache"
     );
 }
 
 #[tokio::test]
 async fn many_small_blobs_cannot_grow_cache_metadata_without_bound() {
     let base = Arc::new(CountedStore::default());
-    let cache = CatchupReadCache::new(base.clone(), 64 * 1024 * 1024);
-    for value in 0..MAX_ENTRIES + 2 {
+    let limit = 4096usize;
+    let cache = CatchupReadCache::with_max_entries(base.clone(), 64 * 1024 * 1024, limit);
+    for value in 0..limit + 2 {
         let bytes = (value as u64).to_le_bytes().to_vec();
         let hash = sha256(&bytes);
         base.put(hash, bytes).await.unwrap();
         cache.get(&hash).await.unwrap();
     }
     let (_, _, bytes, entries) = cache.read_stats();
-    assert_eq!(entries, MAX_ENTRIES);
-    assert_eq!(bytes, MAX_ENTRIES * 8);
+    assert_eq!(entries, limit);
+    assert_eq!(bytes, limit * 8);
     assert!(!cache
         .cache
         .lock()

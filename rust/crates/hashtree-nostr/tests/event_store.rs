@@ -2488,6 +2488,107 @@ fn get_verified_by_ids_matches_single_lookups_for_present_and_absent_events() {
     });
 }
 
+#[test]
+fn build_skips_committed_non_replaceable_reads_and_repairs_missing_blobs() {
+    use async_trait::async_trait;
+    use hashtree_core::{Hash, Store, StoreError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingStore {
+        inner: Arc<MemoryStore>,
+        get_calls: AtomicUsize,
+        has_committed_many_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Store for CountingStore {
+        async fn put(&self, hash: Hash, data: Vec<u8>) -> Result<bool, StoreError> {
+            self.inner.put(hash, data).await
+        }
+        async fn put_many(&self, items: Vec<(Hash, Vec<u8>)>) -> Result<usize, StoreError> {
+            self.inner.put_many(items).await
+        }
+        async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
+            self.get_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.get(hash).await
+        }
+        async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
+            self.inner.has(hash).await
+        }
+        async fn has_committed_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+            self.has_committed_many_calls
+                .fetch_add(1, Ordering::Relaxed);
+            self.inner.has_committed_many(hashes).await
+        }
+        async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {
+            self.inner.delete(hash).await
+        }
+    }
+
+    block_on(async {
+        let backing = Arc::new(CountingStore {
+            inner: Arc::new(MemoryStore::new()),
+            get_calls: AtomicUsize::new(0),
+            has_committed_many_calls: AtomicUsize::new(0),
+        });
+        let store = NostrEventStore::new(Arc::clone(&backing)).with_index_read_concurrency(4);
+        let keys = Keys::parse(&format!("{:064x}", 77)).unwrap();
+        let notes: Vec<StoredNostrEvent> = (0..10u64)
+            .map(|i| {
+                stored_event_from_nostr_sdk_event(
+                    &EventBuilder::new(Kind::TextNote, format!("duplicate note {i}"))
+                        .custom_created_at(Timestamp::from_secs(2000 + i))
+                        .sign_with_keys(&keys)
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let root = store
+            .build(None, notes.clone())
+            .await
+            .unwrap()
+            .expect("initial root");
+
+        // Re-ingesting all already-committed non-replaceable notes uses has_committed_many
+        // and performs zero event-blob get() reads.
+        backing.get_calls.store(0, Ordering::Relaxed);
+        backing.has_committed_many_calls.store(0, Ordering::Relaxed);
+        let root_after_dup = store
+            .build(Some(&root), notes.clone())
+            .await
+            .unwrap()
+            .expect("dup root");
+        assert_eq!(cid_to_pair(&root), cid_to_pair(&root_after_dup));
+        assert!(backing.has_committed_many_calls.load(Ordering::Relaxed) >= 1);
+
+        // Delete one non-replaceable event blob; re-ingesting must detect false from
+        // has_committed_many and repair the missing event blob cleanly.
+        let missing_cid = by_id_event_cid(Arc::clone(&backing.inner), &root, &notes[3].id)
+            .await
+            .expect("missing note cid");
+        assert!(backing.delete(&missing_cid.hash).await.unwrap());
+        assert!(store
+            .get_by_id(Some(&root), &notes[3].id)
+            .await
+            .unwrap()
+            .is_none());
+
+        let repaired_root = store
+            .build(Some(&root), notes.clone())
+            .await
+            .unwrap()
+            .expect("repaired root");
+        assert_eq!(
+            store
+                .get_by_id(Some(&repaired_root), &notes[3].id)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&notes[3])
+        );
+    });
+}
+
 fn cid_to_pair(cid: &Cid) -> (String, Option<String>) {
     (hex::encode(cid.hash), cid.key.map(hex::encode))
 }

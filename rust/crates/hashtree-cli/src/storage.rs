@@ -442,6 +442,51 @@ impl PoolStoreWithFallbacks {
         self.get_sync(hash).map(|data| data.is_some())
     }
 
+    fn committed_hashes_sync(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results = self.primary.committed_hashes_sync(hashes)?;
+        let has_fallbacks = !self.fallbacks.is_empty() || self.pool_read_fallback.is_some();
+        if !has_fallbacks || results.iter().all(|present| *present) {
+            return Ok(results);
+        }
+        for fallback in &self.fallbacks {
+            let missing: Vec<(usize, Hash)> = results
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, present)| (!*present).then_some((idx, hashes[idx])))
+                .collect();
+            if missing.is_empty() {
+                return Ok(results);
+            }
+            let missing_hashes: Vec<Hash> = missing.iter().map(|(_, hash)| *hash).collect();
+            let found = fallback.existing_hashes_sync(&missing_hashes)?;
+            for ((idx, _), present) in missing.into_iter().zip(found) {
+                if present {
+                    results[idx] = true;
+                }
+            }
+        }
+        if let Some(fallback) = &self.pool_read_fallback {
+            let missing: Vec<(usize, Hash)> = results
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, present)| (!*present).then_some((idx, hashes[idx])))
+                .collect();
+            if !missing.is_empty() {
+                let missing_hashes: Vec<Hash> = missing.iter().map(|(_, hash)| *hash).collect();
+                let found = fallback.store.committed_hashes_sync(&missing_hashes)?;
+                for ((idx, _), present) in missing.into_iter().zip(found) {
+                    if present {
+                        results[idx] = true;
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+
     fn verify_blobs_sync(&self, hashes: &[Hash]) -> Result<Vec<VerifiedLocalBlob>, StoreError> {
         if hashes.is_empty() {
             return Ok(Vec::new());
@@ -684,6 +729,50 @@ impl ReadOnlyPoolStoreWithFallbacks {
 
     fn exists(&self, hash: &Hash) -> Result<bool, StoreError> {
         self.get_sync(hash).map(|data| data.is_some())
+    }
+
+    fn committed_hashes_sync(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results = self.primary.committed_hashes_sync(hashes)?;
+        if results.iter().all(|present| *present) {
+            return Ok(results);
+        }
+        for fallback in &self.fallbacks {
+            let missing: Vec<(usize, Hash)> = results
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, present)| (!*present).then_some((idx, hashes[idx])))
+                .collect();
+            if missing.is_empty() {
+                return Ok(results);
+            }
+            let missing_hashes: Vec<Hash> = missing.iter().map(|(_, hash)| *hash).collect();
+            let found = fallback.existing_hashes_sync(&missing_hashes)?;
+            for ((idx, _), present) in missing.into_iter().zip(found) {
+                if present {
+                    results[idx] = true;
+                }
+            }
+        }
+        if let Some(fallback) = &self.pool_read_fallback {
+            let missing: Vec<(usize, Hash)> = results
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, present)| (!*present).then_some((idx, hashes[idx])))
+                .collect();
+            if !missing.is_empty() {
+                let missing_hashes: Vec<Hash> = missing.iter().map(|(_, hash)| *hash).collect();
+                let found = fallback.store.committed_hashes_sync(&missing_hashes)?;
+                for ((idx, _), present) in missing.into_iter().zip(found) {
+                    if present {
+                        results[idx] = true;
+                    }
+                }
+            }
+        }
+        Ok(results)
     }
 
     fn pool_read_fallback_status(&self) -> Option<PoolReadFallbackStatus> {
@@ -1350,6 +1439,19 @@ impl LocalStore {
         }
     }
 
+    /// Batch check committed local residency without loading payload bytes.
+    pub fn has_committed_many_sync(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        match self {
+            LocalStore::Fs(store) => Ok(hashes.iter().map(|hash| store.exists(hash)).collect()),
+            #[cfg(feature = "lmdb")]
+            LocalStore::Lmdb(store) => store.existing_hashes_sync(hashes),
+            #[cfg(feature = "lmdb")]
+            LocalStore::Pool(store) => store.committed_hashes_sync(hashes),
+            #[cfg(feature = "lmdb")]
+            LocalStore::ReadOnlyPool(store) => store.committed_hashes_sync(hashes),
+        }
+    }
+
     /// Check if hash exists
     pub fn exists(&self, hash: &Hash) -> Result<bool, StoreError> {
         match self {
@@ -1654,6 +1756,10 @@ impl Store for LocalStore {
 
     async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
         self.exists(hash)
+    }
+
+    async fn has_committed_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        self.has_committed_many_sync(hashes)
     }
 
     async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {
@@ -2224,6 +2330,21 @@ impl StorageRouter {
         self.local.many_last_accessed_at_sync(hashes)
     }
 
+    /// Batch check committed residency without loading payload bytes.
+    pub fn has_committed_many_sync(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        #[cfg_attr(not(feature = "s3"), allow(unused_mut))]
+        let mut results = self.local.has_committed_many_sync(hashes)?;
+        #[cfg(feature = "s3")]
+        if self.s3_client.is_some() && self.s3_bucket.is_some() {
+            for (idx, present) in results.iter_mut().enumerate() {
+                if !*present && self.exists(&hashes[idx])? {
+                    *present = true;
+                }
+            }
+        }
+        Ok(results)
+    }
+
     /// Check if hash exists
     pub fn exists(&self, hash: &Hash) -> Result<bool, StoreError> {
         // Check local first
@@ -2455,6 +2576,10 @@ impl Store for AccessRecordingStore {
         self.inner.has(hash).await
     }
 
+    async fn has_committed_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        self.inner.has_committed_many(hashes).await
+    }
+
     async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {
         self.inner.delete(hash).await
     }
@@ -2508,6 +2633,10 @@ impl Store for StorageRouter {
 
     async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
         self.exists(hash)
+    }
+
+    async fn has_committed_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        self.has_committed_many_sync(hashes)
     }
 
     async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {
