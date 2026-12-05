@@ -1979,7 +1979,9 @@ impl<S: Store> BTree<S> {
                 {
                     return Ok(DeleteResult {
                         cid: Some(new_child),
-                        count: child_result.count.or_else(|| stored_link_subtree_count(&entries[0])),
+                        count: child_result
+                            .count
+                            .or_else(|| stored_link_subtree_count(&entries[0])),
                         unchanged: false,
                     });
                 }

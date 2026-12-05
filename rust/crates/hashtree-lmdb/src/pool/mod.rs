@@ -938,7 +938,8 @@ impl PoolStore {
                             let mut chunk_existing = Vec::new();
                             let mut chunk_missing = Vec::new();
                             loop {
-                                let start = next.fetch_add(POOL_PREWARM_SLICE_LEN, Ordering::Relaxed);
+                                let start =
+                                    next.fetch_add(POOL_PREWARM_SLICE_LEN, Ordering::Relaxed);
                                 if start >= unique.len() {
                                     break;
                                 }

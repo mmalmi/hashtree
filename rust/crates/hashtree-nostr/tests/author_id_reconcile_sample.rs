@@ -472,7 +472,8 @@ async fn incoming_pages_repair_every_encountered_note_and_late_failure_keeps_old
 async fn batch_parallel_reconcile_matches_single_author_for_clean_and_damaged_roots() {
     let f = Fixture::new(6, &[4]).await;
     let unknown = format!("{:064x}", 11);
-    let parallel_events = NostrEventStore::new(Arc::clone(&f.store)).with_index_read_concurrency(32);
+    let parallel_events =
+        NostrEventStore::new(Arc::clone(&f.store)).with_index_read_concurrency(32);
 
     // Clean original root: fast parallel read-only path scans without modifying root.
     let clean = parallel_events

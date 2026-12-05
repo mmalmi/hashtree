@@ -67,7 +67,9 @@ impl<S: Store> Store for CompactVerifyCache<S> {
         let result = self.base.get(hash).await?;
         if let Some(bytes) = &result {
             if self.recording.load(AtomicOrdering::Relaxed) {
-                let entry_bytes = bytes.len().saturating_add(VERIFY_CACHE_ENTRY_OVERHEAD_BYTES);
+                let entry_bytes = bytes
+                    .len()
+                    .saturating_add(VERIFY_CACHE_ENTRY_OVERHEAD_BYTES);
                 let prev = self.bytes.load(AtomicOrdering::Relaxed);
                 if prev.saturating_add(entry_bytes) <= self.max_bytes {
                     let mut shard = self.shard_for(hash).lock().unwrap();
@@ -207,7 +209,10 @@ fn sum_positive_counts(entries: &[TreeEntry]) -> Option<u64> {
 impl<S: Store> BTree<S> {
     /// Sample leftmost, rightmost, middle, and evenly-spaced weighted paths to
     /// estimate depth and consecutive unary internal runs with bounded reads.
-    pub async fn probe_link_tree_depth(&self, root: &Cid) -> Result<LinkTreeDepthProbe, BTreeError> {
+    pub async fn probe_link_tree_depth(
+        &self,
+        root: &Cid,
+    ) -> Result<LinkTreeDepthProbe, BTreeError> {
         let mut cache: HashMap<(Hash, Option<ObjectKey>), Vec<TreeEntry>> = HashMap::new();
         let root_entries = self.read_sorted_cached(root, &mut cache).await?;
         let total_entries = sum_positive_counts(&root_entries);
@@ -452,9 +457,12 @@ impl<S: Store> BTree<S> {
 
         let preserve_height = options.preserve_height.max(1);
         let stop_level = probe.max_depth.saturating_sub(preserve_height).max(1);
-        let verify_cache = options
-            .verify
-            .then(|| Arc::new(CompactVerifyCache::new(self.tree.get_store(), VERIFY_CACHE_MAX_BYTES)));
+        let verify_cache = options.verify.then(|| {
+            Arc::new(CompactVerifyCache::new(
+                self.tree.get_store(),
+                VERIFY_CACHE_MAX_BYTES,
+            ))
+        });
         let verify_read_tree = verify_cache
             .as_ref()
             .map(|store| HashTree::new(HashTreeConfig::new(Arc::clone(store))));
@@ -488,11 +496,8 @@ impl<S: Store> BTree<S> {
                                fetched: Vec<Vec<TreeEntry>>,
                                next_frontier: &mut Vec<FrontierItem>|
              -> Result<(), BTreeError> {
-                let mut slots: Vec<Option<((BuiltNode, usize), Vec<TreeEntry>)>> = batch
-                    .drain(..)
-                    .zip(fetched)
-                    .map(Some)
-                    .collect();
+                let mut slots: Vec<Option<((BuiltNode, usize), Vec<TreeEntry>)>> =
+                    batch.drain(..).zip(fetched).map(Some).collect();
                 for step in pending.drain(..) {
                     match step {
                         PendingStep::Kept(node) => next_frontier.push(FrontierItem::Kept(node)),
@@ -541,9 +546,8 @@ impl<S: Store> BTree<S> {
                                 && entries.iter().all(|entry| entry.size > 0)
                             {
                                 for entry in entries {
-                                    next_frontier.push(FrontierItem::Kept(entry_to_built_node(
-                                        &entry,
-                                    )));
+                                    next_frontier
+                                        .push(FrontierItem::Kept(entry_to_built_node(&entry)));
                                 }
                             } else {
                                 for entry in entries {
@@ -574,8 +578,12 @@ impl<S: Store> BTree<S> {
                         pending.push(PendingStep::BatchSlot(slot));
                         if batch.len() >= WAVE_READ_CHUNK {
                             let fetched = match verify_read_tree.as_ref() {
-                                Some(tree) => self.read_expand_batch_from_tree(tree, &batch).await?,
-                                None => self.read_expand_batch_from_tree(&self.tree, &batch).await?,
+                                Some(tree) => {
+                                    self.read_expand_batch_from_tree(tree, &batch).await?
+                                }
+                                None => {
+                                    self.read_expand_batch_from_tree(&self.tree, &batch).await?
+                                }
                             };
                             nodes_read += fetched.len();
                             flush_chunk(&mut batch, &mut pending, fetched, &mut next_frontier)?;

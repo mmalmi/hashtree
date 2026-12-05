@@ -286,7 +286,9 @@ mod tests {
             Ok(self
                 .events
                 .iter()
-                .filter(|event| event.created_at >= _query.since && event.created_at <= _query.until)
+                .filter(|event| {
+                    event.created_at >= _query.since && event.created_at <= _query.until
+                })
                 .cloned()
                 .collect())
         }

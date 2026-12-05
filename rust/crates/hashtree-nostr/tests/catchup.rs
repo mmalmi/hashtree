@@ -729,7 +729,10 @@ async fn empty_kinds_policy_retains_all_durable_public_kinds_and_preserves_pagin
     let cashu_token = event(&keys, 15, "wallet token", Kind::Custom(7375));
     let protected_note = hashtree_nostr::stored_event_from_nostr_sdk_event(
         &EventBuilder::new(Kind::TextNote, "protected")
-            .tag(nostr::Tag::custom(nostr::TagKind::custom("-"), Vec::<String>::new()))
+            .tag(nostr::Tag::custom(
+                nostr::TagKind::custom("-"),
+                Vec::<String>::new(),
+            ))
             .custom_created_at(Timestamp::from(22))
             .sign_with_keys(&keys)
             .unwrap(),

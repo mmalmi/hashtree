@@ -2392,10 +2392,7 @@ impl LmdbBlobStore {
                 }
                 Ok(())
             })?;
-            return Ok(flags
-                .into_iter()
-                .map(|flag| flag.into_inner())
-                .collect());
+            return Ok(flags.into_iter().map(|flag| flag.into_inner()).collect());
         }
 
         let rtxn = self.env.read_txn().map_err(map_heed_error)?;

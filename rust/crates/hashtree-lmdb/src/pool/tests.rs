@@ -2320,8 +2320,12 @@ fn verify_blobs_sync_covers_inline_packs_loose_and_pool_members() {
     let files_packed = dir.path().join("files-packed");
     let packed_id = pool
         .add_member(
-            PoolMemberConfig::new(dir.path().join("member-packed"), 64 * 1024)
-                .with_external_blobs(files_packed.clone(), 64, false, Some(1024)),
+            PoolMemberConfig::new(dir.path().join("member-packed"), 64 * 1024).with_external_blobs(
+                files_packed.clone(),
+                64,
+                false,
+                Some(1024),
+            ),
         )
         .unwrap();
 

@@ -1480,10 +1480,7 @@ fn merge_links_and_merge_match_map_semantics_and_short_circuit_equal_roots() {
 #[test]
 fn bulk_incremental_delete_and_legacy_unary_chains_never_retain_unary_internal_nodes() {
     block_on(async {
-        async fn inspect_shape<S: Store>(
-            tree: &HashTree<S>,
-            node: &Cid,
-        ) -> (usize, usize) {
+        async fn inspect_shape<S: Store>(tree: &HashTree<S>, node: &Cid) -> (usize, usize) {
             // Returns (max_depth, unary_internal_node_count)
             let mut stack = vec![(node.clone(), 1usize)];
             let mut max_depth = 0usize;
@@ -1521,7 +1518,11 @@ fn bulk_incremental_delete_and_legacy_unary_chains_never_retain_unary_internal_n
             .map(|i| (format!("k:{i:04}"), cid_from_seed(i)))
             .collect();
         let bulk_root = btree.build_links(items.clone()).await.unwrap().unwrap();
-        let sorted_root = btree.build_sorted_links(items.clone()).await.unwrap().unwrap();
+        let sorted_root = btree
+            .build_sorted_links(items.clone())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(bulk_root, sorted_root);
         let (_, unary) = inspect_shape(&ht, &bulk_root).await;
         assert_eq!(unary, 0, "bulk builds must not create unary internal nodes");
@@ -1540,7 +1541,10 @@ fn bulk_incremental_delete_and_legacy_unary_chains_never_retain_unary_internal_n
         }
         let rev_root = root.unwrap();
         let (max_depth, unary) = inspect_shape(&ht, &rev_root).await;
-        assert_eq!(unary, 0, "left-edge batch inserts must never create unary nodes");
+        assert_eq!(
+            unary, 0,
+            "left-edge batch inserts must never create unary nodes"
+        );
         assert!(
             max_depth <= 4,
             "2,560 keys at order 32 should stay logarithmic, got depth {max_depth}"
@@ -1555,8 +1559,14 @@ fn bulk_incremental_delete_and_legacy_unary_chains_never_retain_unary_internal_n
             .unwrap()
             .unwrap();
         let (shrunk_depth, shrunk_unary) = inspect_shape(&ht, &shrunk).await;
-        assert_eq!(shrunk_unary, 0, "batch deletes must collapse unary internal nodes");
-        assert!(shrunk_depth <= 2, "shrunk tree should collapse depth, got {shrunk_depth}");
+        assert_eq!(
+            shrunk_unary, 0,
+            "batch deletes must collapse unary internal nodes"
+        );
+        assert!(
+            shrunk_depth <= 2,
+            "shrunk tree should collapse depth, got {shrunk_depth}"
+        );
         btree32.validate_link_tree(Some(&shrunk)).await.unwrap();
 
         // 4. Self-healing a pre-existing 15-deep chain of unary internal nodes
@@ -1571,11 +1581,9 @@ fn bulk_incremental_delete_and_legacy_unary_chains_never_retain_unary_internal_n
         let mut unary_cids = Vec::new();
         for _ in 0..15 {
             chain_cid = ht
-                .put_directory(vec![
-                    DirEntry::from_cid("a", &chain_cid)
-                        .with_size(2)
-                        .with_link_type(LinkType::Dir),
-                ])
+                .put_directory(vec![DirEntry::from_cid("a", &chain_cid)
+                    .with_size(2)
+                    .with_link_type(LinkType::Dir)])
                 .await
                 .unwrap();
             unary_cids.push(chain_cid.clone());
@@ -1593,7 +1601,10 @@ fn bulk_incremental_delete_and_legacy_unary_chains_never_retain_unary_internal_n
             .unwrap();
         let healed_root = healed.root.unwrap();
         let (after_depth, after_unary) = inspect_shape(&ht, &healed_root).await;
-        assert_eq!(after_depth, 1, "entire 15-node unary chain must collapse to leaf");
+        assert_eq!(
+            after_depth, 1,
+            "entire 15-node unary chain must collapse to leaf"
+        );
         assert_eq!(after_unary, 0);
         for old_unary in &unary_cids {
             assert!(
@@ -1609,7 +1620,10 @@ fn bulk_incremental_delete_and_legacy_unary_chains_never_retain_unary_internal_n
                 ("c".to_string(), cid_from_seed(3)),
             ]
         );
-        btree32.validate_link_tree(Some(&healed_root)).await.unwrap();
+        btree32
+            .validate_link_tree(Some(&healed_root))
+            .await
+            .unwrap();
     });
 }
 
@@ -1686,7 +1700,10 @@ fn compact_links_rebalances_deep_unary_skewed_trees_and_verifies_equivalence() {
             .unwrap();
 
         let probe_before = btree.probe_link_tree_depth(&skewed_root).await.unwrap();
-        assert!(probe_before.max_depth >= 28, "expected deep skewed tree, got {probe_before:?}");
+        assert!(
+            probe_before.max_depth >= 28,
+            "expected deep skewed tree, got {probe_before:?}"
+        );
         assert!(probe_before.max_consecutive_unary >= 24);
 
         // 1. Compact with preserve_height = 2 and target_order = 16 (parallel BFS).
@@ -1713,7 +1730,10 @@ fn compact_links_rebalances_deep_unary_skewed_trees_and_verifies_equivalence() {
             btree.links_entries(Some(&report_h2.root)).await.unwrap(),
             items
         );
-        btree.validate_link_tree(Some(&report_h2.root)).await.unwrap();
+        btree
+            .validate_link_tree(Some(&report_h2.root))
+            .await
+            .unwrap();
 
         // 2. Threshold check: running again on the compacted tree must be a no-op.
         let noop = btree
@@ -1756,13 +1776,14 @@ fn compact_links_rebalances_deep_unary_skewed_trees_and_verifies_equivalence() {
             btree.links_entries(Some(&report_h1.root)).await.unwrap(),
             items
         );
-        btree.validate_link_tree(Some(&report_h1.root)).await.unwrap();
+        btree
+            .validate_link_tree(Some(&report_h1.root))
+            .await
+            .unwrap();
 
         // Independent cross-check between h1 and h2 roots via LinkTreeVerifier.
-        let mut verifier = LinkTreeVerifier::new(
-            Arc::clone(&store),
-            LinkComparisonLimits::default(),
-        );
+        let mut verifier =
+            LinkTreeVerifier::new(Arc::clone(&store), LinkComparisonLimits::default());
         let cmp = verifier
             .compare(&report_h1.root, &report_h2.root, None)
             .await
@@ -2007,7 +2028,9 @@ fn compact_links_verification_reuses_bfs_reads_without_rereading_store() {
             verified_old_reads.len(),
             baseline_reads.len(),
             "LinkTreeVerifier re-read {} extra old-tree nodes from backing store",
-            verified_old_reads.len().saturating_sub(baseline_reads.len())
+            verified_old_reads
+                .len()
+                .saturating_sub(baseline_reads.len())
         );
     });
 }

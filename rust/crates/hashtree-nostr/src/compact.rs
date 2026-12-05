@@ -7,9 +7,7 @@ use hashtree_index::{
     BTree, BTreeCompactReport, BTreeOptions, CompactLinksOptions, CompactWaveProgress,
 };
 
-use crate::{
-    NostrEventIndex, NostrEventManifest, NostrEventStore, NostrEventStoreError,
-};
+use crate::{NostrEventIndex, NostrEventManifest, NostrEventStore, NostrEventStoreError};
 
 const SMALL_TREE_FULL_LEAF_PRESERVE_THRESHOLD: u64 = 100_000;
 
@@ -285,8 +283,15 @@ mod tests {
             events.push(stored_event_from_nostr_sdk_event(&note));
         }
 
-        let built_root = events_store.build(None, events.clone()).await.unwrap().unwrap();
-        let before_canonical = events_store.get_canonical_manifest(&built_root).await.unwrap();
+        let built_root = events_store
+            .build(None, events.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let before_canonical = events_store
+            .get_canonical_manifest(&built_root)
+            .await
+            .unwrap();
         let mut skewed_manifest = before_canonical.manifest.clone();
 
         // Wrap by-time and by-tag in 14 unary internal nodes to mimic historical archive imbalance.

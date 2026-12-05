@@ -216,16 +216,21 @@ impl<S: Store> NostrEventStore<S> {
                         scope.spawn(move || {
                             let mut local = Vec::new();
                             loop {
-                                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let idx =
+                                    next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 let Some(&(author, _)) = authors.get(idx) else {
                                     break;
                                 };
                                 let prefix = format!("{author}:{}:", pad_kind(1));
                                 let end = format!("{author}:{};", pad_kind(1));
-                                let rows = futures::executor::block_on(
-                                    self.index
-                                        .range_links_required(author_root, &prefix, &end, 3, false),
-                                )?;
+                                let rows =
+                                    futures::executor::block_on(self.index.range_links_required(
+                                        author_root,
+                                        &prefix,
+                                        &end,
+                                        3,
+                                        false,
+                                    ))?;
                                 local.push((idx, rows));
                             }
                             Ok(local)
