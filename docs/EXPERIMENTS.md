@@ -2,6 +2,57 @@
 
 This file records performance and behavior experiments without identifying data. Do not store pubkeys, secrets, IP addresses, private hostnames, exact private repo names, or raw content hashes here unless explicitly requested.
 
+## 2026-12-05 — IndexedDB adapter (`@hashtree/dexie`, `IdbBlobStorage`, `@hashtree/core` hex codecs) optimization
+
+Profiled `DexieStore` (`@hashtree/dexie`) and `IdbBlobStorage` (`@hashtree/worker`) against real persistent-disk Chromium 149 IndexedDB on macOS ARM64 across 22 read, write, metadata, eviction, and peer-authorization workloads.
+
+Root causes identified:
+- **Redundant indexes & O(N) `count()`**: schema v4 retained two unused secondary indexes (`blobs.lastAccess` and standalone `accesses.lastAccess` duplicating `[lastAccess+hashHex]`), stored an unused `lastAccess` field on `blobs` rows, and scanned the entire `blobs` store on `count()`.
+- **Subview structured-clone write/read amplification**: `put`/`putMany` wrote unnormalized `Uint8Array` views directly, causing IndexedDB structured clone to persist and read back the full backing `ArrayBuffer` (e.g., 64 × 4 KiB slices of a 1 MiB buffer stored and read back 64 MiB).
+- **Double `readwrite` transactions & Dexie middleware overhead**: every `put`/`putMany`/`delete`/`evict` flushed pending `lastAccess` touches via a separate Dexie `bulkUpdate` transaction (`getMany({ cache: 'clone' })` deep-cloning rows + 5 Dexie middlewares + default transaction durability) before opening its own `readwrite` transaction; `evict()` opened a `readwrite` transaction even when already under quota; internal transaction steps awaited serially instead of pipelining.
+- **Missing coalescing & payload reads on metadata queries**: concurrent `put`, `has`, `sizeOf`, and `delete` calls opened one IDB transaction per call; `has()` and `keys()` queried the payload-heavy `blobs` store; `IdbBlobStorage` converted `hashHex → Uint8Array → hashHex` on every call, ran `N` separate `has()` transactions during `loadPeerShareAuthorizations()` and after every eviction, and `worker.ts`'s `hasBlobData()` read full blob payloads just to inspect `byteLength`.
+- **Allocation-heavy `toHex`/`fromHex`**: `@hashtree/core` allocated intermediate arrays/strings per byte in `toHex` and ran regex + `slice`/`parseInt` loops in `fromHex`.
+
+Changes applied:
+- **`@hashtree/dexie` (`schema.ts`, `idbOps.ts`, `index.ts`)**:
+  - Added schema v5 dropping unused `blobs.lastAccess` and `accesses.lastAccess` indexes and tracking O(1) item `count` alongside `value` (bytes) in the single `stats` row (zero-payload v4→v5 migration, full v1/v2/v3/v4 upgrade preservation).
+  - Kept Dexie for database open/upgrade/`versionchange`/delete lifecycle while executing hot-path operations directly on the native `IDBDatabase` (`backendDB()`) with `{ durability: 'relaxed' }` on `readwrite` transactions and grouped pipelined requests (`idbOps.ts`).
+  - Normalized `Uint8Array` views to exact-sized plain `ArrayBuffer`s before writing to IndexedDB.
+  - Added unified strict-FIFO microtask coalescing across `get`, `has`, `sizeOf`, `put`, and `delete` (preserving same-microtask `get` batch resolution for downstream Blossom `/blob/batch` coalescing and linearizable duplicate `delete` semantics).
+  - Folded disjoint pending `lastAccess` touches directly into `put`, `putMany`, `delete`, and batch-1 `evict` transactions; added fast `readonly` `stats` early-exit for under-quota `evict()` and an `onEvicted` callback; routed `has()` (`getKey`), `sizeOf()`, and `keys()` (`getAllKeys`) to the lightweight `accesses` store; exposed direct-hex helpers (`getByHex`, `hasByHex`, `hasManyHex`, `sizeOfHex`, `putByHex`, `putManyByHex`, `deleteByHex`, `getStats`).
+- **`@hashtree/worker` (`idbStorage.ts`, `worker.ts`, `relay/worker.ts`)**:
+  - Switched `IdbBlobStorage` to direct-hex `DexieStore` methods, single-lookup O(1) `getStats()`, single-transaction `hasManyHex()` in `loadPeerShareAuthorizations()`, targeted `onEvicted` revocation via `peerShare.authorizations.bulkGet()` (avoiding full peer-auth scans after eviction), and `{ chromeTransactionDurability: 'relaxed', cache: 'disabled' }` on `PeerShareAuthorizationDB`.
+  - Switched `worker.ts`'s `hasBlobData()` to zero-payload `storage.sizeOf()` and `relay/worker.ts`'s `handleGetStorageStats()` to `store.getStats()`.
+- **`@hashtree/core` (`types.ts`)**:
+  - Replaced `toHex` with a 256-entry lookup table (10.0× faster on 100k hashes: 105.4 ms → 10.5 ms) and `fromHex` with direct char-code nibble decoding (4.8× faster: 46.4 ms → 9.7 ms).
+
+Paired alternating Chromium 149 persistent-disk IndexedDB benchmark (macOS ARM64, 5-trial medians, alternating baseline vs optimized):
+
+| Workload | Baseline (ms) | Optimized (ms) | Speedup | IDB txns (RO/RW before → after) |
+| --- | ---: | ---: | ---: | --- |
+| `seq_put_100x4k` | 39.10 | 19.80 | 1.97× | 0/100 → 0/100 |
+| `conc_put_128x4k` | 50.50 | 12.10 | 4.17× | 0/128 → 0/1 |
+| `putMany_256x4k` | 22.60 | 21.40 | 1.06× | 0/1 → 0/1 |
+| `putMany_32x256k` | 9.40 | 4.80 | 1.96× | 0/1 → 0/1 |
+| `putMany_subview_64x4k_of_1M` | 23.50 | 11.90 | 1.97× | 0/1 → 0/1 (64 MiB → 256 KiB stored) |
+| `conc_get_subview_64x4k` | 28.10 | 0.80 | 35.12× | 1/0 → 1/0 |
+| `interleaved_get_put_64` | 48.40 | 21.50 | 2.25× | 64/128 → 64/64 |
+| `seq_get_128x4k` | 9.70 | 9.40 | 1.03× | 128/0 → 128/0 |
+| `conc_get_5x128x4k` | 8.30 | 6.00 | 1.38× | 5/0 → 5/0 |
+| `flush_128_lastAccess` | 7.50 | 6.40 | 1.17× | 0/1 → 0/1 |
+| `noop_evict_under_quota_10x` | 1.60 | 0.60 | 2.67× | 0/10 → 10/0 |
+| `conc_get_5x32x256k` | 7.10 | 5.60 | 1.27× | 5/0 → 5/0 |
+| `conc_has_256` | 7.30 | 1.90 | 3.84× | 256/0 → 1/0 |
+| `blob_size_probe_5x32x256k` | 8.40 | 1.60 | 5.25× | 5/0 → 5/0 (0 payload bytes read) |
+| `count_20x_on_1092_blobs` | 47.90 | 1.10 | 43.55× | 20/0 → 20/0 |
+| `keys_1092_blobs` | 4.20 | 2.30 | 1.83× | 1/0 → 1/0 |
+| `conc_delete_64` | 26.80 | 7.30 | 3.67× | 0/64 → 0/1 |
+| `populate_1024x16k_8batches` | 154.50 | 153.30 | 1.01× | 1/8 → 1/8 |
+| `evict_512_of_1024x16k` | 96.40 | 86.10 | 1.12× | 0/8 → 1/8 |
+| `idbStorage_getStats_20x` | 9.20 | 1.10 | 8.36× | 40/0 → 20/0 |
+| `idbStorage_loadPeerAuth_512` | 12.40 | 3.90 | 3.18× | 513/0 → 2/0 |
+| `idbStorage_evict_256_of_512` | 75.90 | 57.30 | 1.32× | 513/7 → 2/7 |
+
 ## 2026-12-05 — `git-remote-htree` cold-cache archive verification & LMDB lock-free open / eviction / batch reads
 
 Investigated a multi-minute `U+` disk-I/O stall during `git push` between `Writing to local store` and `Uploading: 0/N` when concurrent local `htree` processes share an LMDB blob cache near its configured size cap.

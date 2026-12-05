@@ -1480,8 +1480,7 @@ async function handleGetStorageStats(id) {
             respond({ type: 'storageStats', id, items: 0, bytes: 0 });
             return;
         }
-        const items = await store.count();
-        const bytes = await store.totalBytes();
+        const { count: items, bytes } = await store.getStats();
         respond({ type: 'storageStats', id, items, bytes });
     }
     catch (e) {

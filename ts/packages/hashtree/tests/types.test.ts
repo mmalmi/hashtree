@@ -27,6 +27,19 @@ describe('fromHex', () => {
   it('should handle uppercase', () => {
     expect(fromHex('ABCD')).toEqual(new Uint8Array([171, 205]));
   });
+
+  it('should handle mixed case and all 256 byte values', () => {
+    const all = Uint8Array.from({ length: 256 }, (_, i) => i);
+    const hex = toHex(all);
+    expect(fromHex(hex)).toEqual(all);
+    expect(fromHex(hex.toUpperCase())).toEqual(all);
+  });
+
+  it('should reject odd length and non-hex characters', () => {
+    for (const invalid of ['a', 'abc', 'zz', '0g', '/0', ':0', '@0', 'G0', '`0', ' 0', '00\n']) {
+      expect(() => fromHex(invalid)).toThrow('Invalid hex string');
+    }
+  });
 });
 
 describe('roundtrip', () => {

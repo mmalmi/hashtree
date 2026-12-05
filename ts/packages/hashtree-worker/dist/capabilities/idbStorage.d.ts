@@ -24,6 +24,7 @@ export declare class IdbBlobStorage {
     }>): Promise<void>;
     get(hashHex: string): Promise<Uint8Array | null>;
     has(hashHex: string): Promise<boolean>;
+    sizeOf(hashHex: string): Promise<number | null>;
     delete(hashHex: string): Promise<boolean>;
     authorizePeerSharing(hashHexes: Iterable<string>): Promise<void>;
     loadPeerShareAuthorizations(): Promise<string[]>;

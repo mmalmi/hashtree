@@ -1,95 +1,71 @@
 /**
  * Dexie-based IndexedDB store for hashtree blobs
- * More robust than raw IndexedDB - handles errors, upgrades, and stuck connections better
+ * Uses Dexie for robust open/upgrade/versionchange handling and native
+ * pipelined IndexedDB transactions with microtask batch coalescing on hot paths.
  */
-import Dexie, { type Table, type Transaction } from 'dexie';
+import Dexie from 'dexie';
 import type { Store, Hash } from '@hashtree/core';
 import { toHex, fromHex } from '@hashtree/core';
+import { HashTreeDB, normalizeBlobData } from './schema.js';
+import {
+  idbAllKeys,
+  idbClearAll,
+  idbDeleteMany,
+  idbEvictBatch,
+  idbGetMany,
+  idbGetSizes,
+  idbHasMany,
+  idbPutMany,
+  idbReadStats,
+  idbTouchLastAccess,
+  type PendingTouch,
+  type PutRow,
+  type StoreStats,
+} from './idbOps.js';
 
-interface BlobEntry {
-  hashHex: string;
-  data: Uint8Array;
-  /** Timestamp when blob was last accessed (for LRU eviction) */
-  lastAccess: number;
+export interface EvictOptions {
+  onEvicted?: (hashHexes: readonly string[]) => void;
 }
 
-interface BlobAccessEntry {
-  hashHex: string;
-  size: number;
-  lastAccess: number;
-}
+export type { StoreStats };
 
 const LAST_ACCESS_FLUSH_DELAY_MS = 50;
-const BLOB_BATCH_SIZE = 64;
+const MAX_COALESCED_PUT_ITEMS = 256;
+const MAX_COALESCED_PUT_BYTES = 4 * 1024 * 1024;
 
-/** One bounded pass over legacy payloads. Preserve access times recorded since insertion. */
-async function indexLegacySizes(tx: Transaction): Promise<void> {
-  const blobs = tx.table<BlobEntry, string>('blobs');
-  const accesses = tx.table<BlobAccessEntry, string>('accesses');
-  let lastHash: string | undefined;
-  let total = 0;
-  while (true) {
-    const page = await (lastHash === undefined ? blobs.orderBy(':id') : blobs.where(':id').above(lastHash))
-      .limit(BLOB_BATCH_SIZE).toArray();
-    if (!page.length) break;
-    const previous = await accesses.bulkGet(page.map(blob => blob.hashHex));
-    await accesses.bulkPut(page.map((blob, i) => {
-      const size = blob.data.byteLength;
-      total += size;
-      return { hashHex: blob.hashHex, size, lastAccess: previous[i]?.lastAccess ?? blob.lastAccess };
-    }));
-    if (page.length < BLOB_BATCH_SIZE) break;
-    lastHash = page[page.length - 1].hashHex;
-  }
-  await tx.table('stats').put({ id: 'bytes', value: total });
-}
+type PendingGetBatch = {
+  kind: 'get';
+  entries: Map<string, Array<(data: Uint8Array | null) => void>>;
+};
 
-class HashTreeDB extends Dexie {
-  blobs!: Table<BlobEntry, string>;
-  accesses!: Table<BlobAccessEntry, string>;
-  stats!: Table<{ id: string; value: number }, string>;
+type PendingHasBatch = {
+  kind: 'has';
+  entries: Map<string, Array<(exists: boolean) => void>>;
+};
 
-  constructor(dbName: string) {
-    super(dbName);
+type PendingSizeOfBatch = {
+  kind: 'sizeOf';
+  entries: Map<string, Array<(size: number | null) => void>>;
+};
 
-    // Version 1: Original schema without lastAccess
-    this.version(1).stores({
-      blobs: '&hashHex',
-    });
+type PendingPutBatch = {
+  kind: 'put';
+  entries: Map<string, Uint8Array>;
+  waiters: Array<(ok: boolean) => void>;
+  totalBytes: number;
+};
 
-    // Version 2: Add lastAccess field for LRU eviction
-    this.version(2).stores({
-      blobs: '&hashHex, lastAccess',
-    }).upgrade(tx => {
-      // Add lastAccess to existing entries
-      const now = Date.now();
-      return tx.table('blobs').toCollection().modify(blob => {
-        blob.lastAccess = now;
-      });
-    });
+type PendingDeleteBatch = {
+  kind: 'delete';
+  entries: Map<string, Array<(deleted: boolean) => void>>;
+};
 
-    // Version 3: Track access timestamps in a separate table so read hits
-    // don't need to rewrite blob payload rows.
-    this.version(3).stores({
-      blobs: '&hashHex, lastAccess',
-      accesses: '&hashHex, lastAccess',
-    });
-
-    // Upgrades from v1/v2 also create the access rows during the size backfill.
-    this.version(4).stores({
-      accesses: '&hashHex, lastAccess, [lastAccess+hashHex]',
-      stats: '&id',
-    }).upgrade(indexLegacySizes);
-  }
-
-  async byteCount(): Promise<number> {
-    return (await this.stats.get('bytes'))?.value ?? 0;
-  }
-
-  async adjustBytes(delta: number): Promise<void> {
-    if (delta) await this.stats.put({ id: 'bytes', value: await this.byteCount() + delta });
-  }
-}
+type PendingBatch =
+  | PendingGetBatch
+  | PendingHasBatch
+  | PendingSizeOfBatch
+  | PendingPutBatch
+  | PendingDeleteBatch;
 
 /**
  * Dexie-based Store implementation
@@ -97,17 +73,61 @@ class HashTreeDB extends Dexie {
  */
 export class DexieStore implements Store {
   private db: HashTreeDB;
+  private closed = false;
+  private openPromise: Promise<IDBDatabase> | null = null;
   private pendingLastAccessUpdates = new Map<string, number>();
   private lastAccessFlushPromise: Promise<void> | null = null;
   private pendingEviction: Promise<unknown> = Promise.resolve();
   private lastAccessFlushTimer: ReturnType<typeof setTimeout> | null = null;
-  private pendingGetBatch: Map<string, Array<(data: Uint8Array | null) => void>> | null = null;
+  private pendingBatch: PendingBatch | null = null;
 
   constructor(dbName: string = 'hashtree') {
     this.db = new HashTreeDB(dbName);
   }
 
+  private getOpenBackendSync(): IDBDatabase | null {
+    if (this.closed) return null;
+    const idb = this.db.backendDB();
+    return idb && this.db.isOpen() ? idb : null;
+  }
+
+  private ensureBackend(): Promise<IDBDatabase> {
+    if (this.closed) {
+      return Promise.reject(new Error('DexieStore is closed'));
+    }
+    const idb = this.getOpenBackendSync();
+    if (idb) return Promise.resolve(idb);
+    if (!this.openPromise) {
+      this.openPromise = this.db
+        .open()
+        .then(() => {
+          const opened = this.db.backendDB();
+          if (!opened) {
+            throw new Error('IndexedDB backend is not open');
+          }
+          return opened;
+        })
+        .finally(() => {
+          this.openPromise = null;
+        });
+    }
+    return this.openPromise;
+  }
+
+  private runWithBackend<T>(operation: (idb: IDBDatabase) => Promise<T>): Promise<T> {
+    const idb = this.getOpenBackendSync();
+    if (idb) {
+      try {
+        return operation(idb);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }
+    return this.ensureBackend().then(operation);
+  }
+
   private scheduleLastAccessTouch(hashHex: string): void {
+    if (this.closed) return;
     this.pendingLastAccessUpdates.set(hashHex, Date.now());
     if (this.lastAccessFlushTimer !== null) {
       return;
@@ -117,6 +137,41 @@ export class DexieStore implements Store {
       this.lastAccessFlushTimer = null;
       void this.flushPendingLastAccessUpdates();
     }, LAST_ACCESS_FLUSH_DELAY_MS);
+  }
+
+  private drainPendingTouches(exclude?: ReadonlyMap<string, unknown>): PendingTouch[] {
+    if (this.lastAccessFlushTimer !== null) {
+      clearTimeout(this.lastAccessFlushTimer);
+      this.lastAccessFlushTimer = null;
+    }
+    if (this.pendingLastAccessUpdates.size === 0) {
+      return [];
+    }
+    const touches: PendingTouch[] = [];
+    for (const [hashHex, ts] of this.pendingLastAccessUpdates) {
+      if (!exclude?.has(hashHex)) {
+        touches.push([hashHex, ts]);
+      }
+    }
+    this.pendingLastAccessUpdates.clear();
+    return touches;
+  }
+
+  private restorePendingTouches(touches: readonly PendingTouch[]): void {
+    if (this.closed || touches.length === 0) return;
+    for (let i = 0; i < touches.length; i++) {
+      const [hashHex, ts] = touches[i]!;
+      const existing = this.pendingLastAccessUpdates.get(hashHex);
+      if (existing === undefined || ts > existing) {
+        this.pendingLastAccessUpdates.set(hashHex, ts);
+      }
+    }
+    if (this.lastAccessFlushTimer === null && this.pendingLastAccessUpdates.size > 0) {
+      this.lastAccessFlushTimer = setTimeout(() => {
+        this.lastAccessFlushTimer = null;
+        void this.flushPendingLastAccessUpdates();
+      }, LAST_ACCESS_FLUSH_DELAY_MS);
+    }
   }
 
   private async flushPendingLastAccessUpdates(): Promise<void> {
@@ -132,21 +187,18 @@ export class DexieStore implements Store {
       }
     }
 
-    if (this.pendingLastAccessUpdates.size === 0) {
+    if (this.closed || this.pendingLastAccessUpdates.size === 0) {
       return;
     }
 
-    const updates = Array.from(
-      this.pendingLastAccessUpdates,
-      ([hashHex, lastAccess]) => ({ key: hashHex, changes: { lastAccess } }),
-    );
-    this.pendingLastAccessUpdates.clear();
+    const touches = this.drainPendingTouches();
+    if (touches.length === 0) return;
 
-    const pending = this.db.accesses
-      .bulkUpdate(updates)
-      .then(() => undefined)
+    const pending = this.runWithBackend((idb) => idbTouchLastAccess(idb, touches))
       .catch((e) => {
-        console.error('[DexieStore] lastAccess flush error:', e);
+        if (!this.closed) {
+          console.error('[DexieStore] lastAccess flush error:', e);
+        }
       })
       .finally(() => {
         this.lastAccessFlushPromise = null;
@@ -155,150 +207,379 @@ export class DexieStore implements Store {
     this.lastAccessFlushPromise = pending;
     await pending;
 
-    if (this.pendingLastAccessUpdates.size > 0) {
+    if (!this.closed && this.pendingLastAccessUpdates.size > 0) {
       await this.flushPendingLastAccessUpdates();
     }
   }
 
-  async put(hash: Hash, data: Uint8Array): Promise<boolean> {
-    return this.putMany([{ hash, data }]);
+  private scheduleBatchFlush(batch: PendingBatch): void {
+    queueMicrotask(() => {
+      if (this.pendingBatch === batch) {
+        this.pendingBatch = null;
+        this.dispatchBatch(batch);
+      }
+    });
+  }
+
+  /**
+   * Seal and dispatch any currently open microtask batch before starting an
+   * operation of another kind, preserving strict FIFO transaction order.
+   */
+  private sealPendingBatch(): void {
+    const batch = this.pendingBatch;
+    if (!batch) return;
+    this.pendingBatch = null;
+    this.dispatchBatch(batch);
+  }
+
+  private dispatchBatch(batch: PendingBatch): void {
+    switch (batch.kind) {
+      case 'get':
+        this.dispatchGetBatch(batch);
+        break;
+      case 'has':
+        this.dispatchHasBatch(batch);
+        break;
+      case 'sizeOf':
+        this.dispatchSizeOfBatch(batch);
+        break;
+      case 'put':
+        this.dispatchPutBatch(batch);
+        break;
+      case 'delete':
+        this.dispatchDeleteBatch(batch);
+        break;
+    }
+  }
+
+  private dispatchGetBatch(batch: PendingGetBatch): void {
+    const keys = Array.from(batch.entries.keys());
+    void this.runWithBackend((idb) => idbGetMany(idb, keys))
+      .then((results) => {
+        for (let i = 0; i < keys.length; i++) {
+          const hashHex = keys[i]!;
+          const waiters = batch.entries.get(hashHex)!;
+          const data = results[i] ?? null;
+          if (!data) {
+            for (let j = 0; j < waiters.length; j++) waiters[j]!(null);
+            continue;
+          }
+          this.scheduleLastAccessTouch(hashHex);
+          for (let j = 0; j < waiters.length; j++) {
+            waiters[j]!(j === 0 ? data : new Uint8Array(data));
+          }
+        }
+      })
+      .catch((e) => {
+        console.error('[DexieStore] get error:', e);
+        for (const waiters of batch.entries.values()) {
+          for (let j = 0; j < waiters.length; j++) waiters[j]!(null);
+        }
+      });
+  }
+
+  private dispatchHasBatch(batch: PendingHasBatch): void {
+    const keys = Array.from(batch.entries.keys());
+    const results = new Array<boolean>(keys.length).fill(false);
+    void this.runWithBackend((idb) =>
+      idbHasMany(idb, keys, (index, exists) => {
+        results[index] = exists;
+      }),
+    ).then(() => {
+      for (let i = 0; i < keys.length; i++) {
+        const waiters = batch.entries.get(keys[i]!)!;
+        const exists = results[i]!;
+        for (let j = 0; j < waiters.length; j++) waiters[j]!(exists);
+      }
+    }).catch((e) => {
+      console.error('[DexieStore] has error:', e);
+      for (const waiters of batch.entries.values()) {
+        for (let j = 0; j < waiters.length; j++) waiters[j]!(false);
+      }
+    });
+  }
+
+  private dispatchSizeOfBatch(batch: PendingSizeOfBatch): void {
+    const keys = Array.from(batch.entries.keys());
+    const results = new Array<number | null>(keys.length).fill(null);
+    void this.runWithBackend((idb) =>
+      idbGetSizes(idb, keys, (index, size) => {
+        results[index] = size;
+      }),
+    ).then(() => {
+      for (let i = 0; i < keys.length; i++) {
+        const waiters = batch.entries.get(keys[i]!)!;
+        const size = results[i]!;
+        for (let j = 0; j < waiters.length; j++) waiters[j]!(size);
+      }
+    }).catch((e) => {
+      console.error('[DexieStore] sizeOf error:', e);
+      for (const waiters of batch.entries.values()) {
+        for (let j = 0; j < waiters.length; j++) waiters[j]!(null);
+      }
+    });
+  }
+
+  private dispatchPutBatch(batch: PendingPutBatch): void {
+    const lastAccess = Date.now();
+    const rows: PutRow[] = [];
+    for (const [hashHex, data] of batch.entries) {
+      rows.push({ hashHex, data });
+    }
+    const touches = this.drainPendingTouches(batch.entries);
+    void this.runWithBackend((idb) => idbPutMany(idb, rows, lastAccess, touches))
+      .then(() => {
+        for (let i = 0; i < batch.waiters.length; i++) batch.waiters[i]!(true);
+      })
+      .catch((e) => {
+        this.restorePendingTouches(touches);
+        console.error('[DexieStore] putMany error:', e);
+        for (let i = 0; i < batch.waiters.length; i++) batch.waiters[i]!(false);
+      });
+  }
+
+  private dispatchDeleteBatch(batch: PendingDeleteBatch): void {
+    const keys = Array.from(batch.entries.keys());
+    const touches = this.drainPendingTouches(batch.entries);
+    void this.runWithBackend((idb) => idbDeleteMany(idb, keys, touches))
+      .then((existed) => {
+        for (let i = 0; i < keys.length; i++) {
+          const waiters = batch.entries.get(keys[i]!)!;
+          const deleted = existed[i]!;
+          for (let j = 0; j < waiters.length; j++) {
+            // If concurrent callers deleted the same key in one batch, only the first observes true.
+            waiters[j]!(j === 0 && deleted);
+          }
+        }
+      })
+      .catch((e) => {
+        this.restorePendingTouches(touches);
+        console.error('[DexieStore] delete error:', e);
+        for (const waiters of batch.entries.values()) {
+          for (let j = 0; j < waiters.length; j++) waiters[j]!(false);
+        }
+      });
+  }
+
+  put(hash: Hash, data: Uint8Array): Promise<boolean> {
+    return this.putByHex(toHex(hash), data);
+  }
+
+  putByHex(hashHex: string, data: Uint8Array): Promise<boolean> {
+    const normalized = normalizeBlobData(data);
+    return new Promise<boolean>((resolve) => {
+      if (this.pendingBatch && this.pendingBatch.kind !== 'put') {
+        this.sealPendingBatch();
+      }
+      let batch = this.pendingBatch as PendingPutBatch | null;
+      if (
+        batch
+        && (batch.entries.size >= MAX_COALESCED_PUT_ITEMS
+          || (batch.totalBytes > 0 && batch.totalBytes + normalized.byteLength > MAX_COALESCED_PUT_BYTES))
+      ) {
+        this.sealPendingBatch();
+        batch = null;
+      }
+      if (!batch) {
+        batch = { kind: 'put', entries: new Map(), waiters: [], totalBytes: 0 };
+        this.pendingBatch = batch;
+        this.scheduleBatchFlush(batch);
+      }
+      const prev = batch.entries.get(hashHex);
+      if (prev) {
+        batch.totalBytes -= prev.byteLength;
+      }
+      batch.entries.set(hashHex, normalized);
+      batch.totalBytes += normalized.byteLength;
+      batch.waiters.push(resolve);
+    });
   }
 
   /**
    * Store several blobs in one transaction. Existing entries are replaced.
    * @returns true when every entry was stored, false when the write failed
    */
-  async putMany(entries: ReadonlyArray<{ hash: Hash; data: Uint8Array }>): Promise<boolean> {
+  putMany(entries: ReadonlyArray<{ hash: Hash; data: Uint8Array }>): Promise<boolean> {
+    if (entries.length === 0) {
+      return Promise.resolve(true);
+    }
+    const hexEntries = new Array<{ hashHex: string; data: Uint8Array }>(entries.length);
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
+      hexEntries[i] = { hashHex: toHex(entry.hash), data: entry.data };
+    }
+    return this.putManyByHex(hexEntries);
+  }
+
+  async putManyByHex(entries: ReadonlyArray<{ hashHex: string; data: Uint8Array }>): Promise<boolean> {
     if (entries.length === 0) {
       return true;
     }
+    this.sealPendingBatch();
     const lastAccess = Date.now();
-    const blobs = new Map<string, BlobEntry>();
-    for (const { hash, data } of entries) {
-      const hashHex = toHex(hash);
-      blobs.set(hashHex, { hashHex, data, lastAccess });
+    const deduped = new Map<string, Uint8Array>();
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
+      deduped.set(entry.hashHex, normalizeBlobData(entry.data));
     }
-    const rows = Array.from(blobs.values());
-    const accesses = rows.map(({ hashHex, data }) => ({ hashHex, size: data.byteLength, lastAccess }));
+    const rows: PutRow[] = [];
+    for (const [hashHex, data] of deduped) {
+      rows.push({ hashHex, data });
+    }
+    const touches = this.drainPendingTouches(deduped);
     try {
-      await this.flushPendingLastAccessUpdates();
-      await this.db.transaction('rw', this.db.blobs, this.db.accesses, this.db.stats, async () => {
-        const old = await this.db.accesses.bulkGet(rows.map(row => row.hashHex));
-        const delta = accesses.reduce((sum, row, i) => sum + row.size - (old[i]?.size ?? 0), 0);
-        await this.db.blobs.bulkPut(rows);
-        await this.db.accesses.bulkPut(accesses);
-        await this.db.adjustBytes(delta);
-      });
+      await this.runWithBackend((idb) => idbPutMany(idb, rows, lastAccess, touches));
       return true;
     } catch (e) {
+      this.restorePendingTouches(touches);
       console.error('[DexieStore] putMany error:', e);
       return false;
     }
   }
 
-  private normalizeBlobData(data: Uint8Array): Uint8Array {
-    // Return directly - IDB returns a fresh copy already
-    // Only slice if the view doesn't match the buffer (rare edge case)
-    if (data.byteOffset === 0 && data.byteLength === data.buffer.byteLength) {
-      return data;
-    }
-    return new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
+  get(hash: Hash): Promise<Uint8Array | null> {
+    if (!hash) return Promise.resolve(null);
+    return this.getByHex(toHex(hash));
   }
 
-  private async flushPendingGetBatch(
-    batch: Map<string, Array<(data: Uint8Array | null) => void>>,
-  ): Promise<void> {
-    const keys = Array.from(batch.keys());
-    try {
-      const entries = keys.length === 1
-        ? [await this.db.blobs.get(keys[0]!)]
-        : await this.db.blobs.bulkGet(keys);
-      for (let i = 0; i < keys.length; i += 1) {
-        const hashHex = keys[i]!;
-        const waiters = batch.get(hashHex)!;
-        const entry = entries[i];
-        if (!entry) {
-          for (const resolve of waiters) resolve(null);
-          continue;
-        }
-        // Batch LRU touch updates so hot read paths stay read-heavy.
-        this.scheduleLastAccessTouch(hashHex);
-        const normalized = this.normalizeBlobData(entry.data);
-        for (let j = 0; j < waiters.length; j += 1) {
-          waiters[j]!(j === 0 ? normalized : new Uint8Array(normalized));
-        }
-      }
-    } catch (e) {
-      console.error('[DexieStore] get error:', e);
-      for (const waiters of batch.values()) {
-        for (const resolve of waiters) resolve(null);
-      }
-    }
-  }
-
-  async get(hash: Hash): Promise<Uint8Array | null> {
-    if (!hash) return null;
-    const hashHex = toHex(hash);
+  getByHex(hashHex: string): Promise<Uint8Array | null> {
+    if (!hashHex) return Promise.resolve(null);
     return new Promise<Uint8Array | null>((resolve) => {
-      let batch = this.pendingGetBatch;
-      if (!batch) {
-        batch = new Map();
-        this.pendingGetBatch = batch;
-        const scheduled = batch;
-        queueMicrotask(() => {
-          if (this.pendingGetBatch === scheduled) {
-            this.pendingGetBatch = null;
-          }
-          void this.flushPendingGetBatch(scheduled);
-        });
+      if (this.pendingBatch && this.pendingBatch.kind !== 'get') {
+        this.sealPendingBatch();
       }
-      let waiters = batch.get(hashHex);
+      let batch = this.pendingBatch as PendingGetBatch | null;
+      if (!batch) {
+        batch = { kind: 'get', entries: new Map() };
+        this.pendingBatch = batch;
+        this.scheduleBatchFlush(batch);
+      }
+      let waiters = batch.entries.get(hashHex);
       if (!waiters) {
         waiters = [];
-        batch.set(hashHex, waiters);
+        batch.entries.set(hashHex, waiters);
       }
       waiters.push(resolve);
     });
   }
 
-  async has(hash: Hash): Promise<boolean> {
-    const hashHex = toHex(hash);
+  getMany(hashes: readonly Hash[]): Promise<Array<Uint8Array | null>> {
+    if (hashes.length === 0) return Promise.resolve([]);
+    return Promise.all(hashes.map((hash) => this.get(hash)));
+  }
+
+  has(hash: Hash): Promise<boolean> {
+    if (!hash) return Promise.resolve(false);
+    return this.hasByHex(toHex(hash));
+  }
+
+  hasByHex(hashHex: string): Promise<boolean> {
+    if (!hashHex) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      if (this.pendingBatch && this.pendingBatch.kind !== 'has') {
+        this.sealPendingBatch();
+      }
+      let batch = this.pendingBatch as PendingHasBatch | null;
+      if (!batch) {
+        batch = { kind: 'has', entries: new Map() };
+        this.pendingBatch = batch;
+        this.scheduleBatchFlush(batch);
+      }
+      let waiters = batch.entries.get(hashHex);
+      if (!waiters) {
+        waiters = [];
+        batch.entries.set(hashHex, waiters);
+      }
+      waiters.push(resolve);
+    });
+  }
+
+  hasMany(hashes: readonly Hash[]): Promise<boolean[]> {
+    if (hashes.length === 0) return Promise.resolve([]);
+    return this.hasManyHex(hashes.map((hash) => toHex(hash)));
+  }
+
+  async hasManyHex(hashHexes: readonly string[]): Promise<boolean[]> {
+    if (hashHexes.length === 0) return [];
+    this.sealPendingBatch();
+    const out = new Array<boolean>(hashHexes.length).fill(false);
     try {
-      // Use count with where clause - doesn't load the blob data
-      const count = await this.db.blobs.where('hashHex').equals(hashHex).count();
-      return count > 0;
+      await this.runWithBackend((idb) =>
+        idbHasMany(idb, hashHexes, (index, exists) => {
+          out[index] = exists;
+        }),
+      );
+      return out;
     } catch (e) {
       console.error('[DexieStore] has error:', e);
-      return false;
+      return out.fill(false);
     }
   }
 
-  async delete(hash: Hash): Promise<boolean> {
-    const hashHex = toHex(hash);
-    try {
-      await this.flushPendingLastAccessUpdates();
-      return await this.db.transaction('rw', this.db.blobs, this.db.accesses, this.db.stats, async () => {
-        const entry = await this.db.accesses.get(hashHex);
-        if (entry?.size === undefined) return false;
-        await this.db.blobs.delete(hashHex);
-        await this.db.accesses.delete(hashHex);
-        await this.db.adjustBytes(-entry.size);
-        return true;
-      });
-    } catch (e) {
-      console.error('[DexieStore] delete error:', e);
-      return false;
-    }
+  sizeOf(hash: Hash): Promise<number | null> {
+    if (!hash) return Promise.resolve(null);
+    return this.sizeOfHex(toHex(hash));
+  }
+
+  sizeOfHex(hashHex: string): Promise<number | null> {
+    if (!hashHex) return Promise.resolve(null);
+    return new Promise<number | null>((resolve) => {
+      if (this.pendingBatch && this.pendingBatch.kind !== 'sizeOf') {
+        this.sealPendingBatch();
+      }
+      let batch = this.pendingBatch as PendingSizeOfBatch | null;
+      if (!batch) {
+        batch = { kind: 'sizeOf', entries: new Map() };
+        this.pendingBatch = batch;
+        this.scheduleBatchFlush(batch);
+      }
+      let waiters = batch.entries.get(hashHex);
+      if (!waiters) {
+        waiters = [];
+        batch.entries.set(hashHex, waiters);
+      }
+      waiters.push(resolve);
+    });
+  }
+
+  delete(hash: Hash): Promise<boolean> {
+    if (!hash) return Promise.resolve(false);
+    return this.deleteByHex(toHex(hash));
+  }
+
+  deleteByHex(hashHex: string): Promise<boolean> {
+    if (!hashHex) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      if (this.pendingBatch && this.pendingBatch.kind !== 'delete') {
+        this.sealPendingBatch();
+      }
+      let batch = this.pendingBatch as PendingDeleteBatch | null;
+      if (!batch) {
+        batch = { kind: 'delete', entries: new Map() };
+        this.pendingBatch = batch;
+        this.scheduleBatchFlush(batch);
+      }
+      let waiters = batch.entries.get(hashHex);
+      if (!waiters) {
+        waiters = [];
+        batch.entries.set(hashHex, waiters);
+      }
+      waiters.push(resolve);
+    });
   }
 
   /**
    * Get all stored hashes
    */
   async keys(): Promise<Hash[]> {
+    this.sealPendingBatch();
     try {
-      // Only fetch the primary keys, not the blob data
-      const hashHexes = await this.db.blobs.toCollection().primaryKeys();
-      return hashHexes.map(hex => fromHex(hex));
+      const hashHexes = await this.runWithBackend(idbAllKeys);
+      const out = new Array<Hash>(hashHexes.length);
+      for (let i = 0; i < hashHexes.length; i++) {
+        out[i] = fromHex(hashHexes[i]!);
+      }
+      return out;
     } catch (e) {
       console.error('[DexieStore] keys error:', e);
       return [];
@@ -309,24 +590,37 @@ export class DexieStore implements Store {
    * Clear all data
    */
   async clear(): Promise<void> {
+    this.sealPendingBatch();
+    // Pending touches become obsolete once cleared; any already-dispatched flush
+    // transaction on `accesses` is serialized ahead of `idbClearAll` by IDB.
+    this.drainPendingTouches();
     try {
-      await this.flushPendingLastAccessUpdates();
-      await this.db.transaction('rw', this.db.blobs, this.db.accesses, this.db.stats, async () => {
-        await this.db.stats.clear();
-        await this.db.blobs.clear();
-        await this.db.accesses.clear();
-      });
+      await this.runWithBackend(idbClearAll);
     } catch (e) {
       console.error('[DexieStore] clear error:', e);
     }
   }
 
   /**
-   * Get count of stored items
+   * Get both stored item count and total payload bytes in one O(1) lookup.
+   */
+  async getStats(): Promise<StoreStats> {
+    this.sealPendingBatch();
+    try {
+      return await this.runWithBackend(idbReadStats);
+    } catch (e) {
+      console.error('[DexieStore] stats error:', e);
+      return { count: 0, bytes: 0 };
+    }
+  }
+
+  /**
+   * Get count of stored items (O(1) via transactional stats).
    */
   async count(): Promise<number> {
+    this.sealPendingBatch();
     try {
-      return await this.db.blobs.count();
+      return (await this.runWithBackend(idbReadStats)).count;
     } catch (e) {
       console.error('[DexieStore] count error:', e);
       return 0;
@@ -335,8 +629,9 @@ export class DexieStore implements Store {
 
   /** Total payload bytes, maintained in the same transaction as every blob mutation. */
   async totalBytes(): Promise<number> {
+    this.sealPendingBatch();
     try {
-      return await this.db.byteCount();
+      return (await this.runWithBackend(idbReadStats)).bytes;
     } catch (e) {
       console.error('[DexieStore] totalBytes error:', e);
       return 0;
@@ -347,51 +642,65 @@ export class DexieStore implements Store {
    * Evict least-recently-used entries until totalBytes is below maxBytes.
    * Returns the number of entries deleted.
    */
-  async evict(maxBytes: number, protectedHashes: ReadonlySet<string> = new Set()): Promise<number> {
-    const run = this.pendingEviction.then(() => this.evictBatches(maxBytes, protectedHashes));
+  async evict(
+    maxBytes: number,
+    protectedHashes: ReadonlySet<string> = new Set(),
+    options?: EvictOptions,
+  ): Promise<number> {
+    this.sealPendingBatch();
+    const run = this.pendingEviction.then(() => this.evictBatches(maxBytes, protectedHashes, options));
     this.pendingEviction = run.catch(() => undefined);
     return run;
   }
 
-  private async evictBatches(maxBytes: number, protectedHashes: ReadonlySet<string>): Promise<number> {
+  private async evictBatches(
+    maxBytes: number,
+    protectedHashes: ReadonlySet<string>,
+    options?: EvictOptions,
+  ): Promise<number> {
+    this.sealPendingBatch();
+    let drainedTouches: PendingTouch[] = [];
     try {
-      await this.flushPendingLastAccessUpdates();
+      const initial = await this.runWithBackend(idbReadStats);
+      if (initial.bytes <= maxBytes) {
+        return 0;
+      }
+      const idb = await this.ensureBackend();
+
+      if (this.lastAccessFlushPromise) {
+        await this.lastAccessFlushPromise;
+      }
+      drainedTouches = this.drainPendingTouches();
+
       let after: [number, string] | undefined;
       let bytesRemoved = 0;
       let entriesRemoved = 0;
+      const onEvicted = options?.onEvicted;
+
       for (;;) {
-        // Recheck the shared count in each transaction. Other tabs can evict or
-        // replace blocks between batches without driving us below the limit.
-        const finished = await this.db.transaction('rw', this.db.blobs, this.db.accesses, this.db.stats, async () => {
-          const current = await this.db.byteCount();
-          if (current <= maxBytes) return true;
-          const index = '[lastAccess+hashHex]';
-          const page = await (after ? this.db.accesses.where(index).above(after) : this.db.accesses.orderBy(index))
-            .limit(BLOB_BATCH_SIZE).toArray();
-          const keys: string[] = [];
-          let bytes = 0;
-          for (const entry of page) {
-            after = [entry.lastAccess, entry.hashHex];
-            if (entry.size === undefined || protectedHashes.has(entry.hashHex)) continue;
-            keys.push(entry.hashHex);
-            bytes += entry.size;
-            if (current - bytes <= maxBytes) break;
-          }
-          if (keys.length) {
-            await this.db.blobs.bulkDelete(keys);
-            await this.db.accesses.bulkDelete(keys);
-            await this.db.stats.put({ id: 'bytes', value: current - bytes });
-            bytesRemoved += bytes;
-            entriesRemoved += keys.length;
-          }
-          return current - bytes <= maxBytes || page.length < BLOB_BATCH_SIZE;
-        });
-        if (finished) break;
+        const batchTouches = drainedTouches;
+        drainedTouches = [];
+        let result;
+        try {
+          result = await idbEvictBatch(idb, maxBytes, protectedHashes, after, batchTouches);
+        } catch (err) {
+          this.restorePendingTouches(batchTouches);
+          throw err;
+        }
+        after = result.after;
+        if (result.evictedKeys.length > 0) {
+          bytesRemoved += result.bytesRemoved;
+          entriesRemoved += result.evictedKeys.length;
+          onEvicted?.(result.evictedKeys);
+        }
+        if (result.finished) break;
       }
+
       if (!entriesRemoved) return 0;
       console.log(`[DexieStore] Evicted ${entriesRemoved} entries (${bytesRemoved} bytes)`);
       return entriesRemoved;
     } catch (e) {
+      this.restorePendingTouches(drainedTouches);
       console.error('[DexieStore] evict error:', e);
       return 0;
     }
@@ -401,11 +710,34 @@ export class DexieStore implements Store {
    * Close the database connection
    */
   close(): void {
+    this.closed = true;
+    this.openPromise = null;
     if (this.lastAccessFlushTimer !== null) {
       clearTimeout(this.lastAccessFlushTimer);
       this.lastAccessFlushTimer = null;
     }
     this.pendingLastAccessUpdates.clear();
+    const pending = this.pendingBatch;
+    this.pendingBatch = null;
+    if (pending) {
+      switch (pending.kind) {
+        case 'get':
+        case 'sizeOf':
+          for (const waiters of pending.entries.values()) {
+            for (const resolve of waiters) resolve(null);
+          }
+          break;
+        case 'has':
+        case 'delete':
+          for (const waiters of pending.entries.values()) {
+            for (const resolve of waiters) resolve(false);
+          }
+          break;
+        case 'put':
+          for (const resolve of pending.waiters) resolve(false);
+          break;
+      }
+    }
     this.db.close();
   }
 

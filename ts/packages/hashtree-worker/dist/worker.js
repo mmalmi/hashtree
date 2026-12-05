@@ -398,9 +398,11 @@ async function loadRoutedBlobData(router, hashHex, options) {
 }
 async function hasBlobData(hashHex, options = {}) {
     if (!options.skipPrimary && storage) {
-        const cached = await storage.get(hashHex);
-        if (cached) {
-            return { available: true, size: cached.byteLength, source: 'idb' };
+        const size = typeof storage.sizeOf === 'function'
+            ? await storage.sizeOf(hashHex)
+            : (await storage.get(hashHex))?.byteLength ?? null;
+        if (size !== null) {
+            return { available: true, size, source: 'idb' };
         }
     }
     const sourceIds = options.sourceIds;

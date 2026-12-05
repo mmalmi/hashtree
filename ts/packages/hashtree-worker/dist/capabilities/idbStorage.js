@@ -1,4 +1,4 @@
-import { fromHex, sha256, toHex } from '@hashtree/core';
+import { sha256, toHex } from '@hashtree/core';
 import { DexieStore } from '@hashtree/dexie';
 import Dexie from 'dexie';
 const HASH_HEX_PATTERN = /^[0-9a-f]{64}$/;
@@ -15,7 +15,10 @@ function isCanonicalHashHex(value) {
 class PeerShareAuthorizationDB extends Dexie {
     authorizations;
     constructor(dbName) {
-        super(`${dbName}-peer-share`);
+        super(`${dbName}-peer-share`, {
+            chromeTransactionDurability: 'relaxed',
+            cache: 'disabled',
+        });
         this.version(1).stores({ authorizations: '&hashHex' });
     }
 }
@@ -41,7 +44,7 @@ export class IdbBlobStorage {
     }
     async put(data) {
         const hashHex = toHex(await sha256(data));
-        await this.store.put(fromHex(hashHex), data);
+        await this.store.putByHex(hashHex, data);
         void this.scheduleEviction();
         return hashHex;
     }
@@ -50,31 +53,31 @@ export class IdbBlobStorage {
         if (computed !== hashHex) {
             throw new Error('Hash mismatch while caching fetched blob');
         }
-        await this.store.put(fromHex(hashHex), data);
+        await this.store.putByHex(hashHex, data);
         void this.scheduleEviction();
     }
     async putByHashTrusted(hashHex, data) {
-        await this.store.put(fromHex(hashHex), data);
+        await this.store.putByHex(hashHex, data);
         void this.scheduleEviction();
     }
     async putManyByHashTrusted(entries) {
         if (entries.length === 0)
             return;
-        await this.store.putMany(entries.map(({ hashHex, data }) => ({
-            hash: fromHex(hashHex),
-            data,
-        })));
+        await this.store.putManyByHex(entries);
         void this.scheduleEviction(entries.length);
     }
     async get(hashHex) {
-        return this.store.get(fromHex(hashHex));
+        return this.store.getByHex(hashHex);
     }
     async has(hashHex) {
-        return this.store.has(fromHex(hashHex));
+        return this.store.hasByHex(hashHex);
+    }
+    async sizeOf(hashHex) {
+        return this.store.sizeOfHex(hashHex);
     }
     async delete(hashHex) {
         const normalized = normalizeHashHex(hashHex);
-        const deleted = await this.store.delete(fromHex(normalized));
+        const deleted = await this.store.deleteByHex(normalized);
         await this.revokePeerSharing([normalized]);
         return deleted;
     }
@@ -91,19 +94,26 @@ export class IdbBlobStorage {
         if (malformedKeys.length > 0) {
             await this.peerShare.authorizations.bulkDelete(malformedKeys);
         }
-        const presence = await Promise.all(hashHexes.map(async (hashHex) => ({
-            hashHex,
-            present: await this.store.has(fromHex(hashHex)),
-        })));
-        const stale = presence.filter(({ present }) => !present).map(({ hashHex }) => hashHex);
+        if (hashHexes.length === 0) {
+            return [];
+        }
+        const presentFlags = await this.store.hasManyHex(hashHexes);
+        const present = [];
+        const stale = [];
+        for (let i = 0; i < hashHexes.length; i += 1) {
+            const hashHex = hashHexes[i];
+            if (presentFlags[i]) {
+                present.push(hashHex);
+            }
+            else {
+                stale.push(hashHex);
+            }
+        }
         await this.revokePeerSharing(stale);
-        return presence.filter(({ present }) => present).map(({ hashHex }) => hashHex);
+        return present;
     }
     async getStats() {
-        const [items, bytes] = await Promise.all([
-            this.store.count(),
-            this.store.totalBytes(),
-        ]);
+        const { count: items, bytes } = await this.store.getStats();
         return { items, bytes, maxBytes: this.maxBytes };
     }
     close() {
@@ -125,11 +135,25 @@ export class IdbBlobStorage {
         if (this.evictionPromise) {
             return;
         }
+        const evictedHashes = [];
         this.evictionPromise = this.store
-            .evict(this.maxBytes)
+            .evict(this.maxBytes, undefined, {
+            onEvicted: (batch) => {
+                for (let i = 0; i < batch.length; i += 1) {
+                    evictedHashes.push(batch[i]);
+                }
+            },
+        })
             .then(async (evictedCount) => {
-            if (evictedCount > 0) {
-                await this.loadPeerShareAuthorizations();
+            if (evictedCount > 0 && evictedHashes.length > 0) {
+                const matches = await this.peerShare.authorizations.bulkGet(evictedHashes);
+                const authorizedEvicted = [];
+                for (let i = 0; i < evictedHashes.length; i += 1) {
+                    if (matches[i]) {
+                        authorizedEvicted.push(evictedHashes[i]);
+                    }
+                }
+                await this.revokePeerSharing(authorizedEvicted);
             }
         })
             .finally(() => {

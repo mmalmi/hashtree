@@ -172,25 +172,41 @@ export interface StoreWithMeta extends Store {
  */
 export type HashHex = string;
 
+const HEX_LUT = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+
 /**
  * Convert hash to hex string
  */
 export function toHex(hash: Hash): HashHex {
-  return Array.from(hash).map(b => b.toString(16).padStart(2, '0')).join('');
+  let hex = '';
+  for (let i = 0; i < hash.length; i++) {
+    hex += HEX_LUT[hash[i]!]!;
+  }
+  return hex;
 }
 
-const HEX_BYTES_RE = /^(?:[0-9a-fA-F]{2})*$/;
+function hexNibble(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 97 && code <= 102) return code - 87;
+  if (code >= 65 && code <= 70) return code - 55;
+  return -1;
+}
 
 /**
  * Convert hex string to hash
  */
 export function fromHex(hex: HashHex): Hash {
-  if (!HEX_BYTES_RE.test(hex)) {
+  if (typeof hex !== 'string' || (hex.length & 1) !== 0) {
     throw new Error('Invalid hex string');
   }
-  const bytes = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < bytes.length; i++) {
-    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  const bytes = new Uint8Array(hex.length >>> 1);
+  for (let i = 0, j = 0; i < hex.length; i += 2, j++) {
+    const hi = hexNibble(hex.charCodeAt(i));
+    const lo = hexNibble(hex.charCodeAt(i + 1));
+    if ((hi | lo) < 0) {
+      throw new Error('Invalid hex string');
+    }
+    bytes[j] = (hi << 4) | lo;
   }
   return bytes;
 }
