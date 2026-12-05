@@ -1,9 +1,12 @@
 import { fromHex, toHex } from '@hashtree/core';
 export const DEFAULT_P2P_BLOB_HTL = 4;
 const DEFAULT_CACHE_MAX_BYTES = 16 * 1024 * 1024;
-const DEFAULT_MAX_FORWARD_CONCURRENCY = 6;
+const DEFAULT_MAX_FORWARD_CONCURRENCY = 16;
+const MAX_QUEUED_FORWARDS = 64;
 const COALESCE_WAIT_MS = 3_500;
 const HINT_PEER_TTL_MS = 30_000;
+const HINT_MAX_CONSECUTIVE_MISSES = 2;
+const FORWARD_PEER_TTL_MS = 30_000;
 const LOCAL_PROBE_HEDGE_MS = 500;
 const FORWARD_HEDGE_MS = 700;
 const SCORE_DECAY = 0.85;
@@ -27,12 +30,16 @@ export class P2PBlobRouter {
     cacheMaxBytes;
     maxForwardConcurrency;
     maxHtl;
+    skipLocalCacheWrite;
     cache = new Map();
     cacheBytes = 0;
     peerScores = new Map();
+    forwardPeers = new Map();
     inFlight = new Map();
+    forwardWaiters = [];
     latestHintPeer = null;
     latestHintAt = 0;
+    hintConsecutiveMisses = 0;
     activeForwards = 0;
     closed = false;
     cachedStore;
@@ -43,6 +50,7 @@ export class P2PBlobRouter {
         this.cacheMaxBytes = options.cacheMaxBytes ?? DEFAULT_CACHE_MAX_BYTES;
         this.maxForwardConcurrency = options.maxForwardConcurrency ?? DEFAULT_MAX_FORWARD_CONCURRENCY;
         this.maxHtl = options.maxHtl ?? DEFAULT_P2P_BLOB_HTL;
+        this.skipLocalCacheWrite = options.skipLocalCacheWrite === true;
         this.cachedStore = {
             put: async (hash, data) => {
                 const key = toHex(hash);
@@ -66,6 +74,9 @@ export class P2PBlobRouter {
         const normalized = peerId.trim().toLowerCase();
         if (!normalized)
             return;
+        if (this.latestHintPeer !== normalized) {
+            this.hintConsecutiveMisses = 0;
+        }
         this.latestHintPeer = normalized;
         this.latestHintAt = Date.now();
     }
@@ -113,17 +124,24 @@ export class P2PBlobRouter {
             if (landed)
                 return landed;
         }
-        if (incomingHtl <= 0 || this.activeForwards >= this.maxForwardConcurrency || signal.aborted || this.closed) {
+        if (incomingHtl <= 0 || signal.aborted || this.closed) {
             return null;
         }
-        this.activeForwards += 1;
+        const acquired = await this.acquireForwardSlot(signal);
+        if (!acquired || signal.aborted || this.closed) {
+            return null;
+        }
         try {
+            // Re-check local cache / coalescing in case an earlier forward landed the block while queued.
+            const cachedAfterWait = await this.getLocal(hash);
+            if (cachedAfterWait)
+                return cachedAfterWait;
             const nextHtl = Math.min(this.maxHtl - 1, Math.max(0, incomingHtl - 1));
             const data = await this.fetchCoalesced(hash, hashHex, caller, nextHtl, false, signal);
             return data ? data.slice() : null;
         }
         finally {
-            this.activeForwards -= 1;
+            this.releaseForwardSlot();
         }
     }
     close() {
@@ -135,11 +153,64 @@ export class P2PBlobRouter {
             if (!entry.abort.signal.aborted)
                 entry.abort.abort(reason);
         }
+        while (this.forwardWaiters.length > 0) {
+            this.forwardWaiters.shift()?.();
+        }
         this.cache.clear();
         this.cacheBytes = 0;
         this.inFlight.clear();
         this.peerScores.clear();
+        this.forwardPeers.clear();
         this.latestHintPeer = null;
+        this.hintConsecutiveMisses = 0;
+    }
+    acquireForwardSlot(signal) {
+        if (this.closed || signal.aborted)
+            return Promise.resolve(false);
+        if (this.activeForwards < this.maxForwardConcurrency) {
+            this.activeForwards += 1;
+            return Promise.resolve(true);
+        }
+        if (this.forwardWaiters.length >= MAX_QUEUED_FORWARDS) {
+            return Promise.resolve(false);
+        }
+        return new Promise((resolve) => {
+            let settled = false;
+            const onAbort = () => {
+                if (settled)
+                    return;
+                settled = true;
+                const idx = this.forwardWaiters.indexOf(wake);
+                if (idx >= 0)
+                    this.forwardWaiters.splice(idx, 1);
+                resolve(false);
+            };
+            const wake = () => {
+                if (settled)
+                    return;
+                settled = true;
+                signal.removeEventListener('abort', onAbort);
+                if (this.closed || signal.aborted) {
+                    this.drainForwardWaiters();
+                    resolve(false);
+                    return;
+                }
+                this.activeForwards += 1;
+                resolve(true);
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+            this.forwardWaiters.push(wake);
+        });
+    }
+    releaseForwardSlot() {
+        this.activeForwards = Math.max(0, this.activeForwards - 1);
+        this.drainForwardWaiters();
+    }
+    drainForwardWaiters() {
+        while (!this.closed && this.activeForwards < this.maxForwardConcurrency && this.forwardWaiters.length > 0) {
+            const next = this.forwardWaiters.shift();
+            next?.();
+        }
     }
     getCached(key) {
         const hit = this.cache.get(key);
@@ -192,16 +263,31 @@ export class P2PBlobRouter {
     activeHintPeer() {
         if (!this.latestHintPeer)
             return null;
+        if (this.hintConsecutiveMisses >= HINT_MAX_CONSECUTIVE_MISSES)
+            return null;
         if (Date.now() - this.latestHintAt > HINT_PEER_TTL_MS)
             return null;
         return this.latestHintPeer;
     }
-    scorePeer(peerId) {
+    isKnownForwardPeer(peerId, now = Date.now()) {
+        const until = this.forwardPeers.get(peerId);
+        if (until === undefined)
+            return false;
+        if (until <= now) {
+            this.forwardPeers.delete(peerId);
+            return false;
+        }
+        return true;
+    }
+    scorePeerBase(peerId) {
         const s = this.peerScores.get(peerId);
         const reliability = s ? (s.hits + 1) / (s.hits + s.misses + 2) : 0.5;
         const latency = s ? 50 / (s.rttMs + 50) : 0.5;
+        return 0.7 * reliability + 0.3 * latency;
+    }
+    scorePeer(peerId) {
         const hintBoost = peerId === this.activeHintPeer() ? 0.5 : 0;
-        return 0.7 * reliability + 0.3 * latency + hintBoost;
+        return this.scorePeerBase(peerId) + hintBoost;
     }
     recordOutcome(peerId, hit, rttMs) {
         const prev = this.peerScores.get(peerId) ?? { hits: 0, misses: 0, rttMs: rttMs ?? 80 };
@@ -211,6 +297,14 @@ export class P2PBlobRouter {
             prev.rttMs = prev.rttMs * 0.8 + Math.max(1, rttMs) * 0.2;
         }
         this.peerScores.set(peerId, prev);
+        if (peerId === this.latestHintPeer) {
+            if (hit) {
+                this.hintConsecutiveMisses = 0;
+            }
+            else {
+                this.hintConsecutiveMisses += 1;
+            }
+        }
     }
     async orderPeers(excludePeerId, stripeSeed) {
         const rawPeers = await this.getConnectedPeerIds();
@@ -229,7 +323,7 @@ export class P2PBlobRouter {
             return a.localeCompare(b);
         });
     }
-    async fetchWave(hashHex, peers, htl, maxPeers, maxConcurrent, hedgeMs, signal) {
+    async fetchWave(hashHex, peers, htl, maxPeers, maxConcurrent, hedgeMs, signal, onWinner, penalizeMiss = true) {
         const targets = peers.slice(0, maxPeers);
         if (targets.length === 0 || this.closed || signal.aborted)
             return null;
@@ -253,17 +347,18 @@ export class P2PBlobRouter {
                     this.recordOutcome(peer, true, Date.now() - startedAt);
                     if (!found) {
                         found = data;
+                        onWinner?.(peer);
                         if (!waveAbort.signal.aborted)
                             waveAbort.abort(new Error('P2P blob satisfied by sibling peer'));
                     }
                 }
-                else if (!waveAbort.signal.aborted) {
+                else if (!waveAbort.signal.aborted && penalizeMiss) {
                     this.recordOutcome(peer, false);
                 }
                 return data;
             })
                 .catch(() => {
-                if (!waveAbort.signal.aborted)
+                if (!waveAbort.signal.aborted && penalizeMiss)
                     this.recordOutcome(peer, false);
                 return null;
             })
@@ -301,7 +396,14 @@ export class P2PBlobRouter {
     async runLocalFetch(entry, hashHex, peers, excludePeerId, htl) {
         const signal = entry.abort.signal;
         const hintPeer = this.activeHintPeer();
-        if (hintPeer && peers.includes(hintPeer)) {
+        const hintScore = hintPeer ? this.scorePeerBase(hintPeer) : 0;
+        const hasProvenBetterPeer = !!hintPeer && peers.some((peer) => {
+            if (peer === hintPeer)
+                return false;
+            const stats = this.peerScores.get(peer);
+            return !!stats && stats.hits >= 1 && this.scorePeerBase(peer) > hintScore;
+        });
+        if (hintPeer && peers.includes(hintPeer) && !hasProvenBetterPeer) {
             entry.outboundHtl = Math.min(this.maxHtl, htl);
             entry.isHintPeerOnly = true;
             const direct = await this.fetchWave(hashHex, [hintPeer], entry.outboundHtl, 1, 1, FORWARD_HEDGE_MS, signal);
@@ -311,20 +413,25 @@ export class P2PBlobRouter {
             const others = peers.filter((peer) => peer !== hintPeer);
             if (others.length === 0)
                 return null;
-            entry.outboundHtl = 0;
-            const probed = await this.fetchWave(hashHex, others, 0, Math.min(4, others.length), 2, LOCAL_PROBE_HEDGE_MS, signal);
-            if (probed || htl <= 0 || this.closed || signal.aborted)
-                return probed;
+            return this.fetchLocalThenForward(entry, hashHex, others, excludePeerId, htl, signal);
+        }
+        return this.fetchLocalThenForward(entry, hashHex, peers, excludePeerId, htl, signal);
+    }
+    async fetchLocalThenForward(entry, hashHex, peers, excludePeerId, htl, signal) {
+        const now = Date.now();
+        // If our top-ranked peer is a recently proven forwarder (e.g. a 2-hop relay),
+        // skip the doomed HTL=0 round trip and ask with forwarding HTL directly.
+        if (htl > 0 && peers.length > 0 && this.isKnownForwardPeer(peers[0], now)) {
             entry.outboundHtl = htl;
-            return this.fetchWave(hashHex, others, htl, Math.min(2, others.length), 1, FORWARD_HEDGE_MS, signal);
+            return this.fetchWave(hashHex, peers, htl, Math.min(2, peers.length), 1, FORWARD_HEDGE_MS, signal, (winner) => { this.forwardPeers.set(winner, Date.now() + FORWARD_PEER_TTL_MS); });
         }
         entry.outboundHtl = 0;
-        const probed = await this.fetchWave(hashHex, peers, 0, peers.length, 2, LOCAL_PROBE_HEDGE_MS, signal);
+        const probed = await this.fetchWave(hashHex, peers, 0, Math.min(4, peers.length), 2, LOCAL_PROBE_HEDGE_MS, signal, (winner) => { this.forwardPeers.delete(winner); }, htl <= 0);
         if (probed || htl <= 0 || this.closed || signal.aborted)
             return probed;
         const refreshed = await this.orderPeers(excludePeerId, hashHex);
         entry.outboundHtl = htl;
-        return this.fetchWave(hashHex, refreshed, htl, Math.min(2, refreshed.length), 1, FORWARD_HEDGE_MS, signal);
+        return this.fetchWave(hashHex, refreshed, htl, Math.min(2, refreshed.length), 1, FORWARD_HEDGE_MS, signal, (winner) => { this.forwardPeers.set(winner, Date.now() + FORWARD_PEER_TTL_MS); });
     }
     async runForwardFetch(entry, hashHex, peers, htl) {
         const hintPeer = this.activeHintPeer();
@@ -364,7 +471,9 @@ export class P2PBlobRouter {
                 : await this.runForwardFetch(entry, hashHex, peers, htl);
             if (found && !this.closed) {
                 this.putCache(hashHex, found);
-                void this.localStore.put(hash, found.slice()).catch(() => false);
+                if (!isLocal || !this.skipLocalCacheWrite) {
+                    void this.localStore.put(hash, found.slice()).catch(() => false);
+                }
             }
             return found;
         })().finally(() => {

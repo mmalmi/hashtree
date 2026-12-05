@@ -17,6 +17,7 @@ import { nip19 } from 'nostr-tools';
 import { LRUCache } from './utils/lruCache';
 import { getEncryptedFileSize } from '../encryptedFileSize.js';
 import { parseHttpByteRange } from '../httpRange';
+import { streamFileRangeChunks } from '../mediaStreaming.js';
 
 // Thumbnail filename patterns to look for (in priority order)
 const THUMBNAIL_PATTERNS = ['thumbnail.jpg', 'thumbnail.webp', 'thumbnail.png', 'thumbnail.jpeg'];
@@ -138,6 +139,7 @@ const THUMBNAIL_PATH_CACHE_SIZE = 1024;
 
 // Chunk size for streaming to media port
 const MEDIA_CHUNK_SIZE = 256 * 1024; // 256KB chunks - matches videoChunker's firstChunkSize
+const MEDIA_STREAM_PREFETCH = 4; // Prefetch up to 4 backing chunks ahead over P2P/remote stores
 
 // Active media streams (for live streaming - can receive updates)
 interface ActiveStream {
@@ -149,6 +151,7 @@ interface ActiveStream {
 }
 
 const activeMediaStreams = new Map<string, ActiveStream>();
+const activeSwStreams = new Map<string, { cancelled: boolean }>();
 const inflightRootWaits = new Map<string, Promise<CID | null>>();
 const directoryLookupCache = createAsyncLookupCache(DIRECTORY_CACHE_SIZE);
 const resolvedEntryLookupCache = createAsyncLookupCache(RESOLVED_ENTRY_CACHE_SIZE);
@@ -281,6 +284,11 @@ export function registerMediaPort(port: MessagePort, debug?: boolean): void {
       if (stream) {
         stream.cancelled = true;
         activeMediaStreams.delete(req.requestId);
+      }
+      const swStream = activeSwStreams.get(req.requestId);
+      if (swStream) {
+        swStream.cancelled = true;
+        activeSwStreams.delete(req.requestId);
       }
     }
   };
@@ -1510,24 +1518,68 @@ async function streamSwResponse(
     totalSize,
   } as SwFileResponse);
 
-  // Stream chunks
-  let offset = rangeStart;
-  while (offset <= rangeEnd) {
-    const chunkEnd = Math.min(offset + MEDIA_CHUNK_SIZE - 1, rangeEnd);
-    const chunk = await tree.readFileRange(cid, offset, chunkEnd + 1);
+  // Stream chunks with read-ahead prefetch when HashTree supports streaming.
+  const swStream = { cancelled: false };
+  activeSwStreams.set(requestId, swStream);
+  try {
+    const probeStream = typeof tree.readFileStream === 'function'
+      ? tree.readFileStream(cid, { offset: rangeStart, prefetch: MEDIA_STREAM_PREFETCH })
+      : null;
+    if (probeStream && typeof probeStream[Symbol.asyncIterator] === 'function') {
+      let useProbe = true;
+      const streamTree = {
+        readFileStream: (targetCid: CID, opts?: { offset?: number; prefetch?: number }) => {
+          if (useProbe) {
+            useProbe = false;
+            return probeStream;
+          }
+          return tree!.readFileStream(targetCid, opts);
+        },
+      };
+      for await (const chunk of streamFileRangeChunks(
+        streamTree,
+        cid,
+        rangeStart,
+        rangeEnd,
+        MEDIA_CHUNK_SIZE,
+        MEDIA_STREAM_PREFETCH,
+      )) {
+        if (swStream.cancelled) return;
+        const transferable = chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength
+          ? chunk
+          : chunk.slice();
+        mediaPort.postMessage(
+          { type: 'chunk', requestId, data: transferable } as SwFileResponse,
+          [transferable.buffer]
+        );
+      }
+    } else {
+      let offset = rangeStart;
+      while (offset <= rangeEnd) {
+        if (swStream.cancelled) return;
+        const chunkEnd = Math.min(offset + MEDIA_CHUNK_SIZE - 1, rangeEnd);
+        const chunk = await tree.readFileRange(cid, offset, chunkEnd + 1);
 
-    if (!chunk) break;
+        if (!chunk || swStream.cancelled) break;
 
-    mediaPort.postMessage(
-      { type: 'chunk', requestId, data: chunk } as SwFileResponse,
-      [chunk.buffer]
-    );
+        mediaPort.postMessage(
+          { type: 'chunk', requestId, data: chunk } as SwFileResponse,
+          [chunk.buffer]
+        );
 
-    offset = chunkEnd + 1;
+        offset = chunkEnd + 1;
+      }
+    }
+
+    if (!swStream.cancelled) {
+      // Signal done
+      mediaPort.postMessage({ type: 'done', requestId } as SwFileResponse);
+    }
+  } finally {
+    if (activeSwStreams.get(requestId) === swStream) {
+      activeSwStreams.delete(requestId);
+    }
   }
-
-  // Signal done
-  mediaPort.postMessage({ type: 'done', requestId } as SwFileResponse);
 }
 
 async function streamUnknownSizeSwResponse(
@@ -1573,29 +1625,44 @@ async function streamUnknownSizeSwResponse(
     totalSize: 0,
   } as SwFileResponse);
 
-  if (typeof tree.readFileStream === 'function') {
-    for await (const chunk of tree.readFileStream(cid)) {
-      if (!chunk || chunk.byteLength === 0) continue;
-      mediaPort.postMessage(
-        { type: 'chunk', requestId, data: chunk } as SwFileResponse,
-        [chunk.buffer],
-      );
+  const swStream = { cancelled: false };
+  activeSwStreams.set(requestId, swStream);
+  try {
+    if (typeof tree.readFileStream === 'function') {
+      for await (const chunk of tree.readFileStream(cid, { prefetch: MEDIA_STREAM_PREFETCH })) {
+        if (swStream.cancelled) return;
+        if (!chunk || chunk.byteLength === 0) continue;
+        const transferable = chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength
+          ? chunk
+          : chunk.slice();
+        mediaPort.postMessage(
+          { type: 'chunk', requestId, data: transferable } as SwFileResponse,
+          [transferable.buffer],
+        );
+      }
+    } else {
+      let offset = 0;
+      while (true) {
+        if (swStream.cancelled) return;
+        const chunk = await tree.readFileRange(cid, offset, offset + MEDIA_CHUNK_SIZE);
+        if (!chunk || chunk.byteLength === 0 || swStream.cancelled) break;
+        mediaPort.postMessage(
+          { type: 'chunk', requestId, data: chunk } as SwFileResponse,
+          [chunk.buffer],
+        );
+        offset += chunk.byteLength;
+        if (chunk.byteLength < MEDIA_CHUNK_SIZE) break;
+      }
     }
-  } else {
-    let offset = 0;
-    while (true) {
-      const chunk = await tree.readFileRange(cid, offset, offset + MEDIA_CHUNK_SIZE);
-      if (!chunk || chunk.byteLength === 0) break;
-      mediaPort.postMessage(
-        { type: 'chunk', requestId, data: chunk } as SwFileResponse,
-        [chunk.buffer],
-      );
-      offset += chunk.byteLength;
-      if (chunk.byteLength < MEDIA_CHUNK_SIZE) break;
+
+    if (!swStream.cancelled) {
+      mediaPort.postMessage({ type: 'done', requestId } as SwFileResponse);
+    }
+  } finally {
+    if (activeSwStreams.get(requestId) === swStream) {
+      activeSwStreams.delete(requestId);
     }
   }
-
-  mediaPort.postMessage({ type: 'done', requestId } as SwFileResponse);
 }
 
 function sendBufferedSwResponse(

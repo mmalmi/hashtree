@@ -51,6 +51,8 @@ let store = null;
 let blobRouter = null;
 const sharedBlobReads = new WeakMap();
 let blossomStore = null;
+let lastBlossomReadErrorNotifyAt = 0;
+const BLOSSOM_READ_ERROR_NOTIFY_INTERVAL_MS = 2_000;
 const blossomBandwidthTracker = new BlossomBandwidthTracker((stats) => {
     respond({ type: 'blossomBandwidth', stats });
 });
@@ -1000,6 +1002,13 @@ function createTrackedBlossomStore(servers) {
         onUploadProgress: updateBlossomProgress,
         logger: (entry) => {
             blossomBandwidthTracker.apply(entry);
+            if (entry.operation === 'get' && !entry.success && entry.error && entry.error !== '404') {
+                const now = Date.now();
+                if (now - lastBlossomReadErrorNotifyAt >= BLOSSOM_READ_ERROR_NOTIFY_INTERVAL_MS) {
+                    lastBlossomReadErrorNotifyAt = now;
+                    respond({ type: 'blossomReadError', server: entry.server, error: entry.error });
+                }
+            }
         },
     });
 }

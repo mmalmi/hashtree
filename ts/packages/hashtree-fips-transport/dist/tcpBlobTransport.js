@@ -50,6 +50,7 @@ export class TcpBlobTransport {
         this.tcp = new FipsTcpEndpoint(notifying, TCP_BLOB_SERVICE_PORT, {
             sendBuffer: 1024 * 1024,
             receiveBuffer: 512 * 1024,
+            maxReassemblySegments: 512,
             initialCwndSegments: 10,
             windowUpdateMinBytes: 64 * 1024,
             ackEverySegments: 2,

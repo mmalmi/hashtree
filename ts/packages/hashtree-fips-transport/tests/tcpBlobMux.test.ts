@@ -77,12 +77,13 @@ describe('TCP/FIPS v2 multiplexed blob transport', () => {
     await serverStore.put(largeHash, large);
     await serverStore.put(smallHash, small);
 
-    // Rate-limit server uploads so the large blob takes ~500ms while a small interleaved blob finishes quickly.
+    // Rate-limit server uploads below the large blob size so it spans >1s past the
+    // initial 1s token bucket while a small interleaved blob finishes quickly.
     const server = new TcpBlobTransport({
       endpoint: bus.endpointB,
       localStore: serverStore,
       timeoutMs: 4_000,
-      getUploadLimitBytesPerSecond: () => 512 * 1024,
+      getUploadLimitBytesPerSecond: () => 256 * 1024,
     });
     const client = new TcpBlobTransport({
       endpoint: bus.endpointA,

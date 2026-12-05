@@ -76,6 +76,8 @@ let store: DexieStore | null = null;
 let blobRouter: BlobRouter | null = null;
 const sharedBlobReads = new WeakMap<BlobRouter, InFlightReads<Uint8Array | null>>();
 let blossomStore: BlossomStore | null = null;
+let lastBlossomReadErrorNotifyAt = 0;
+const BLOSSOM_READ_ERROR_NOTIFY_INTERVAL_MS = 2_000;
 const blossomBandwidthTracker = new BlossomBandwidthTracker((stats) => {
   respond({ type: 'blossomBandwidth', stats });
 });
@@ -1065,6 +1067,13 @@ function createTrackedBlossomStore(servers: NonNullable<WorkerConfig['blossomSer
     onUploadProgress: updateBlossomProgress,
     logger: (entry) => {
       blossomBandwidthTracker.apply(entry);
+      if (entry.operation === 'get' && !entry.success && entry.error && entry.error !== '404') {
+        const now = Date.now();
+        if (now - lastBlossomReadErrorNotifyAt >= BLOSSOM_READ_ERROR_NOTIFY_INTERVAL_MS) {
+          lastBlossomReadErrorNotifyAt = now;
+          respond({ type: 'blossomReadError', server: entry.server, error: entry.error });
+        }
+      }
     },
   });
 }

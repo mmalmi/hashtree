@@ -405,6 +405,10 @@ export type WorkerResponse = {
     type: 'blossomBandwidth';
     stats: BlossomBandwidthStats;
 } | {
+    type: 'blossomReadError';
+    server: string;
+    error: string;
+} | {
     type: 'blossomUploadError';
     hash: string;
     error: string;

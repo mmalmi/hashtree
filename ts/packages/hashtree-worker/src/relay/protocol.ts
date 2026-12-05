@@ -228,6 +228,7 @@ export type WorkerResponse =
 
   // Blossom notifications
   | { type: 'blossomBandwidth'; stats: BlossomBandwidthStats }
+  | { type: 'blossomReadError'; server: string; error: string }
   | { type: 'blossomUploadError'; hash: string; error: string }
   | { type: 'blossomUploadProgress'; progress: BlossomUploadProgress }
   | { type: 'blossomPushResult'; id: string; pushed: number; skipped: number; failed: number; error?: string; errors?: string[] }

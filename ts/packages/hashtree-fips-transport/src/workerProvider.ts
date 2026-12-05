@@ -64,8 +64,9 @@ export interface FipsWorkerP2PProviderOptions {
 export class FipsWorkerP2PProvider implements HashtreeWorkerP2PProvider {
   readonly transport: TcpBlobTransport;
   private closed = false;
-  private readonly probed = new Map<string, { available: boolean; retryAt: number }>();
+  private readonly probed = new Map<string, { available: boolean; retryAt: number; failures: number }>();
   private discovery: Promise<void> | null = null;
+  private readonly firstAvailableWaiters = new Set<() => void>();
 
   private readonly discoveredHtl: number;
 
@@ -103,65 +104,120 @@ export class FipsWorkerP2PProvider implements HashtreeWorkerP2PProvider {
     signal?: AbortSignal,
   ): Promise<Uint8Array | null> {
     if (peerId) {
-      const routes = await this.routes(false);
+      const routes = await this.routes(false, false, false);
       const known = routes.find((route) => route.peerId === peerId);
       return this.transport.get(hash, [peerId], effectiveHtl(known, requestedHtl), signal);
     }
     // Use already admitted/probed routes immediately without stalling every fetch
     // behind a 1s probe timeout against non-blob peers (e.g. WebSocket seeds).
-    const existing = await this.routes(false);
+    const existing = await this.routes(false, false, false);
     if (existing.length > 0) {
       void this.discoverProviders();
       return this.fetchRoutes(hash, existing, requestedHtl, signal);
     }
-    const routes = await this.routes(true);
+    const routes = await this.routes(true, true, true);
     return this.fetchRoutes(hash, routes, requestedHtl, signal);
   }
 
   async listPeerIds(): Promise<string[]> {
     if (this.closed) return [];
-    return (await this.routes(false)).map((route) => route.peerId);
+    return (await this.routes(false, true, false)).map((route) => route.peerId);
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.notifyFirstAvailable();
     void this.transport.close();
   }
 
-  private async routes(waitForDiscovery = true): Promise<FipsBlobRoute[]> {
-    const source = this.options.providerRoutes;
-    const explicit = source ? (typeof source === 'function' ? await source() : source) : [];
-    // Listing already admitted routes must not wait for unrelated service probes.
-    // Fetches still await discovery so their fallback set is not incomplete.
-    if (waitForDiscovery || explicit.length === 0) await this.discoverProviders();
-    // A service probe adds providers; it must not replace an explicit route policy.
+  private combineRoutes(explicit: readonly FipsBlobRoute[]): FipsBlobRoute[] {
     const configured = new Set(explicit.map(({ peerId }) => peerId.trim()));
-    const discovered = [...this.probed].filter(([peerId, status]) => status.available && !configured.has(peerId))
+    const activeCandidates = this.options.candidatePeerIds
+      ? new Set(this.options.candidatePeerIds())
+      : null;
+    const discovered = [...this.probed]
+      .filter(([peerId, status]) => (
+        status.available
+        && !configured.has(peerId)
+        && (!activeCandidates || activeCandidates.has(peerId))
+      ))
       .map(([peerId]) => ({ peerId, htl: this.discoveredHtl }));
     return normalizeRoutes([...explicit, ...discovered]);
   }
 
+  private async routes(
+    waitForDiscovery = true,
+    discoverWhenEmpty = true,
+    returnOnFirstAvailable = false,
+  ): Promise<FipsBlobRoute[]> {
+    const source = this.options.providerRoutes;
+    const explicit = source ? (typeof source === 'function' ? await source() : source) : [];
+    const existing = this.combineRoutes(explicit);
+    if (waitForDiscovery || (discoverWhenEmpty && existing.length === 0)) {
+      await this.discoverProviders(returnOnFirstAvailable);
+      return this.combineRoutes(explicit);
+    }
+    return existing;
+  }
+
+  private notifyFirstAvailable(): void {
+    if (this.firstAvailableWaiters.size === 0) return;
+    const waiters = [...this.firstAvailableWaiters];
+    this.firstAvailableWaiters.clear();
+    for (const wake of waiters) wake();
+  }
+
   /** Bounded service negotiation; ordinary FIPS peers are never assumed to serve files. */
-  async discoverProviders(): Promise<void> {
+  async discoverProviders(returnOnFirstAvailable = false): Promise<void> {
     if (this.closed || !this.options.candidatePeerIds) return;
-    if (this.discovery) return this.discovery;
-    this.discovery = (async () => {
-      // Re-read admission after every batch: another peer can connect while a seed
-      // probe is in flight. Bound total work and concurrent streams per pass.
-      for (let probes = 0; probes < 16 && !this.closed;) {
-        const candidates = [...new Set(this.options.candidatePeerIds!())].slice(0, 16);
-        for (const peer of this.probed.keys()) if (!candidates.includes(peer)) this.probed.delete(peer);
-        const pending = candidates.filter((peer) => (this.probed.get(peer)?.retryAt ?? 0) <= Date.now()).slice(0, 2);
-        if (pending.length === 0) break;
-        probes += pending.length;
-        await Promise.all(pending.map(async (peer) => {
-          const available = await this.transport.probe(peer);
-          if (!this.closed) this.probed.set(peer, { available, retryAt: Date.now() + (available ? 60_000 : 10_000) });
-        }));
-      }
-    })().finally(() => { this.discovery = null; });
-    return this.discovery;
+    if (!this.discovery) {
+      this.discovery = (async () => {
+        // Re-read admission after every batch: another peer can connect while a seed
+        // probe is in flight. Bound total work and concurrent streams per pass.
+        for (let probes = 0; probes < 16 && !this.closed;) {
+          const candidates = [...new Set(this.options.candidatePeerIds!())].slice(0, 16);
+          for (const peer of this.probed.keys()) if (!candidates.includes(peer)) this.probed.delete(peer);
+          const now = Date.now();
+          const pending = candidates.filter((peer) => (this.probed.get(peer)?.retryAt ?? 0) <= now).slice(0, 4);
+          if (pending.length === 0) break;
+          probes += pending.length;
+          await Promise.all(pending.map(async (peer) => {
+            const available = await this.transport.probe(peer);
+            if (this.closed) return;
+            const prevFailures = this.probed.get(peer)?.failures ?? 0;
+            const failures = available ? 0 : prevFailures + 1;
+            const retryDelayMs = available
+              ? 60_000
+              : Math.min(300_000, 10_000 * (2 ** Math.min(5, failures - 1)));
+            this.probed.set(peer, { available, retryAt: Date.now() + retryDelayMs, failures });
+            if (available) this.notifyFirstAvailable();
+          }));
+        }
+      })().finally(() => {
+        this.discovery = null;
+        this.notifyFirstAvailable();
+      });
+    }
+    if (!returnOnFirstAvailable) return this.discovery;
+    // On cold fetch, resolve as soon as any provider probes positive without
+    // stalling for a full 1s timeout behind a non-blob WebSocket seed.
+    const activeCandidates = new Set(this.options.candidatePeerIds());
+    for (const [peer, status] of this.probed) {
+      if (status.available && activeCandidates.has(peer)) return;
+    }
+    const currentDiscovery = this.discovery;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        this.firstAvailableWaiters.delete(done);
+        resolve();
+      };
+      this.firstAvailableWaiters.add(done);
+      void currentDiscovery.finally(done);
+    });
   }
 
   private async fetchRoutes(

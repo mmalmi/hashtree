@@ -625,4 +625,85 @@ describe('mediaHandler thumbnail aliases', () => {
       requestId: 'req_snapshot',
     }));
   });
+
+  it('streams multi-chunk SW responses with readFileStream prefetch and stops immediately on cancelMedia', async () => {
+    const store = new MemoryStore();
+    const realTree = new HashTree({ store, chunkSize: 128 * 1024 });
+    const payload = Uint8Array.from({ length: 640 * 1024 }, (_, i) => (i * 13) & 0xff);
+    const { cid } = await realTree.putFile(payload);
+    const readRangeSpy = vi.spyOn(realTree, 'readFileRange');
+    const readStreamSpy = vi.spyOn(realTree, 'readFileStream');
+    const postMessage = vi.fn();
+    const port = { onmessage: null, postMessage, start: vi.fn() } as unknown as MessagePort;
+
+    initMediaHandler(realTree);
+    registerMediaPort(port);
+
+    await port.onmessage?.({
+      data: {
+        type: 'hashtree-file',
+        requestId: 'req_prefetch',
+        nhash: nhashEncode(cid),
+        path: 'movie.mp4',
+        start: 0,
+        mimeType: 'video/mp4',
+      },
+    } as MessageEvent);
+
+    expect(readStreamSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ hash: cid.hash }),
+      expect.objectContaining({ offset: 0, prefetch: 4 }),
+    );
+    expect(readRangeSpy).not.toHaveBeenCalled();
+    const chunks = postMessage.mock.calls
+      .map(([msg]) => msg)
+      .filter((msg) => msg.type === 'chunk' && msg.requestId === 'req_prefetch')
+      .map((msg) => msg.data as Uint8Array);
+    const merged = new Uint8Array(chunks.reduce((sum, c) => sum + c.byteLength, 0));
+    let offset = 0;
+    for (const c of chunks) { merged.set(c, offset); offset += c.byteLength; }
+    expect(merged).toEqual(payload);
+
+    // Verify cancelMedia stops an in-flight hashtree-file stream cleanly.
+    postMessage.mockReset();
+    let releaseSecondChunk!: () => void;
+    let yielded = 0;
+    const cancelTree = {
+      ...makeTree(),
+      getTreeNode: vi.fn().mockResolvedValue({ links: [{ size: 512 * 1024 }] }),
+      readFileStream: vi.fn().mockImplementation(async function* () {
+        yielded += 1;
+        yield new Uint8Array(256 * 1024).fill(1);
+        await new Promise<void>((resolve) => { releaseSecondChunk = resolve; });
+        yielded += 1;
+        yield new Uint8Array(256 * 1024).fill(2);
+      }),
+    } as unknown as HashTree;
+    initMediaHandler(cancelTree);
+    registerMediaPort(port);
+
+    const inflight = port.onmessage?.({
+      data: {
+        type: 'hashtree-file',
+        requestId: 'req_cancel',
+        nhash: nhashEncode(ROOT),
+        path: 'movie.mp4',
+        start: 0,
+        mimeType: 'video/mp4',
+      },
+    } as MessageEvent);
+
+    await vi.waitFor(() => {
+      expect(postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'chunk', requestId: 'req_cancel' }),
+        expect.anything(),
+      );
+    });
+    await port.onmessage?.({ data: { type: 'cancelMedia', requestId: 'req_cancel' } } as MessageEvent);
+    releaseSecondChunk();
+    await inflight;
+
+    expect(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'done', requestId: 'req_cancel' }));
+    expect(postMessage.mock.calls.filter(([m]) => m.type === 'chunk' && m.requestId === 'req_cancel')).toHaveLength(1);
+  });
 });

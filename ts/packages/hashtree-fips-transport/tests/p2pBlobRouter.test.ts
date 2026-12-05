@@ -140,4 +140,89 @@ describe('P2PBlobRouter', () => {
     router.close();
     router2.close();
   });
+
+  it('queues excess inbound forwards instead of returning false misses and respects abort while queued', async () => {
+    const store = new MemoryStore();
+    const blocks = await Promise.all(
+      Array.from({ length: 8 }, async (_, i) => {
+        const data = Uint8Array.from({ length: 64 }, (__, j) => (i * 17 + j) & 0xff);
+        const hash = await sha256(data);
+        return { data, hash, hex: toHex(hash) };
+      }),
+    );
+    const byHex = new Map(blocks.map((b) => [b.hex, b.data]));
+    let inFlight = 0;
+    let peakInFlight = 0;
+
+    const router = new P2PBlobRouter({
+      localStore: store,
+      maxForwardConcurrency: 2,
+      getConnectedPeerIds: () => ['upstream', 'downstream'],
+      fetchFromPeer: async (hex, peerId) => {
+        if (peerId !== 'upstream') return null;
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, 15));
+        inFlight -= 1;
+        return byHex.get(hex) ?? null;
+      },
+    });
+
+    try {
+      const results = await Promise.all(
+        blocks.map((b) => router.serveBlob(b.hash, 'downstream', new AbortController().signal, 3)),
+      );
+      expect(peakInFlight).toBeLessThanOrEqual(2);
+      for (let i = 0; i < blocks.length; i += 1) {
+        expect(results[i]).toEqual(blocks[i]!.data);
+      }
+
+      // Aborting a queued forward resolves null promptly without leaking slots.
+      const extraHash = await sha256(new Uint8Array([200, 201, 202]));
+      const abort = new AbortController();
+      abort.abort();
+      await expect(router.serveBlob(extraHash, 'downstream', abort.signal, 3)).resolves.toBeNull();
+    } finally {
+      router.close();
+    }
+  });
+
+  it('demotes a stale hint peer after misses and skips repeated HTL=0 probes for proven forwarders', async () => {
+    const store = new MemoryStore();
+    const blocks = await Promise.all(
+      Array.from({ length: 5 }, async (_, i) => {
+        const data = Uint8Array.from([i + 10, i + 20, i + 30]);
+        const hash = await sha256(data);
+        return { data, hash, hex: toHex(hash) };
+      }),
+    );
+    const byHex = new Map(blocks.map((b) => [b.hex, b.data]));
+    const calls: string[] = [];
+
+    const router = new P2PBlobRouter({
+      localStore: store,
+      getConnectedPeerIds: () => ['decoy', 'relay'],
+      fetchFromPeer: async (hex, peerId, htl) => {
+        calls.push(`${peerId}:${htl}`);
+        // relay only finds the block when forwarding (htl > 0)
+        if (peerId === 'relay' && htl > 0) return byHex.get(hex) ?? null;
+        return null;
+      },
+    });
+
+    try {
+      router.observePeerHint('decoy');
+      for (const b of blocks) {
+        await expect(router.fetch(b.hex)).resolves.toEqual(b.data);
+      }
+      // Decoy should only be probed initially, then demoted once relay proves itself.
+      const decoyCalls = calls.filter((c) => c.startsWith('decoy:'));
+      expect(decoyCalls.length).toBeLessThanOrEqual(2);
+      // After relay proves forwarding works, later fetches skip the HTL=0 probe on relay.
+      const relayHtl0Calls = calls.filter((c) => c === 'relay:0');
+      expect(relayHtl0Calls.length).toBeLessThanOrEqual(2);
+    } finally {
+      router.close();
+    }
+  });
 });

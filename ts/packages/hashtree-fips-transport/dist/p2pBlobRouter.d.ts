@@ -7,6 +7,8 @@ export interface P2PBlobRouterOptions {
     cacheMaxBytes?: number;
     maxForwardConcurrency?: number;
     maxHtl?: number;
+    /** Skip localStore.put() on local fetches when the caller already persists verified blobs. */
+    skipLocalCacheWrite?: boolean;
 }
 /**
  * Adaptive, cycle-free P2P blob router for FIPS/WebRTC mesh delivery.
@@ -28,12 +30,16 @@ export declare class P2PBlobRouter {
     private readonly cacheMaxBytes;
     private readonly maxForwardConcurrency;
     private readonly maxHtl;
+    private readonly skipLocalCacheWrite;
     private readonly cache;
     private cacheBytes;
     private readonly peerScores;
+    private readonly forwardPeers;
     private readonly inFlight;
+    private readonly forwardWaiters;
     private latestHintPeer;
     private latestHintAt;
+    private hintConsecutiveMisses;
     private activeForwards;
     private closed;
     readonly cachedStore: Store;
@@ -45,16 +51,22 @@ export declare class P2PBlobRouter {
     /** Serve an inbound FIPS blob request from RAM/store, safe coalescing, or bounded forwarding. */
     serveBlob(hash: Hash, fromPeerId: string, signal: AbortSignal, incomingHtl: number): Promise<Uint8Array | null>;
     close(): void;
+    private acquireForwardSlot;
+    private releaseForwardSlot;
+    private drainForwardWaiters;
     private getCached;
     private getLocal;
     private putCache;
     private deleteCache;
     private activeHintPeer;
+    private isKnownForwardPeer;
+    private scorePeerBase;
     private scorePeer;
     private recordOutcome;
     private orderPeers;
     private fetchWave;
     private runLocalFetch;
+    private fetchLocalThenForward;
     private runForwardFetch;
     private fetchCoalesced;
     private awaitInFlight;

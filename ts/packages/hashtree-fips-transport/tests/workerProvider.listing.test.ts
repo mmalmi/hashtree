@@ -132,4 +132,40 @@ describe('known FIPS provider listing', () => {
       await expect(provider.listPeerIds()).rejects.toThrow('identity is empty');
     } finally { provider.close(); }
   });
+
+  it('fetches immediately once a healthy candidate probes positive without waiting for a non-blob seed timeout', async () => {
+    const hub = new MemoryHub();
+    const nodes = await Promise.all([41, 42, 43].map(async (seed) => new FipsNode({
+      identity: await identityFromSecretKey(secret(seed)),
+      transports: [new MemoryTransport(hub)], routingMode: 'reply_learned',
+    })));
+    const [, realSource, reader] = nodes;
+    const [seedId, sourceId] = nodes.map((node) => fipsToHex(node.identity.publicKey));
+    const store = new MemoryStore();
+    const sourceProvider = createFipsWorkerP2PProvider({ node: realSource!, localStore: store });
+    const readerProvider = createFipsWorkerP2PProvider({
+      node: reader!,
+      localStore: new MemoryStore(),
+      requestTimeoutMs: 2_000,
+      candidatePeerIds: () => [seedId!, sourceId!],
+    });
+    try {
+      await Promise.all(nodes.map((node) => node.start()));
+      await reader!.connect({ transport: 'memory', addr: seedId! });
+      await reader!.connect({ transport: 'memory', addr: sourceId! });
+      const bytes = new TextEncoder().encode('fast cold discovery past non-blob seed');
+      const hash = await sha256(bytes) as Hash;
+      await store.put(hash, bytes);
+
+      const t0 = Date.now();
+      await expect(readerProvider.fetch(toHex(hash))).resolves.toEqual(bytes);
+      // Must not wait for nonBlobSeed's 1,000 ms probe timeout.
+      expect(Date.now() - t0).toBeLessThan(600);
+      await expect(readerProvider.listPeerIds()).resolves.toEqual([sourceId]);
+    } finally {
+      sourceProvider.close();
+      readerProvider.close();
+      await Promise.all(nodes.map((node) => node.stop()));
+    }
+  });
 });

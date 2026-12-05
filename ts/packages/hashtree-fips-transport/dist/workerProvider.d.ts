@@ -52,15 +52,18 @@ export declare class FipsWorkerP2PProvider implements HashtreeWorkerP2PProvider 
     private closed;
     private readonly probed;
     private discovery;
+    private readonly firstAvailableWaiters;
     private readonly discoveredHtl;
     constructor(options: FipsWorkerP2PProviderOptions);
     fetch(hashHex: string, peerId?: string, htl?: number, signal?: AbortSignal): Promise<Uint8Array | null>;
     private fetchHash;
     listPeerIds(): Promise<string[]>;
     close(): void;
+    private combineRoutes;
     private routes;
+    private notifyFirstAvailable;
     /** Bounded service negotiation; ordinary FIPS peers are never assumed to serve files. */
-    discoverProviders(): Promise<void>;
+    discoverProviders(returnOnFirstAvailable?: boolean): Promise<void>;
     private fetchRoutes;
 }
 export declare function createFipsWorkerP2PProvider(options: FipsWorkerP2PProviderOptions): FipsWorkerP2PProvider;

@@ -80,6 +80,7 @@ async function createBrowserProvider(options, { relays, webSocketTransport }) {
         localStore: options.localStore,
         getConnectedPeerIds: () => provider.listPeerIds(),
         fetchFromPeer: (hashHex, peerId, htl, signal) => provider.fetch(hashHex, peerId, htl, signal),
+        skipLocalCacheWrite: options.skipLocalCacheWrite,
     });
     const useBuiltinRouter = options.serveBlob === undefined;
     const provider = createFipsWorkerP2PProvider({
