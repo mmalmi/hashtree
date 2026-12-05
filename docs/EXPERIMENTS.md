@@ -2,6 +2,27 @@
 
 This file records performance and behavior experiments without identifying data. Do not store pubkeys, secrets, IP addresses, private hostnames, exact private repo names, or raw content hashes here unless explicitly requested.
 
+## 2026-12-05 — `PoolStore` lock-free catalog open, batched verified `get_many_sync`, and parallel/sorted `delete_many_sync`
+
+Ported the remaining LMDB catalog-layer optimizations from `LmdbBlobStore` (`78f2f12b`) to `PoolStore` (`rust/crates/hashtree-lmdb/src/pool/`):
+- **Lock-free uncontrolled `PoolStore::open`** (`pool/mod.rs`, `pool/move_catalog.rs`): open existing catalog databases and verify move-cleanup index completeness inside a single `read_txn`, acquiring a catalog `write_txn` only when creating missing databases/manifest or repairing an incomplete move-cleanup index.
+- **Batched verified `PoolStore::get_many_sync`** (`pool/mod.rs`): deduplicate and sort requested hashes, resolve catalog locations in one read pass (parallel `read_txn` lookups for `>= 128` unique hashes), read per-member sorted batches via `LmdbBlobStore::get_many_sync` in parallel across distinct members with parallel SHA-256 verification, preserve `Moving` fallback and `Pending` finalization, and scatter results in caller order.
+- **Faster `PoolStore::delete_many_sync`** (`pool/mod.rs`): deduplicate and sort hashes, resolve locations in parallel for large batches, delete across distinct members in parallel via `LmdbBlobStore::delete_many_sync`, prewarm catalog `by_member` / `last_accessed` / `pins` leaf pages before taking `write_txn`, delete catalog keys in monotonic B-tree order per DB, and skip empty `pins` / `last_accessed` tables.
+
+Before vs after (`--release`, macOS ARM64 APFS, 2-member pool, 4,096 × 16 KiB = 64 MiB, 3-run medians):
+
+```sh
+cargo test --locked --release -p hashtree-lmdb --lib measure_pool_open_batch_reads_and_deletes -- --ignored --nocapture --test-threads=1
+```
+
+| Workload | Before | After | Improvement |
+| --- | ---: | ---: | ---: |
+| `PoolStore::open` while writer holds 150 ms catalog `write_txn` | 151.96 ms | 0.09 ms | Lock-free (no writer wait) |
+| `PoolStore` 4,096 verified reads (64 MiB, 2 members): `get_sync` vs `get_many_sync` | 53.67 ms | 8.04 ms (7,960 MB/s) | 6.68× faster (5.43× vs after `get_sync` 43.68 ms) |
+| `PoolStore::delete_many_sync` (2,048 blobs across 2 members, warm NVMe) | 26.06 ms | 24.12 ms | 1.08× faster (plus parallel multi-drive / cold-page prewarm) |
+
+All 77 `hashtree-lmdb` `pool::` unit tests pass.
+
 ## 2026-12-05 — Filesystem blob adapter (`hashtree-fs`) cross-platform optimization
 
 Profiled `FsBlobStore` (`hashtree-fs`) across single-blob, batch, metadata, directory-scan, pinning, and eviction workloads on macOS ARM64 (APFS), Linux x86_64 (ext4 and tmpfs), and Windows 11 x86_64 (NTFS).

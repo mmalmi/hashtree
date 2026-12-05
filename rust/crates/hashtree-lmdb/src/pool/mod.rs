@@ -32,8 +32,8 @@ pub use self::model::{
     PoolTemperatureReport,
 };
 use self::move_catalog::{
-    move_cleanup_state_key, move_state_key, rebuild_move_cleanup_member_index_txn,
-    validate_move_cleanup_member_index,
+    move_cleanup_member_index_is_complete_txn, move_cleanup_state_key, move_state_key,
+    rebuild_move_cleanup_member_index_txn, validate_move_cleanup_member_index,
 };
 pub use self::read_only::{
     ReadOnlyPoolCatalogAudit, ReadOnlyPoolManifestMember, ReadOnlyPoolManifestSnapshot,
@@ -334,41 +334,103 @@ impl PoolStore {
         if !controlled {
             let _ = env.clear_stale_readers();
         }
-        let (manifest_db, locations, by_member, pins, last_accessed, temperature_state) =
-            if controlled {
+        let (
+            manifest_db,
+            locations,
+            by_member,
+            pins,
+            last_accessed,
+            temperature_state,
+            needs_cleanup_rebuild,
+        ) = if controlled {
+            let rtxn = env.read_txn().map_err(map_heed)?;
+            let manifest_db: Database<Bytes, Bytes> =
+                open_required_catalog_database(&env, &rtxn, "manifest")?;
+            let locations: Database<Bytes, Bytes> =
+                open_required_catalog_database(&env, &rtxn, "locations")?;
+            let by_member: Database<Bytes, Unit> =
+                open_required_catalog_database(&env, &rtxn, "by_member")?;
+            let pins: Database<Bytes, Bytes> = open_required_catalog_database(&env, &rtxn, "pins")?;
+            let last_accessed: Database<Bytes, Bytes> =
+                open_required_catalog_database(&env, &rtxn, "last_accessed")?;
+            let temperature_state: Database<Bytes, Bytes> =
+                open_required_catalog_database(&env, &rtxn, "temperature_state")?;
+            let manifest_bytes = manifest_db
+                .get(&rtxn, MANIFEST_KEY)
+                .map_err(map_heed)?
+                .ok_or_else(|| StoreError::Other("pool manifest is missing".into()))?;
+            validate_controlled_manifest(
+                manifest_bytes,
+                config
+                    .expected_manifest_sha256
+                    .expect("controlled manifest identity checked above"),
+                &member_runtime_paths,
+            )?;
+            rtxn.commit().map_err(map_heed)?;
+            (
+                manifest_db,
+                locations,
+                by_member,
+                pins,
+                last_accessed,
+                temperature_state,
+                false,
+            )
+        } else {
+            // Fast path: open existing catalog databases inside a read transaction so
+            // reopens never block on an active catalog writer.
+            let opened = {
                 let rtxn = env.read_txn().map_err(map_heed)?;
-                let manifest_db: Database<Bytes, Bytes> =
-                    open_required_catalog_database(&env, &rtxn, "manifest")?;
-                let locations: Database<Bytes, Bytes> =
-                    open_required_catalog_database(&env, &rtxn, "locations")?;
-                let by_member: Database<Bytes, Unit> =
-                    open_required_catalog_database(&env, &rtxn, "by_member")?;
-                let pins: Database<Bytes, Bytes> =
-                    open_required_catalog_database(&env, &rtxn, "pins")?;
-                let last_accessed: Database<Bytes, Bytes> =
-                    open_required_catalog_database(&env, &rtxn, "last_accessed")?;
-                let temperature_state: Database<Bytes, Bytes> =
-                    open_required_catalog_database(&env, &rtxn, "temperature_state")?;
-                let manifest_bytes = manifest_db
-                    .get(&rtxn, MANIFEST_KEY)
-                    .map_err(map_heed)?
-                    .ok_or_else(|| StoreError::Other("pool manifest is missing".into()))?;
-                validate_controlled_manifest(
-                    manifest_bytes,
-                    config
-                        .expected_manifest_sha256
-                        .expect("controlled manifest identity checked above"),
-                    &member_runtime_paths,
-                )?;
+                let dbs = (
+                    env.open_database::<Bytes, Bytes>(&rtxn, Some("manifest"))
+                        .map_err(map_heed)?,
+                    env.open_database::<Bytes, Bytes>(&rtxn, Some("locations"))
+                        .map_err(map_heed)?,
+                    env.open_database::<Bytes, Unit>(&rtxn, Some("by_member"))
+                        .map_err(map_heed)?,
+                    env.open_database::<Bytes, Bytes>(&rtxn, Some("pins"))
+                        .map_err(map_heed)?,
+                    env.open_database::<Bytes, Bytes>(&rtxn, Some("last_accessed"))
+                        .map_err(map_heed)?,
+                    env.open_database::<Bytes, Bytes>(&rtxn, Some("temperature_state"))
+                        .map_err(map_heed)?,
+                );
+                let result = match dbs {
+                    (
+                        Some(manifest_db),
+                        Some(locations),
+                        Some(by_member),
+                        Some(pins),
+                        Some(last_accessed),
+                        Some(temperature_state),
+                    ) if manifest_db
+                        .get(&rtxn, MANIFEST_KEY)
+                        .map_err(map_heed)?
+                        .is_some() =>
+                    {
+                        let index_complete = move_cleanup_member_index_is_complete_txn(
+                            &temperature_state,
+                            &by_member,
+                            &rtxn,
+                        )?;
+                        Some((
+                            manifest_db,
+                            locations,
+                            by_member,
+                            pins,
+                            last_accessed,
+                            temperature_state,
+                            !index_complete,
+                        ))
+                    }
+                    _ => None,
+                };
                 rtxn.commit().map_err(map_heed)?;
-                (
-                    manifest_db,
-                    locations,
-                    by_member,
-                    pins,
-                    last_accessed,
-                    temperature_state,
-                )
+                result
+            };
+
+            if let Some(existing) = opened {
+                existing
             } else {
                 let mut wtxn = env.write_txn().map_err(map_heed)?;
                 let manifest_db = env
@@ -399,7 +461,21 @@ impl PoolStore {
                         .put(&mut wtxn, MANIFEST_KEY, bytes.as_slice())
                         .map_err(map_heed)?;
                 }
+                let cleanup_rebuild_started = Instant::now();
+                let cleanup_rebuild_count = rebuild_move_cleanup_member_index_txn(
+                    &temperature_state,
+                    &by_member,
+                    &mut wtxn,
+                )?;
+                let cleanup_rebuild_elapsed = cleanup_rebuild_started.elapsed();
                 wtxn.commit().map_err(map_heed)?;
+                if cleanup_rebuild_count > 0 || cleanup_rebuild_elapsed >= Duration::from_millis(10)
+                {
+                    eprintln!(
+                        "Pool cleanup ownership index rebuild: entries {cleanup_rebuild_count}, elapsed {} us",
+                        cleanup_rebuild_elapsed.as_micros()
+                    );
+                }
                 (
                     manifest_db,
                     locations,
@@ -407,15 +483,17 @@ impl PoolStore {
                     pins,
                     last_accessed,
                     temperature_state,
+                    false,
                 )
-            };
+            }
+        };
         if !controlled && env.info().map_size < map_size {
             unsafe { env.resize(map_size) }.map_err(map_heed)?;
         }
 
         if controlled {
             validate_move_cleanup_member_index(&temperature_state, &by_member, &env)?;
-        } else {
+        } else if needs_cleanup_rebuild {
             let mut wtxn = env.write_txn().map_err(map_heed)?;
             let cleanup_rebuild_started = Instant::now();
             let cleanup_rebuild_count =
@@ -1309,6 +1387,298 @@ impl PoolStore {
         Ok(data)
     }
 
+    /// Sync batched get preserving caller order, deduplicating repeated hashes,
+    /// resolving catalog locations in one pass, and reading verified payloads in
+    /// sorted per-member batches (in parallel across distinct members).
+    pub fn get_many_sync(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if hashes.len() == 1 {
+            return Ok(vec![self.get_sync(&hashes[0])?]);
+        }
+
+        let mut indexed: Vec<(Hash, usize)> = hashes
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(idx, hash)| (hash, idx))
+            .collect();
+        indexed.sort_unstable_by_key(|(hash, _)| *hash);
+
+        let mut unique: Vec<Hash> = Vec::with_capacity(indexed.len());
+        for (hash, _) in &indexed {
+            if unique.last() != Some(hash) {
+                unique.push(*hash);
+            }
+        }
+
+        let locations = self.lookup_sorted_locations(&unique)?;
+
+        // Determine per-entry member read order (single member for Stored/Pending,
+        // adaptive-ordered [primary, fallback] for Moving).
+        let mut candidate_order: Vec<[Option<PoolMemberId>; 2]> = vec![[None, None]; unique.len()];
+        let mut moving_indices = Vec::new();
+        for (u_idx, location) in locations.iter().enumerate() {
+            match *location {
+                Some(
+                    LocationRecord::Pending { member, .. } | LocationRecord::Stored { member, .. },
+                ) => {
+                    candidate_order[u_idx] = [Some(member), None];
+                }
+                Some(LocationRecord::Moving { source, target, .. }) => {
+                    candidate_order[u_idx] = [Some(target), Some(source)];
+                    moving_indices.push(u_idx);
+                }
+                None => {}
+            }
+        }
+        if !moving_indices.is_empty() {
+            let mut adaptive = self
+                .adaptive
+                .lock()
+                .map_err(|_| StoreError::Other("pool adaptive lock poisoned".into()))?;
+            for u_idx in moving_indices {
+                let mut pair = [
+                    candidate_order[u_idx][0].unwrap(),
+                    candidate_order[u_idx][1].unwrap(),
+                ];
+                adaptive.order_reads(&mut pair);
+                candidate_order[u_idx] = [Some(pair[0]), Some(pair[1])];
+            }
+        }
+
+        type BatchItem = (usize, Hash, LocationRecord);
+        type ReadOutcome = (
+            usize,
+            Hash,
+            LocationRecord,
+            Result<Option<Vec<u8>>, StoreError>,
+        );
+
+        let mut unique_values: Vec<Option<Vec<u8>>> = vec![None; unique.len()];
+        let mut errors: Vec<Option<StoreError>> = (0..unique.len()).map(|_| None).collect();
+        let mut pending_to_finalize: Vec<(Hash, LocationRecord)> = Vec::new();
+
+        for is_primary_pass in [true, false] {
+            let mut by_member: BTreeMap<PoolMemberId, Vec<BatchItem>> = BTreeMap::new();
+            for (u_idx, (&hash, location)) in unique.iter().zip(&locations).enumerate() {
+                if unique_values[u_idx].is_some() {
+                    continue;
+                }
+                let Some(location) = *location else {
+                    continue;
+                };
+                let candidate = if is_primary_pass {
+                    candidate_order[u_idx][0]
+                } else {
+                    candidate_order[u_idx][1]
+                };
+                if let Some(member_id) = candidate {
+                    by_member
+                        .entry(member_id)
+                        .or_default()
+                        .push((u_idx, hash, location));
+                }
+            }
+            if by_member.is_empty() {
+                break;
+            }
+
+            let read_member =
+                |member_id: PoolMemberId, items: Vec<BatchItem>| -> Vec<ReadOutcome> {
+                    let (store, gate) = match self.get_member_and_gate(member_id, false) {
+                        Ok(pair) => pair,
+                        Err(error) => {
+                            let msg = error.to_string();
+                            return items
+                                .into_iter()
+                                .map(|(idx, hash, loc)| {
+                                    (idx, hash, loc, Err(StoreError::Other(msg.clone())))
+                                })
+                                .collect();
+                        }
+                    };
+                    let _permit = match gate.acquire() {
+                        Ok(permit) => permit,
+                        Err(error) => {
+                            let msg = error.to_string();
+                            return items
+                                .into_iter()
+                                .map(|(idx, hash, loc)| {
+                                    (idx, hash, loc, Err(StoreError::Other(msg.clone())))
+                                })
+                                .collect();
+                        }
+                    };
+                    let member_hashes: Vec<Hash> = items.iter().map(|(_, h, _)| *h).collect();
+                    let started = Instant::now();
+                    let raw_values = match store.get_many_sync(&member_hashes) {
+                        Ok(values) => values,
+                        Err(error) => {
+                            self.record_read(member_id, started.elapsed(), false);
+                            let msg = error.to_string();
+                            return items
+                                .into_iter()
+                                .map(|(idx, hash, loc)| {
+                                    (idx, hash, loc, Err(StoreError::Other(msg.clone())))
+                                })
+                                .collect();
+                        }
+                    };
+
+                    // Verify SHA-256 across all returned payloads (in parallel for large batches).
+                    let verified: Vec<Result<Option<Vec<u8>>, StoreError>> =
+                        verify_batch_payloads(member_id, &member_hashes, raw_values);
+                    let all_ok = verified.iter().all(Result::is_ok);
+                    self.record_read(member_id, started.elapsed(), all_ok);
+
+                    items
+                        .into_iter()
+                        .zip(verified)
+                        .map(|((idx, hash, loc), outcome)| (idx, hash, loc, outcome))
+                        .collect()
+                };
+
+            let member_batches: Vec<(PoolMemberId, Vec<BatchItem>)> =
+                by_member.into_iter().collect();
+            let member_results = if member_batches.len() == 1 {
+                let (member_id, items) = member_batches.into_iter().next().unwrap();
+                vec![read_member(member_id, items)]
+            } else {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = member_batches
+                        .into_iter()
+                        .map(|(member_id, items)| {
+                            scope.spawn(move || read_member(member_id, items))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| handle.join().expect("pool get_many worker panicked"))
+                        .collect()
+                })
+            };
+
+            for batch_outcomes in member_results {
+                for (u_idx, hash, loc, outcome) in batch_outcomes {
+                    match outcome {
+                        Ok(Some(data)) => {
+                            unique_values[u_idx] = Some(data);
+                            errors[u_idx] = None;
+                            if matches!(loc, LocationRecord::Pending { .. }) {
+                                pending_to_finalize.push((hash, loc));
+                            }
+                            self.sample_temperature_access(hash, loc);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            errors[u_idx].get_or_insert(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (u_idx, error) in errors.into_iter().enumerate() {
+            if unique_values[u_idx].is_none() {
+                if let Some(error) = error {
+                    return Err(error);
+                }
+            }
+        }
+
+        for (hash, location) in pending_to_finalize {
+            self.finalize_pending(hash, location)?;
+        }
+
+        let mut out: Vec<Option<Vec<u8>>> = vec![None; hashes.len()];
+        let mut u_idx = 0usize;
+        let mut vals = unique_values.into_iter();
+        let mut current_val = vals.next().flatten();
+        for i in 0..indexed.len() {
+            let (hash, orig_idx) = indexed[i];
+            let next_same = indexed.get(i + 1).is_some_and(|(h, _)| *h == hash);
+            if next_same {
+                out[orig_idx] = current_val.clone();
+            } else {
+                out[orig_idx] = current_val.take();
+                u_idx += 1;
+                if u_idx < unique.len() {
+                    current_val = vals.next().flatten();
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    fn lookup_sorted_locations(
+        &self,
+        sorted_hashes: &[Hash],
+    ) -> Result<Vec<Option<LocationRecord>>, StoreError> {
+        if sorted_hashes.len() >= 128 {
+            type LocationChunk = Result<Vec<(usize, Option<LocationRecord>)>, StoreError>;
+            const LOOKUP_SLICE_LEN: usize = 16;
+            let workers = (sorted_hashes.len() / LOOKUP_SLICE_LEN).clamp(2, 64);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let chunks: Vec<LocationChunk> = std::thread::scope(|scope| {
+                let next = &next;
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        scope.spawn(move || {
+                            let rtxn = self.env.read_txn().map_err(map_heed)?;
+                            let mut local = Vec::new();
+                            loop {
+                                let start = next.fetch_add(LOOKUP_SLICE_LEN, Ordering::Relaxed);
+                                if start >= sorted_hashes.len() {
+                                    break;
+                                }
+                                let end = (start + LOOKUP_SLICE_LEN).min(sorted_hashes.len());
+                                for (offset, hash) in sorted_hashes[start..end].iter().enumerate() {
+                                    let loc = self
+                                        .locations
+                                        .get(&rtxn, hash)
+                                        .map_err(map_heed)?
+                                        .map(LocationRecord::decode)
+                                        .transpose()?;
+                                    local.push((start + offset, loc));
+                                }
+                            }
+                            Ok(local)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect()
+            });
+            let mut out = vec![None; sorted_hashes.len()];
+            for chunk in chunks {
+                for (idx, loc) in chunk? {
+                    out[idx] = loc;
+                }
+            }
+            return Ok(out);
+        }
+
+        let rtxn = self.env.read_txn().map_err(map_heed)?;
+        sorted_hashes
+            .iter()
+            .map(|hash| {
+                self.locations
+                    .get(&rtxn, hash)
+                    .map_err(map_heed)?
+                    .map(LocationRecord::decode)
+                    .transpose()
+            })
+            .collect()
+    }
+
     pub fn get_range_sync(
         &self,
         hash: &Hash,
@@ -1787,46 +2157,187 @@ impl PoolStore {
         Ok(deleted)
     }
 
-    /// Delete a batch with one transaction per affected member and one pool
-    /// catalog transaction.
+    /// Delete a batch with one transaction per affected member (in parallel across
+    /// distinct members) and one sorted, leaf-prewarmed pool catalog transaction.
     pub fn delete_many_sync(&self, hashes: &[Hash]) -> Result<usize, StoreError> {
         if hashes.is_empty() {
             return Ok(0);
         }
         let _coordination = self.acquire_delete_coordination_lock(false)?;
         self.require_deletes_unprotected()?;
-        let rtxn = self.env.read_txn().map_err(map_heed)?;
-        let mut seen = HashSet::with_capacity(hashes.len());
-        let mut located = Vec::new();
-        let mut by_member = HashMap::<PoolMemberId, Vec<Hash>>::new();
-        for hash in hashes {
-            if !seen.insert(*hash) {
-                continue;
-            }
-            let Some(encoded) = self.locations.get(&rtxn, hash).map_err(map_heed)? else {
+
+        let mut unique: Vec<Hash> = hashes.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+
+        let locations = self.lookup_sorted_locations(&unique)?;
+        let mut located: Vec<(Hash, LocationRecord)> = Vec::new();
+        let mut by_member = BTreeMap::<PoolMemberId, Vec<Hash>>::new();
+        for (hash, location) in unique.into_iter().zip(locations) {
+            let Some(location) = location else {
                 continue;
             };
-            let location = LocationRecord::decode(encoded)?;
             let (members, len) = location.members();
             for member in members.into_iter().take(len) {
-                by_member.entry(member).or_default().push(*hash);
+                by_member.entry(member).or_default().push(hash);
             }
-            located.push(*hash);
+            located.push((hash, location));
         }
-        drop(rtxn);
 
-        for (member, member_hashes) in by_member {
-            if let Ok(store) = self.get_member(member) {
-                let gate = self.member_gate(member, true)?;
-                let _permit = gate.acquire()?;
-                store.delete_many_sync(&member_hashes)?;
+        if located.is_empty() {
+            return Ok(0);
+        }
+
+        let delete_member =
+            |member: PoolMemberId, member_hashes: Vec<Hash>| -> Result<(), StoreError> {
+                if let Ok(store) = self.get_member(member) {
+                    let gate = self.member_gate(member, true)?;
+                    let _permit = gate.acquire()?;
+                    store.delete_many_sync(&member_hashes)?;
+                }
+                Ok(())
+            };
+
+        let member_batches: Vec<(PoolMemberId, Vec<Hash>)> = by_member.into_iter().collect();
+        if member_batches.len() == 1 {
+            let (member, member_hashes) = member_batches.into_iter().next().unwrap();
+            delete_member(member, member_hashes)?;
+        } else {
+            let results: Vec<Result<(), StoreError>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = member_batches
+                    .into_iter()
+                    .map(|(member, member_hashes)| {
+                        scope.spawn(move || delete_member(member, member_hashes))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect()
+            });
+            for result in results {
+                result?;
             }
+        }
+
+        // Prewarm catalog leaf pages before taking the write transaction so
+        // deletes commit monotonically without cold HDD faults.
+        if located.len() >= 128 {
+            const DELETE_PREWARM_SLICE_LEN: usize = 16;
+            let (pins_empty, last_accessed_empty) = {
+                let rtxn = self.env.read_txn().map_err(map_heed)?;
+                (
+                    self.pins.is_empty(&rtxn).map_err(map_heed)?,
+                    self.last_accessed.is_empty(&rtxn).map_err(map_heed)?,
+                )
+            };
+            let workers = (located.len() / DELETE_PREWARM_SLICE_LEN).clamp(2, 64);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let located_ref = &located;
+            std::thread::scope(|scope| {
+                let next = &next;
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        scope.spawn(move || -> Result<(), StoreError> {
+                            let rtxn = self.env.read_txn().map_err(map_heed)?;
+                            loop {
+                                let start =
+                                    next.fetch_add(DELETE_PREWARM_SLICE_LEN, Ordering::Relaxed);
+                                if start >= located_ref.len() {
+                                    break;
+                                }
+                                let end = (start + DELETE_PREWARM_SLICE_LEN).min(located_ref.len());
+                                let chunk = &located_ref[start..end];
+                                for &(hash, location) in chunk {
+                                    let (members, len) = location.members();
+                                    for member in members.into_iter().take(len) {
+                                        let _ = self
+                                            .by_member
+                                            .get(&rtxn, &member_hash_key(member, hash))
+                                            .map_err(map_heed)?;
+                                    }
+                                }
+                                if !last_accessed_empty {
+                                    for &(hash, _) in chunk {
+                                        let _ = self
+                                            .last_accessed
+                                            .get(&rtxn, &hash)
+                                            .map_err(map_heed)?;
+                                    }
+                                }
+                                if !pins_empty {
+                                    for &(hash, _) in chunk {
+                                        let _ = self.pins.get(&rtxn, &hash).map_err(map_heed)?;
+                                    }
+                                }
+                            }
+                            Ok(())
+                        })
+                    })
+                    .collect();
+                let mut first_err = None;
+                for handle in handles {
+                    if let Err(err) = handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    {
+                        first_err.get_or_insert(err);
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                Ok(())
+            })?;
         }
 
         let mut wtxn = self.env.write_txn().map_err(map_heed)?;
-        for hash in &located {
-            self.set_location_txn(&mut wtxn, *hash, None)?;
-            self.pins.delete(&mut wtxn, hash).map_err(map_heed)?;
+        let pins_empty = self.pins.is_empty(&wtxn).map_err(map_heed)?;
+        let last_accessed_empty = self.last_accessed.is_empty(&wtxn).map_err(map_heed)?;
+        let temperature_empty = self.temperature_state.is_empty(&wtxn).map_err(map_heed)?;
+
+        if temperature_empty {
+            let mut by_member_deletes = BTreeMap::<PoolMemberId, Vec<Hash>>::new();
+            for &(hash, _) in &located {
+                if let Some(encoded) = self.locations.get(&wtxn, &hash).map_err(map_heed)? {
+                    let previous = LocationRecord::decode(encoded)?;
+                    let (members, len) = previous.members();
+                    for member in members.into_iter().take(len) {
+                        by_member_deletes.entry(member).or_default().push(hash);
+                    }
+                    self.locations.delete(&mut wtxn, &hash).map_err(map_heed)?;
+                }
+            }
+            for (member, member_hashes) in by_member_deletes {
+                for hash in member_hashes {
+                    self.by_member
+                        .delete(&mut wtxn, &member_hash_key(member, hash))
+                        .map_err(map_heed)?;
+                }
+            }
+            if !last_accessed_empty {
+                for &(hash, _) in &located {
+                    self.last_accessed
+                        .delete(&mut wtxn, &hash)
+                        .map_err(map_heed)?;
+                }
+            }
+            if !pins_empty {
+                for &(hash, _) in &located {
+                    self.pins.delete(&mut wtxn, &hash).map_err(map_heed)?;
+                }
+            }
+        } else {
+            for &(hash, _) in &located {
+                self.set_location_txn(&mut wtxn, hash, None)?;
+                if !pins_empty {
+                    self.pins.delete(&mut wtxn, &hash).map_err(map_heed)?;
+                }
+            }
         }
         wtxn.commit().map_err(map_heed)?;
         Ok(located.len())
@@ -3152,6 +3663,83 @@ fn unix_timestamp_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+fn verify_batch_payloads(
+    member_id: PoolMemberId,
+    hashes: &[Hash],
+    raw_values: Vec<Option<Vec<u8>>>,
+) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+    const PARALLEL_VERIFY_THRESHOLD: usize = 32;
+    let verify_one = |hash: &Hash, value: Option<Vec<u8>>| -> Result<Option<Vec<u8>>, StoreError> {
+        match value {
+            Some(data) if sha256(&data) == *hash => Ok(Some(data)),
+            Some(_) => Err(StoreError::Other(format!(
+                "pool member {member_id} returned corrupt bytes"
+            ))),
+            None => Ok(None),
+        }
+    };
+
+    if hashes.len() < PARALLEL_VERIFY_THRESHOLD {
+        return hashes
+            .iter()
+            .zip(raw_values)
+            .map(|(hash, value)| verify_one(hash, value))
+            .collect();
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min((hashes.len() / 16).max(1));
+    if workers <= 1 {
+        return hashes
+            .iter()
+            .zip(raw_values)
+            .map(|(hash, value)| verify_one(hash, value))
+            .collect();
+    }
+
+    let chunk_size = hashes.len().div_ceil(workers);
+    let mut paired: Vec<(Hash, Option<Vec<u8>>)> = hashes.iter().copied().zip(raw_values).collect();
+    let mut chunks = Vec::with_capacity(workers);
+    while !paired.is_empty() {
+        let take = chunk_size.min(paired.len());
+        let rest = paired.split_off(take);
+        chunks.push(paired);
+        paired = rest;
+    }
+
+    let verified_chunks: Vec<Vec<Result<Option<Vec<u8>>, StoreError>>> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = chunks
+                .into_iter()
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .into_iter()
+                            .map(|(hash, value)| verify_one(&hash, value))
+                            .collect()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        });
+
+    let mut out = Vec::with_capacity(hashes.len());
+    for chunk in verified_chunks {
+        out.extend(chunk);
+    }
+    out
 }
 
 fn put_many_report(

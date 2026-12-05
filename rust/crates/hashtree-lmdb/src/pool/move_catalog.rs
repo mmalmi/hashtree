@@ -229,6 +229,41 @@ impl PoolStore {
     }
 }
 
+pub(super) fn move_cleanup_member_index_is_complete_txn(
+    temperature_state: &Database<Bytes, Bytes>,
+    by_member: &Database<Bytes, Unit>,
+    txn: &heed::RoTxn<'_>,
+) -> Result<bool, StoreError> {
+    if temperature_state.is_empty(txn).map_err(map_heed)? {
+        return Ok(true);
+    }
+    for item in temperature_state
+        .prefix_iter(txn, &[MOVE_CLEANUP_KEY_PREFIX])
+        .map_err(map_heed)?
+    {
+        let (key, value) = item.map_err(map_heed)?;
+        if key.len() != 33 {
+            return Err(StoreError::Other("invalid pool move-cleanup key".into()));
+        }
+        let hash: Hash = key[1..]
+            .try_into()
+            .map_err(|_| StoreError::Other("invalid pool move-cleanup hash".into()))?;
+        let LocationRecord::Moving { source, .. } = LocationRecord::decode(value)? else {
+            return Err(StoreError::Other(
+                "pool move-cleanup contains a non-moving record".into(),
+            ));
+        };
+        if by_member
+            .get(txn, &member_hash_key(source, hash))
+            .map_err(map_heed)?
+            .is_none()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn rebuild_move_cleanup_member_index_txn(
     temperature_state: &Database<Bytes, Bytes>,
     by_member: &Database<Bytes, Unit>,

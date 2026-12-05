@@ -2631,3 +2631,349 @@ fn put_many_optimistic_skips_last_accessed_when_configured() {
     assert!(pool.delete_sync(&items[0].0).expect("delete item"));
     assert_eq!(pool.get_sync(&items[0].0).expect("deleted get"), None);
 }
+
+#[test]
+#[ignore = "benchmark for PoolStore open contention, batch reads, and batch deletes"]
+fn measure_pool_open_batch_reads_and_deletes() {
+    use std::time::{Duration, Instant};
+
+    const COUNT: usize = 4096;
+    const BLOB_SIZE: usize = 16 * 1024;
+    let dir = TempDir::new().expect("tempdir");
+    let catalog = dir.path().join("catalog");
+    let member_a = dir.path().join("member-a");
+    let member_b = dir.path().join("member-b");
+    fs::create_dir_all(&catalog).unwrap();
+    fs::create_dir_all(&member_a).unwrap();
+    fs::create_dir_all(&member_b).unwrap();
+
+    let make_cfg = || {
+        let mut cfg = PoolStoreConfig::default();
+        cfg.temperature.enabled = false;
+        cfg
+    };
+
+    let pool = PoolStore::open(&catalog, make_cfg()).expect("open pool");
+    let mut cfg_a = PoolMemberConfig::new(member_a, 32 * 1024 * 1024);
+    cfg_a.map_size_bytes = 128 * 1024 * 1024;
+    pool.add_member(cfg_a).expect("add member_a");
+
+    let mut items = Vec::with_capacity(COUNT);
+    let mut hashes = Vec::with_capacity(COUNT);
+    for i in 0..COUNT {
+        let mut buf = vec![0u8; BLOB_SIZE];
+        buf[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        buf[BLOB_SIZE - 8..].copy_from_slice(&(i as u64 ^ 0x5a5a_5a5a).to_le_bytes());
+        let hash = sha256(&buf);
+        hashes.push(hash);
+        items.push((hash, buf));
+    }
+    assert_eq!(
+        pool.put_many_sync(&items[..COUNT / 2]).expect("seed a"),
+        COUNT / 2
+    );
+    let mut cfg_b = PoolMemberConfig::new(member_b, 128 * 1024 * 1024);
+    cfg_b.map_size_bytes = 128 * 1024 * 1024;
+    pool.add_member(cfg_b).expect("add member_b");
+    assert_eq!(
+        pool.put_many_sync(&items[COUNT / 2..]).expect("seed b"),
+        COUNT / 2
+    );
+    drop(items);
+    drop(pool);
+
+    // 1. Measure repeated opens on existing PoolStore.
+    let open_solo_start = Instant::now();
+    for _ in 0..20 {
+        let reopened = PoolStore::open(&catalog, make_cfg()).expect("reopen");
+        assert_eq!(reopened.stats().expect("stats").count, COUNT as u64);
+    }
+    let open_solo_ms = open_solo_start.elapsed().as_secs_f64() * 1000.0;
+
+    let pool = PoolStore::open(&catalog, make_cfg()).expect("reopen pool");
+
+    // 2. Measure PoolStore::open while another thread holds a catalog write_txn for 150ms.
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let open_under_writer_ms = std::thread::scope(|scope| {
+        let env = &pool.env;
+        let holder = scope.spawn(move || {
+            let _wtxn = env.write_txn().expect("hold catalog wtxn");
+            locked_tx.send(()).expect("signal locked");
+            std::thread::sleep(Duration::from_millis(150));
+        });
+        locked_rx.recv().expect("wait locked");
+        let started = Instant::now();
+        let reopened = PoolStore::open(&catalog, make_cfg()).expect("reopen while writer active");
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(reopened.stats().expect("stats").count, COUNT as u64);
+        holder.join().expect("writer join");
+        elapsed_ms
+    });
+
+    // 3. Measure sequential get_sync vs batched get_many_sync on 4096 x 16 KiB blobs (64 MiB).
+    let seq_get_start = Instant::now();
+    let mut total_bytes = 0usize;
+    for hash in &hashes {
+        total_bytes += pool.get_sync(hash).expect("get").expect("present").len();
+    }
+    let seq_get_ms = seq_get_start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(total_bytes, COUNT * BLOB_SIZE);
+
+    let batch_get_start = Instant::now();
+    let batch_values = pool.get_many_sync(&hashes).expect("get_many");
+    let batch_get_ms = batch_get_start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(
+        batch_values
+            .iter()
+            .map(|v| v.as_ref().expect("present").len())
+            .sum::<usize>(),
+        COUNT * BLOB_SIZE
+    );
+
+    // 4. Measure delete_many_sync of 2048 blobs spanning both members (interleaved indices).
+    let to_delete: Vec<Hash> = hashes.iter().step_by(2).copied().collect();
+    let del_start = Instant::now();
+    let deleted = pool.delete_many_sync(&to_delete).expect("delete_many");
+    let del_ms = del_start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(deleted, to_delete.len());
+
+    println!(
+        "POOL_BENCH open_20x_ms={open_solo_ms:.2} open_under_writer_ms={open_under_writer_ms:.2} seq_get_4096_ms={seq_get_ms:.2} batch_get_4096_ms={batch_get_ms:.2} delete_many_2048_ms={del_ms:.2}"
+    );
+}
+
+#[test]
+fn open_existing_pool_does_not_block_on_active_catalog_writer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let dir = TempDir::new().expect("tempdir");
+    let catalog = dir.path().join("catalog");
+    let member = dir.path().join("member");
+    fs::create_dir_all(&catalog).unwrap();
+    fs::create_dir_all(&member).unwrap();
+
+    let make_cfg = || {
+        let mut cfg = PoolStoreConfig::default();
+        cfg.temperature.enabled = false;
+        cfg
+    };
+
+    let pool = PoolStore::open(&catalog, make_cfg()).expect("open pool");
+    pool.add_member(PoolMemberConfig::new(member, 16 * 1024 * 1024))
+        .expect("add member");
+    let payload = b"lock-free pool reopen payload".to_vec();
+    let hash = sha256(&payload);
+    assert!(pool.put_sync(hash, &payload).expect("seed blob"));
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let timed_out = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let env = &pool.env;
+        let timed_out_ref = &timed_out;
+        let holder = scope.spawn(move || {
+            let _wtxn = env.write_txn().expect("hold catalog wtxn");
+            locked_tx.send(()).expect("signal locked");
+            if release_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                timed_out_ref.store(true, Ordering::Release);
+            }
+        });
+        locked_rx.recv().expect("wait locked");
+        let reopened = PoolStore::open(&catalog, make_cfg()).expect("reopen while writer active");
+        let reopened_while_locked = !timed_out.load(Ordering::Acquire);
+        let _ = release_tx.send(());
+        holder.join().expect("writer join");
+        assert!(
+            reopened_while_locked,
+            "PoolStore::open blocked until writer timed out"
+        );
+        assert_eq!(reopened.get_sync(&hash).expect("get"), Some(payload));
+    });
+}
+
+#[test]
+fn get_many_sync_preserves_order_duplicates_moving_fallback_pending_and_corruption() {
+    let dir = TempDir::new().expect("tempdir");
+    let catalog = dir.path().join("catalog");
+    let member_a = dir.path().join("member-a");
+    let member_b = dir.path().join("member-b");
+    fs::create_dir_all(&catalog).unwrap();
+    fs::create_dir_all(&member_a).unwrap();
+    fs::create_dir_all(&member_b).unwrap();
+
+    let mut cfg = PoolStoreConfig::default();
+    cfg.temperature.enabled = false;
+    let pool = PoolStore::open(&catalog, cfg).expect("open pool");
+    let mut cfg_a = PoolMemberConfig::new(member_a.clone(), 4 * 1024 * 1024);
+    cfg_a.map_size_bytes = 32 * 1024 * 1024;
+    let id_a = pool.add_member(cfg_a).expect("add member a");
+
+    let mut items_a = Vec::new();
+    for i in 0..80u32 {
+        let data = format!("member-a-blob-{i:04}").into_bytes();
+        items_a.push((sha256(&data), data));
+    }
+    assert_eq!(pool.put_many_sync(&items_a).expect("put a"), 80);
+
+    let mut cfg_b = PoolMemberConfig::new(member_b.clone(), 32 * 1024 * 1024);
+    cfg_b.map_size_bytes = 32 * 1024 * 1024;
+    let id_b = pool.add_member(cfg_b).expect("add member b");
+    // Put remaining items directly onto member_b via drain on a, then reactivate a.
+    pool.begin_drain(id_a).expect("drain a");
+    let mut items_b = Vec::new();
+    for i in 0..80u32 {
+        let data = format!("member-b-blob-{i:04}").into_bytes();
+        items_b.push((sha256(&data), data));
+    }
+    assert_eq!(pool.put_many_sync(&items_b).expect("put b"), 80);
+
+    // Mark items_a[0] as Moving(source=a, target=b) without copying to b -> pass-1 fallback must read from a.
+    let moving_hash = items_a[0].0;
+    let moving_size = items_a[0].1.len() as u64;
+    // Mark items_b[0] as Pending on b -> get_many_sync must read and finalize to Stored.
+    let pending_hash = items_b[0].0;
+    let pending_size = items_b[0].1.len() as u64;
+    {
+        let mut wtxn = pool.env.write_txn().expect("catalog wtxn");
+        pool.set_location_txn(
+            &mut wtxn,
+            moving_hash,
+            Some(LocationRecord::Moving {
+                source: id_a,
+                target: id_b,
+                size: moving_size,
+            }),
+        )
+        .expect("set moving");
+        pool.set_location_txn(
+            &mut wtxn,
+            pending_hash,
+            Some(LocationRecord::Pending {
+                member: id_b,
+                size: pending_size,
+            }),
+        )
+        .expect("set pending");
+        wtxn.commit().expect("commit catalog");
+    }
+
+    let missing = sha256(b"not-in-pool");
+    let mut query = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..80usize {
+        query.push(items_a[i].0);
+        expected.push(Some(items_a[i].1.clone()));
+        query.push(items_b[i].0);
+        expected.push(Some(items_b[i].1.clone()));
+        if i == 10 || i == 50 {
+            query.push(missing);
+            expected.push(None);
+            query.push(items_a[0].0); // duplicate moving hash
+            expected.push(Some(items_a[0].1.clone()));
+        }
+    }
+
+    let got = pool.get_many_sync(&query).expect("get_many");
+    assert_eq!(got, expected);
+
+    // Pending entry must have been finalized to Stored.
+    assert!(matches!(
+        pool.read_location(&pending_hash).expect("read loc"),
+        Some(LocationRecord::Stored { member, .. }) if member == id_b
+    ));
+
+    // Corrupt a single-copy blob on member_b and verify get_many_sync rejects it.
+    let corrupt_hash = items_b[1].0;
+    {
+        let store_b = pool.get_member(id_b).expect("member b");
+        let mut wtxn = store_b.env.write_txn().expect("member wtxn");
+        store_b
+            .blobs
+            .put(&mut wtxn, &corrupt_hash, b"corrupted bytes")
+            .expect("corrupt bytes");
+        wtxn.commit().expect("commit corrupt");
+    }
+    let err = pool
+        .get_many_sync(&[items_a[1].0, corrupt_hash])
+        .expect_err("corrupt blob must fail get_many_sync");
+    assert!(
+        err.to_string().contains("corrupt"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn delete_many_sync_multi_member_handles_duplicates_pins_and_missing() {
+    let dir = TempDir::new().expect("tempdir");
+    let catalog = dir.path().join("catalog");
+    let member_a = dir.path().join("member-a");
+    let member_b = dir.path().join("member-b");
+    fs::create_dir_all(&catalog).unwrap();
+    fs::create_dir_all(&member_a).unwrap();
+    fs::create_dir_all(&member_b).unwrap();
+
+    let mut cfg = PoolStoreConfig::default();
+    cfg.temperature.enabled = false;
+    let pool = PoolStore::open(&catalog, cfg).expect("open pool");
+    let mut cfg_a = PoolMemberConfig::new(member_a, 16 * 1024 * 1024);
+    cfg_a.map_size_bytes = 32 * 1024 * 1024;
+    let id_a = pool.add_member(cfg_a).expect("add a");
+
+    let items_a: Vec<(Hash, Vec<u8>)> = (0..100u32)
+        .map(|i| {
+            let data = format!("del-a-{i:04}").into_bytes();
+            (sha256(&data), data)
+        })
+        .collect();
+    assert_eq!(pool.put_many_sync(&items_a).expect("put a"), 100);
+
+    let mut cfg_b = PoolMemberConfig::new(member_b, 16 * 1024 * 1024);
+    cfg_b.map_size_bytes = 32 * 1024 * 1024;
+    pool.add_member(cfg_b).expect("add b");
+    pool.begin_drain(id_a).expect("drain a");
+
+    let items_b: Vec<(Hash, Vec<u8>)> = (0..100u32)
+        .map(|i| {
+            let data = format!("del-b-{i:04}").into_bytes();
+            (sha256(&data), data)
+        })
+        .collect();
+    assert_eq!(pool.put_many_sync(&items_b).expect("put b"), 100);
+
+    // Pin two items that will be deleted and one that will survive.
+    pool.pin_sync(&items_a[0].0).expect("pin a0");
+    pool.pin_sync(&items_b[0].0).expect("pin b0");
+    pool.pin_sync(&items_a[99].0).expect("pin a99");
+
+    // Delete 75 from a + 75 from b = 150 unique (> 128 prewarm threshold), with duplicates & misses.
+    let mut to_delete = Vec::new();
+    for i in (0..75).rev() {
+        to_delete.push(items_a[i].0);
+        to_delete.push(items_b[i].0);
+    }
+    to_delete.push(items_a[0].0); // duplicate
+    to_delete.push(sha256(b"never-stored"));
+
+    let deleted = pool.delete_many_sync(&to_delete).expect("delete_many");
+    assert_eq!(deleted, 150);
+    assert_eq!(pool.stats().expect("stats").count, 50);
+    assert_eq!(pool.pin_count_sync(&items_a[0].0).expect("pin a0"), 0);
+    assert_eq!(pool.pin_count_sync(&items_b[0].0).expect("pin b0"), 0);
+    assert_eq!(pool.pin_count_sync(&items_a[99].0).expect("pin a99"), 1);
+
+    // Remaining 25 from a and 25 from b must still read back cleanly.
+    let remaining: Vec<Hash> = items_a[75..]
+        .iter()
+        .chain(items_b[75..].iter())
+        .map(|(h, _)| *h)
+        .collect();
+    let got = pool.get_many_sync(&remaining).expect("get remaining");
+    assert!(got.iter().all(Option::is_some));
+
+    // Deleted hashes must be gone from both catalog and members.
+    let gone = pool
+        .get_many_sync(&[items_a[0].0, items_b[0].0, items_a[74].0, items_b[74].0])
+        .expect("get deleted");
+    assert!(gone.iter().all(Option::is_none));
+}
