@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::storage::HashtreeStore;
@@ -21,10 +22,29 @@ pub fn spawn_background_eviction_task_with_buckets(
     interval: Duration,
     context: &'static str,
 ) -> JoinHandle<()> {
+    spawn_background_eviction_task_with_buckets_until(
+        store,
+        buckets,
+        interval,
+        context,
+        Arc::new(Notify::new()),
+    )
+}
+
+pub fn spawn_background_eviction_task_with_buckets_until(
+    store: Arc<HashtreeStore>,
+    buckets: Option<Arc<hashtree_buckets::BucketManager>>,
+    interval: Duration,
+    context: &'static str,
+    shutdown: Arc<Notify>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         loop {
-            ticker.tick().await;
+            tokio::select! {
+                _ = shutdown.notified() => break,
+                _ = ticker.tick() => {}
+            }
             if let Some(buckets) = buckets.as_deref() {
                 match crate::storage_buckets::run_bucket_expiry_sweep(buckets, store.as_ref()) {
                     Ok(report) if !report.expired_grant_ids.is_empty() => {

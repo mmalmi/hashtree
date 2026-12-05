@@ -79,6 +79,7 @@ impl BackgroundServicesRuntime {
 struct EmbeddedServerRuntime {
     shutdown: Arc<Notify>,
     join: Option<JoinHandle<()>>,
+    eviction_join: Option<JoinHandle<()>>,
 }
 
 pub struct EmbeddedServerController {
@@ -87,10 +88,19 @@ pub struct EmbeddedServerController {
 
 impl EmbeddedServerController {
     pub fn new(shutdown: Arc<Notify>, join: JoinHandle<()>) -> Self {
+        Self::with_eviction(shutdown, join, None)
+    }
+
+    pub fn with_eviction(
+        shutdown: Arc<Notify>,
+        join: JoinHandle<()>,
+        eviction_join: Option<JoinHandle<()>>,
+    ) -> Self {
         Self {
             runtime: Mutex::new(Some(EmbeddedServerRuntime {
                 shutdown,
                 join: Some(join),
+                eviction_join,
             })),
         }
     }
@@ -111,6 +121,19 @@ impl EmbeddedServerController {
                 Err(_) => {
                     tracing::warn!("Timed out waiting for embedded server shutdown");
                     join.abort();
+                }
+            }
+        }
+        if let Some(mut eviction_join) = runtime.eviction_join.take() {
+            match tokio::time::timeout(std::time::Duration::from_secs(3), &mut eviction_join).await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!("Embedded eviction task ended with join error: {}", err)
+                }
+                Err(_) => {
+                    tracing::warn!("Timed out waiting for embedded eviction shutdown");
+                    eviction_join.abort();
                 }
             }
         }
@@ -790,24 +813,27 @@ pub async fn start_embedded(opts: EmbeddedDaemonOptions) -> Result<EmbeddedDaemo
         server = server.with_cors(cors);
     }
 
-    if store.is_pool_audit_read_only() {
-        tracing::warn!(
-            "Pool audit-serving read-only mode: embedded background eviction remains stopped"
-        );
-    } else {
-        crate::eviction::spawn_background_eviction_task_with_buckets(
-            Arc::clone(&store),
-            buckets.clone(),
-            BACKGROUND_EVICTION_INTERVAL,
-            "embedded daemon",
-        );
-    }
-
     let listener = TcpListener::bind(&opts.bind_address).await?;
     let local_addr = listener.local_addr()?;
     let actual_addr = format!("{}:{}", local_addr.ip(), local_addr.port());
 
     let server_shutdown = Arc::new(Notify::new());
+    let eviction_join = if store.is_pool_audit_read_only() {
+        tracing::warn!(
+            "Pool audit-serving read-only mode: embedded background eviction remains stopped"
+        );
+        None
+    } else {
+        Some(
+            crate::eviction::spawn_background_eviction_task_with_buckets_until(
+                Arc::clone(&store),
+                buckets.clone(),
+                BACKGROUND_EVICTION_INTERVAL,
+                "embedded daemon",
+                Arc::clone(&server_shutdown),
+            ),
+        )
+    };
     let server_shutdown_for_task = Arc::clone(&server_shutdown);
     let server_join = tokio::spawn(async move {
         if let Err(e) = server
@@ -819,7 +845,11 @@ pub async fn start_embedded(opts: EmbeddedDaemonOptions) -> Result<EmbeddedDaemo
             tracing::error!("Embedded daemon server error: {}", e);
         }
     });
-    let server_controller = Arc::new(EmbeddedServerController::new(server_shutdown, server_join));
+    let server_controller = Arc::new(EmbeddedServerController::with_eviction(
+        server_shutdown,
+        server_join,
+        eviction_join,
+    ));
     if let Some(controller) = background_services_controller.as_ref() {
         controller.apply_config(&config).await?;
     }
