@@ -3846,7 +3846,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-cli"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "anyhow",
  "async-trait",

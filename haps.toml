@@ -1,7 +1,7 @@
 # https://haps.hashtree.cc
 [package]
 name = "hashtree"
-version = "0.5.12"
+version = "0.5.13"
 target = "host"
 description = "Hashtree command-line tools"
 
