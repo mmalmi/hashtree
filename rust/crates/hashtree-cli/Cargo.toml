@@ -125,6 +125,7 @@ archive-io-diagnostics = []
 default = ["lmdb", "git-remote-wrapper"]
 bittorrent = ["dep:hashtree-bittorrent"]
 cashu = ["cashu-service/wallet"]
+cashu-simulation = ["cashu", "cashu-service/simulation"]
 s3 = ["dep:aws-sdk-s3", "dep:aws-config"]
 lmdb = ["dep:hashtree-lmdb"]
 fuse = ["dep:hashtree-fuse", "dep:fuser"]
@@ -135,7 +136,6 @@ experimental-decentralized-pubsub = []
 public-provider-stress = []
 
 [dev-dependencies]
-cashu-service = { workspace = true, default-features = false, features = ["wallet", "simulation"] }
 hashtree-paid-retrieval = { workspace = true, features = ["test-support"] }
 nvpn-fips-core = "=0.4.129"
 rcgen = "0.13"

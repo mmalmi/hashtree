@@ -10,7 +10,7 @@ mod command_tests;
 mod commands;
 mod config;
 pub mod credit;
-#[cfg(test)]
+#[cfg(all(test, feature = "cashu-simulation"))]
 pub(crate) mod durable_tests;
 mod http;
 mod spend_store;

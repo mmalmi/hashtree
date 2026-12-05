@@ -16,7 +16,7 @@ mod pooled_store;
 mod request_paths;
 mod root_read_relays;
 mod status_metrics;
-#[cfg(test)]
+#[cfg(all(test, feature = "cashu-simulation"))]
 mod storage_lease_tests;
 pub mod storage_leases;
 mod ui;

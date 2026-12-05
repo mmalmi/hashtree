@@ -219,13 +219,25 @@ run_rust_peripheral_gate() {
         -p hashtree-cashu-cli \
         -p tauri-plugin-hashtree-updater \
         --no-run || exit $?
+      cargo nextest run --locked \
+        -p hashtree-cli \
+        --features cashu-simulation \
+        --lib \
+        -E 'test(paid_retrieval::durable_tests::) | test(server::storage_lease_tests::)' \
+        --no-run || exit $?
     else
       ensure_test_fd_limit || exit $?
+      cargo build --locked -p hashtree-cashu-cli --bin htree-cashu || exit $?
       cargo nextest run --locked \
         -p hashtree-s3 \
         -p hashtree-ffi \
         -p hashtree-cashu-cli \
         -p tauri-plugin-hashtree-updater || exit $?
+      REQUIRE_HTREE_CASHU_BIN=1 cargo nextest run --locked \
+        -p hashtree-cli \
+        --features cashu-simulation \
+        --lib \
+        -E 'test(paid_retrieval::durable_tests::) | test(server::storage_lease_tests::)' || exit $?
     fi
   )
 }
