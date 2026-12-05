@@ -2,6 +2,42 @@
 
 This file records performance and behavior experiments without identifying data. Do not store pubkeys, secrets, IP addresses, private hostnames, exact private repo names, or raw content hashes here unless explicitly requested.
 
+## 2026-12-05 — `git-remote-htree` cold-cache archive verification & LMDB lock-free open / eviction / batch reads
+
+Investigated a multi-minute `U+` disk-I/O stall during `git push` between `Writing to local store` and `Uploading: 0/N` when concurrent local `htree` processes share an LMDB blob cache near its configured size cap.
+
+Root causes identified:
+- `git-remote-htree`'s `archive_hashes` walked every reachable block sequentially via `CachedStore::get`. On local LMDB cache misses (evicted older repo blocks), each missing block triggered a sequential HTTP `GET` followed by a single-blob `LmdbBlobStore::put_sync` write transaction (one APFS `F_FULLFSYNC` per blob plus synchronous eviction sweeps), stalling push verification and contending with concurrent LMDB writers.
+- `LmdbBlobStore::with_map_size_and_settings_mode` and `HashtreeStore` unconditionally opened an exclusive LMDB `write_txn` and called `create_database` on every open, blocking read-only commands whenever another writer held the environment write lock.
+- `LmdbBlobStore::evict_to_target` and `delete_many_sync` deleted in unsorted random hash order without parallel page prewarming, called `external_blob_path_in_txn` and `blobs.get` even when external blobs were disabled and `metadata` already held blob sizes, unconditionally touched `pins.delete`, and rewrote `stats` once per deleted blob.
+
+Changes applied:
+- **`hashtree-core` / `hashtree-lmdb` / `hashtree-cli`**:
+  - Added default `Store::has_many` and `Store::get_many` methods (implemented in `BufferedStore`, `LmdbBlobStore`, `LocalStore`, and `CachedStore`).
+  - Made `LmdbBlobStore` and `HashtreeStore` open existing named databases inside a `read_txn` fast path, acquiring a `write_txn` only when initializing missing databases.
+  - Switched `LmdbBlobStore::exists` and `mark_existing_hashes_in_db` to key-only `contains_raw_keys_without_data` probes, and implemented sorted parallel `get_many_sync`.
+  - Optimized `LmdbBlobStore::evict_to_target`, `delete_many_sync`, and `delete_blob_in_txn`: short-circuited `external_blob_path_in_txn` when external blobs are disabled, read `metadata` before falling back to `blobs.get`, skipped `pins.delete` when unpinned, sorted batches by hash with parallel leaf-page prewarming before acquiring `write_txn`, deleted `eviction_order` in ascending order, and coalesced `stats` updates to once per transaction.
+- **`git-remote-htree`**:
+  - Replaced sequential DFS in `archive_hashes` with bounded level-batched BFS using `CachedStore::prefetch_missing` (`POST /blob/batch` + batched `put_many` with 2,048-item / 16 MiB write batches and batched `local.has_many` filtering), batched `get_many` with parallel SHA-256 verification and `WalkContext::decode`, plus a 5 s silent-when-fast progress reporter.
+  - Sorted unconfirmed upload hashes and read upload windows via `store.get_many`.
+
+Before vs after (`--release`, macOS ARM64 APFS, loopback test Blossom server, single-threaded test runner):
+
+```sh
+cargo test --locked --release -p hashtree-lmdb --lib measure_open_evict_and_batch_reads -- --ignored --nocapture --test-threads=1
+cargo test --locked --release -p git-remote-htree --lib measure_archive_hashes_warm_and_cold_cache -- --ignored --nocapture --test-threads=1
+```
+
+| Workload | Before | After | Improvement |
+| --- | ---: | ---: | --- |
+| `git-remote-htree` cold-cache push (2,113 encrypted blocks, `/blob/batch`) | 11,101.0 ms (2,113 GETs, 0 batches) | 94.6 ms (1 GET, 17 batches) | 117× faster |
+| `git-remote-htree` warm-cache push (2,113 encrypted blocks, local LMDB) | 49.2 ms | 13.1 ms | 3.8× faster |
+| `git-remote-htree` cold-cache push (2,113 blocks, plain Blossom) | 16,195.7 ms | 4,310.6 ms | 3.8× faster |
+| `LmdbBlobStore::open` while writer holds 150 ms `write_txn` | 153.42 ms | 0.02 ms | Lock-free (no writer wait) |
+| `LmdbBlobStore::evict_to_target` (2,048 × 16 KiB blobs = 32 MiB) | 21.73 ms | 8.12 ms | 2.7× faster |
+| `LmdbBlobStore` 4,096 existence checks (`exists` vs `has_many_sync`) | 2.54 ms | 1.17 ms | 2.2× faster |
+| `LmdbBlobStore` 4,096 reads (`get_sync` vs `get_many_sync`, 64 MiB) | 10.36 ms | 1.48 ms | 7.0× faster |
+
 ## 2026-12-05 — P2P peer download & Blossom-unavailable fallback optimization (`hashtree-ts-runtime-v0.5.66`..`v0.5.68`)
 
 We profiled TypeScript P2P downloads over TCP/FIPS (both simulated WAN RTTs and real Chromium WebRTC `RTCDataChannel`) and `BlobRouter` + `BlossomStore` fallback when Blossom CDN servers are unavailable (empty, HTTP 503, network error, or blackholed/hanging) on macOS ARM64.

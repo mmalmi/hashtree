@@ -1810,23 +1810,51 @@ impl LmdbBlobStore {
             rtxn.commit().map_err(map_heed_error)?;
             (blobs, metadata, eviction_order, pins, stats, next_order)
         } else {
-            let mut wtxn = env.write_txn().map_err(map_heed_error)?;
-            let blobs = env
-                .create_database(&mut wtxn, Some("blobs"))
-                .map_err(map_heed_error)?;
-            let metadata = env
-                .create_database(&mut wtxn, Some("metadata"))
-                .map_err(map_heed_error)?;
-            let eviction_order = env
-                .create_database(&mut wtxn, Some("eviction_order"))
-                .map_err(map_heed_error)?;
-            let pins = env
-                .create_database(&mut wtxn, Some("pins"))
-                .map_err(map_heed_error)?;
-            let stats = env
-                .create_database(&mut wtxn, Some("stats"))
-                .map_err(map_heed_error)?;
-            wtxn.commit().map_err(map_heed_error)?;
+            let (blobs, metadata, eviction_order, pins, stats) = {
+                let rtxn = env.read_txn().map_err(map_heed_error)?;
+                let existing = (
+                    env.open_database(&rtxn, Some("blobs"))
+                        .map_err(map_heed_error)?,
+                    env.open_database(&rtxn, Some("metadata"))
+                        .map_err(map_heed_error)?,
+                    env.open_database(&rtxn, Some("eviction_order"))
+                        .map_err(map_heed_error)?,
+                    env.open_database(&rtxn, Some("pins"))
+                        .map_err(map_heed_error)?,
+                    env.open_database(&rtxn, Some("stats"))
+                        .map_err(map_heed_error)?,
+                );
+                rtxn.commit().map_err(map_heed_error)?;
+                match existing {
+                    (
+                        Some(blobs),
+                        Some(metadata),
+                        Some(eviction_order),
+                        Some(pins),
+                        Some(stats),
+                    ) => (blobs, metadata, eviction_order, pins, stats),
+                    _ => {
+                        let mut wtxn = env.write_txn().map_err(map_heed_error)?;
+                        let blobs = env
+                            .create_database(&mut wtxn, Some("blobs"))
+                            .map_err(map_heed_error)?;
+                        let metadata = env
+                            .create_database(&mut wtxn, Some("metadata"))
+                            .map_err(map_heed_error)?;
+                        let eviction_order = env
+                            .create_database(&mut wtxn, Some("eviction_order"))
+                            .map_err(map_heed_error)?;
+                        let pins = env
+                            .create_database(&mut wtxn, Some("pins"))
+                            .map_err(map_heed_error)?;
+                        let stats = env
+                            .create_database(&mut wtxn, Some("stats"))
+                            .map_err(map_heed_error)?;
+                        wtxn.commit().map_err(map_heed_error)?;
+                        (blobs, metadata, eviction_order, pins, stats)
+                    }
+                }
+            };
             let totals = Self::load_or_rebuild_totals(&env, metadata, pins, stats)?;
             let next_order = Self::load_or_initialize_next_order(&env, stats, totals.count > 0)?;
             (blobs, metadata, eviction_order, pins, stats, next_order)
@@ -2284,11 +2312,11 @@ impl LmdbBlobStore {
             return Ok(true);
         }
 
-        Ok(self
+        let present = self
             .blobs
-            .get(&rtxn, hash)
-            .map_err(|e| StoreError::Other(e.to_string()))?
-            .is_some())
+            .contains_raw_keys_without_data(&rtxn, &[hash.as_slice()])
+            .map_err(map_heed_error)?;
+        Ok(present.first().copied().unwrap_or(false))
     }
 
     fn mark_existing_hashes_in_db(
@@ -2304,16 +2332,59 @@ impl LmdbBlobStore {
             return Ok(());
         }
 
+        let mut pending_indices = Vec::new();
+        let mut pending_keys = Vec::new();
         for (index, hash) in sorted_hashes.iter().enumerate() {
-            if existing[index] {
-                continue;
+            if !existing[index] {
+                pending_indices.push(index);
+                pending_keys.push(hash.as_slice());
             }
-            if db.get(rtxn, hash).map_err(map_heed_error)?.is_some() {
+        }
+        if pending_keys.is_empty() {
+            return Ok(());
+        }
+        let present = db
+            .contains_raw_keys_without_data(rtxn, &pending_keys)
+            .map_err(map_heed_error)?;
+        for (index, is_present) in pending_indices.into_iter().zip(present) {
+            if is_present {
                 existing[index] = true;
             }
         }
 
         Ok(())
+    }
+
+    /// Check whether multiple hashes exist, preserving caller order.
+    pub fn has_many_sync(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut indexed: Vec<(Hash, usize)> = hashes
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, hash)| (hash, index))
+            .collect();
+        indexed.sort_unstable_by_key(|(hash, _)| *hash);
+
+        let mut unique_hashes = Vec::with_capacity(indexed.len());
+        for (hash, _) in &indexed {
+            if unique_hashes.last() != Some(hash) {
+                unique_hashes.push(*hash);
+            }
+        }
+
+        let unique_present = self.existing_hashes_in_sorted_candidates(&unique_hashes)?;
+        let mut results = vec![false; hashes.len()];
+        let mut unique_idx = 0usize;
+        for (hash, orig_index) in indexed {
+            while unique_hashes[unique_idx] != hash {
+                unique_idx += 1;
+            }
+            results[orig_index] = unique_present[unique_idx];
+        }
+        Ok(results)
     }
 
     /// Mark which sorted hashes already exist using bounded LMDB range scans.
@@ -3042,6 +3113,150 @@ impl LmdbBlobStore {
             return self.read_external_pack_blob(&pack_ref).map(Some);
         }
         Ok(Some(blob.to_vec()))
+    }
+
+    /// Sync batched get preserving caller order, reading unique hashes in
+    /// sorted LMDB key order and using parallel read transactions for large batches.
+    pub fn get_many_sync(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if hashes.len() == 1 {
+            return Ok(vec![self.get_sync(&hashes[0])?]);
+        }
+
+        let mut indexed: Vec<(Hash, usize)> = hashes
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, hash)| (hash, index))
+            .collect();
+        indexed.sort_unstable_by_key(|(hash, _)| *hash);
+
+        let mut unique_hashes = Vec::with_capacity(indexed.len());
+        for (hash, _) in &indexed {
+            if unique_hashes.last() != Some(hash) {
+                unique_hashes.push(*hash);
+            }
+        }
+
+        let read_slice = |slice: &[Hash]| -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+            let mut out = Vec::with_capacity(slice.len());
+            let mut external_pending: Vec<(usize, Hash, Option<u64>)> = Vec::new();
+            let mut pack_pending = Vec::new();
+            {
+                let rtxn = self
+                    .env
+                    .read_txn()
+                    .map_err(|e| StoreError::Other(e.to_string()))?;
+                for (local_idx, hash) in slice.iter().enumerate() {
+                    let Some(blob) = self
+                        .blobs
+                        .get(&rtxn, hash)
+                        .map_err(|e| StoreError::Other(e.to_string()))?
+                    else {
+                        out.push(None);
+                        continue;
+                    };
+                    if self.is_external_blob_ref(hash, blob) {
+                        let expected_size = self
+                            .metadata
+                            .get(&rtxn, hash)
+                            .map_err(|e| StoreError::Other(e.to_string()))?
+                            .map(Self::decode_blob_meta)
+                            .transpose()?
+                            .map(|meta| meta.size);
+                        out.push(None);
+                        external_pending.push((local_idx, *hash, expected_size));
+                    } else if let Some(pack_ref) = Self::decode_external_pack_ref(blob)? {
+                        out.push(None);
+                        pack_pending.push((local_idx, pack_ref));
+                    } else {
+                        out.push(Some(blob.to_vec()));
+                    }
+                }
+            }
+            for (local_idx, hash, expected_size) in external_pending {
+                out[local_idx] = Some(self.read_external_blob(&hash, expected_size)?);
+            }
+            for (local_idx, pack_ref) in pack_pending {
+                out[local_idx] = Some(self.read_external_pack_blob(&pack_ref)?);
+            }
+            Ok(out)
+        };
+
+        let mut unique_values: Vec<Option<Vec<u8>>> = if unique_hashes.len() >= 64 {
+            type IndexedBlobBatch = Vec<(usize, Option<Vec<u8>>)>;
+            const GET_MANY_SLICE_LEN: usize = 32;
+            let max_workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 16);
+            let workers = (unique_hashes.len() / GET_MANY_SLICE_LEN).clamp(2, max_workers);
+            let next = AtomicUsize::new(0);
+            let mut combined = vec![None; unique_hashes.len()];
+            let parts = std::thread::scope(|scope| -> Result<Vec<IndexedBlobBatch>, StoreError> {
+                let next = &next;
+                let unique_hashes = &unique_hashes;
+                let handles = (0..workers)
+                    .map(|_| {
+                        scope.spawn(move || -> Result<IndexedBlobBatch, StoreError> {
+                            let mut local = Vec::new();
+                            loop {
+                                let start = next.fetch_add(GET_MANY_SLICE_LEN, Ordering::Relaxed);
+                                if start >= unique_hashes.len() {
+                                    break;
+                                }
+                                let end = (start + GET_MANY_SLICE_LEN).min(unique_hashes.len());
+                                let values = read_slice(&unique_hashes[start..end])?;
+                                for (offset, value) in values.into_iter().enumerate() {
+                                    local.push((start + offset, value));
+                                }
+                            }
+                            Ok(local)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let mut all = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    all.push(
+                        handle
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
+                    );
+                }
+                Ok(all)
+            })?;
+            for part in parts {
+                for (idx, value) in part {
+                    combined[idx] = value;
+                }
+            }
+            combined
+        } else {
+            read_slice(&unique_hashes)?
+        };
+
+        let mut results = vec![None; hashes.len()];
+        let mut i = 0usize;
+        let mut unique_idx = 0usize;
+        while i < indexed.len() {
+            let hash = indexed[i].0;
+            while unique_hashes[unique_idx] != hash {
+                unique_idx += 1;
+            }
+            let mut j = i + 1;
+            while j < indexed.len() && indexed[j].0 == hash {
+                j += 1;
+            }
+            let value = unique_values[unique_idx].take();
+            for &(_, orig_index) in &indexed[i..j - 1] {
+                results[orig_index] = value.clone();
+            }
+            results[indexed[j - 1].1] = value;
+            i = j;
+        }
+        Ok(results)
     }
 
     /// Verify that every hash in `sorted_hashes` is committed and hashes to
@@ -3878,30 +4093,121 @@ impl LmdbBlobStore {
         Ok(existed)
     }
 
+    fn prewarm_hashes_for_delete(&self, sorted_hashes: &[Hash]) -> Result<(), StoreError> {
+        if sorted_hashes.len() < 128 {
+            return Ok(());
+        }
+        const PREWARM_SLICE_LEN: usize = 16;
+        let workers = (sorted_hashes.len() / PREWARM_SLICE_LEN).clamp(2, 64);
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let next = &next;
+            let handles = (0..workers)
+                .map(|_| {
+                    scope.spawn(move || -> Result<(), StoreError> {
+                        let rtxn = self.env.read_txn().map_err(map_heed_error)?;
+                        let has_pins = !self.pins.is_empty(&rtxn).map_err(map_heed_error)?;
+                        let mut keys = Vec::with_capacity(PREWARM_SLICE_LEN);
+                        loop {
+                            let start = next.fetch_add(PREWARM_SLICE_LEN, Ordering::Relaxed);
+                            if start >= sorted_hashes.len() {
+                                break;
+                            }
+                            let end = (start + PREWARM_SLICE_LEN).min(sorted_hashes.len());
+                            keys.clear();
+                            keys.extend(sorted_hashes[start..end].iter().map(|h| h.as_slice()));
+                            let _ = self
+                                .blobs
+                                .contains_raw_keys_without_data(&rtxn, &keys)
+                                .map_err(map_heed_error)?;
+                            let _ = self
+                                .metadata
+                                .contains_raw_keys_without_data(&rtxn, &keys)
+                                .map_err(map_heed_error)?;
+                            if has_pins {
+                                let _ = self
+                                    .pins
+                                    .contains_raw_keys_without_data(&rtxn, &keys)
+                                    .map_err(map_heed_error)?;
+                            }
+                        }
+                        Ok(())
+                    })
+                })
+                .collect::<Vec<_>>();
+            let mut first_err = None;
+            for handle in handles {
+                if let Err(err) = handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                {
+                    first_err.get_or_insert(err);
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            Ok(())
+        })
+    }
+
     /// Delete a batch in one LMDB transaction.
     pub fn delete_many_sync(&self, hashes: &[Hash]) -> Result<usize, StoreError> {
         if hashes.is_empty() {
             return Ok(0);
         }
+        let mut sorted_hashes = hashes.to_vec();
+        sorted_hashes.sort_unstable();
+        sorted_hashes.dedup();
+        self.prewarm_hashes_for_delete(&sorted_hashes)?;
+
         let mut wtxn = self
             .env
             .write_txn()
             .map_err(|e| StoreError::Other(e.to_string()))?;
-        let mut seen = HashSet::with_capacity(hashes.len());
+        let has_pins = !self
+            .pins
+            .is_empty(&wtxn)
+            .map_err(|e| StoreError::Other(e.to_string()))?;
         let mut external_paths = Vec::new();
+        let mut order_keys = Vec::new();
         let mut deleted = 0usize;
-        for hash in hashes {
-            if !seen.insert(*hash) {
-                continue;
-            }
+        let mut total_bytes_freed = 0u64;
+        let mut pinned_count_freed = 0u64;
+        let mut pinned_bytes_freed = 0u64;
+        for hash in &sorted_hashes {
             let external_path = self.external_blob_path_in_txn(&wtxn, hash)?;
-            let (existed, _) = self.delete_blob_in_txn(&mut wtxn, hash)?;
+            let (existed, bytes_freed, pinned_delta, pinned_bytes_delta, order_key) =
+                self.delete_blob_without_totals_in_txn(&mut wtxn, hash, !has_pins, false)?;
+            if let Some(order_key) = order_key {
+                order_keys.push(order_key);
+            }
             if existed {
                 deleted += 1;
+                total_bytes_freed = total_bytes_freed.saturating_add(bytes_freed);
+                pinned_count_freed = pinned_count_freed.saturating_add(pinned_delta);
+                pinned_bytes_freed = pinned_bytes_freed.saturating_add(pinned_bytes_delta);
                 if let Some(path) = external_path {
                     external_paths.push(path);
                 }
             }
+        }
+        order_keys.sort_unstable();
+        for order_key in &order_keys {
+            let _ = self
+                .eviction_order
+                .delete(&mut wtxn, order_key)
+                .map_err(|e| StoreError::Other(e.to_string()))?;
+        }
+        if deleted > 0 {
+            self.decrement_totals_in_txn(
+                &mut wtxn,
+                deleted as u64,
+                total_bytes_freed,
+                pinned_count_freed,
+                pinned_bytes_freed,
+            )
+            .map_err(|e| StoreError::Other(e.to_string()))?;
         }
         wtxn.commit()
             .map_err(|e| StoreError::Other(e.to_string()))?;
@@ -3975,11 +4281,14 @@ impl LmdbBlobStore {
         let mut freed_total = 0u64;
         let to_free = (current_bytes - target_bytes).min(evictable_bytes);
         let mut last_seen_key: Option<[u8; ORDER_KEY_BYTES]> = None;
-        let mut batch_cap = 256usize.min(EVICTION_BATCH_MAX_ITEMS);
-        let mut batch_keys: Vec<[u8; ORDER_KEY_BYTES]> = Vec::with_capacity(batch_cap);
+        let mut batch: Vec<([u8; ORDER_KEY_BYTES], Hash)> =
+            Vec::with_capacity(EVICTION_BATCH_MAX_ITEMS.min(256));
 
         while freed_total < to_free {
-            batch_keys.clear();
+            batch.clear();
+            let remaining_to_free = to_free - freed_total;
+            let batch_byte_limit = remaining_to_free.min(EVICTION_BATCH_TARGET_BYTES);
+            let mut estimated_bytes = 0u64;
             let mut exhausted = true;
             {
                 let after = last_seen_key;
@@ -3987,17 +4296,30 @@ impl LmdbBlobStore {
                     .env
                     .read_txn()
                     .map_err(|e| StoreError::Other(e.to_string()))?;
+                let has_pins = !self
+                    .pins
+                    .is_empty(&rtxn)
+                    .map_err(|e| StoreError::Other(e.to_string()))?;
                 let mut collect = |key: &[u8]| -> Result<bool, StoreError> {
                     let order_key: [u8; ORDER_KEY_BYTES] = key
                         .try_into()
                         .map_err(|_| StoreError::Other("invalid eviction order key".into()))?;
                     last_seen_key = Some(order_key);
                     let hash = Self::decode_hash_from_order_key(&order_key)?;
-                    if self.read_pin_count(&rtxn, &hash)? > 0 {
+                    if has_pins && self.read_pin_count(&rtxn, &hash)? > 0 {
                         return Ok(false);
                     }
-                    batch_keys.push(order_key);
-                    Ok(batch_keys.len() >= batch_cap)
+                    let est_size = self
+                        .metadata
+                        .get(&rtxn, &hash)
+                        .map_err(|e| StoreError::Other(e.to_string()))?
+                        .map(Self::decode_blob_meta)
+                        .transpose()?
+                        .map_or(0, |meta| meta.size);
+                    batch.push((order_key, hash));
+                    estimated_bytes = estimated_bytes.saturating_add(est_size);
+                    Ok(batch.len() >= EVICTION_BATCH_MAX_ITEMS
+                        || estimated_bytes >= batch_byte_limit)
                 };
 
                 if let Some(after) = after {
@@ -4029,69 +4351,156 @@ impl LmdbBlobStore {
                 }
             }
 
-            if batch_keys.is_empty() {
+            if batch.is_empty() {
                 break;
             }
 
-            let mut index = 0usize;
-            while freed_total < to_free && index < batch_keys.len() {
-                let mut wtxn = self
-                    .env
-                    .write_txn()
+            let mut sorted_indices: Vec<usize> = (0..batch.len()).collect();
+            sorted_indices.sort_unstable_by_key(|&idx| batch[idx].1);
+            if batch.len() >= 128 {
+                let mut sorted_hashes: Vec<Hash> =
+                    sorted_indices.iter().map(|&idx| batch[idx].1).collect();
+                sorted_hashes.dedup();
+                self.prewarm_hashes_for_delete(&sorted_hashes)?;
+            }
+
+            let mut wtxn = self
+                .env
+                .write_txn()
+                .map_err(|e| StoreError::Other(e.to_string()))?;
+            let has_pins = !self
+                .pins
+                .is_empty(&wtxn)
+                .map_err(|e| StoreError::Other(e.to_string()))?;
+            let mut batch_freed = 0u64;
+            let mut deleted_count = 0u64;
+            let mut batch_external_paths = Vec::new();
+            let mut order_keys_to_delete: Vec<[u8; ORDER_KEY_BYTES]> =
+                Vec::with_capacity(batch.len());
+
+            for idx in sorted_indices {
+                let (order_key, hash) = batch[idx];
+                if has_pins && self.read_pin_count(&wtxn, &hash)? > 0 {
+                    continue;
+                }
+
+                let external_path = self.external_blob_path_in_txn(&wtxn, &hash)?;
+                let (existed, bytes_freed, _, _, meta_order_key) =
+                    self.delete_blob_without_totals_in_txn(&mut wtxn, &hash, true, false)?;
+                order_keys_to_delete.push(order_key);
+                if let Some(meta_order_key) = meta_order_key {
+                    if meta_order_key != order_key {
+                        order_keys_to_delete.push(meta_order_key);
+                    }
+                }
+                if !existed {
+                    continue;
+                }
+
+                deleted_count = deleted_count.saturating_add(1);
+                batch_freed = batch_freed.saturating_add(bytes_freed);
+                if let Some(path) = external_path {
+                    batch_external_paths.push(path);
+                }
+            }
+
+            order_keys_to_delete.sort_unstable();
+            order_keys_to_delete.dedup();
+            for order_key in &order_keys_to_delete {
+                let _ = self
+                    .eviction_order
+                    .delete(&mut wtxn, order_key)
                     .map_err(|e| StoreError::Other(e.to_string()))?;
-                let mut batch_freed = 0u64;
-                let mut batch_items = 0usize;
-                let mut batch_external_paths = Vec::new();
-
-                while freed_total + batch_freed < to_free && index < batch_keys.len() {
-                    let order_key = &batch_keys[index];
-                    index += 1;
-
-                    let hash = Self::decode_hash_from_order_key(order_key)?;
-                    if self.read_pin_count(&wtxn, &hash)? > 0 {
-                        continue;
-                    }
-
-                    let external_path = self.external_blob_path_in_txn(&wtxn, &hash)?;
-                    let (_, bytes_freed) = self.delete_blob_in_txn(&mut wtxn, &hash)?;
-                    if bytes_freed == 0 {
-                        let _ = self
-                            .eviction_order
-                            .delete(&mut wtxn, order_key)
-                            .map_err(|e| StoreError::Other(e.to_string()))?;
-                        continue;
-                    }
-
-                    batch_freed = batch_freed.saturating_add(bytes_freed);
-                    batch_items += 1;
-                    if let Some(path) = external_path {
-                        batch_external_paths.push(path);
-                    }
-
-                    if batch_freed >= EVICTION_BATCH_TARGET_BYTES
-                        || batch_items >= EVICTION_BATCH_MAX_ITEMS
-                    {
-                        break;
-                    }
-                }
-
-                wtxn.commit()
+            }
+            if deleted_count > 0 {
+                self.decrement_totals_in_txn(&mut wtxn, deleted_count, batch_freed, 0, 0)
                     .map_err(|e| StoreError::Other(e.to_string()))?;
-                for path in batch_external_paths {
-                    self.remove_external_blob_file(Some(path));
-                }
-                if batch_freed > 0 {
-                    freed_total = freed_total.saturating_add(batch_freed);
-                }
+            }
+
+            wtxn.commit()
+                .map_err(|e| StoreError::Other(e.to_string()))?;
+            for path in batch_external_paths {
+                self.remove_external_blob_file(Some(path));
+            }
+            if batch_freed > 0 {
+                freed_total = freed_total.saturating_add(batch_freed);
             }
 
             if exhausted {
                 break;
             }
-            batch_cap = (batch_cap.saturating_mul(2)).min(EVICTION_BATCH_MAX_ITEMS);
         }
 
         Ok(freed_total)
+    }
+
+    fn delete_blob_without_totals_in_txn(
+        &self,
+        wtxn: &mut heed::RwTxn,
+        hash: &Hash,
+        known_unpinned: bool,
+        delete_eviction_order: bool,
+    ) -> Result<(bool, u64, u64, u64, Option<[u8; ORDER_KEY_BYTES]>), StoreError> {
+        let pin_count = if known_unpinned {
+            0
+        } else {
+            self.read_pin_count(wtxn, hash)?
+        };
+        let meta = self
+            .metadata
+            .get(wtxn, hash)
+            .map_err(|e| StoreError::Other(e.to_string()))?
+            .map(Self::decode_blob_meta)
+            .transpose()?;
+        let data_len = if meta.is_none() {
+            self.blobs
+                .get(wtxn, hash)
+                .map_err(|e| StoreError::Other(e.to_string()))?
+                .map(|data| data.len() as u64)
+        } else {
+            None
+        };
+
+        let existed = self
+            .blobs
+            .delete(wtxn, hash)
+            .map_err(|e| StoreError::Other(e.to_string()))?;
+        if meta.is_some() {
+            let _ = self
+                .metadata
+                .delete(wtxn, hash)
+                .map_err(|e| StoreError::Other(e.to_string()))?;
+        }
+        if pin_count > 0 {
+            let _ = self
+                .pins
+                .delete(wtxn, hash)
+                .map_err(|e| StoreError::Other(e.to_string()))?;
+        }
+        let meta_order_key = meta.map(|m| Self::encode_order_key(m.order, hash));
+        if delete_eviction_order {
+            if let Some(order_key) = meta_order_key.as_ref() {
+                let _ = self
+                    .eviction_order
+                    .delete(wtxn, order_key)
+                    .map_err(|e| StoreError::Other(e.to_string()))?;
+            }
+        }
+        let bytes_freed = meta.map(|m| m.size).or(data_len).unwrap_or(0);
+        let removed = existed || meta.is_some();
+        let pinned_count_delta = if removed && pin_count > 0 { 1 } else { 0 };
+        let pinned_bytes_delta = if removed && pin_count > 0 {
+            bytes_freed
+        } else {
+            0
+        };
+        Ok((
+            removed,
+            bytes_freed,
+            pinned_count_delta,
+            pinned_bytes_delta,
+            meta_order_key,
+        ))
     }
 
     fn delete_blob_in_txn(
@@ -4099,51 +4508,19 @@ impl LmdbBlobStore {
         wtxn: &mut heed::RwTxn,
         hash: &Hash,
     ) -> Result<(bool, u64), StoreError> {
-        let pin_count = self.read_pin_count(wtxn, hash)?;
-        let data_len = self
-            .blobs
-            .get(wtxn, hash)
-            .map_err(|e| StoreError::Other(e.to_string()))?
-            .map(|data| data.len() as u64);
-        let meta = self
-            .metadata
-            .get(wtxn, hash)
-            .map_err(|e| StoreError::Other(e.to_string()))?
-            .map(Self::decode_blob_meta)
-            .transpose()?;
-
-        let existed = self
-            .blobs
-            .delete(wtxn, hash)
-            .map_err(|e| StoreError::Other(e.to_string()))?;
-        let _ = self
-            .metadata
-            .delete(wtxn, hash)
-            .map_err(|e| StoreError::Other(e.to_string()))?;
-        let _ = self
-            .pins
-            .delete(wtxn, hash)
-            .map_err(|e| StoreError::Other(e.to_string()))?;
-        if let Some(meta) = meta {
-            let order_key = Self::encode_order_key(meta.order, hash);
-            let _ = self
-                .eviction_order
-                .delete(wtxn, &order_key)
-                .map_err(|e| StoreError::Other(e.to_string()))?;
-        }
-        let bytes_freed = meta.map(|m| m.size).or(data_len).unwrap_or(0);
-        if existed || meta.is_some() {
+        let (removed, bytes_freed, pinned_count_delta, pinned_bytes_delta, _) =
+            self.delete_blob_without_totals_in_txn(wtxn, hash, false, true)?;
+        if removed {
             self.decrement_totals_in_txn(
                 wtxn,
                 1,
                 bytes_freed,
-                u64::from(pin_count > 0),
-                if pin_count > 0 { bytes_freed } else { 0 },
+                pinned_count_delta,
+                pinned_bytes_delta,
             )
             .map_err(|e| StoreError::Other(e.to_string()))?;
         }
-
-        Ok((existed || meta.is_some(), bytes_freed))
+        Ok((removed, bytes_freed))
     }
 
     fn blob_size_in_txn(&self, txn: &heed::RoTxn, hash: &Hash) -> Result<Option<u64>, StoreError> {
@@ -4791,6 +5168,9 @@ impl LmdbBlobStore {
         txn: &heed::RoTxn,
         hash: &Hash,
     ) -> Result<Option<PathBuf>, StoreError> {
+        if self.external_blobs.is_none() {
+            return Ok(None);
+        }
         let Some(value) = self
             .blobs
             .get(txn, hash)
@@ -4925,6 +5305,10 @@ impl Store for LmdbBlobStore {
         self.get_sync(hash)
     }
 
+    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        self.get_many_sync(hashes)
+    }
+
     async fn get_range(
         &self,
         hash: &Hash,
@@ -4940,6 +5324,10 @@ impl Store for LmdbBlobStore {
 
     async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
         self.exists(hash)
+    }
+
+    async fn has_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        self.has_many_sync(hashes)
     }
 
     async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {
@@ -6763,5 +7151,262 @@ mod tests {
             }
             other => panic!("unknown helper mode: {other}"),
         }
+    }
+
+    #[test]
+    #[ignore = "benchmark for LMDB open contention, eviction, and batch reads"]
+    fn measure_open_evict_and_batch_reads() {
+        use std::time::{Duration, Instant};
+
+        const COUNT: usize = 4096;
+        const BLOB_SIZE: usize = 16 * 1024;
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("blobs");
+        let store = LmdbBlobStore::new(&path).expect("create store");
+
+        let mut items = Vec::with_capacity(COUNT);
+        let mut hashes = Vec::with_capacity(COUNT);
+        for i in 0..COUNT {
+            let mut buf = vec![0u8; BLOB_SIZE];
+            buf[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            buf[BLOB_SIZE - 8..].copy_from_slice(&(i as u64 ^ 0x5a5a_5a5a).to_le_bytes());
+            let hash = sha256(&buf);
+            hashes.push(hash);
+            items.push((hash, buf));
+        }
+        store.put_many_sync(&items).expect("seed blobs");
+        drop(items);
+        drop(store);
+
+        // 1. Measure repeated opens on existing store (solo, cold reopen each time).
+        let open_solo_start = Instant::now();
+        for _ in 0..20 {
+            let reopened = LmdbBlobStore::new(&path).expect("reopen");
+            assert_eq!(reopened.stats().expect("stats").count, COUNT);
+        }
+        let open_solo_ms = open_solo_start.elapsed().as_secs_f64() * 1000.0;
+
+        let store = LmdbBlobStore::new(&path).expect("reopen store");
+
+        // 2. Measure open while another thread holds an LMDB write_txn for 150ms.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::scope(|scope| {
+            let env = &store.env;
+            let holder = scope.spawn(move || {
+                let _wtxn = env.write_txn().expect("hold wtxn");
+                locked_tx.send(()).expect("signal locked");
+                std::thread::sleep(Duration::from_millis(150));
+            });
+            locked_rx.recv().expect("wait locked");
+            let open_contended_start = Instant::now();
+            let reopened = LmdbBlobStore::new(&path).expect("reopen while writer active");
+            let open_contended_ms = open_contended_start.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(reopened.stats().expect("stats").count, COUNT);
+            holder.join().expect("writer join");
+            open_contended_ms
+        });
+
+        // 3. Measure sequential vs batched exists & get on 4096 hashes.
+        let seq_has_start = Instant::now();
+        let mut found = 0usize;
+        for hash in &hashes {
+            if store.exists(hash).expect("exists") {
+                found += 1;
+            }
+        }
+        let seq_has_ms = seq_has_start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(found, COUNT);
+
+        let batch_has_start = Instant::now();
+        let batch_present = store.has_many_sync(&hashes).expect("has_many");
+        let batch_has_ms = batch_has_start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(batch_present.iter().filter(|&&b| b).count(), COUNT);
+
+        let seq_get_start = Instant::now();
+        let mut total_bytes = 0usize;
+        for hash in &hashes {
+            total_bytes += store.get_sync(hash).expect("get").expect("present").len();
+        }
+        let seq_get_ms = seq_get_start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(total_bytes, COUNT * BLOB_SIZE);
+
+        let batch_get_start = Instant::now();
+        let batch_values = store.get_many_sync(&hashes).expect("get_many");
+        let batch_get_ms = batch_get_start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(
+            batch_values
+                .iter()
+                .map(|v| v.as_ref().expect("present").len())
+                .sum::<usize>(),
+            COUNT * BLOB_SIZE
+        );
+
+        // 4. Measure evict_to_target (evicting half the store = 2048 blobs = 32 MiB).
+        let current = store.total_bytes().expect("total bytes");
+        let target = current / 2;
+        let evict_start = Instant::now();
+        let freed = store.evict_to_target(current, target).expect("evict");
+        let evict_ms = evict_start.elapsed().as_secs_f64() * 1000.0;
+        assert!(freed >= current - target);
+
+        // 5. Measure delete_many_sync on remaining 2048 blobs.
+        let remaining: Vec<Hash> = store.list().expect("list");
+        let del_start = Instant::now();
+        let deleted = store.delete_many_sync(&remaining).expect("delete_many");
+        let del_ms = del_start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(deleted, remaining.len());
+
+        println!(
+            "LMDB_BENCH open_20x_ms={open_solo_ms:.2} open_under_writer_ms={writer:.2} seq_has_4096_ms={seq_has_ms:.2} batch_has_4096_ms={batch_has_ms:.2} seq_get_4096_ms={seq_get_ms:.2} batch_get_4096_ms={batch_get_ms:.2} evict_2048_ms={evict_ms:.2} delete_many_2048_ms={del_ms:.2}"
+        );
+    }
+
+    #[test]
+    fn open_existing_store_does_not_block_on_active_writer() {
+        use std::time::{Duration, Instant};
+
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("blobs");
+        let store = LmdbBlobStore::new(&path).expect("create store");
+        let data = b"hello lock-free open".to_vec();
+        let hash = sha256(&data);
+        store.put_sync(hash, &data).expect("seed blob");
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let elapsed = std::thread::scope(|scope| {
+            let env = &store.env;
+            let holder = scope.spawn(move || {
+                let _wtxn = env.write_txn().expect("hold write txn");
+                locked_tx.send(()).expect("signal locked");
+                std::thread::sleep(Duration::from_millis(150));
+            });
+            locked_rx.recv().expect("wait locked");
+            let started = Instant::now();
+            let reopened = LmdbBlobStore::new(&path).expect("reopen while writer active");
+            let elapsed = started.elapsed();
+            assert_eq!(reopened.get_sync(&hash).expect("get"), Some(data));
+            holder.join().expect("join writer");
+            elapsed
+        });
+
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "reopening an existing LMDB store blocked on an active writer: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn has_many_and_get_many_preserve_order_duplicates_and_missing() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = LmdbBlobStore::new(dir.path().join("blobs")).expect("create store");
+
+        let mut items = Vec::new();
+        for i in 0..96u32 {
+            let bytes = format!("blob-item-{i:04}").into_bytes();
+            let hash = sha256(&bytes);
+            items.push((hash, bytes));
+        }
+        store.put_many_sync(&items).expect("seed");
+
+        let missing_a = sha256(b"missing-a");
+        let missing_b = sha256(b"missing-b");
+        let query = vec![
+            items[70].0,
+            missing_a,
+            items[3].0,
+            items[70].0,
+            items[95].0,
+            missing_b,
+            items[0].0,
+        ];
+        // Also test parallel path (>= 64 unique hashes).
+        let mut big_query: Vec<Hash> = items.iter().map(|(h, _)| *h).rev().collect();
+        big_query.push(missing_a);
+        big_query.push(items[5].0);
+
+        assert_eq!(
+            store.has_many_sync(&query).expect("small has_many"),
+            vec![true, false, true, true, true, false, true]
+        );
+        let small_got = store.get_many_sync(&query).expect("small get_many");
+        assert_eq!(small_got[0].as_deref(), Some(items[70].1.as_slice()));
+        assert_eq!(small_got[1], None);
+        assert_eq!(small_got[2].as_deref(), Some(items[3].1.as_slice()));
+        assert_eq!(small_got[3].as_deref(), Some(items[70].1.as_slice()));
+        assert_eq!(small_got[4].as_deref(), Some(items[95].1.as_slice()));
+        assert_eq!(small_got[5], None);
+        assert_eq!(small_got[6].as_deref(), Some(items[0].1.as_slice()));
+
+        let big_present = store.has_many_sync(&big_query).expect("big has_many");
+        assert_eq!(big_present.len(), big_query.len());
+        assert!(big_present[..96].iter().all(|&p| p));
+        assert!(!big_present[96]);
+        assert!(big_present[97]);
+
+        let big_got = store.get_many_sync(&big_query).expect("big get_many");
+        assert_eq!(big_got[0].as_deref(), Some(items[95].1.as_slice()));
+        assert_eq!(big_got[95].as_deref(), Some(items[0].1.as_slice()));
+        assert_eq!(big_got[96], None);
+        assert_eq!(big_got[97].as_deref(), Some(items[5].1.as_slice()));
+    }
+
+    #[test]
+    fn evict_to_target_preserves_fifo_pins_and_totals_across_large_batch() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = LmdbBlobStore::new(dir.path().join("blobs")).expect("create store");
+
+        let mut hashes = Vec::new();
+        let mut items = Vec::new();
+        for i in 0..320u32 {
+            let mut bytes = vec![0u8; 4096];
+            bytes[..4].copy_from_slice(&i.to_le_bytes());
+            let hash = sha256(&bytes);
+            hashes.push(hash);
+            items.push((hash, bytes));
+        }
+        // Insert older cohort first, then newer cohort, so eviction_order strictly
+        // separates the two cohorts even though put_many sorts within each batch.
+        store
+            .put_many_sync(&items[..162])
+            .expect("seed older batch");
+        store
+            .put_many_sync(&items[162..])
+            .expect("seed newer batch");
+
+        // Pin two blobs in the older cohort so FIFO eviction must skip them and preserve pinned stats.
+        store.pin_sync(&hashes[0]).expect("pin 0");
+        store.pin_sync(&hashes[5]).expect("pin 5");
+
+        let before = store.stats().expect("stats before");
+        assert_eq!(before.count, 320);
+        assert_eq!(before.pinned_count, 2);
+        assert_eq!(before.pinned_bytes, 2 * 4096);
+
+        // Evict half (160 blobs = 640 KiB).
+        let freed = store
+            .evict_to_target(before.total_bytes, 160 * 4096)
+            .expect("evict");
+        assert_eq!(freed, 160 * 4096);
+
+        let after = store.stats().expect("stats after");
+        assert_eq!(after.count, 160);
+        assert_eq!(after.total_bytes, 160 * 4096);
+        assert_eq!(after.pinned_count, 2);
+        assert_eq!(after.pinned_bytes, 2 * 4096);
+
+        // Pinned early blobs remain; oldest 160 unpinned blobs were evicted; newest 158 remain.
+        assert!(store.exists(&hashes[0]).expect("pinned 0"));
+        assert!(store.exists(&hashes[5]).expect("pinned 5"));
+        assert!(!store.exists(&hashes[1]).expect("evicted 1"));
+        assert!(!store.exists(&hashes[161]).expect("evicted 161"));
+        assert!(store.exists(&hashes[162]).expect("retained 162"));
+        assert!(store.exists(&hashes[319]).expect("retained 319"));
+
+        // Secondary DB entry counts must stay exact.
+        let rtxn = store.env.read_txn().expect("rtxn");
+        assert_eq!(store.blobs.len(&rtxn).expect("blobs len"), 160);
+        assert_eq!(store.metadata.len(&rtxn).expect("meta len"), 160);
+        assert_eq!(store.eviction_order.len(&rtxn).expect("order len"), 160);
+        assert_eq!(store.pins.len(&rtxn).expect("pins len"), 2);
     }
 }

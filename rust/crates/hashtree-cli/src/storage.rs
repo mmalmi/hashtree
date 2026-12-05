@@ -2787,27 +2787,114 @@ impl HashtreeStore {
             unsafe { env.resize(metadata_map_size) }?;
         }
 
-        let mut wtxn = env.write_txn()?;
-        let pins = env.create_database(&mut wtxn, Some("pins"))?;
-        let pinned_refs = env.create_database(&mut wtxn, Some("pinned_refs"))?;
-        let tracked_authors = env.create_database(&mut wtxn, Some("tracked_authors"))?;
-        let blob_owners = env.create_database(&mut wtxn, Some("blob_owners"))?;
-        let pubkey_blobs = env.create_database(&mut wtxn, Some("pubkey_blobs"))?;
-        let pubkey_blob_index = env.create_database(&mut wtxn, Some("pubkey_blob_index"))?;
-        let pubkey_blob_timeline = env.create_database(&mut wtxn, Some("pubkey_blob_timeline"))?;
-        if pubkey_blob_timeline
-            .get(&wtxn, pubkey_timeline::TIMELINE_READY_KEY)?
-            .is_none()
-            && pubkey_blobs.is_empty(&wtxn)?
-            && pubkey_blob_index.is_empty(&wtxn)?
-        {
-            pubkey_blob_timeline.put(&mut wtxn, pubkey_timeline::TIMELINE_READY_KEY, &b"1"[..])?;
-        }
-        let tree_meta = env.create_database(&mut wtxn, Some("tree_meta"))?;
-        let blob_trees = env.create_database(&mut wtxn, Some("blob_trees"))?;
-        let tree_refs = env.create_database(&mut wtxn, Some("tree_refs"))?;
-        let cached_roots = env.create_database(&mut wtxn, Some("cached_roots"))?;
-        wtxn.commit()?;
+        let (
+            pins,
+            pinned_refs,
+            tracked_authors,
+            blob_owners,
+            pubkey_blobs,
+            pubkey_blob_index,
+            pubkey_blob_timeline,
+            tree_meta,
+            blob_trees,
+            tree_refs,
+            cached_roots,
+        ) = {
+            let rtxn = env.read_txn()?;
+            let opened = (
+                env.open_database(&rtxn, Some("pins"))?,
+                env.open_database(&rtxn, Some("pinned_refs"))?,
+                env.open_database(&rtxn, Some("tracked_authors"))?,
+                env.open_database(&rtxn, Some("blob_owners"))?,
+                env.open_database(&rtxn, Some("pubkey_blobs"))?,
+                env.open_database(&rtxn, Some("pubkey_blob_index"))?,
+                env.open_database(&rtxn, Some("pubkey_blob_timeline"))?,
+                env.open_database(&rtxn, Some("tree_meta"))?,
+                env.open_database(&rtxn, Some("blob_trees"))?,
+                env.open_database(&rtxn, Some("tree_refs"))?,
+                env.open_database(&rtxn, Some("cached_roots"))?,
+            );
+            let timeline_needs_init = match (&opened.4, &opened.5, &opened.6) {
+                (Some(pb), Some(pbi), Some(pbt)) => {
+                    pbt.get(&rtxn, pubkey_timeline::TIMELINE_READY_KEY)?
+                        .is_none()
+                        && pb.is_empty(&rtxn)?
+                        && pbi.is_empty(&rtxn)?
+                }
+                _ => true,
+            };
+            rtxn.commit()?;
+            match opened {
+                (
+                    Some(pins),
+                    Some(pinned_refs),
+                    Some(tracked_authors),
+                    Some(blob_owners),
+                    Some(pubkey_blobs),
+                    Some(pubkey_blob_index),
+                    Some(pubkey_blob_timeline),
+                    Some(tree_meta),
+                    Some(blob_trees),
+                    Some(tree_refs),
+                    Some(cached_roots),
+                ) if !timeline_needs_init => (
+                    pins,
+                    pinned_refs,
+                    tracked_authors,
+                    blob_owners,
+                    pubkey_blobs,
+                    pubkey_blob_index,
+                    pubkey_blob_timeline,
+                    tree_meta,
+                    blob_trees,
+                    tree_refs,
+                    cached_roots,
+                ),
+                _ => {
+                    let mut wtxn = env.write_txn()?;
+                    let pins = env.create_database(&mut wtxn, Some("pins"))?;
+                    let pinned_refs = env.create_database(&mut wtxn, Some("pinned_refs"))?;
+                    let tracked_authors =
+                        env.create_database(&mut wtxn, Some("tracked_authors"))?;
+                    let blob_owners = env.create_database(&mut wtxn, Some("blob_owners"))?;
+                    let pubkey_blobs = env.create_database(&mut wtxn, Some("pubkey_blobs"))?;
+                    let pubkey_blob_index =
+                        env.create_database(&mut wtxn, Some("pubkey_blob_index"))?;
+                    let pubkey_blob_timeline =
+                        env.create_database(&mut wtxn, Some("pubkey_blob_timeline"))?;
+                    if pubkey_blob_timeline
+                        .get(&wtxn, pubkey_timeline::TIMELINE_READY_KEY)?
+                        .is_none()
+                        && pubkey_blobs.is_empty(&wtxn)?
+                        && pubkey_blob_index.is_empty(&wtxn)?
+                    {
+                        pubkey_blob_timeline.put(
+                            &mut wtxn,
+                            pubkey_timeline::TIMELINE_READY_KEY,
+                            &b"1"[..],
+                        )?;
+                    }
+                    let tree_meta = env.create_database(&mut wtxn, Some("tree_meta"))?;
+                    let blob_trees = env.create_database(&mut wtxn, Some("blob_trees"))?;
+                    let tree_refs = env.create_database(&mut wtxn, Some("tree_refs"))?;
+                    let cached_roots = env.create_database(&mut wtxn, Some("cached_roots"))?;
+                    wtxn.commit()?;
+                    (
+                        pins,
+                        pinned_refs,
+                        tracked_authors,
+                        blob_owners,
+                        pubkey_blobs,
+                        pubkey_blob_index,
+                        pubkey_blob_timeline,
+                        tree_meta,
+                        blob_trees,
+                        tree_refs,
+                        cached_roots,
+                    )
+                }
+            }
+        };
 
         // Intentionally keep the raw blob backend unbounded here. HashtreeStore
         // owns quota policy above this layer, where it can coordinate eviction

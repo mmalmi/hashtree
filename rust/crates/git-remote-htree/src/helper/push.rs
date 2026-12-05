@@ -479,44 +479,144 @@ fn split_pending_upload_batches(
     batches
 }
 
-async fn archive_hashes<S: Store>(
-    tree: &HashTree<S>,
+async fn archive_hashes(
+    tree: &HashTree<super::cached_store::CachedStore>,
     root: hashtree_core::Cid,
+    concurrency: usize,
 ) -> Result<HashSet<[u8; 32]>> {
     use hashtree_core::tree_walk::{child_cid, WalkContext};
+    use std::borrow::Cow;
+
+    const ARCHIVE_PREFETCH_WAVE: usize = 2048;
+    const ARCHIVE_DECODE_CHUNK: usize = 256;
 
     let store = tree.get_store();
+    let prefetch_concurrency = concurrency.max(16);
     let mut hashes = HashSet::new();
     let mut visited = HashSet::new();
-    let mut pending = vec![(root, WalkContext::Directory)];
-    while let Some((cid, context)) = pending.pop() {
-        if !visited.insert((cid.hash, cid.key, context)) {
-            continue;
-        }
-        let data = store.get(&cid.hash).await?.with_context(|| {
-            format!(
-                "required archive block {} is unavailable",
-                hex::encode(cid.hash)
-            )
-        })?;
-        hashes.insert(cid.hash);
-        if let Some(node) = context.decode(&cid, data.into())? {
-            let inner = if context.is_wrapped_directory(&node) {
-                Some(tree.read_wrapped_directory(&cid, &node).await?)
-            } else {
-                None
-            };
-            for node in std::iter::once(node).chain(inner) {
-                for link in &node.links {
-                    pending.push((
-                        child_cid(&cid, link),
-                        WalkContext::for_link(node.node_type, link),
-                    ));
+    let mut frontier = vec![(root, WalkContext::Directory)];
+    let verified_count = Arc::new(AtomicUsize::new(0));
+    let progress_counter = Arc::clone(&verified_count);
+    let progress = PeriodicReporter::spawn(fetch_progress_interval(), move || {
+        eprintln!(
+            "  Verifying archive: {} blocks...",
+            progress_counter.load(Ordering::Relaxed)
+        );
+    });
+
+    let walk_result: Result<HashSet<[u8; 32]>> = async {
+        while !frontier.is_empty() {
+            let mut level = Vec::with_capacity(frontier.len());
+            for (cid, context) in std::mem::take(&mut frontier) {
+                if visited.insert((cid.hash, cid.key, context)) {
+                    level.push((cid, context));
                 }
             }
+            if level.is_empty() {
+                break;
+            }
+
+            let mut next_frontier = Vec::new();
+            for wave in level.chunks(ARCHIVE_PREFETCH_WAVE) {
+                let wave_hashes: Vec<[u8; 32]> = wave.iter().map(|(cid, _)| cid.hash).collect();
+                store
+                    .prefetch_missing(&wave_hashes, prefetch_concurrency)
+                    .await;
+
+                for chunk in wave.chunks(ARCHIVE_DECODE_CHUNK) {
+                    let chunk_hashes: Vec<[u8; 32]> =
+                        chunk.iter().map(|(cid, _)| cid.hash).collect();
+                    let blobs = store.get_many(&chunk_hashes).await?;
+                    let mut present_blobs = Vec::with_capacity(chunk.len());
+                    for ((cid, _), blob) in chunk.iter().zip(blobs) {
+                        let data = blob.with_context(|| {
+                            format!(
+                                "required archive block {} is unavailable",
+                                hex::encode(cid.hash)
+                            )
+                        })?;
+                        hashes.insert(cid.hash);
+                        present_blobs.push(data);
+                    }
+                    verified_count.store(hashes.len(), Ordering::Relaxed);
+
+                    let decoded: Vec<Result<Option<hashtree_core::TreeNode>>> = if chunk.len() >= 16
+                    {
+                        let threads = std::thread::available_parallelism()
+                            .map(|n| n.get())
+                            .unwrap_or(4)
+                            .clamp(2, 8)
+                            .min(chunk.len());
+                        let part_size = chunk.len().div_ceil(threads);
+                        std::thread::scope(|scope| {
+                            let handles: Vec<_> = chunk
+                                .chunks(part_size)
+                                .zip(present_blobs.chunks(part_size))
+                                .map(|(meta_part, data_part)| {
+                                    scope.spawn(move || {
+                                        meta_part
+                                            .iter()
+                                            .zip(data_part.iter())
+                                            .map(|((cid, context), data)| {
+                                                context
+                                                    .decode(cid, Cow::Borrowed(data.as_slice()))
+                                                    .map_err(anyhow::Error::from)
+                                            })
+                                            .collect::<Vec<_>>()
+                                    })
+                                })
+                                .collect();
+                            let mut out = Vec::with_capacity(chunk.len());
+                            for handle in handles {
+                                out.extend(
+                                    handle
+                                        .join()
+                                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                                );
+                            }
+                            out
+                        })
+                    } else {
+                        chunk
+                            .iter()
+                            .zip(present_blobs.iter())
+                            .map(|((cid, context), data)| {
+                                context
+                                    .decode(cid, Cow::Borrowed(data.as_slice()))
+                                    .map_err(anyhow::Error::from)
+                            })
+                            .collect()
+                    };
+
+                    drop(present_blobs);
+
+                    for ((cid, context), maybe_node) in chunk.iter().zip(decoded) {
+                        if let Some(node) = maybe_node? {
+                            let inner = if context.is_wrapped_directory(&node) {
+                                Some(tree.read_wrapped_directory(cid, &node).await?)
+                            } else {
+                                None
+                            };
+                            for node in std::iter::once(node).chain(inner) {
+                                for link in &node.links {
+                                    next_frontier.push((
+                                        child_cid(cid, link),
+                                        WalkContext::for_link(node.node_type, link),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            frontier = next_frontier;
         }
+        Ok(hashes)
     }
-    Ok(hashes)
+    .await;
+
+    progress.finish().await;
+    walk_result
 }
 
 async fn upload_archive_to_writer<S: Store>(
@@ -534,6 +634,8 @@ async fn upload_archive_to_writer<S: Store>(
     let mut window = Vec::new();
     let mut bytes = 0usize;
 
+    const UPLOAD_READ_CHUNK: usize = 256;
+
     match plan {
         hashtree_blossom::OwnerUploadPlan::BatchChecked { unconfirmed } => {
             if !force_upload {
@@ -542,44 +644,26 @@ async fn upload_archive_to_writer<S: Store>(
                     record_batch_upload_result(counters, confirmed, 0);
                 }
             }
-            for &hash in hashes {
-                if !force_upload && !unconfirmed.contains(&hash) {
-                    continue;
-                }
-                let data = store.get(&hash).await?.with_context(|| {
-                    format!(
-                        "required archive block {} disappeared before upload",
-                        hex::encode(hash)
-                    )
-                })?;
-                bytes = bytes.saturating_add(data.len());
-                window.push(PendingUpload { hash, data });
-                if bytes >= PENDING_UPLOAD_FLUSH_BYTES
-                    || window.len() >= hashtree_blossom::BATCH_UPLOAD_MAX_BLOBS
-                {
-                    upload_window_to_writer(
-                        std::mem::take(&mut window),
-                        blossom,
-                        server,
-                        counters,
-                        concurrency,
-                        &mut batch_supported,
-                    )
-                    .await?;
-                    bytes = 0;
-                }
-            }
-        }
-        hashtree_blossom::OwnerUploadPlan::PagedList {
-            unconfirmed,
-            occupied_in_latest_second: mut new_claims,
-        } => {
-            // A repeat need not be paced: submitting an already owned blob does
-            // not create another dated owner record. The signed writes and the final
-            // ownership check still run for the entire tree.
-            for &hash in hashes {
-                if unconfirmed.contains(&hash) {
-                    if new_claims == hashtree_blossom::OWNER_LIST_PAGE_SIZE {
+            let mut to_upload: Vec<[u8; 32]> = hashes
+                .iter()
+                .copied()
+                .filter(|hash| force_upload || unconfirmed.contains(hash))
+                .collect();
+            to_upload.sort_unstable();
+            for chunk in to_upload.chunks(UPLOAD_READ_CHUNK) {
+                let blobs = store.get_many(chunk).await?;
+                for (&hash, blob) in chunk.iter().zip(blobs) {
+                    let data = blob.with_context(|| {
+                        format!(
+                            "required archive block {} disappeared before upload",
+                            hex::encode(hash)
+                        )
+                    })?;
+                    bytes = bytes.saturating_add(data.len());
+                    window.push(PendingUpload { hash, data });
+                    if bytes >= PENDING_UPLOAD_FLUSH_BYTES
+                        || window.len() >= hashtree_blossom::BATCH_UPLOAD_MAX_BLOBS
+                    {
                         upload_window_to_writer(
                             std::mem::take(&mut window),
                             blossom,
@@ -590,34 +674,63 @@ async fn upload_archive_to_writer<S: Store>(
                         )
                         .await?;
                         bytes = 0;
-                        // BUD-02 can only page by timestamp. Separate a full wave
-                        // of new owner claims from the next by one server second.
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        new_claims = 0;
                     }
-                    new_claims += 1;
                 }
-                let data = store.get(&hash).await?.with_context(|| {
-                    format!(
-                        "required archive block {} disappeared before upload",
-                        hex::encode(hash)
-                    )
-                })?;
-                bytes = bytes.saturating_add(data.len());
-                window.push(PendingUpload { hash, data });
-                if bytes >= PENDING_UPLOAD_FLUSH_BYTES
-                    || window.len() >= hashtree_blossom::BATCH_UPLOAD_MAX_BLOBS
-                {
-                    upload_window_to_writer(
-                        std::mem::take(&mut window),
-                        blossom,
-                        server,
-                        counters,
-                        concurrency,
-                        &mut batch_supported,
-                    )
-                    .await?;
-                    bytes = 0;
+            }
+        }
+        hashtree_blossom::OwnerUploadPlan::PagedList {
+            unconfirmed,
+            occupied_in_latest_second: mut new_claims,
+        } => {
+            // A repeat need not be paced: submitting an already owned blob does
+            // not create another dated owner record. The signed writes and the final
+            // ownership check still run for the entire tree.
+            let mut sorted_hashes: Vec<[u8; 32]> = hashes.iter().copied().collect();
+            sorted_hashes.sort_unstable();
+            for chunk in sorted_hashes.chunks(UPLOAD_READ_CHUNK) {
+                let blobs = store.get_many(chunk).await?;
+                for (&hash, blob) in chunk.iter().zip(blobs) {
+                    if unconfirmed.contains(&hash) {
+                        if new_claims == hashtree_blossom::OWNER_LIST_PAGE_SIZE {
+                            upload_window_to_writer(
+                                std::mem::take(&mut window),
+                                blossom,
+                                server,
+                                counters,
+                                concurrency,
+                                &mut batch_supported,
+                            )
+                            .await?;
+                            bytes = 0;
+                            // BUD-02 can only page by timestamp. Separate a full wave
+                            // of new owner claims from the next by one server second.
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            new_claims = 0;
+                        }
+                        new_claims += 1;
+                    }
+                    let data = blob.with_context(|| {
+                        format!(
+                            "required archive block {} disappeared before upload",
+                            hex::encode(hash)
+                        )
+                    })?;
+                    bytes = bytes.saturating_add(data.len());
+                    window.push(PendingUpload { hash, data });
+                    if bytes >= PENDING_UPLOAD_FLUSH_BYTES
+                        || window.len() >= hashtree_blossom::BATCH_UPLOAD_MAX_BLOBS
+                    {
+                        upload_window_to_writer(
+                            std::mem::take(&mut window),
+                            blossom,
+                            server,
+                            counters,
+                            concurrency,
+                            &mut batch_supported,
+                        )
+                        .await?;
+                        bytes = 0;
+                    }
                 }
             }
         }
@@ -3004,7 +3117,8 @@ impl RemoteHelper {
             };
             let (tree, _) = self.build_cached_fetch_tree()?;
             let store = tree.get_store();
-            let hashes = archive_hashes(&tree, root).await?;
+            let concurrency = self.upload_concurrency(configured.len());
+            let hashes = archive_hashes(&tree, root, concurrency).await?;
             result.local_complete = true;
             anyhow::ensure!(
                 self.nostr.can_sign()
@@ -3014,7 +3128,6 @@ impl RemoteHelper {
                         .eq_ignore_ascii_case(&self.pubkey),
                 "no matching signing identity for this repository"
             );
-            let concurrency = self.upload_concurrency(configured.len());
             for server in &configured {
                 let writer = blossom
                     .clone()

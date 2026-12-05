@@ -281,3 +281,235 @@ fn multi_ref_push_batches_ancestor_branches_and_tags_into_one_upload() {
     assert_eq!(fetched_refs.get("refs/tags/v0.1"), Some(&master_sha));
     assert_eq!(fetched_refs.get("refs/tags/v0.2"), Some(&master_sha));
 }
+
+#[test]
+#[ignore = "benchmark for push_to_file_servers archive_hashes on warm and cold local LMDB cache"]
+fn measure_archive_hashes_warm_and_cold_cache() {
+    use std::time::Instant;
+
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = TempDir::new().unwrap();
+    let _home = HomeGuard::set(home.path());
+    let blossom = CountingBlossomServer::new();
+    blossom.enable_hashtree_extensions();
+    write_test_config(home.path(), blossom.base_url(), true);
+
+    let mut config = Config::default();
+    config.nostr.relays.clear();
+    config.blossom.read_servers = vec![blossom.base_url().to_string()];
+    config.blossom.write_servers = vec![blossom.base_url().to_string()];
+    config.blossom.upload_concurrency = 4;
+
+    let keys = nostr::Keys::generate();
+    let pubkey_hex = keys.public_key().to_hex();
+    let secret_hex = hex::encode(keys.secret_key().to_secret_bytes());
+
+    let warm_data = TempDir::new().unwrap();
+    let _warm_env = EnvGuard::set("HTREE_DATA_DIR", warm_data.path().to_str().unwrap());
+    let helper = RemoteHelper::new(
+        &pubkey_hex,
+        "bench-repo",
+        Some(secret_hex.clone()),
+        None,
+        false,
+        config.clone(),
+    )
+    .unwrap();
+
+    // Seed an encrypted tree with 64 subdirectories x 32 leaf blobs (~2,113 blocks, ~16 MiB).
+    let root = block_on_result(async {
+        let store = helper.storage.store().clone();
+        let buffered = Arc::new(hashtree_core::store::BufferedStore::new_optimistic(store));
+        let tree = HashTree::new(HashTreeConfig::new(buffered.clone()).with_chunk_size(64 * 1024));
+        let mut dir_entries = Vec::with_capacity(64);
+        for d in 0..64usize {
+            let mut file_entries = Vec::with_capacity(32);
+            for f in 0..32usize {
+                let mut data = vec![0u8; 8 * 1024];
+                data[..8].copy_from_slice(&((d * 32 + f) as u64).to_le_bytes());
+                data[8..16].copy_from_slice(&(0xdead_beef_u64 ^ (f as u64)).to_le_bytes());
+                let (cid, size) = tree.put(&data).await?;
+                file_entries.push(DirEntry::from_cid(format!("f{f:02}"), &cid).with_size(size));
+            }
+            let sub_cid = tree.put_directory(file_entries).await?;
+            dir_entries.push(
+                DirEntry::from_cid(format!("{d:02x}"), &sub_cid).with_link_type(LinkType::Dir),
+            );
+        }
+        let root = tree.put_directory(dir_entries).await?;
+        buffered.flush().await?;
+        Ok(root)
+    })
+    .unwrap();
+
+    // Initial upload seeds the Blossom server & owner claims.
+    let initial = helper.push_to_file_servers(&hex::encode(root.hash), root.key.as_ref());
+    assert!(initial.succeeded.len() == 1, "{initial:?}");
+
+    // 1. Warm local LMDB cache push (all blocks already locally cached and owned on server).
+    let warm_gets_before = blossom.get_request_count();
+    let warm_batch_before = blossom.get_batch_download_request_count();
+    let warm_start = Instant::now();
+    let warm_res = helper.push_to_file_servers(&hex::encode(root.hash), root.key.as_ref());
+    let warm_ms = warm_start.elapsed().as_secs_f64() * 1000.0;
+    assert!(warm_res.succeeded.len() == 1, "{warm_res:?}");
+    let warm_gets = blossom.get_request_count() - warm_gets_before;
+    let warm_batches = blossom.get_batch_download_request_count() - warm_batch_before;
+
+    // 2. Cold local LMDB cache push (evicted locally, all blocks exist on Blossom with /blob/batch).
+    let cold_data = TempDir::new().unwrap();
+    let _cold_env = EnvGuard::set("HTREE_DATA_DIR", cold_data.path().to_str().unwrap());
+    let cold_helper = RemoteHelper::new(
+        &pubkey_hex,
+        "bench-repo",
+        Some(secret_hex.clone()),
+        None,
+        false,
+        config.clone(),
+    )
+    .unwrap();
+    let cold_gets_before = blossom.get_request_count();
+    let cold_batch_before = blossom.get_batch_download_request_count();
+    let cold_start = Instant::now();
+    let cold_res = cold_helper.push_to_file_servers(&hex::encode(root.hash), root.key.as_ref());
+    let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+    assert!(cold_res.succeeded.len() == 1, "{cold_res:?}");
+    let cold_gets = blossom.get_request_count() - cold_gets_before;
+    let cold_batches = blossom.get_batch_download_request_count() - cold_batch_before;
+
+    // 3. Cold local LMDB cache push against plain Blossom (no /blob/batch, no /list/check).
+    {
+        let mut st = blossom.state.lock().unwrap();
+        st.support_batch_download = false;
+        st.support_owner_check = false;
+    }
+    let plain_data = TempDir::new().unwrap();
+    let _plain_env = EnvGuard::set("HTREE_DATA_DIR", plain_data.path().to_str().unwrap());
+    let plain_helper = RemoteHelper::new(
+        &pubkey_hex,
+        "bench-repo",
+        Some(secret_hex),
+        None,
+        false,
+        config,
+    )
+    .unwrap();
+    let plain_gets_before = blossom.get_request_count();
+    let plain_start = Instant::now();
+    let plain_res = plain_helper.push_to_file_servers(&hex::encode(root.hash), root.key.as_ref());
+    let plain_ms = plain_start.elapsed().as_secs_f64() * 1000.0;
+    assert!(plain_res.succeeded.len() == 1, "{plain_res:?}");
+    let plain_gets = blossom.get_request_count() - plain_gets_before;
+
+    println!(
+        "PUSH_BENCH warm_ms={warm_ms:.1} warm_gets={warm_gets} warm_batches={warm_batches} cold_batch_ms={cold_ms:.1} cold_gets={cold_gets} cold_batches={cold_batches} cold_plain_ms={plain_ms:.1} plain_gets={plain_gets}"
+    );
+}
+
+#[test]
+fn push_to_file_servers_cold_cache_uses_batch_prefetch_and_recovers_corrupt_local_blob() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = TempDir::new().unwrap();
+    let _home = HomeGuard::set(home.path());
+    let blossom = CountingBlossomServer::new();
+    blossom.enable_hashtree_extensions();
+    write_test_config(home.path(), blossom.base_url(), true);
+
+    let mut config = Config::default();
+    config.nostr.relays.clear();
+    config.blossom.read_servers = vec![blossom.base_url().to_string()];
+    config.blossom.write_servers = vec![blossom.base_url().to_string()];
+
+    let keys = nostr::Keys::generate();
+    let pubkey_hex = keys.public_key().to_hex();
+    let secret_hex = hex::encode(keys.secret_key().to_secret_bytes());
+
+    let seed_data = TempDir::new().unwrap();
+    let _seed_env = EnvGuard::set("HTREE_DATA_DIR", seed_data.path().to_str().unwrap());
+    let seeder = RemoteHelper::new(
+        &pubkey_hex,
+        "batch-prefetch-repo",
+        Some(secret_hex.clone()),
+        None,
+        false,
+        config.clone(),
+    )
+    .unwrap();
+
+    let (root, sample_leaf) = block_on_result(async {
+        let store = seeder.storage.store().clone();
+        let buffered = Arc::new(hashtree_core::store::BufferedStore::new_optimistic(store));
+        let tree = HashTree::new(HashTreeConfig::new(buffered.clone()).with_chunk_size(64 * 1024));
+        let mut dir_entries = Vec::new();
+        let mut sample_leaf = None;
+        for d in 0..8usize {
+            let mut file_entries = Vec::new();
+            for f in 0..16usize {
+                let payload = format!("dir-{d:02}-file-{f:02}-payload").into_bytes();
+                let (cid, size) = tree.put(&payload).await?;
+                if sample_leaf.is_none() {
+                    sample_leaf = Some(cid.hash);
+                }
+                file_entries.push(DirEntry::from_cid(format!("f{f:02}"), &cid).with_size(size));
+            }
+            let sub = tree.put_directory(file_entries).await?;
+            dir_entries
+                .push(DirEntry::from_cid(format!("d{d:02}"), &sub).with_link_type(LinkType::Dir));
+        }
+        let root = tree.put_directory(dir_entries).await?;
+        buffered.flush().await?;
+        Ok((root, sample_leaf.unwrap()))
+    })
+    .unwrap();
+
+    let seeded = seeder.push_to_file_servers(&hex::encode(root.hash), root.key.as_ref());
+    assert_eq!(seeded.succeeded.len(), 1, "{seeded:?}");
+
+    // Cold local LMDB cache should fetch directory and leaf levels via /blob/batch
+    // (only the single-hash root level uses individual GET).
+    let cold_data = TempDir::new().unwrap();
+    let _cold_env = EnvGuard::set("HTREE_DATA_DIR", cold_data.path().to_str().unwrap());
+    let cold = RemoteHelper::new(
+        &pubkey_hex,
+        "batch-prefetch-repo",
+        Some(secret_hex.clone()),
+        None,
+        false,
+        config.clone(),
+    )
+    .unwrap();
+    let gets_before = blossom.get_request_count();
+    let batches_before = blossom.get_batch_download_request_count();
+    let cold_res = cold.push_to_file_servers(&hex::encode(root.hash), root.key.as_ref());
+    assert_eq!(cold_res.succeeded.len(), 1, "{cold_res:?}");
+    assert!(cold_res.local_complete);
+    let cold_gets = blossom.get_request_count() - gets_before;
+    let cold_batches = blossom.get_batch_download_request_count() - batches_before;
+    assert!(
+        cold_batches >= 2,
+        "expected /blob/batch prefetch for multi-item levels, got batches={cold_batches} gets={cold_gets}"
+    );
+    assert!(
+        cold_gets <= 1,
+        "only the 1-hash root level should use single GET, got gets={cold_gets}"
+    );
+
+    // A corrupt local cache entry must still be detected by get_many SHA-256 verification
+    // and transparently recovered from Blossom.
+    block_on_result(async {
+        let store = cold.storage.store().clone();
+        store.delete(&sample_leaf).await?;
+        store.put(sample_leaf, b"corrupted bytes".to_vec()).await?;
+        Ok(())
+    })
+    .unwrap();
+    let gets_before_corrupt = blossom.get_request_count();
+    let recovered = cold.push_to_file_servers(&hex::encode(root.hash), root.key.as_ref());
+    assert_eq!(recovered.succeeded.len(), 1, "{recovered:?}");
+    assert!(recovered.local_complete);
+    assert_eq!(
+        blossom.get_request_count() - gets_before_corrupt,
+        1,
+        "corrupt local blob should trigger single fallback fetch from Blossom"
+    );
+}

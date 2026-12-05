@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tracing::debug;
 
-const PREFETCH_BATCH_HASHES: usize = 64;
-const PREFETCH_MAX_CONCURRENT_BATCHES: usize = 4;
-const PREFETCH_WRITE_BATCH_ITEMS: usize = 128;
-const PREFETCH_WRITE_BATCH_BYTES: usize = 8 * 1024 * 1024;
+const PREFETCH_BATCH_HASHES: usize = 128;
+const PREFETCH_MAX_CONCURRENT_BATCHES: usize = 6;
+const PREFETCH_WRITE_BATCH_ITEMS: usize = 2048;
+const PREFETCH_WRITE_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) struct CachedStore {
     local: Arc<dyn Store + Send + Sync>,
@@ -43,13 +43,17 @@ impl CachedStore {
             }
         }
 
-        // Filter out hashes already present in local store.
-        let mut missing = Vec::new();
-        for hash in unique {
-            if !matches!(self.local.has(&hash).await, Ok(true)) {
-                missing.push(hash);
-            }
-        }
+        // Filter out hashes already present in local store in one batched lookup.
+        let present = self
+            .local
+            .has_many(&unique)
+            .await
+            .unwrap_or_else(|_| vec![false; unique.len()]);
+        let missing: Vec<Hash> = unique
+            .into_iter()
+            .zip(present)
+            .filter_map(|(hash, exists)| (!exists).then_some(hash))
+            .collect();
         if missing.is_empty() {
             return;
         }
@@ -213,11 +217,111 @@ impl Store for CachedStore {
         Ok(result)
     }
 
+    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if hashes.len() == 1 {
+            return Ok(vec![self.get(&hashes[0]).await?]);
+        }
+
+        let mut results = match self.local.get_many(hashes).await {
+            Ok(values) if values.len() == hashes.len() => values,
+            _ => vec![None; hashes.len()],
+        };
+
+        let verify_item = |(hash, item): (&Hash, &Option<Vec<u8>>)| -> bool {
+            let Some(data) = item.as_ref() else {
+                return false;
+            };
+            Sha256::digest(data)[..] == hash[..]
+        };
+
+        let valid: Vec<bool> = if hashes.len() >= 32 {
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 8)
+                .min(hashes.len());
+            let chunk_size = hashes.len().div_ceil(threads);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = hashes
+                    .chunks(chunk_size)
+                    .zip(results.chunks(chunk_size))
+                    .map(|(hash_chunk, data_chunk)| {
+                        scope.spawn(move || {
+                            hash_chunk
+                                .iter()
+                                .zip(data_chunk.iter())
+                                .map(verify_item)
+                                .collect::<Vec<bool>>()
+                        })
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(hashes.len());
+                for handle in handles {
+                    out.extend(
+                        handle
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                    );
+                }
+                out
+            })
+        } else {
+            hashes.iter().zip(results.iter()).map(verify_item).collect()
+        };
+
+        let mut fallback_indices = Vec::new();
+        for (index, is_valid) in valid.into_iter().enumerate() {
+            if !is_valid {
+                if results[index].is_some() {
+                    debug!(
+                        "Ignoring corrupt local cache entry for {}",
+                        hex::encode(hashes[index])
+                    );
+                    results[index] = None;
+                }
+                fallback_indices.push(index);
+            }
+        }
+
+        if !fallback_indices.is_empty() {
+            let mut to_cache = Vec::new();
+            for index in fallback_indices {
+                let hash = hashes[index];
+                let fetched = self.blossom.get(&hash).await?;
+                if let Some(ref data) = fetched {
+                    to_cache.push((hash, data.clone()));
+                }
+                results[index] = fetched;
+            }
+            if !to_cache.is_empty() {
+                let _ = self.local.put_many(to_cache).await;
+            }
+        }
+
+        Ok(results)
+    }
+
     async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
         if self.local.has(hash).await? {
             return Ok(true);
         }
         self.blossom.has(hash).await
+    }
+
+    async fn has_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut present = self.local.has_many(hashes).await?;
+        for (hash, is_present) in hashes.iter().zip(present.iter_mut()) {
+            if !*is_present && self.blossom.has(hash).await? {
+                *is_present = true;
+            }
+        }
+        Ok(present)
     }
 
     async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {

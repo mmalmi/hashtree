@@ -107,6 +107,15 @@ pub(crate) struct ManagedRoTxn<'env> {
     _no_lock_guard: Option<RwLockReadGuard<'env, ()>>,
 }
 
+impl ManagedRoTxn<'_> {
+    pub(crate) fn commit(mut self) -> heed::Result<()> {
+        self.txn
+            .take()
+            .expect("managed LMDB read transaction accessed after completion")
+            .commit()
+    }
+}
+
 impl<'env> Deref for ManagedRoTxn<'env> {
     type Target = RoTxn<'env>;
 

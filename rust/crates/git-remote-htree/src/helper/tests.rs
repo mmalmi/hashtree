@@ -86,6 +86,8 @@ struct CountingBlossomState {
     unretained_hash: Option<String>,
     blobs: HashMap<String, Vec<u8>>,
     get_requests: usize,
+    batch_download_requests: usize,
+    owner_check_requests: usize,
     head_requests: usize,
     upload_requests: usize,
     batch_upload_requests: usize,
@@ -94,6 +96,8 @@ struct CountingBlossomState {
     hide_head: bool,
     support_upload_check: bool,
     support_batch_upload: bool,
+    support_batch_download: bool,
+    support_owner_check: bool,
     max_batch_body_bytes: Option<usize>,
     transient_batch_upload_failures: usize,
 }
@@ -167,6 +171,8 @@ impl CountingBlossomServer {
             rt.block_on(async move {
                 let app = Router::new()
                     .route("/list/:owner", axum::routing::get(list_claims))
+                    .route("/list/:owner/check", post(owner_check))
+                    .route("/blob/batch", post(download_blob_batch))
                     .route("/upload", put(upload_blob))
                     .route("/upload/check", post(upload_check))
                     .route("/upload/batch-binary", post(upload_blob_batch_binary))
@@ -207,6 +213,19 @@ impl CountingBlossomServer {
 
     fn get_request_count(&self) -> usize {
         self.state.lock().expect("state lock").get_requests
+    }
+
+    fn get_batch_download_request_count(&self) -> usize {
+        self.state
+            .lock()
+            .expect("state lock")
+            .batch_download_requests
+    }
+
+    fn enable_hashtree_extensions(&self) {
+        let mut state = self.state.lock().expect("state lock");
+        state.support_batch_download = true;
+        state.support_owner_check = true;
     }
 
     fn get_head_request_count(&self) -> usize {
@@ -274,6 +293,90 @@ async fn list_claims(
     headers: HeaderMap,
 ) -> Response<Body> {
     state.lock().unwrap().claims.list(&headers, &owner, &query)
+}
+
+#[derive(serde::Serialize)]
+struct OwnerCheckResponse {
+    count: usize,
+    owned: String,
+}
+
+async fn owner_check(
+    State(state): State<Arc<Mutex<CountingBlossomState>>>,
+    AxumPath(owner): AxumPath<String>,
+    Json(payload): Json<UploadCheckRequest>,
+) -> Response<Body> {
+    let mut bits = vec![false; payload.hashes.len()];
+    {
+        let mut state = state.lock().expect("state lock");
+        state.owner_check_requests += 1;
+        if !state.support_owner_check {
+            return Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Body::empty())
+                .unwrap();
+        }
+        let owner_lower = owner.to_ascii_lowercase();
+        for (index, hash) in payload.hashes.iter().enumerate() {
+            let hash_lower = hash.to_ascii_lowercase();
+            bits[index] = state.blobs.contains_key(&hash_lower)
+                && state.claims.contains(&owner_lower, &hash_lower);
+        }
+    }
+    let body = serde_json::to_vec(&OwnerCheckResponse {
+        count: payload.hashes.len(),
+        owned: encode_test_upload_check_bitset(&bits),
+    })
+    .unwrap();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+async fn download_blob_batch(
+    State(state): State<Arc<Mutex<CountingBlossomState>>>,
+    Json(payload): Json<UploadCheckRequest>,
+) -> Response<Body> {
+    let blobs = {
+        let mut state = state.lock().expect("state lock");
+        state.batch_download_requests += 1;
+        if !state.support_batch_download {
+            return Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Body::empty())
+                .unwrap();
+        }
+        let mut found = Vec::new();
+        for hash in &payload.hashes {
+            let hash_lower = hash.to_ascii_lowercase();
+            if let Some(data) = state.blobs.get(&hash_lower) {
+                if let Ok(raw_hash) = hex::decode(&hash_lower) {
+                    if raw_hash.len() == 32 {
+                        found.push((raw_hash, data.clone()));
+                    }
+                }
+            }
+        }
+        found
+    };
+    let mut body = Vec::new();
+    body.extend_from_slice(hashtree_blossom::BLOB_BATCH_DOWNLOAD_MAGIC);
+    body.extend_from_slice(&(blobs.len() as u32).to_be_bytes());
+    for (raw_hash, data) in blobs {
+        body.extend_from_slice(&raw_hash);
+        body.extend_from_slice(&(data.len() as u64).to_be_bytes());
+        body.extend_from_slice(&data);
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            hashtree_blossom::BLOB_BATCH_DOWNLOAD_CONTENT_TYPE,
+        )
+        .body(Body::from(body))
+        .unwrap()
 }
 
 async fn upload_blob(
