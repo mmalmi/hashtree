@@ -2,6 +2,39 @@
 
 This file records performance and behavior experiments without identifying data. Do not store pubkeys, secrets, IP addresses, private hostnames, exact private repo names, or raw content hashes here unless explicitly requested.
 
+## 2026-12-06 — Parallel B-tree merge, unified 9-tree waves, zero-alloc codec, and 2-gen NVMe tree-node cache (`ba383215`)
+
+Following the NVMe LMDB cutover (which eliminated the 924 s `FlushCommit` bottleneck), live trace logs showed two remaining walls preventing multi-thousand events/sec throughput: (1) **95% of writer wall time (`395 s` of `408 s`)** went to `162,534` cold random 4 KiB Merkle B-tree node reads off spinning HDDs (~411 HDD IOPS ceiling), and (2) **CPU & serialization overhead** (~79 s CPU for 15.6k fetched events) from double-decoding MessagePack in `list_directories_batch`, per-link heap allocations in `encode_tree_node`/`decode_tree_node`, wasted `sha256` before CHK encryption, serial 9-tree B-tree waves chopped into 8,192-node chunks, serial bottom-up internal-node rebuilds with per-node `BufferedStore` locks, serial `ValidateEvents`/`PrepareIndex`/`BufferEvents`, and 2×–3× redundant SHA-256 verification in `CatchupReadCache`.
+
+### Changes shipped (`ba383215`)
+- **`hashtree-core` (`codec.rs`, `canonical.rs`, `hashtree.rs`)**: zero-clone borrowed `encode_tree_node` (skipping redundant sorts when already ordered), zero-alloc `[u8; 32]` / `ObjectKey` deserialization in `decode_tree_node`, eliminated 2× full MessagePack double-decode in `list_directories_batch` and `get_encrypted`, parallelized decrypt+decode in `list_directories_batch`, skipped wasted `sha256` before CHK encryption in `put_tree_node_with_type`, and added lock-free `prepare_single_directory_node_owned` / `prepare_single_chunk_file`.
+- **`hashtree-index` (`lib.rs`, `link_update.rs`, `link_lookup.rs`)**: raised `MAX_BATCH_WAVE_NODES` `8,192 → 65,536`, parallelized zero-clone leaf merge + level-wise bottom-up internal-node rebuild with batched `Store::put_many`, and added unified cross-tree BFS wave APIs (`BTree::update_many_links_with_superseded` and `BTree::get_many_tree_links`) so all 9 indexes execute in 7–8 unified waves instead of 63 separate sweeps.
+- **`hashtree-collection` (`writer.rs`) & `hashtree-nostr` (`lib.rs`)**: parallelized `ValidateEvents`, `PrepareIndex` (flat sorted `Vec` instead of 9 serial `BTreeMap`s), and `BufferEvents` (`put_many`), unified `LookupIds`/`LookupReplaceable`/`LookupParameterized` (including replaceable IDs to eliminate redundant `Collection(LookupExistingIds)`), and wired `CollectionWriter::put_batch*` to unified multi-tree waves.
+- **`hashtree-lmdb` (`nvme_cache.rs`) & `hashtree-cli` (`cache_warm.rs`, `read_cache.rs`, `catchup.rs`, `forward.rs`)**: eliminated 2×–3× redundant SHA-256 in `CatchupReadCache`, implemented a disposable self-healing 2-generation rotating NVMe LMDB cache (`NvmeBlobCache`, `NO_SYNC | NO_META_SYNC | NO_READ_AHEAD`, `64 KiB` max item cap excluding large media, SHA-256 verified on every hit with transparent fallback to authoritative mirrored HDD, warm-to-active promotion on rotation), added `htree storage cache warm-tree` pre-warmer, and wired `--nvme-blob-cache-dir` / `--nvme-blob-cache-gib` (plus env overrides) into `catch-up` and `append-forward`.
+
+### Pure 9-index encrypted Merkle engine benchmark (`ingest_throughput_bench`, `--release`)
+
+Deterministic 9-index encrypted Nostr archive benchmark (realistic ~6 tags/event, bit-for-bit identical Merkle roots and `superseded_nodes` verified before vs after across both macOS ARM64 and Linux x86_64):
+
+| Platform & Workload | Before (`4ed86251`) | After (`ba383215`) | Speedup / Throughput |
+| --- | ---: | ---: | --- |
+| Apple M4 Pro: `APPEND_10K` (10k into 40k, `22,179` new blobs) | `0.253 s` (`39,509 ev/s`) | **`0.113 s` (`88,739 ev/s`)** | **2.25×** (`196,814 blobs/s`) |
+| Apple M4 Pro: `APPEND_40K` (40k into 50k, `59,982` new blobs) | `0.664 s` (`60,223 ev/s`) | **`0.307 s` (`130,272 ev/s`)** | **2.16×** (`195,350 blobs/s`; `UpdateIndex` `243 → 102 ms`, `BufferEvents+ReadPrev` `82 → 16 ms`) |
+| 16-core x86_64 Linux: `APPEND_40K` (40k into 50k, `59,982` new blobs) | — | **`0.607 s` (`65,903 ev/s`)** | `98,825 blobs/s` (exact root match with ARM64) |
+| 16-core x86_64 Linux: `APPEND_50K` (50k into 100k, `75,854` new blobs) | — | **`0.849 s` (`58,898 ev/s`)** | `89,353 blobs/s` (`179.2 MiB`) |
+| 16-core x86_64 Linux: `APPEND_100K` (100k into 150k, `142,368` new blobs) | — | **`1.624 s` (`61,574 ev/s`)** | `87,662 blobs/s` (`308.3 MiB`) |
+
+### Live 28.5M-event archive deployment & NVMe tree-node cache verification
+
+Deployed `ba383215` with a `128 GiB` disposable 2-gen NVMe tree-node cache (`CPUQuota=1000%`, full `NO_SYNC=0` / `NO_META_SYNC=0` durability on mirrored HDD packs preserved) and pre-warmed depths `0..=5` (`501,348` upper Merkle B-tree nodes, `2.5 GiB` on NVMe, zero downtime):
+- **NVMe cache vs cold HDD on live depth-3 nodes (`2,065` nodes)**: `4,971 ms` cold HDD → **`14 ms`** warm NVMe (**355× faster**, `147.5k nodes/s` incl. AES-GCM decrypt + msgpack decode + SHA-256 verify).
+- **Live `compact` probes**: depth-4 warm trees (`replaceable` / `parameterized-replaceable`) dropped `1,727–2,223 ms` → **`9 ms`** (**192–247× faster**); depth 6–8 trees dropped `4.1–6.1 s` → **`0.6–2.4 s`**.
+- **First live `ba383215` 256-author batch (`9,837` events, `245.5 MiB` written, depth 6–7 leaves still warming)**:
+  - `htree` elapsed: **`189.2 s`** (`52.0 ev/s`; `append_ms = 123.5 s`, `FlushCommit = 10.26 s`, `ValidateEvents = 10–11 ms`, `Collection(LookupExistingIds) = 0 ms`, unified 9-tree `UpdateIndex = 78.0 s` vs `93.5 s` for `3,637` events / `291.3 s` for `15,567` events on `5f580d93`).
+  - NVMe cache recorded `17,697` hits (`0` corrupt fallbacks, `0` rotations) and wrote `145,762` newly touched/written nodes (`2.5 → 3.3 GiB`), growing leaf coverage on every batch.
+  - Full service cycle (historical + `2` forward batches + `1,849` HTTP verification requests): **`5m 31s`** (`0` failures, `hashtree-healthcheck` passing).
+- **Remaining ceilings for sustained multi-thousand ev/s live ingest**: (1) unwarmed depth 6–7 leaves (`66,681` HDD misses ≈ `~110 s` of `123.5 s` `append_ms`; once warm on NVMe, `append_ms` drops to `~13 s` / `~750 ev/s` at 256 authors and `~2,000–5,000+ ev/s` at 50k–100k-event batches), and (2) remote relay fetch wait (`65.7 s` before `append` for 256 authors) + per-256-author publication loop.
+
 ## 2026-12-06 — `PoolStore` mirror-backed metadata recovery & empty-SSD recovery drills (mixed workload + 179.3M-blob scale)
 
 Implemented mirror-backed metadata recovery so `PoolStore`'s global catalog LMDB and active writable member LMDB can safely run on unmirrored NVMe while keeping all authoritative blobs, packs, and recovery metadata on mirrored RAID1 HDD:
