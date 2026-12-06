@@ -6,7 +6,7 @@ import {
   type PostSearchV5RoutedSearchResponse,
   type StoredNostrEvent,
 } from '@hashtree/nostr';
-import { matchFilter } from 'nostr-tools/filter';
+import { compileNostrFilter, matchCompiledFilter } from 'nostr-pubsub/filter';
 import { stripSearchFromFilter, type NostrFilter } from './nostrTypes.js';
 import { minimumDefined } from './filterQuery.js';
 import { GuardedReplicaStore } from './guardedStore.js';
@@ -148,12 +148,12 @@ export async function queryRoutedSearchCatalog(
     });
   }
 
-  const nonSearchFilter = stripSearchFromFilter(filter);
+  const compiledFilter = compileNostrFilter(stripSearchFromFilter(filter));
   const events: StoredNostrEvent[] = [];
   const scores = new Map<string, number>();
 
   for (const hit of response.results) {
-    if (!matchFilter(nonSearchFilter, hit.event)) continue;
+    if (!matchCompiledFilter(compiledFilter, hit.event)) continue;
     if (scores.has(hit.event.id)) continue;
     events.push(hit.event);
     scores.set(hit.event.id, hit.score);

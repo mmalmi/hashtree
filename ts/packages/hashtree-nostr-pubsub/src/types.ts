@@ -66,7 +66,7 @@ export interface HashtreeNostrEventReaderOptions {
   /**
    * Optional async event verifier. It must validate both canonical IDs and
    * signatures, and receives one defensive event batch per replica query.
-   * The default strictly verifies every event with nostr-tools.
+   * The default strictly verifies every event in batch via nostr-pubsub/verify.
    */
   verifyEvents?: HashtreeNostrEventBatchVerifier;
 }

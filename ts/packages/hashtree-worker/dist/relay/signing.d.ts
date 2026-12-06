@@ -17,6 +17,7 @@ export declare function signEvent(template: EventTemplate): Promise<SignedEvent>
  * Synchronous sign (only works with nsec, falls back to ephemeral)
  */
 export declare function signEventSync(template: EventTemplate): SignedEvent;
+export declare function clearConversationKeyCache(): void;
 /**
  * Encrypt plaintext for a recipient using NIP-44
  */

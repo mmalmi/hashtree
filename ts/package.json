@@ -30,7 +30,7 @@
       "@hashtree/nostr-pubsub": "link:packages/hashtree-nostr-pubsub",
       "@hashtree/worker": "link:packages/hashtree-worker",
       "serialize-javascript": "7.0.7",
-      "nostr-pubsub": "https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.46/nostr-pubsub-0.5.46.tgz"
+      "nostr-pubsub": "https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.50/nostr-pubsub-0.5.50.tgz"
     }
   },
   "scripts": {

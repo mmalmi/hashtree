@@ -1,8 +1,9 @@
 import { NostrEventStore, type NostrEventManifest, type StoredNostrEvent } from '@hashtree/nostr';
 import type { Store } from '@hashtree/core';
-import { verifyEvent } from 'nostr-tools/pure';
+import { verifyEventsBatch } from 'nostr-pubsub/verify';
 import {
   cloneNostrEvent,
+  compileNostrEventFilters,
   filtersMatchNostrEvents,
   markNostrEventVerifiedAndFreeze,
   type NostrEventReaderContract,
@@ -361,10 +362,11 @@ export class HashtreeNostrEventReader implements NostrEventReaderContract {
 
     try {
       assertValidVerificationResult(validity, candidates.length);
+      const compiledFilters = compileNostrEventFilters(filters);
       return {
         events: candidates
           .map((event) => markNostrEventVerifiedAndFreeze(event))
-          .filter((event) => filtersMatchNostrEvents(filters, event)),
+          .filter((event) => filtersMatchNostrEvents(filters, event, compiledFilters)),
         scores: queryOutput.scores,
         preferRelevance: queryOutput.preferRelevance,
       };
@@ -390,12 +392,10 @@ class HashtreeNostrVerifierUnavailableError extends Error {
   }
 }
 
-const verifyNostrEventBatch: HashtreeNostrEventBatchVerifier = (events, context) => {
-  const validity: boolean[] = [];
-  for (const event of events) {
-    throwIfVerifierCancelled(context);
-    validity.push(verifyEvent(event));
-  }
+const verifyNostrEventBatch: HashtreeNostrEventBatchVerifier = async (events, context) => {
+  throwIfVerifierCancelled(context);
+  const validity = await verifyEventsBatch(events, { signal: context.signal });
+  throwIfVerifierCancelled(context);
   return validity;
 };
 

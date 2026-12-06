@@ -1,7 +1,7 @@
 /**
  * Nostr Relay Manager for Worker
  *
- * Manages WebSocket connections to Nostr relays using nostr-tools.
+ * Manages WebSocket connections to Nostr relays using nostr-pubsub's native RelayPool.
  * Provides subscribe/publish functionality for the worker.
  *
  * Used for:
@@ -29,7 +29,7 @@ export declare class NostrManager {
      */
     setOnEose(callback: (subId: string) => void): void;
     /**
-     * Subscribe to events matching filters
+     * Subscribe to events matching filters (sent together in a single REQ per relay)
      */
     subscribe(subId: string, filters: NostrFilter[]): void;
     /**

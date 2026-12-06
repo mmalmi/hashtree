@@ -33,6 +33,7 @@ import { initIdentity, setIdentity, clearIdentity } from './identity';
 import {
   setResponseSender,
   signEvent,
+  clearConversationKeyCache,
   handleSignedResponse,
   handleEncryptedResponse,
   handleDecryptedResponse,
@@ -1041,6 +1042,7 @@ async function handleSetIdentity(id: string, pubkey: string, nsec?: string) {
   cancelGraphBootstrap();
   graphBootstrapEligible = false;
   setIdentity(pubkey, nsec);
+  clearConversationKeyCache();
   console.log('[Worker] Identity updated:', pubkey.slice(0, 16) + '...');
 
   if (_config) {
@@ -1172,6 +1174,7 @@ async function handleClose(id: string) {
   await saveSocialGraph();
   // Clear identity
   clearIdentity();
+  clearConversationKeyCache();
   // Clear caches
   clearMemoryCache();
   store?.close();

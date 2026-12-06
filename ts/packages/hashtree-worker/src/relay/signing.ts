@@ -139,15 +139,49 @@ export function signEventSync(template: EventTemplate): SignedEvent {
 // Encryption
 // ============================================================================
 
+const MAX_CACHED_CONVERSATION_KEYS = 128;
+let cachedSecretKeyRef: Uint8Array | null = null;
+const conversationKeyCache = new Map<string, Uint8Array>();
+
+export function clearConversationKeyCache(): void {
+  for (const key of conversationKeyCache.values()) key.fill(0);
+  conversationKeyCache.clear();
+  cachedSecretKeyRef = null;
+}
+
+function getCachedConversationKey(secretKey: Uint8Array, peerPubkey: string): Uint8Array {
+  if (cachedSecretKeyRef !== secretKey) {
+    clearConversationKeyCache();
+    cachedSecretKeyRef = secretKey;
+  }
+  const existing = conversationKeyCache.get(peerPubkey);
+  if (existing) {
+    conversationKeyCache.delete(peerPubkey);
+    conversationKeyCache.set(peerPubkey, existing);
+    return existing;
+  }
+  const derived = nip44.v2.utils.getConversationKey(secretKey, peerPubkey);
+  if (conversationKeyCache.size >= MAX_CACHED_CONVERSATION_KEYS) {
+    const oldest = conversationKeyCache.keys().next().value;
+    if (oldest !== undefined) {
+      conversationKeyCache.get(oldest)?.fill(0);
+      conversationKeyCache.delete(oldest);
+    }
+  }
+  conversationKeyCache.set(peerPubkey, derived);
+  return derived;
+}
+
 /**
  * Encrypt plaintext for a recipient using NIP-44
  */
 export async function encrypt(recipientPubkey: string, plaintext: string): Promise<string> {
   const secretKey = getSecretKey();
   if (secretKey) {
-    const conversationKey = nip44.v2.utils.getConversationKey(secretKey, recipientPubkey);
+    const conversationKey = getCachedConversationKey(secretKey, recipientPubkey);
     return nip44.v2.encrypt(plaintext, conversationKey);
   } else {
+    clearConversationKeyCache();
     return requestEncrypt(recipientPubkey, plaintext);
   }
 }
@@ -158,9 +192,10 @@ export async function encrypt(recipientPubkey: string, plaintext: string): Promi
 export async function decrypt(senderPubkey: string, ciphertext: string): Promise<string> {
   const secretKey = getSecretKey();
   if (secretKey) {
-    const conversationKey = nip44.v2.utils.getConversationKey(secretKey, senderPubkey);
+    const conversationKey = getCachedConversationKey(secretKey, senderPubkey);
     return nip44.v2.decrypt(ciphertext, conversationKey);
   } else {
+    clearConversationKeyCache();
     return requestDecrypt(senderPubkey, ciphertext);
   }
 }

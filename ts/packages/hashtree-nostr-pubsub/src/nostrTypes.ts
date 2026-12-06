@@ -3,7 +3,12 @@ import {
   type Event,
   type VerifiedEvent,
 } from 'nostr-tools/pure';
-import { matchFilters, type Filter } from 'nostr-tools/filter';
+import type { Filter } from 'nostr-tools/filter';
+import {
+  compileNostrFilter,
+  matchCompiledFilters,
+  type CompiledNostrFilter,
+} from 'nostr-pubsub/filter';
 
 export type NostrEvent = Event;
 export type NostrFilter = Filter;
@@ -64,11 +69,19 @@ export function stripSearchFromFilter(filter: NostrFilter): NostrFilter {
   return copy;
 }
 
+export function compileNostrEventFilters(
+  filters: readonly NostrFilter[],
+): readonly CompiledNostrFilter[] {
+  return filters.map((filter) => compileNostrFilter(stripSearchFromFilter(filter)));
+}
+
 export function filtersMatchNostrEvents(
   filters: readonly NostrFilter[],
   event: Event,
+  compiled?: readonly CompiledNostrFilter[],
 ): boolean {
-  return filters.length === 0 || matchFilters(filters.map(stripSearchFromFilter), event);
+  if (filters.length === 0) return true;
+  return matchCompiledFilters(compiled ?? compileNostrEventFilters(filters), event);
 }
 
 export function cloneNostrEvent(event: Event): NostrEvent {

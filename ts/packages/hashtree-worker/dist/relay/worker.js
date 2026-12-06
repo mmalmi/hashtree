@@ -15,7 +15,7 @@ import { initTreeRootCache, getCachedRootInfo, setCachedRoot, mergeCachedRootKey
 import { handleTreeRootEvent, isTreeRootEvent, setNotifyCallback as setTreeRootNotifyCallback, subscribeToTreeRoots, unsubscribeFromTreeRoots } from './treeRootSubscription';
 import { initNostrRuntime, addSource, removeSource, query as queryNostr, ingestEvents, closeNostrRuntime, subscribe as nostrSubscribe, unsubscribe as nostrUnsubscribe, publish as nostrPublish, setOnEvent, setOnEose, getRelayStats as getNostrRelayStats, republishTrees, republishTree, setRelays as nostrSetRelays, } from './nostrRuntime';
 import { initIdentity, setIdentity, clearIdentity } from './identity';
-import { setResponseSender, signEvent, handleSignedResponse, handleEncryptedResponse, handleDecryptedResponse, } from './signing';
+import { setResponseSender, signEvent, clearConversationKeyCache, handleSignedResponse, handleEncryptedResponse, handleDecryptedResponse, } from './signing';
 import { SocialGraph } from 'nostr-social-graph';
 import { loadGraphBootstrap, startGraphSync } from 'nostr-social-graph/publicGraphSync';
 import { loadBundledGraphBootstrap } from './graphBootstrap.js';
@@ -976,6 +976,7 @@ async function handleSetIdentity(id, pubkey, nsec) {
     cancelGraphBootstrap();
     graphBootstrapEligible = false;
     setIdentity(pubkey, nsec);
+    clearConversationKeyCache();
     console.log('[Worker] Identity updated:', pubkey.slice(0, 16) + '...');
     if (_config) {
         _config.pubkey = pubkey;
@@ -1103,6 +1104,7 @@ async function handleClose(id) {
     await saveSocialGraph();
     // Clear identity
     clearIdentity();
+    clearConversationKeyCache();
     // Clear caches
     clearMemoryCache();
     store?.close();

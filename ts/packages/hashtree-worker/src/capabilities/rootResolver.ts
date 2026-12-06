@@ -1,7 +1,7 @@
 import type { CID, HashTree } from '@hashtree/core';
 import { HASHTREE_ROOT_KINDS, parseHashtreeRootEvent, type NostrEvent } from '@hashtree/nostr';
 import * as nip19 from 'nostr-tools/nip19';
-import { verifyEvent } from 'nostr-tools/pure';
+import { verifyEvent } from 'nostr-pubsub/verify';
 import type { NostrFilter, NostrRuntime } from 'nostr-pubsub';
 
 export type RootNostrSubscribe = NostrRuntime['subscribe'];
