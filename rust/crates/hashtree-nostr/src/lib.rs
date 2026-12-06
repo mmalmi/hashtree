@@ -1736,10 +1736,7 @@ impl<S: Store> NostrEventStore<S> {
                                 .collect();
                             handles
                                 .into_iter()
-                                .map(|h| {
-                                    h.join()
-                                        .unwrap_or_else(|p| std::panic::resume_unwind(p))
-                                })
+                                .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
                                 .collect()
                         });
                     let mut out = Vec::with_capacity(indexed.len());
@@ -3328,9 +3325,7 @@ impl<S: Store> NostrEventStore<S> {
     }
 }
 
-fn validate_event_sync(
-    event: StoredNostrEvent,
-) -> Result<StoredNostrEvent, NostrEventStoreError> {
+fn validate_event_sync(event: StoredNostrEvent) -> Result<StoredNostrEvent, NostrEventStoreError> {
     let normalized = normalize_signed_event(event)?;
     let payload = serde_json::to_string(&(
         0u8,

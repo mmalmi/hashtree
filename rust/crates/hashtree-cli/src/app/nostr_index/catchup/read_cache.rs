@@ -88,7 +88,12 @@ impl<S: Store> CatchupReadCache<S> {
         }
     }
 
-    fn insert_preverified_locked(cache: &mut Cache, maximum_bytes: usize, hash: Hash, bytes: Vec<u8>) {
+    fn insert_preverified_locked(
+        cache: &mut Cache,
+        maximum_bytes: usize,
+        hash: Hash,
+        bytes: Vec<u8>,
+    ) {
         if maximum_bytes == 0 || bytes.len() > maximum_bytes {
             return;
         }
@@ -194,7 +199,12 @@ impl<S: Store> Store for CatchupReadCache<S> {
         if let Some(bytes) = &result {
             if self.maximum_bytes > 0 && bytes.len() <= self.maximum_bytes && verify(hash, bytes) {
                 let mut cache = self.cache.lock().unwrap();
-                Self::insert_preverified_locked(&mut cache, self.maximum_bytes, *hash, bytes.clone());
+                Self::insert_preverified_locked(
+                    &mut cache,
+                    self.maximum_bytes,
+                    *hash,
+                    bytes.clone(),
+                );
             }
         }
         Ok(result)

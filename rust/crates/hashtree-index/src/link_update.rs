@@ -138,7 +138,10 @@ impl<S: Store> BTree<S> {
         }
 
         if active_indices.is_empty() {
-            return Ok(results.into_iter().map(|r| r.expect("job result")).collect());
+            return Ok(results
+                .into_iter()
+                .map(|r| r.expect("job result"))
+                .collect());
         }
 
         // Each active tree owns its own `plans` arena starting with slot 0 = root task.
@@ -193,37 +196,36 @@ impl<S: Store> BTree<S> {
                         .map(|(_, _, node, _, _)| node.cid.clone())
                         .collect();
                     let fetched = self.tree.list_directories_batch(&cids, true).await?;
-                    let sorted_batch: Vec<Vec<TreeEntry>> = if fetched.len() >= 32
-                        && self.update_child_concurrency > 1
-                    {
-                        let workers = std::thread::available_parallelism()
-                            .map(|n| n.get())
-                            .unwrap_or(4)
-                            .min(self.update_child_concurrency)
-                            .min(fetched.len() / 16)
-                            .max(1);
-                        if workers > 1 {
-                            let mut slots: Vec<Option<Vec<TreeEntry>>> =
-                                fetched.into_iter().map(Some).collect();
-                            let chunk_len = slots.len().div_ceil(workers);
-                            std::thread::scope(|scope| {
-                                for slice in slots.chunks_mut(chunk_len) {
-                                    scope.spawn(move || {
-                                        for slot in slice.iter_mut() {
-                                            if let Some(entries) = slot.take() {
-                                                *slot = Some(sort_entries(entries));
+                    let sorted_batch: Vec<Vec<TreeEntry>> =
+                        if fetched.len() >= 32 && self.update_child_concurrency > 1 {
+                            let workers = std::thread::available_parallelism()
+                                .map(|n| n.get())
+                                .unwrap_or(4)
+                                .min(self.update_child_concurrency)
+                                .min(fetched.len() / 16)
+                                .max(1);
+                            if workers > 1 {
+                                let mut slots: Vec<Option<Vec<TreeEntry>>> =
+                                    fetched.into_iter().map(Some).collect();
+                                let chunk_len = slots.len().div_ceil(workers);
+                                std::thread::scope(|scope| {
+                                    for slice in slots.chunks_mut(chunk_len) {
+                                        scope.spawn(move || {
+                                            for slot in slice.iter_mut() {
+                                                if let Some(entries) = slot.take() {
+                                                    *slot = Some(sort_entries(entries));
+                                                }
                                             }
-                                        }
-                                    });
-                                }
-                            });
-                            slots.into_iter().map(|s| s.unwrap()).collect()
+                                        });
+                                    }
+                                });
+                                slots.into_iter().map(|s| s.unwrap()).collect()
+                            } else {
+                                fetched.into_iter().map(sort_entries).collect()
+                            }
                         } else {
                             fetched.into_iter().map(sort_entries).collect()
-                        }
-                    } else {
-                        fetched.into_iter().map(sort_entries).collect()
-                    };
+                        };
                     for ((t, plan_idx, node, start, end), entries) in
                         chunk.into_iter().zip(sorted_batch)
                     {
@@ -233,8 +235,9 @@ impl<S: Store> BTree<S> {
             }
 
             let mut level_branches: Vec<(usize, usize)> = Vec::new();
-            let mut leaf_tasks: Vec<Option<(usize, usize, BuiltNode, usize, usize, Vec<TreeEntry>)>> =
-                Vec::new();
+            let mut leaf_tasks: Vec<
+                Option<(usize, usize, BuiltNode, usize, usize, Vec<TreeEntry>)>,
+            > = Vec::new();
 
             for (t, plan_idx, node, start, end, entries) in wave_entries {
                 if is_leaf_node(&entries) {
@@ -299,7 +302,10 @@ impl<S: Store> BTree<S> {
             });
         }
 
-        Ok(results.into_iter().map(|r| r.expect("job result")).collect())
+        Ok(results
+            .into_iter()
+            .map(|r| r.expect("job result"))
+            .collect())
     }
 
     async fn execute_multi_tree_leaf_tasks(
@@ -314,7 +320,13 @@ impl<S: Store> BTree<S> {
             Vec<(Hash, Vec<u8>)>,
         );
         let run_one = |task: (usize, usize, BuiltNode, usize, usize, Vec<TreeEntry>)| -> Result<
-            (usize, usize, LinkNodeUpdate, Vec<(Hash, Vec<u8>)>, Vec<(usize, Vec<DirEntry>)>),
+            (
+                usize,
+                usize,
+                LinkNodeUpdate,
+                Vec<(Hash, Vec<u8>)>,
+                Vec<(usize, Vec<DirEntry>)>,
+            ),
             BTreeError,
         > {
             let (t, plan_idx, node, start, end, entries) = task;
@@ -363,10 +375,7 @@ impl<S: Store> BTree<S> {
                     .collect();
                 handles
                     .into_iter()
-                    .map(|h| {
-                        h.join()
-                            .unwrap_or_else(|p| std::panic::resume_unwind(p))
-                    })
+                    .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
                     .collect()
             });
             for part in parts {
@@ -462,7 +471,13 @@ impl<S: Store> BTree<S> {
                 .max(2);
             let chunk_len = work.len().div_ceil(workers);
             type BranchBatchOutput = (
-                Vec<(usize, usize, Cid, LinkNodeUpdate, Vec<(usize, Vec<DirEntry>)>)>,
+                Vec<(
+                    usize,
+                    usize,
+                    Cid,
+                    LinkNodeUpdate,
+                    Vec<(usize, Vec<DirEntry>)>,
+                )>,
                 Vec<(Hash, Vec<u8>)>,
             );
             let parts: Vec<Result<BranchBatchOutput, BTreeError>> = std::thread::scope(|scope| {
@@ -481,7 +496,8 @@ impl<S: Store> BTree<S> {
                                         self.prepare_link_node_level(child_nodes)?;
                                     assembled.nodes = nodes;
                                     local_blobs.extend(blobs);
-                                    local_updates.push((t, plan_idx, node_cid, assembled, fallbacks));
+                                    local_updates
+                                        .push((t, plan_idx, node_cid, assembled, fallbacks));
                                 }
                             }
                             Ok::<_, BTreeError>((local_updates, local_blobs))
@@ -490,10 +506,7 @@ impl<S: Store> BTree<S> {
                     .collect();
                 handles
                     .into_iter()
-                    .map(|h| {
-                        h.join()
-                            .unwrap_or_else(|p| std::panic::resume_unwind(p))
-                    })
+                    .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
                     .collect()
             });
             for part in parts {

@@ -6,7 +6,10 @@ use hashtree_nostr::{NostrAppendPhase, NostrEventStore, NostrEventStoreOptions, 
 
 fn make_event(seq: usize, author_count: usize) -> StoredNostrEvent {
     let author_idx = seq % author_count;
-    let pubkey = format!("{:064x}", (author_idx as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1234_5678);
+    let pubkey = format!(
+        "{:064x}",
+        (author_idx as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1234_5678
+    );
     let created_at = 1_780_000_000u64 + (seq as u64) * 3;
     let kind: u32 = match seq % 20 {
         0 => 0,
@@ -19,7 +22,10 @@ fn make_event(seq: usize, author_count: usize) -> StoredNostrEvent {
     if kind == 30023 {
         tags.push(vec!["d".to_string(), format!("slug-{}", seq % 64)]);
     }
-    let target_p = format!("{:064x}", ((seq.wrapping_mul(7) + 13) % (author_count * 4)) as u128 + 1);
+    let target_p = format!(
+        "{:064x}",
+        ((seq.wrapping_mul(7) + 13) % (author_count * 4)) as u128 + 1
+    );
     let target_e = format!("{:064x}", (seq.wrapping_mul(31) + 101) as u128);
     tags.push(vec!["p".to_string(), target_p]);
     tags.push(vec!["e".to_string(), target_e]);
@@ -27,7 +33,10 @@ fn make_event(seq: usize, author_count: usize) -> StoredNostrEvent {
     tags.push(vec!["t".to_string(), format!("lang{}", seq % 32)]);
     if seq % 2 == 0 {
         tags.push(vec!["t".to_string(), format!("tag{}", seq % 4096)]);
-        tags.push(vec!["p".to_string(), format!("{:064x}", ((seq * 11) % 2048) as u128 + 1)]);
+        tags.push(vec![
+            "p".to_string(),
+            format!("{:064x}", ((seq * 11) % 2048) as u128 + 1),
+        ]);
     }
     let content = format!(
         "deterministic benchmark note #{seq} from author {author_idx} covering hashtree btree merge throughput"
@@ -35,7 +44,11 @@ fn make_event(seq: usize, author_count: usize) -> StoredNostrEvent {
     let payload = serde_json::to_string(&(0u8, &pubkey, created_at, kind, &tags, &content))
         .expect("serialize canonical nostr payload");
     let id = hex::encode(sha256(payload.as_bytes()));
-    let sig = format!("{:064x}{:064x}", seq as u128 + 1, (seq as u128).wrapping_mul(3) + 7);
+    let sig = format!(
+        "{:064x}{:064x}",
+        seq as u128 + 1,
+        (seq as u128).wrapping_mul(3) + 7
+    );
     StoredNostrEvent {
         id,
         pubkey,
@@ -149,11 +162,7 @@ async fn main() {
             }
         }
         if let Some(last) = log.last() {
-            println!(
-                "  {:42} {:8.1} ms",
-                last.0,
-                elapsed * 1000.0 - last.1
-            );
+            println!("  {:42} {:8.1} ms", last.0, elapsed * 1000.0 - last.1);
         }
     }
 }

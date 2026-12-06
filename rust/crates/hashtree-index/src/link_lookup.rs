@@ -155,7 +155,8 @@ impl<S: Store> BTree<S> {
                     if is_leaf_node(&entries) {
                         collect_leaf_links(&entries, keys, &mut results[*q_idx]);
                     } else {
-                        for (child_cid, begin, finish) in partition_lookup_children(&entries, keys) {
+                        for (child_cid, begin, finish) in partition_lookup_children(&entries, keys)
+                        {
                             work.push((*q_idx, child_cid, start + begin, start + finish));
                         }
                     }

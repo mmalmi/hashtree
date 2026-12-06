@@ -305,7 +305,9 @@ impl<S: Store, T: Clone + Sync> CollectionWriter<S, T> {
         I: IntoIterator<Item = (T, Cid, Option<T>)>,
         K: IntoIterator<Item = String>,
     {
-        fn sort_and_dedup_changes(mut changes: Vec<(String, Option<Cid>)>) -> Vec<(String, Option<Cid>)> {
+        fn sort_and_dedup_changes(
+            mut changes: Vec<(String, Option<Cid>)>,
+        ) -> Vec<(String, Option<Cid>)> {
             if changes.len() <= 1 {
                 return changes;
             }
@@ -623,7 +625,6 @@ impl<S: Store, T: Clone + Sync> CollectionWriter<S, T> {
 }
 
 impl<S: Store, T: Clone> CollectionWriter<S, T> {
-
     async fn flush_index_writes(&self) -> Result<(), CollectionError> {
         self.store.flush_pending_if_needed().await.map_err(|err| {
             CollectionError::HashTree(hashtree_core::HashTreeError::Store(err.to_string()))

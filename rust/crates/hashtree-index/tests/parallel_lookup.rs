@@ -653,13 +653,11 @@ fn batch_get_bfs_lookup_and_update_match_serial_and_batch_per_level() {
             assert_eq!(sr, br);
             serial_roots.push(sr);
             batch_roots.push(br);
-            multi_queries.push((
-                (0..512usize)
-                    .step_by(11)
-                    .map(|n| format!("t{t}:k{n:05}"))
-                    .chain([format!("t{t}:missing")])
-                    .collect::<Vec<_>>(),
-            ));
+            multi_queries.push(((0..512usize)
+                .step_by(11)
+                .map(|n| format!("t{t}:k{n:05}"))
+                .chain([format!("t{t}:missing")])
+                .collect::<Vec<_>>(),));
             let ch: Vec<(String, Option<Cid>)> = (0..512usize)
                 .step_by(13)
                 .map(|n| {
@@ -714,9 +712,7 @@ fn batch_get_bfs_lookup_and_update_match_serial_and_batch_per_level() {
         }
         batch_store.batch_calls.store(0, Ordering::SeqCst);
         let actual_multi_upd = batch
-            .update_many_links_with_superseded(
-                batch_roots.into_iter().zip(multi_changes).collect(),
-            )
+            .update_many_links_with_superseded(batch_roots.into_iter().zip(multi_changes).collect())
             .await
             .unwrap();
         for (actual, expected) in actual_multi_upd.iter().zip(&expected_multi_upd) {

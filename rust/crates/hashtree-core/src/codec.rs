@@ -54,10 +54,7 @@ pub enum CodecError {
 struct WireLinkRef<'a> {
     #[serde(with = "serde_bytes")]
     h: &'a [u8],
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        with = "option_bytes_ref"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none", with = "option_bytes_ref")]
     k: Option<&'a [u8]>,
     #[serde(
         skip_serializing_if = "Option::is_none",
@@ -338,7 +335,9 @@ pub fn decode_tree_node(data: &[u8]) -> Result<TreeNode, CodecError> {
         let key = match wl.k {
             DecodedOptKey::None => None,
             DecodedOptKey::Valid(k) => Some(k),
-            DecodedOptKey::Invalid(e) => return Err(CodecError::InvalidEncryptionKey(e.to_string())),
+            DecodedOptKey::Invalid(e) => {
+                return Err(CodecError::InvalidEncryptionKey(e.to_string()))
+            }
         };
 
         let link_type = LinkType::from_u8(wl.t).ok_or(CodecError::InvalidLinkType(wl.t))?;

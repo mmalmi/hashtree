@@ -1481,8 +1481,7 @@ impl<S: Store> HashTree<S> {
                 .min(cids.len() / 16)
                 .max(1);
             if workers > 1 {
-                let mut pairs: Vec<(&Cid, Option<Vec<u8>>)> =
-                    cids.iter().zip(raw_blobs).collect();
+                let mut pairs: Vec<(&Cid, Option<Vec<u8>>)> = cids.iter().zip(raw_blobs).collect();
                 let chunk_len = pairs.len().div_ceil(workers);
                 let mut results: Vec<Result<Vec<DecodedBatchItem>, HashTreeError>> =
                     std::thread::scope(|scope| {
@@ -1500,10 +1499,7 @@ impl<S: Store> HashTree<S> {
                             .collect();
                         handles
                             .into_iter()
-                            .map(|h| {
-                                h.join()
-                                    .unwrap_or_else(|p| std::panic::resume_unwind(p))
-                            })
+                            .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
                             .collect()
                     });
                 let mut all = Vec::with_capacity(cids.len());

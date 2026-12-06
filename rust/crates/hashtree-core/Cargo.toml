@@ -1,6 +1,6 @@
 [package]
 name = "hashtree-core"
-version = "0.3.6"
+version = "0.3.7"
 edition.workspace = true
 rust-version = "1.85"
 license.workspace = true

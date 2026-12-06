@@ -3449,11 +3449,15 @@ mod tests {
         assert!(pool.put_sync(empty_hash, &empty_blob).unwrap());
 
         pool.pin_sync(&m1_hash).unwrap();
-        let lease_id = sha256(b"empty-ssd-drill-lease");
-        let dp = pool
-            .acquire_delete_protection(lease_id, "mirror-recovery-drill")
-            .unwrap();
-        assert!(dp.changed);
+        #[cfg(unix)]
+        let dp = {
+            let lease_id = sha256(b"empty-ssd-drill-lease");
+            let dp = pool
+                .acquire_delete_protection(lease_id, "mirror-recovery-drill")
+                .unwrap();
+            assert!(dp.changed);
+            dp
+        };
         drop(pool);
 
         let expected_manifest_sha256 = {
@@ -3493,10 +3497,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(export_report.manifest_sha256, expected_manifest_sha256);
+        #[cfg(unix)]
         assert_eq!(
             export_report.delete_protection_sha256,
             Some(to_hex(&dp.status.record_sha256))
         );
+        #[cfg(not(unix))]
+        assert_eq!(export_report.delete_protection_sha256, None);
         assert_eq!(export_report.catalog_pin_count, 1);
 
         // Intact Member 1 got a txn-stamped sequential catalog-keys snapshot!
@@ -3557,7 +3564,10 @@ mod tests {
 
         let expected_total = 1 + legacy_batch.len() + 1 + 1 + post_pack_batch.len() + 1;
         assert_eq!(rebuild_report.manifest_sha256, expected_manifest_sha256);
+        #[cfg(unix)]
         assert!(rebuild_report.delete_protection_restored);
+        #[cfg(not(unix))]
+        assert!(!rebuild_report.delete_protection_restored);
         assert_eq!(rebuild_report.catalog_pins_restored, 1);
         assert_eq!(
             rebuild_report.catalog_stored_locations,
@@ -3584,12 +3594,14 @@ mod tests {
         assert!(m2_rebuilt.footer_packs_scanned >= 1);
 
         let rebuilt_pool = PoolStore::open(&catalog_dir, test_pool_config()).unwrap();
-        let rebuilt_dp = rebuilt_pool.delete_protection_status().unwrap().unwrap();
-        assert_eq!(rebuilt_dp, dp.status);
+        #[cfg(unix)]
+        {
+            let rebuilt_dp = rebuilt_pool.delete_protection_status().unwrap().unwrap();
+            assert_eq!(rebuilt_dp, dp.status);
+            let err = rebuilt_pool.delete_sync(&m1_hash).unwrap_err();
+            assert!(err.to_string().contains(crate::POOL_DELETE_PROTECTED));
+        }
         assert_eq!(rebuilt_pool.pin_count(&m1_hash), 1);
-
-        let err = rebuilt_pool.delete_sync(&m1_hash).unwrap_err();
-        assert!(err.to_string().contains(crate::POOL_DELETE_PROTECTED));
 
         assert_eq!(rebuilt_pool.get_sync(&m1_hash).unwrap(), Some(m1_blob));
         assert_eq!(

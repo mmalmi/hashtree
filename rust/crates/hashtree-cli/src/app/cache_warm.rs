@@ -41,7 +41,9 @@ pub(crate) async fn run_warm_tree(data_dir: &Path, opts: WarmTreeOptions) -> Res
                 .get("root")
                 .and_then(|v| v.as_str())
                 .map(str::to_owned)
-                .with_context(|| format!("state file {} has no string `root` field", path.display()))?
+                .with_context(|| {
+                    format!("state file {} has no string `root` field", path.display())
+                })?
         }
         (Some(_), Some(_)) => bail!("specify either --root or --state-file, not both"),
         (None, None) => bail!("specify either --root <nhash> or --state-file <catchup-state.json>"),

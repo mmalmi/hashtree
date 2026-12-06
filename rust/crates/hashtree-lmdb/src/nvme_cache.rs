@@ -103,8 +103,9 @@ struct GenEnv {
 
 impl GenEnv {
     fn open(gen_id: u64, dir: PathBuf, map_size: usize) -> Result<Self, StoreError> {
-        fs::create_dir_all(&dir)
-            .map_err(|e| StoreError::Other(format!("create nvme cache dir {}: {e}", dir.display())))?;
+        fs::create_dir_all(&dir).map_err(|e| {
+            StoreError::Other(format!("create nvme cache dir {}: {e}", dir.display()))
+        })?;
         let env = unsafe {
             EnvOpenOptions::new()
                 .map_size(map_size)
@@ -112,7 +113,9 @@ impl GenEnv {
                 .max_readers(256)
                 .flags(EnvFlags::NO_SYNC | EnvFlags::NO_META_SYNC | EnvFlags::NO_READ_AHEAD)
                 .open(&dir)
-                .map_err(|e| StoreError::Other(format!("open nvme cache env {}: {e}", dir.display())))?
+                .map_err(|e| {
+                    StoreError::Other(format!("open nvme cache env {}: {e}", dir.display()))
+                })?
         };
         let mut wtxn = env
             .write_txn()
@@ -137,9 +140,11 @@ impl GenEnv {
     }
 
     fn used_bytes(&self) -> u64 {
-        self.env
-            .non_free_pages_size()
-            .unwrap_or_else(|_| fs::metadata(self.dir.join("data.mdb")).map(|m| m.len()).unwrap_or(0))
+        self.env.non_free_pages_size().unwrap_or_else(|_| {
+            fs::metadata(self.dir.join("data.mdb"))
+                .map(|m| m.len())
+                .unwrap_or(0)
+        })
     }
 
     fn file_bytes(&self) -> u64 {
@@ -165,7 +170,9 @@ impl ExclusiveFileLock {
             .read(true)
             .write(true)
             .open(path)
-            .map_err(|e| StoreError::Other(format!("open nvme cache lock {}: {e}", path.display())))?;
+            .map_err(|e| {
+                StoreError::Other(format!("open nvme cache lock {}: {e}", path.display()))
+            })?;
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -273,7 +280,9 @@ impl<S: Store> NvmeBlobCache<S> {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
-                if name_str.starts_with("gen-") && name_str != keep_a_name && name_str != keep_b_name
+                if name_str.starts_with("gen-")
+                    && name_str != keep_a_name
+                    && name_str != keep_b_name
                 {
                     let _ = fs::remove_dir_all(entry.path());
                 }
@@ -416,7 +425,8 @@ impl<S: Store> NvmeBlobCache<S> {
             }
             let mut txn_bytes = 0usize;
             let start = idx;
-            while idx < items.len() && (idx == start || txn_bytes + items[idx].1.len() <= MAX_TXN_BYTES)
+            while idx < items.len()
+                && (idx == start || txn_bytes + items[idx].1.len() <= MAX_TXN_BYTES)
             {
                 txn_bytes += items[idx].1.len().saturating_add(48);
                 idx += 1;
@@ -439,12 +449,17 @@ impl<S: Store> NvmeBlobCache<S> {
         }
     }
 
-    fn write_slice_to_active(active: &GenEnv, slice: &[(Hash, Vec<u8>)]) -> Result<usize, heed::Error> {
+    fn write_slice_to_active(
+        active: &GenEnv,
+        slice: &[(Hash, Vec<u8>)],
+    ) -> Result<usize, heed::Error> {
         let mut wtxn = active.env.write_txn()?;
         let mut written = 0usize;
         for (hash, data) in slice {
             if active.blobs.get(&wtxn, hash.as_slice())?.is_none() {
-                active.blobs.put(&mut wtxn, hash.as_slice(), data.as_slice())?;
+                active
+                    .blobs
+                    .put(&mut wtxn, hash.as_slice(), data.as_slice())?;
                 written += 1;
             }
         }
@@ -905,15 +920,27 @@ mod tests {
             assert_eq!(cache.cache_stats().hits, 64);
 
             // Large media blob (> 64 KiB) bypasses cache completely.
-            assert_eq!(cache.get(&large_hash).await.unwrap(), Some(large_payload.clone()));
-            assert_eq!(cache.get(&large_hash).await.unwrap(), Some(large_payload.clone()));
+            assert_eq!(
+                cache.get(&large_hash).await.unwrap(),
+                Some(large_payload.clone())
+            );
+            assert_eq!(
+                cache.get(&large_hash).await.unwrap(),
+                Some(large_payload.clone())
+            );
             assert_eq!(base.get_calls.load(Ordering::Relaxed), 2);
-            assert_eq!(cache.has_many_cached_sync(&[large_hash]).unwrap(), vec![false]);
+            assert_eq!(
+                cache.has_many_cached_sync(&[large_hash]).unwrap(),
+                vec![false]
+            );
 
             // Write-through populates NVMe cache after base commit.
             let new_blob = b"fresh merkle btree node payload".to_vec();
             let new_hash = sha256(&new_blob);
-            cache.put_many_optimistic(vec![(new_hash, new_blob.clone())]).await.unwrap();
+            cache
+                .put_many_optimistic(vec![(new_hash, new_blob.clone())])
+                .await
+                .unwrap();
             let before_base = base.get_calls.load(Ordering::Relaxed);
             assert_eq!(cache.get(&new_hash).await.unwrap(), Some(new_blob));
             assert_eq!(base.get_calls.load(Ordering::Relaxed), before_base);
@@ -977,8 +1004,10 @@ mod tests {
 
         let cfg = NvmeBlobCacheConfig::new(dir.path(), 128 * 1024 * 1024);
         let cache = NvmeBlobCache::open_or_reset(Arc::clone(&base), cfg).unwrap();
-        cache
-            .insert_preverified_batch_sync(vec![(hot_hash, hot.clone()), (cold_hash, cold.clone())]);
+        cache.insert_preverified_batch_sync(vec![
+            (hot_hash, hot.clone()),
+            (cold_hash, cold.clone()),
+        ]);
 
         // Rotate once: hot + cold move to warm.
         {
@@ -1000,7 +1029,10 @@ mod tests {
         );
         // `has_committed_many` always delegates to base (both still exist in base).
         assert_eq!(
-            cache.has_committed_many(&[hot_hash, cold_hash]).await.unwrap(),
+            cache
+                .has_committed_many(&[hot_hash, cold_hash])
+                .await
+                .unwrap(),
             vec![true, true]
         );
     }

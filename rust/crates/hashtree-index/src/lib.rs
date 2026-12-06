@@ -774,8 +774,7 @@ impl<S: Store> BTree<S> {
                     .chunks(items_per_worker)
                     .map(|slice| {
                         scope.spawn(move || {
-                            let mut built =
-                                Vec::with_capacity(slice.len().div_ceil(self.max_keys));
+                            let mut built = Vec::with_capacity(slice.len().div_ceil(self.max_keys));
                             let mut blobs = Vec::with_capacity(slice.len().div_ceil(self.max_keys));
                             let mut fallbacks: Vec<(usize, Vec<DirEntry>)> = Vec::new();
                             for chunk in slice.chunks(self.max_keys) {
@@ -1202,8 +1201,7 @@ impl<S: Store> BTree<S> {
                     .chunks(items_per_worker)
                     .map(|slice| {
                         scope.spawn(move || {
-                            let mut built =
-                                Vec::with_capacity(slice.len().div_ceil(self.max_keys));
+                            let mut built = Vec::with_capacity(slice.len().div_ceil(self.max_keys));
                             let mut blobs = Vec::with_capacity(slice.len().div_ceil(self.max_keys));
                             let mut fallbacks: Vec<(usize, Vec<DirEntry>)> = Vec::new();
                             for chunk in slice.chunks(self.max_keys) {
@@ -1589,7 +1587,14 @@ impl<S: Store> BTree<S> {
         node: &Cid,
         entries: Vec<TreeEntry>,
         changes: &[(String, Option<Cid>)],
-    ) -> Result<(Vec<BuiltNode>, Vec<(Hash, Vec<u8>)>, Vec<(usize, Vec<DirEntry>)>), BTreeError> {
+    ) -> Result<
+        (
+            Vec<BuiltNode>,
+            Vec<(Hash, Vec<u8>)>,
+            Vec<(usize, Vec<DirEntry>)>,
+        ),
+        BTreeError,
+    > {
         let mut final_entries = Vec::with_capacity(entries.len() + changes.len());
         let mut existing = entries.into_iter().peekable();
         let mut change_idx = 0usize;
@@ -1716,7 +1721,8 @@ impl<S: Store> BTree<S> {
         entries: Vec<TreeEntry>,
         changes: &[(String, Option<Cid>)],
     ) -> Result<Vec<BuiltNode>, BTreeError> {
-        let (mut nodes, blobs, fallbacks) = self.prepare_update_link_leaf(node, entries, changes)?;
+        let (mut nodes, blobs, fallbacks) =
+            self.prepare_update_link_leaf(node, entries, changes)?;
         for (slot, dir_entries) in fallbacks {
             nodes[slot].cid = self.tree.put_directory(dir_entries).await?;
         }
@@ -1732,7 +1738,14 @@ impl<S: Store> BTree<S> {
     pub(crate) fn prepare_link_node_level(
         &self,
         children: Vec<BuiltNode>,
-    ) -> Result<(Vec<BuiltNode>, Vec<(Hash, Vec<u8>)>, Vec<(usize, Vec<DirEntry>)>), BTreeError> {
+    ) -> Result<
+        (
+            Vec<BuiltNode>,
+            Vec<(Hash, Vec<u8>)>,
+            Vec<(usize, Vec<DirEntry>)>,
+        ),
+        BTreeError,
+    > {
         if self.max_keys >= 2 && children.len() <= 1 {
             return Ok((children, Vec::new(), Vec::new()));
         }

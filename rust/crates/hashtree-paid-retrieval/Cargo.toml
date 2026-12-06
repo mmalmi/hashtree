@@ -1,6 +1,6 @@
 [package]
 name = "hashtree-paid-retrieval"
-version = "0.1.6"
+version = "0.1.7"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -33,9 +33,9 @@ tokio = { workspace = true, features = ["io-util", "rt", "macros"] }
 rand = "0.8"
 cashu-service = { workspace = true, optional = true }
 # The versions hashtree-fips-transport builds against.
-nvpn-fips-core = { version = "0.4.129", optional = true }
+nvpn-fips-core = { version = "0.4.134", optional = true }
 nvpn-fips-tcp = { version = "0.2.7", optional = true }
-nvpn-fips-tcp-endpoint = { version = "0.2.63", optional = true }
+nvpn-fips-tcp-endpoint = { version = "0.2.68", optional = true }
 
 [dev-dependencies]
 secp256k1 = { version = "0.29", default-features = false, features = ["std"] }

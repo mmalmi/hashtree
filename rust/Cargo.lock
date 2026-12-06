@@ -3471,7 +3471,7 @@ dependencies = [
 
 [[package]]
 name = "git-remote-htree"
-version = "0.4.12"
+version = "0.4.13"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3769,7 +3769,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-bittorrent"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "aes-gcm 0.11.1",
  "async-trait",
@@ -3793,7 +3793,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-blossom"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3813,7 +3813,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-buckets"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "async-trait",
  "hashtree-core",
@@ -3846,7 +3846,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-cli"
-version = "0.5.18"
+version = "0.5.19"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3926,7 +3926,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-client"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3949,7 +3949,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-collection"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "async-trait",
  "futures",
@@ -3974,7 +3974,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-core"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "aes-gcm 0.11.1",
  "async-trait",
@@ -3996,7 +3996,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-embedded"
-version = "0.4.12"
+version = "0.4.13"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4012,14 +4012,14 @@ dependencies = [
 
 [[package]]
 name = "hashtree-embedded-ffi"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "hashtree-embedded",
 ]
 
 [[package]]
 name = "hashtree-ffi"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "axum 0.7.9",
  "futures",
@@ -4035,7 +4035,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-fips-credit-link"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hashtree-peer-payments",
  "nvpn-fips-core",
@@ -4048,7 +4048,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-fips-transport"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "async-trait",
  "hashtree-core",
@@ -4068,7 +4068,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-fs"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "async-trait",
  "hashtree-core",
@@ -4084,7 +4084,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-fuse"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "futures",
  "hashtree-core",
@@ -4135,7 +4135,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-index"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "async-trait",
  "futures",
@@ -4150,7 +4150,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-lmdb"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "async-trait",
  "futures",
@@ -4184,7 +4184,7 @@ version = "0.2.82"
 
 [[package]]
 name = "hashtree-network"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "async-trait",
  "futures",
@@ -4194,7 +4194,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-nostr"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "async-trait",
  "futures",
@@ -4220,7 +4220,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-nostr-pubsub"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "async-trait",
  "hashtree-core",
@@ -4243,7 +4243,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-paid-retrieval"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4284,7 +4284,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-resolver"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "async-trait",
  "futures",
@@ -4301,7 +4301,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-s3"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -4326,7 +4326,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-updater"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "async-trait",
  "flate2",
@@ -5702,9 +5702,9 @@ dependencies = [
 
 [[package]]
 name = "nostr-pubsub-fips"
-version = "0.7.0"
+version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3905e65017f38904f698f408a60d48678510aa16928901acb56e6ac385b8353a"
+checksum = "dfce3e8d06c2ebcc53a1fb4c5f5d604e8dd3dbe93f4765592e6d02ded771a688"
 dependencies = [
  "async-trait",
  "nostr",
@@ -5924,9 +5924,9 @@ dependencies = [
 
 [[package]]
 name = "nvpn-fips-core"
-version = "0.4.129"
+version = "0.4.134"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43717ba924236fa156ad36ac53d8423ff4451baa03d1810a59b391638199fc28"
+checksum = "151d1408487f7f6c5863ea1e40e9afc4329c248beaf4d9ae4de5ee1290e2e421"
 dependencies = [
  "async-wsocket",
  "base64 0.22.1",
@@ -5996,9 +5996,9 @@ checksum = "653a04169fbdbe996d8a0980da0a2ea4ef7d0685f3b4a90569acf5efca41b2f6"
 
 [[package]]
 name = "nvpn-fips-tcp-endpoint"
-version = "0.2.63"
+version = "0.2.68"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cee278b927bf8e173fc45d4dca8722cbcb787322e6e101ba732b87b4ded9d13c"
+checksum = "38f77ffd4d8412978c919d21adede5417ef5e7fce7bda3eed24776e2eb49a110"
 dependencies = [
  "nvpn-fips-core",
  "nvpn-fips-tcp",
@@ -7041,7 +7041,7 @@ version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
- "heck 0.4.1",
+ "heck 0.5.0",
  "itertools",
  "log",
  "multimap",
@@ -8945,7 +8945,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-hashtree-updater"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "hashtree-blossom",
  "hashtree-core",
