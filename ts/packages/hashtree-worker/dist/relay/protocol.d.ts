@@ -244,6 +244,13 @@ export type WorkerRequest = {
     id: string;
     events: SocialGraphEvent[];
 } | {
+    type: 'mergeSocialGraphSnapshot';
+    id: string;
+    accountPubkey: string;
+    bytes: Uint8Array;
+    graphRoot?: string;
+    expectedSha256?: string;
+} | {
     type: 'getFollowDistance';
     id: string;
     pubkey: string;
@@ -468,6 +475,15 @@ export type WorkerResponse = {
     id: string;
     version: number;
     size: number;
+    error?: string;
+} | {
+    type: 'socialGraphMerged';
+    id: string;
+    merged: boolean;
+    persisted: boolean;
+    version: number;
+    size: number;
+    reason?: 'account_mismatch' | 'storage_unavailable' | 'invalid_snapshot' | 'cancelled';
     error?: string;
 } | {
     type: 'socialGraphVersion';
