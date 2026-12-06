@@ -2,11 +2,11 @@
 
 ## Unreleased
 
-## 0.5.19 - 2026-12-07
+## 0.5.20 - 2026-12-07
 
-- **FIPS `0.4.134` and `nostr-pubsub-fips 0.7.5` (`hashtree-fips-transport 0.5.8`, `hashtree-fips-credit-link 0.1.2`, `hashtree-paid-retrieval 0.1.7`, `hashtree-cli 0.5.19`):** Upgrade `nvpn-fips-core` to `0.4.134`, `nvpn-fips-tcp-endpoint` to `0.2.68`, and `nostr-pubsub-fips` to `0.7.5` across the Rust workspace.
-- **Storage, B-tree merge, and Nostr index performance (`hashtree-core 0.3.7`, `hashtree-index 0.3.9`, `hashtree-collection 0.3.9`, `hashtree-lmdb 0.3.10`, `hashtree-nostr 0.4.9`, `hashtree-cli 0.5.19`):** Add `PoolStore` mirror-backed recovery with self-describing pack footers, parallel B-tree merge with unified 9-tree waves, zero-alloc codec paths, and a 2-gen NVMe tree-node cache.
-- **Workspace crates (`git-remote-htree 0.4.13`, `hashtree-bittorrent 0.2.6`, `hashtree-blossom 0.3.7`, `hashtree-buckets 0.1.4`, `hashtree-client 0.2.10`, `hashtree-embedded 0.4.13`, `hashtree-embedded-ffi 0.3.10`, `hashtree-ffi 0.3.7`, `hashtree-fs 0.3.10`, `hashtree-fuse 0.3.5`, `hashtree-network 0.4.5`, `hashtree-nostr-pubsub 0.4.9`, `hashtree-resolver 0.3.6`, `hashtree-s3 0.3.5`, `hashtree-updater 0.3.8`, `tauri-plugin-hashtree-updater 0.3.8`):** Update dependent workspace crates for `hashtree-core 0.3.7` and the `0.5.19` release cohort.
+- **FIPS `0.4.134` and `nostr-pubsub-fips 0.7.5` (`hashtree-fips-transport 0.5.8`, `hashtree-fips-credit-link 0.1.2`, `hashtree-paid-retrieval 0.1.7`, `hashtree-cli 0.5.20`, `hashtree-cashu-cli 0.3.5`):** Upgrade `nvpn-fips-core` to `0.4.134`, `nvpn-fips-tcp-endpoint` to `0.2.68`, and `nostr-pubsub-fips` to `0.7.5` across the Rust workspace.
+- **Storage, B-tree merge, and Nostr index performance (`hashtree-core 0.3.7`, `hashtree-index 0.3.9`, `hashtree-collection 0.3.9`, `hashtree-lmdb 0.3.10`, `hashtree-nostr 0.4.9`, `hashtree-cli 0.5.20`):** Add `PoolStore` mirror-backed recovery with self-describing pack footers, parallel B-tree merge with unified 9-tree waves, zero-alloc codec paths, coalesced pack batch reads, and a 2-gen NVMe tree-node cache.
+- **Workspace crates (`git-remote-htree 0.4.13`, `hashtree-bittorrent 0.2.6`, `hashtree-blossom 0.3.7`, `hashtree-buckets 0.1.4`, `hashtree-client 0.2.10`, `hashtree-embedded 0.4.13`, `hashtree-embedded-ffi 0.3.10`, `hashtree-ffi 0.3.7`, `hashtree-fs 0.3.10`, `hashtree-fuse 0.3.5`, `hashtree-network 0.4.5`, `hashtree-nostr-pubsub 0.4.9`, `hashtree-resolver 0.3.6`, `hashtree-s3 0.3.5`, `hashtree-updater 0.3.8`, `tauri-plugin-hashtree-updater 0.3.8`):** Update dependent workspace crates for `hashtree-core 0.3.7` and the `0.5.20` release cohort.
 
 ## 0.5.18 - 2026-12-06
 

@@ -3829,7 +3829,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-cashu-cli"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "cashu-service",
@@ -3846,7 +3846,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-cli"
-version = "0.5.19"
+version = "0.5.20"
 dependencies = [
  "anyhow",
  "async-trait",
