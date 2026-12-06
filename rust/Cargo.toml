@@ -45,7 +45,7 @@ hashtree-s3 = { version = "0.3.5", path = "crates/hashtree-s3" }
 hashtree-blossom = { version = "0.3.7", path = "crates/hashtree-blossom" }
 hashtree-resolver = { version = "0.3.6", path = "crates/hashtree-resolver" }
 hashtree-config = { version = "0.2.86", path = "crates/hashtree-config" }
-hashtree-fs = { version = "0.3.10", path = "crates/hashtree-fs" }
+hashtree-fs = { version = "0.3.11", path = "crates/hashtree-fs" }
 hashtree-nostr = { version = "0.4.9", path = "crates/hashtree-nostr" }
 hashtree-nostr-pubsub = { version = "0.4.9", path = "crates/hashtree-nostr-pubsub" }
 hashtree-network = { version = "0.4.5", path = "crates/hashtree-network" }

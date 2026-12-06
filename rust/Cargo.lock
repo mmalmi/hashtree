@@ -4068,7 +4068,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-fs"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "async-trait",
  "hashtree-core",

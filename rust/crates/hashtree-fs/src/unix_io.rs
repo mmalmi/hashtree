@@ -439,11 +439,11 @@ fn set_errno(val: libc::c_int) {
     unsafe {
         *libc::__error() = val;
     }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     unsafe {
         *libc::__errno_location() = val;
     }
-    #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+    #[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd"))]
     unsafe {
         *libc::__errno() = val;
     }
