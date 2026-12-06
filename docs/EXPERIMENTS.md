@@ -29,6 +29,17 @@ Isolated test using MVCC sequential hot-copies of the live catalog (`51 GiB`) an
 
 Peak RSS was `12.5 GiB` during export and `15.4 GiB` during rebuild (including mmap file cache pages from `51 GiB`/`30 GiB` LMDBs; `0` swaps). Total empty-SSD recovery at full `179.3M`-blob scale is **6 minutes 9 seconds** (plus ~2.5 min for full catalog audit), with every live root, file, and media byte-range verified against the live archive.
 
+### Production NVMe LMDB cutover & live verification
+
+Rolled out `5f580d93` (`HTPACKF1` pack footers + mirror recovery CLI) and cut the live Nostr archive over to NVMe-backed catalog and active-member LMDBs while keeping all external packs, static Member 1, archive checkpoints, and the read-only mirror recovery snapshot on mirrored RAID1 HDD:
+- **Quiescent mirror export & compact NVMe rebuild (`179.5M` blobs)**: exported the authoritative mirrored recovery snapshot (`7.6 GiB`, immutable read-only) in **`97.9 s`** (`105,297,626` static Member 1 catalog keys + `74,185,404` active Member 2 blobs across `39,526` legacy packs and `19,690` loose files) and rebuilt compact live NVMe LMDBs directly from that snapshot in **`376.2 s` (6m 16.2s)** (`used_catalog_keys_fast_path = true`, `179,483,030` catalog locations, bit-for-bit identical pinned `manifest` SHA-256).
+- **LMDB compaction**: live LMDB footprint dropped from **`79.6 GiB`** (`50.4 GiB` catalog + `29.15 GiB` active member) to **`41.6 GiB`** (`21.45 GiB` catalog + `20.14 GiB` active member, **-47.7%**).
+- **Fail-closed cutover**: mounted both NVMe LMDB directories onto their canonical paths via persistent systemd bind mounts with fail-closed mount/file/snapshot guards on both writer and reader services (`37 s` reader restart window; original HDD LMDB copies left untouched underneath as rollback fallback).
+- **First live NVMe catch-up verification**:
+  - Historical 256-author batch completed in **`541.4 s` (9m 01s)** processing **`15,567` events** (**`28.8 events/s`**), compared to **`1,750.1 s` (29m 10s)** for **`5,208` events** (**`3.0 events/s`**) on the immediately preceding mirrored-HDD batch (**3.23× lower wall time** and **9.6× higher event throughput** under full `NO_SYNC=0` / `NO_META_SYNC=0` durability).
+  - Full service run (256-author historical batch + `2` forward-inbox drain batches + `4,476` HTTP verification requests across `256` authors and `683` retention batches) completed in **`11m 00.1s`** with `0` verification failures and `2` confirmed relays (vs `31m 32.5s` on the prior HDD run with `1` forward batch).
+  - Verified newly written mirrored-HDD pack carries a valid SHA-256-authenticated `HTPACKF1` v1 trailing footer (`8,979` entries, `431,048 B` = `1.0%` footer overhead on a `41.1 MiB` pack), verified live HTTP readback (`200 OK` + exact SHA-256) of blobs from the new pack through the read-only daemon with `0` daemon errors, and confirmed full host healthcheck passes.
+
 ## 2026-12-06 — Isolated A/B benchmark: `PoolStore` global catalog + active member LMDB on NVMe vs mirrored HDD (packs on mirrored HDD)
 
 Measured how much of the historical Nostr archive catch-up flush and cold-read cost is removed by moving only `PoolStore`'s global catalog LMDB (`49.54 GiB`) and active writable member LMDB (`28.03 GiB`) onto NVMe while keeping all 64 MiB event/media packs, static full member, read-only fallback pool, and archive checkpoints on mirrored HDD (RAID1).
