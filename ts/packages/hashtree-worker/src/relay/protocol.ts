@@ -147,6 +147,14 @@ export type WorkerRequest =
   | { type: 'initSocialGraph'; id: string; rootPubkey?: string }
   | { type: 'setSocialGraphRoot'; id: string; pubkey: string }
   | { type: 'handleSocialGraphEvents'; id: string; events: SocialGraphEvent[] }
+  | {
+      type: 'mergeSocialGraphSnapshot';
+      id: string;
+      accountPubkey: string;
+      bytes: Uint8Array;
+      graphRoot?: string;
+      expectedSha256?: string;
+    }
   | { type: 'getFollowDistance'; id: string; pubkey: string }
   | { type: 'isFollowing'; id: string; follower: string; followed: string }
   | { type: 'getFollows'; id: string; pubkey: string }
@@ -247,6 +255,16 @@ export type WorkerResponse =
 
   // SocialGraph responses
   | { type: 'socialGraphInit'; id: string; version: number; size: number; error?: string }
+  | {
+      type: 'socialGraphMerged';
+      id: string;
+      merged: boolean;
+      persisted: boolean;
+      version: number;
+      size: number;
+      reason?: 'account_mismatch' | 'storage_unavailable' | 'invalid_snapshot' | 'cancelled';
+      error?: string;
+    }
   | { type: 'socialGraphVersion'; version: number }
   | { type: 'followDistance'; id: string; distance: number; error?: string }
   | { type: 'isFollowingResult'; id: string; result: boolean; error?: string }

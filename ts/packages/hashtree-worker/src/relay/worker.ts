@@ -512,76 +512,93 @@ function notifySocialGraphVersionUpdate(persist = true) {
   }, 5000);
 }
 
+let socialGraphSavePromise: Promise<void> | null = null;
 /**
  * Save social graph to IndexedDB
  */
 async function saveSocialGraph(): Promise<void> {
   if (!socialGraphDirty || graphPersistenceBlocked) return;
-  const lifecycle = graphLifecycleGeneration, graph = socialGraph, version = socialGraphVersion;
-  const expected = expectedGraphRow;
+  const run = (async () => {
+    const lifecycle = graphLifecycleGeneration, graph = socialGraph, version = socialGraphVersion;
+    const expected = expectedGraphRow;
+    try {
+      const data = await graph.toBinary();
+      if (lifecycle !== graphLifecycleGeneration || graph !== socialGraph || version !== socialGraphVersion) return;
+      const next = { id: 'main', data, updatedAt: Date.now() };
+      const saved = await socialGraphDB.transaction('rw', socialGraphDB.socialGraph, async () => {
+        const row = await socialGraphDB.socialGraph.get('main');
+        if (lifecycle !== graphLifecycleGeneration || graphPersistenceBlocked || expected !== expectedGraphRow) return false;
+        if (!sameGraphRow(row)) {
+          graphPersistenceBlocked = true;
+          graphBootstrapEligible = false;
+          cancelGraphBootstrap();
+          console.warn('[Worker] Retained social graph changed; preserving the other writer');
+          return false;
+        }
+        await socialGraphDB.socialGraph.put(next);
+        return true;
+      });
+      if (!saved || lifecycle !== graphLifecycleGeneration) return;
+      expectedGraphRow = { data: data.slice(), updatedAt: next.updatedAt };
+      socialGraphDirty = socialGraphVersion !== version;
+      console.log('[Worker] Social graph saved to IndexedDB:', data.byteLength, 'bytes');
+    } catch (err) {
+      // Unknown storage state is not permission to replace a retained snapshot.
+      graphPersistenceBlocked = true;
+      console.error('[Worker] Failed to save social graph:', err);
+    }
+  })();
+  socialGraphSavePromise = run;
   try {
-    const data = await graph.toBinary();
-    if (lifecycle !== graphLifecycleGeneration || graph !== socialGraph || version !== socialGraphVersion) return;
-    const next = { id: 'main', data, updatedAt: Date.now() };
-    const saved = await socialGraphDB.transaction('rw', socialGraphDB.socialGraph, async () => {
-      const row = await socialGraphDB.socialGraph.get('main');
-      if (lifecycle !== graphLifecycleGeneration || graphPersistenceBlocked || expected !== expectedGraphRow) return false;
-      if (!sameGraphRow(row)) {
-        graphPersistenceBlocked = true;
-        graphBootstrapEligible = false;
-        cancelGraphBootstrap();
-        console.warn('[Worker] Retained social graph changed; preserving the other writer');
-        return false;
-      }
-      await socialGraphDB.socialGraph.put(next);
-      return true;
-    });
-    if (!saved || lifecycle !== graphLifecycleGeneration) return;
-    expectedGraphRow = { data: data.slice(), updatedAt: next.updatedAt };
-    socialGraphDirty = socialGraphVersion !== version;
-    console.log('[Worker] Social graph saved to IndexedDB:', data.byteLength, 'bytes');
-  } catch (err) {
-    // Unknown storage state is not permission to replace a retained snapshot.
-    graphPersistenceBlocked = true;
-    console.error('[Worker] Failed to save social graph:', err);
+    await run;
+  } finally {
+    if (socialGraphSavePromise === run) socialGraphSavePromise = null;
   }
 }
 
 let socialGraphLoading = false;
+let socialGraphLoadPromise: Promise<GraphLoadResult> | null = null;
 type GraphLoadResult = 'loaded' | 'missing' | 'failed' | 'cancelled';
-async function loadSocialGraph(rootPubkey: string, lifecycle: number): Promise<GraphLoadResult> {
-  socialGraphLoading = true;
-  graphPersistenceBlocked = true;
-  const cfg = _config;
-  const current = () => lifecycle === graphLifecycleGeneration && _config === cfg && cfg !== null;
-  try {
-    const row = await socialGraphDB.socialGraph.get('main');
-    if (!current()) return 'cancelled';
-    if (row !== undefined) {
-      const expectedGraph = socialGraph;
-      const loaded = await SocialGraph.fromBinary(rootPubkey, row.data);
-      if (!current() || socialGraph !== expectedGraph) return 'cancelled';
-      const version = socialGraphVersion;
-      if (socialGraph.size().follows || socialGraph.size().mutes) await loaded.merge(socialGraph);
-      if (!current() || socialGraph !== expectedGraph || socialGraphVersion !== version) return 'cancelled';
-      expectedGraphRow = { data: row.data.slice(), updatedAt: row.updatedAt };
-      graphPersistenceBlocked = false;
-      socialGraph = loaded;
-      console.log('[Worker] Loaded social graph from IndexedDB, age:', Math.round((Date.now() - row.updatedAt) / 1000), 'seconds, size:', socialGraph.size());
-      return 'loaded';
-    }
-    expectedGraphRow = undefined;
-    graphPersistenceBlocked = false;
-    console.log('[Worker] No saved social graph found, starting fresh');
-    return 'missing';
-  } catch (err) {
-    if (!current()) return 'cancelled';
+function loadSocialGraph(rootPubkey: string, lifecycle: number): Promise<GraphLoadResult> {
+  const run = (async (): Promise<GraphLoadResult> => {
+    socialGraphLoading = true;
     graphPersistenceBlocked = true;
-    console.error('[Worker] Failed to load social graph; preserving existing storage:', err);
-    return 'failed';
-  } finally {
-    if (current()) socialGraphLoading = false;
-  }
+    const cfg = _config;
+    const current = () => lifecycle === graphLifecycleGeneration && _config === cfg && cfg !== null;
+    try {
+      const row = await socialGraphDB.socialGraph.get('main');
+      if (!current()) return 'cancelled';
+      if (row !== undefined) {
+        const expectedGraph = socialGraph;
+        const loaded = await SocialGraph.fromBinary(rootPubkey, row.data);
+        if (!current() || socialGraph !== expectedGraph) return 'cancelled';
+        const version = socialGraphVersion;
+        if (socialGraph.size().follows || socialGraph.size().mutes) await loaded.merge(socialGraph);
+        if (!current() || socialGraph !== expectedGraph || socialGraphVersion !== version) return 'cancelled';
+        expectedGraphRow = { data: row.data.slice(), updatedAt: row.updatedAt };
+        graphPersistenceBlocked = false;
+        socialGraph = loaded;
+        console.log('[Worker] Loaded social graph from IndexedDB, age:', Math.round((Date.now() - row.updatedAt) / 1000), 'seconds, size:', socialGraph.size());
+        return 'loaded';
+      }
+      expectedGraphRow = undefined;
+      graphPersistenceBlocked = false;
+      console.log('[Worker] No saved social graph found, starting fresh');
+      return 'missing';
+    } catch (err) {
+      if (!current()) return 'cancelled';
+      graphPersistenceBlocked = true;
+      console.error('[Worker] Failed to load social graph; preserving existing storage:', err);
+      return 'failed';
+    } finally {
+      if (current()) socialGraphLoading = false;
+    }
+  })();
+  socialGraphLoadPromise = run;
+  void run.finally(() => {
+    if (socialGraphLoadPromise === run) socialGraphLoadPromise = null;
+  });
+  return run;
 }
 
 // Set up response sender for signing module
@@ -804,6 +821,15 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
         break;
       case 'handleSocialGraphEvents':
         handleSocialGraphEvents(msg.id, msg.events);
+        break;
+      case 'mergeSocialGraphSnapshot':
+        await handleMergeSocialGraphSnapshot(
+          msg.id,
+          msg.accountPubkey,
+          msg.bytes,
+          msg.graphRoot,
+          msg.expectedSha256,
+        );
         break;
       case 'getFollowDistance':
         handleGetFollowDistance(msg.id, msg.pubkey);
@@ -1679,6 +1705,345 @@ function handleSocialGraphEvents(id: string, events: SocialGraphNostrEvent[]) {
     respond({ type: 'void', id });
   } catch (err) {
     respond({ type: 'void', id, error: getErrorMessage(err) });
+  }
+}
+
+const MAX_INCOMING_SOCIAL_GRAPH_BYTES = 16 * 1024 * 1024;
+const HEX_64_RE = /^[0-9a-f]{64}$/i;
+
+async function sha256HexBytes(bytes: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const digest = await crypto.subtle.digest('SHA-256', copy.buffer);
+  return toHex(new Uint8Array(digest));
+}
+
+async function handleMergeSocialGraphSnapshot(
+  id: string,
+  accountPubkey: string,
+  rawBytes: Uint8Array | ArrayBuffer,
+  graphRoot?: string,
+  expectedSha256?: string,
+) {
+  const normalizedAccount = typeof accountPubkey === 'string' && HEX_64_RE.test(accountPubkey)
+    ? accountPubkey.toLowerCase()
+    : '';
+  const cfg = _config;
+  const lifecycle = graphLifecycleGeneration;
+  const isStillCurrent = () =>
+    Boolean(normalizedAccount)
+    && lifecycle === graphLifecycleGeneration
+    && _config === cfg
+    && cfg !== null
+    && cfg.pubkey.toLowerCase() === normalizedAccount;
+
+  if (!isStillCurrent()) {
+    respond({
+      type: 'socialGraphMerged',
+      id,
+      merged: false,
+      persisted: false,
+      version: socialGraphVersion,
+      size: socialGraph.size().users,
+      reason: 'account_mismatch',
+    });
+    return;
+  }
+
+  const bytes = rawBytes instanceof Uint8Array
+    ? rawBytes
+    : rawBytes instanceof ArrayBuffer
+      ? new Uint8Array(rawBytes)
+      : null;
+  if (!bytes || bytes.byteLength === 0 || bytes.byteLength > MAX_INCOMING_SOCIAL_GRAPH_BYTES) {
+    respond({
+      type: 'socialGraphMerged',
+      id,
+      merged: false,
+      persisted: false,
+      version: socialGraphVersion,
+      size: socialGraph.size().users,
+      reason: 'invalid_snapshot',
+      error: 'Incoming social graph snapshot is empty or exceeds size bounds',
+    });
+    return;
+  }
+
+  try {
+    if (expectedSha256 !== undefined) {
+      if (typeof expectedSha256 !== 'string' || !HEX_64_RE.test(expectedSha256)) {
+        respond({
+          type: 'socialGraphMerged',
+          id,
+          merged: false,
+          persisted: false,
+          version: socialGraphVersion,
+          size: socialGraph.size().users,
+          reason: 'invalid_snapshot',
+          error: 'Invalid expected SHA-256 digest',
+        });
+        return;
+      }
+      const actualSha256 = await sha256HexBytes(bytes);
+      if (actualSha256 !== expectedSha256.toLowerCase()) {
+        respond({
+          type: 'socialGraphMerged',
+          id,
+          merged: false,
+          persisted: false,
+          version: socialGraphVersion,
+          size: socialGraph.size().users,
+          reason: 'invalid_snapshot',
+          error: 'Incoming social graph snapshot digest mismatch',
+        });
+        return;
+      }
+    }
+
+    if (socialGraphLoadPromise) {
+      await socialGraphLoadPromise;
+    }
+    if (!isStillCurrent()) {
+      respond({
+        type: 'socialGraphMerged',
+        id,
+        merged: false,
+        persisted: false,
+        version: socialGraphVersion,
+        size: socialGraph.size().users,
+        reason: 'account_mismatch',
+      });
+      return;
+    }
+    if (graphPersistenceBlocked) {
+      respond({
+        type: 'socialGraphMerged',
+        id,
+        merged: false,
+        persisted: false,
+        version: socialGraphVersion,
+        size: socialGraph.size().users,
+        reason: 'storage_unavailable',
+      });
+      return;
+    }
+
+    if (socialGraphSaveTimeout) {
+      clearTimeout(socialGraphSaveTimeout);
+      socialGraphSaveTimeout = null;
+    }
+    if (socialGraphSavePromise) {
+      await socialGraphSavePromise;
+    }
+    if (!isStillCurrent()) {
+      respond({
+        type: 'socialGraphMerged',
+        id,
+        merged: false,
+        persisted: false,
+        version: socialGraphVersion,
+        size: socialGraph.size().users,
+        reason: 'account_mismatch',
+      });
+      return;
+    }
+    if (graphPersistenceBlocked) {
+      respond({
+        type: 'socialGraphMerged',
+        id,
+        merged: false,
+        persisted: false,
+        version: socialGraphVersion,
+        size: socialGraph.size().users,
+        reason: 'storage_unavailable',
+      });
+      return;
+    }
+
+    const incomingRoot = typeof graphRoot === 'string' && HEX_64_RE.test(graphRoot)
+      ? graphRoot.toLowerCase()
+      : normalizedAccount;
+    let incoming: SocialGraph;
+    try {
+      incoming = await SocialGraph.fromBinary(incomingRoot, bytes);
+    } catch (err) {
+      respond({
+        type: 'socialGraphMerged',
+        id,
+        merged: false,
+        persisted: false,
+        version: socialGraphVersion,
+        size: socialGraph.size().users,
+        reason: 'invalid_snapshot',
+        error: getErrorMessage(err),
+      });
+      return;
+    }
+    if (!isStillCurrent()) {
+      respond({
+        type: 'socialGraphMerged',
+        id,
+        merged: false,
+        persisted: false,
+        version: socialGraphVersion,
+        size: socialGraph.size().users,
+        reason: 'account_mismatch',
+      });
+      return;
+    }
+
+    const expected = expectedGraphRow;
+    const savedRow = await socialGraphDB.socialGraph.get('main');
+    if (!isStillCurrent()) {
+      respond({
+        type: 'socialGraphMerged',
+        id,
+        merged: false,
+        persisted: false,
+        version: socialGraphVersion,
+        size: socialGraph.size().users,
+        reason: 'account_mismatch',
+      });
+      return;
+    }
+    if (expected !== expectedGraphRow || !sameGraphRow(savedRow)) {
+      respond({
+        type: 'socialGraphMerged',
+        id,
+        merged: false,
+        persisted: false,
+        version: socialGraphVersion,
+        size: socialGraph.size().users,
+        reason: 'storage_unavailable',
+      });
+      return;
+    }
+
+    const localRoot = socialGraph.getRoot();
+    const local = savedRow !== undefined
+      ? await SocialGraph.fromBinary(localRoot, savedRow.data)
+      : new SocialGraph(localRoot);
+    if (!isStillCurrent()) {
+      respond({
+        type: 'socialGraphMerged',
+        id,
+        merged: false,
+        persisted: false,
+        version: socialGraphVersion,
+        size: socialGraph.size().users,
+        reason: 'account_mismatch',
+      });
+      return;
+    }
+
+    let mergedMemoryVersion = socialGraphVersion;
+    if (socialGraph.size().follows || socialGraph.size().mutes) {
+      await local.merge(socialGraph);
+    }
+    if (!isStillCurrent()) {
+      respond({
+        type: 'socialGraphMerged',
+        id,
+        merged: false,
+        persisted: false,
+        version: socialGraphVersion,
+        size: socialGraph.size().users,
+        reason: 'account_mismatch',
+      });
+      return;
+    }
+
+    await local.merge(incoming);
+    if (!isStillCurrent()) {
+      respond({
+        type: 'socialGraphMerged',
+        id,
+        merged: false,
+        persisted: false,
+        version: socialGraphVersion,
+        size: socialGraph.size().users,
+        reason: 'account_mismatch',
+      });
+      return;
+    }
+
+    if (socialGraphVersion !== mergedMemoryVersion) {
+      mergedMemoryVersion = socialGraphVersion;
+      await local.merge(socialGraph);
+      if (!isStillCurrent()) {
+        respond({
+          type: 'socialGraphMerged',
+          id,
+          merged: false,
+          persisted: false,
+          version: socialGraphVersion,
+          size: socialGraph.size().users,
+          reason: 'account_mismatch',
+        });
+        return;
+      }
+    }
+
+    const mergedBytes = await local.toBinary();
+    if (!isStillCurrent()) {
+      respond({
+        type: 'socialGraphMerged',
+        id,
+        merged: false,
+        persisted: false,
+        version: socialGraphVersion,
+        size: socialGraph.size().users,
+        reason: 'account_mismatch',
+      });
+      return;
+    }
+
+    const next = { id: 'main', data: mergedBytes, updatedAt: Date.now() };
+    const saved = await socialGraphDB.transaction('rw', socialGraphDB.socialGraph, async () => {
+      const row = await socialGraphDB.socialGraph.get('main');
+      if (!isStillCurrent() || graphPersistenceBlocked || expected !== expectedGraphRow) return false;
+      if (!sameGraphRow(row)) return false;
+      await socialGraphDB.socialGraph.put(next);
+      return true;
+    });
+    if (!saved || !isStillCurrent()) {
+      respond({
+        type: 'socialGraphMerged',
+        id,
+        merged: false,
+        persisted: false,
+        version: socialGraphVersion,
+        size: socialGraph.size().users,
+        reason: isStillCurrent() ? 'storage_unavailable' : 'account_mismatch',
+      });
+      return;
+    }
+
+    cancelGraphBootstrap();
+    graphBootstrapEligible = false;
+    socialGraph = local;
+    expectedGraphRow = { data: mergedBytes.slice(), updatedAt: next.updatedAt };
+    socialGraphDirty = socialGraphVersion !== mergedMemoryVersion;
+    notifySocialGraphVersionUpdate(false);
+    respond({
+      type: 'socialGraphMerged',
+      id,
+      merged: true,
+      persisted: true,
+      version: socialGraphVersion,
+      size: socialGraph.size().users,
+    });
+  } catch (err) {
+    respond({
+      type: 'socialGraphMerged',
+      id,
+      merged: false,
+      persisted: false,
+      version: socialGraphVersion,
+      size: socialGraph.size().users,
+      reason: 'invalid_snapshot',
+      error: getErrorMessage(err),
+    });
   }
 }
 

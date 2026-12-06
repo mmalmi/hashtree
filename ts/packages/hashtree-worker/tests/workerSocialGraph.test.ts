@@ -325,3 +325,168 @@ it('moves everyone reached through an account when a follow-list change brings t
     await Dexie.delete(store); await Dexie.delete(`${store}-nostr-index`);
   }
 });
+
+it('merges an incoming snapshot into the saved graph, preserving newer unfollows and independent follows across reload', async () => {
+  const db = new Dexie('hashtree-social-graph');
+  db.version(1).stores({ socialGraph: '&id' });
+  await db.table('socialGraph').clear();
+
+  const carolKey = new Uint8Array(32).fill(51), carol = getPublicKey(carolKey);
+  const erin = getPublicKey(new Uint8Array(32).fill(53));
+  const socialRoot = getPublicKey(new Uint8Array(32).fill(54));
+  const store = `graph-merge-persist-${crypto.randomUUID()}`;
+  try {
+    await init(store);
+    await request({ type: 'handleSocialGraphEvents', events: [
+      finalizeEvent({ kind: 3, created_at: 100, content: '', tags: [['p', friend], ['p', carol]] }, key),
+      finalizeEvent({ kind: 3, created_at: 100, content: '', tags: [['p', erin]] }, carolKey),
+    ] });
+    await request({ type: 'close' });
+    await init(store);
+
+    const incomingGraph = new SocialGraph(socialRoot);
+    incomingGraph.handleEvent(
+      finalizeEvent({ kind: 3, created_at: 200, content: '', tags: [['p', carol]] }, key),
+      true,
+    );
+    const incomingBytes = await incomingGraph.toBinary();
+    const digestBuf = await crypto.subtle.digest('SHA-256', incomingBytes.slice().buffer);
+    const expectedSha256 = Array.from(new Uint8Array(digestBuf)).map(b => b.toString(16).padStart(2, '0')).join('');
+
+    const mergeResp = await request({
+      type: 'mergeSocialGraphSnapshot',
+      accountPubkey: owner,
+      bytes: incomingBytes,
+      graphRoot: socialRoot,
+      expectedSha256,
+    });
+    expect(mergeResp).toMatchObject({ type: 'socialGraphMerged', merged: true, persisted: true });
+
+    expect(await request({ type: 'getFollows', pubkey: owner })).toMatchObject({ pubkeys: [carol] });
+    expect(await request({ type: 'isFollowing', follower: owner, followed: friend })).toMatchObject({ result: false });
+    expect(await request({ type: 'getFollows', pubkey: carol })).toMatchObject({ pubkeys: [erin] });
+    expect(await request({ type: 'getFollowDistance', pubkey: erin })).toMatchObject({ distance: 2 });
+
+    await request({ type: 'close' });
+    await init(store);
+    expect(await request({ type: 'getFollows', pubkey: owner })).toMatchObject({ pubkeys: [carol] });
+    expect(await request({ type: 'isFollowing', follower: owner, followed: friend })).toMatchObject({ result: false });
+    expect(await request({ type: 'getFollows', pubkey: carol })).toMatchObject({ pubkeys: [erin] });
+    expect(await request({ type: 'getFollowDistance', pubkey: erin })).toMatchObject({ distance: 2 });
+  } finally {
+    await request({ type: 'close' }); db.close();
+    await Dexie.delete(store); await Dexie.delete(`${store}-nostr-index`);
+  }
+});
+
+it('rejects partial/truncated snapshots and digest mismatches without touching Video graph', async () => {
+  const db = new Dexie('hashtree-social-graph');
+  db.version(1).stores({ socialGraph: '&id' });
+  await db.table('socialGraph').clear();
+
+  const socialRoot = getPublicKey(new Uint8Array(32).fill(55));
+  const store = `graph-merge-partial-${crypto.randomUUID()}`;
+  try {
+    await init(store);
+    await request({ type: 'handleSocialGraphEvents', events: [
+      finalizeEvent({ kind: 3, created_at: 100, content: '', tags: [['p', friend]] }, key),
+    ] });
+    await request({ type: 'close' });
+    await init(store);
+
+    const incomingGraph = new SocialGraph(socialRoot);
+    incomingGraph.handleEvent(
+      finalizeEvent({ kind: 3, created_at: 200, content: '', tags: [] }, key),
+      true,
+    );
+    const fullBytes = await incomingGraph.toBinary();
+    const truncated = fullBytes.subarray(0, Math.floor(fullBytes.byteLength / 2));
+
+    const truncatedResp = await request({
+      type: 'mergeSocialGraphSnapshot',
+      accountPubkey: owner,
+      bytes: truncated,
+      graphRoot: socialRoot,
+    });
+    expect(truncatedResp).toMatchObject({ type: 'socialGraphMerged', merged: false, persisted: false, reason: 'invalid_snapshot' });
+
+    const badDigestResp = await request({
+      type: 'mergeSocialGraphSnapshot',
+      accountPubkey: owner,
+      bytes: fullBytes,
+      graphRoot: socialRoot,
+      expectedSha256: '0'.repeat(64),
+    });
+    expect(badDigestResp).toMatchObject({ type: 'socialGraphMerged', merged: false, persisted: false, reason: 'invalid_snapshot' });
+
+    expect(await request({ type: 'getFollows', pubkey: owner })).toMatchObject({ pubkeys: [friend] });
+    await request({ type: 'close' });
+    const persisted = await saved();
+    expect([...persisted.getFollowedByUser(owner)]).toEqual([friend]);
+  } finally {
+    await request({ type: 'close' }); db.close();
+    await Dexie.delete(store); await Dexie.delete(`${store}-nostr-index`);
+  }
+});
+
+it('discards an in-flight snapshot merge when the worker switches to another account mid-merge', async () => {
+  const db = new Dexie('hashtree-social-graph');
+  db.version(1).stores({ socialGraph: '&id' });
+  await db.table('socialGraph').clear();
+
+  const bobKey = new Uint8Array(32).fill(56), bob = getPublicKey(bobKey);
+  const socialRoot = getPublicKey(new Uint8Array(32).fill(57));
+  const store = `graph-merge-switch-${crypto.randomUUID()}`;
+  const realMerge = SocialGraph.prototype.merge;
+  let releaseMerge!: () => void;
+  const mergePaused = new Promise<void>(resolve => { releaseMerge = resolve; });
+  let mergeEntered!: () => void;
+  const onMergeEntered = new Promise<void>(resolve => { mergeEntered = resolve; });
+  let intercepted = false;
+  const mergeSpy = vi.spyOn(SocialGraph.prototype, 'merge').mockImplementation(async function (this: SocialGraph, other: SocialGraph) {
+    if (!intercepted) {
+      intercepted = true;
+      mergeEntered();
+      await mergePaused;
+    }
+    return await realMerge.call(this, other);
+  });
+
+  try {
+    await init(store);
+    await request({ type: 'handleSocialGraphEvents', events: [
+      finalizeEvent({ kind: 3, created_at: 100, content: '', tags: [['p', friend]] }, key),
+    ] });
+    await request({ type: 'close' });
+    await init(store);
+
+    const incomingGraph = new SocialGraph(socialRoot);
+    incomingGraph.handleEvent(
+      finalizeEvent({ kind: 3, created_at: 200, content: '', tags: [] }, key),
+      true,
+    );
+    const incomingBytes = await incomingGraph.toBinary();
+
+    const mergePromise = request({
+      type: 'mergeSocialGraphSnapshot',
+      accountPubkey: owner,
+      bytes: incomingBytes,
+      graphRoot: socialRoot,
+    });
+    await onMergeEntered;
+    await request({ type: 'setIdentity', pubkey: bob });
+    releaseMerge();
+
+    const mergeResp = await mergePromise;
+    expect(mergeResp).toMatchObject({ type: 'socialGraphMerged', merged: false, persisted: false, reason: 'account_mismatch' });
+
+    await request({ type: 'close' });
+    const persisted = await saved();
+    expect([...persisted.getFollowedByUser(owner)]).toEqual([friend]);
+  } finally {
+    releaseMerge();
+    mergeSpy.mockRestore();
+    await request({ type: 'close' }); db.close();
+    await Dexie.delete(store); await Dexie.delete(`${store}-nostr-index`);
+  }
+});
