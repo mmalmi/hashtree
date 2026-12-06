@@ -2,6 +2,44 @@
 
 This file records performance and behavior experiments without identifying data. Do not store pubkeys, secrets, IP addresses, private hostnames, exact private repo names, or raw content hashes here unless explicitly requested.
 
+## 2026-12-06 — Isolated A/B benchmark: `PoolStore` global catalog + active member LMDB on NVMe vs mirrored HDD (packs on mirrored HDD)
+
+Measured how much of the historical Nostr archive catch-up flush and cold-read cost is removed by moving only `PoolStore`'s global catalog LMDB (`49.54 GiB`) and active writable member LMDB (`28.03 GiB`) onto NVMe while keeping all 64 MiB event/media packs, static full member, read-only fallback pool, and archive checkpoints on mirrored HDD (RAID1).
+
+Setup & fairness controls:
+- Started both runs from the exact same quiescent, published checkpoint (~28.4M indexed events, ~83.9M `by-tag` entries, author `4,288 / 101,267`) with isolated writable copies: Run A used real non-reflink LMDB copies on mirrored HDD (avoiding XFS CoW distortion); Run B copied only those two LMDBs onto NVMe.
+- All external blob packs stayed on mirrored HDD via identical read-only lowerdir overlay mounts with isolated writable HDD upperdirs; static full member stayed on mirrored HDD in both runs; `nostr-index` checkpoint/receipts stayed on mirrored HDD in both runs.
+- Replayed the exact same captured 256-author batch (`1,700` captured / `1,677` processed events across `74` active authors, `7,004` `by-tag` edits, `23,471` new blobs / `83.24 MiB` in 2 new 64 MiB packs) over a deterministic loopback NIP-01 relay using the same `htree` binary (`c4a27b68`), `8 GiB` `MemoryHigh` / `12 GiB` `MemoryMax`, `CPUQuota=300%`, `IOWeight=50`, `HTREE_LMDB_NO_READ_AHEAD=1`, `HTREE_LMDB_NO_SYNC=0`, `HTREE_LMDB_NO_META_SYNC=0`, `--read-cache-mib 2048`, `--index-write-buffer-mib 512`, `--author-commit-batch-size 256`, `--index-commit-batch-size 16384`.
+- Dropped OS page caches (`sync && echo 3 > /proc/sys/vm/drop_caches`) before every cold-read probe and before every 256-author replay.
+- Live archive stayed untouched on its existing HDD configuration throughout.
+
+### Replay & Cold-Read A/B Results
+
+| Metric | Run A (Both LMDBs on Mirrored HDD) | Run B (Both LMDBs on NVMe, Packs on HDD) | Delta / Speedup |
+| --- | ---: | ---: | ---: |
+| **`FlushCommit` time** (`23,471` blobs, `83.24 MiB`, 1 commit) | **598.52 s** (9m 59s) | **4.53 s** | **-99.24% (132.2× faster)** |
+| **Total 256-author batch wall time** (`htree` elapsed) | **985.52 s** (979.85 s) | **159.89 s** (153.78 s) | **-83.8% (6.16× faster)** |
+| Implied historical throughput | 935 authors/hr | **5,764 authors/hr** | **6.16×** |
+| Pre-flush writer reads (`Reconcile` + `Lookup` + 9-tree `UpdateIndex`) | 326.25 s (`30,238` cold nodes) | 117.31 s (`30,122` cold nodes) | -64.0% (2.78× faster) |
+| — `Reconcile` / `Lookup`+`Buffer` / `Collection(UpdateIndex)` | 64.84 s / 53.14 s / 208.19 s | 23.62 s / 16.73 s / 76.84 s (`by-tag` 51.8 s) | 2.75× / 3.18× / 2.71× |
+| `compact` 9-tree probe (sum across concurrent probes) | 286.32 s | 93.32 s | 3.07× faster |
+| `checkpoint` (256 coverage receipts on HDD) | 4.56 s | 5.71 s | ~same (HDD receipts) |
+| **Cold-read probe: small packed `get_sync`** (`500` blobs, `1.31 MiB`) | p50 104.9 ms / p95 261.7 ms / **p99 393.8 ms** (mean 119.8 ms) | p50 48.7 ms / p95 139.5 ms / **p99 174.5 ms** (mean 57.7 ms) | **p99 -55.7% (2.26×)** |
+| **Cold-read probe: large 4 KiB `get_range_sync`** (`94` blobs `≥32 KiB`) | p50 86.7 ms / p95 163.7 ms / **p99 223.9 ms** (mean 91.7 ms) | p50 42.2 ms / p95 127.0 ms / **p99 145.2 ms** (mean 53.7 ms) | **p99 -35.2% (1.54×)** |
+| Total cold-read probe wall time (`594` cold reads) | 68.73 s | 34.12 s | 2.01× faster |
+| **Mirrored HDD bytes written** (logical volume, `sync`-to-`sync`)* | **1,882.5 MiB** (`192,056` writes; `3,765 MiB` across 2 mirrors) | **272.5 MiB** (`4,988` writes; `83.24 MiB` in 2 new packs) | **6.9× fewer bytes / 38.5× fewer writes** |
+| Mirrored HDD bytes read during replay | 2,308.8 MiB (`326,776` reads) | 484.3 MiB (`47,221` reads) | 4.8× fewer bytes / 6.9× fewer reads |
+| **NVMe SSD bytes written** (whole-device shared root delta)* | 9,105.3 MiB over 985.5 s (~9.2 MiB/s host background; 0 benchmark LMDB writes) | 3,926.5 MiB over 159.9 s (~2.45 GiB above background ≈ LMDB CoW pages + journal) | Shifts ~1.7 GiB LMDB writes off HDD |
+| **Allocated LMDB size: catalog** (before → after) | 49.536 → 49.537 GiB (`+664 KiB` / +166 pages) | 49.537 → 49.538 GiB (`+664 KiB` / +166 pages) | Identical logical growth |
+| **Allocated LMDB size: active member** (before → after) | 28.033 → 28.033 GiB (`+656 KiB` / +164 pages) | 28.033 → 28.034 GiB (`+656 KiB` / +164 pages) | Identical logical growth |
+| Combined allocated LMDB footprint | **77.57 GiB** (`83.29 GB`) | **77.57 GiB** (`83.29 GB`) | Identical |
+
+\* Whole-device block counters include shared host background I/O (measured idle background: ~2.5–9.2 MiB/s on shared root NVMe, minor background SQLite/SMB on HDD); exact benchmark pack output written to HDD upperdir was bit-for-bit identical in both runs (`2` packs, `87,280,544 B` = `83.24 MiB`).
+
+### Parity Verification & Decision
+- **Logical parity verified**: Run A and Run B produced the **exact same archive root**, identical checkpoint cursor (`next_author = 4,544`, `events_received = 1,909,987`, identical `policy`/`pass_since`/`pass_until`), identical 9-index canonical manifest, identical `store_submitted_write_bytes` (`87,280,690 B`) and HDD pack bytes (`87,280,544 B`), identical LMDB page growth (`+166` catalog / `+164` member pages), and identical verified reads across 200 sampled events (coverage receipt hashes differed only by chained observation timestamp).
+- **Decision / next change**: Moving just the two LMDBs to NVMe removed **99.2% of the flush cost** (`598.5 s → 4.5 s`; extrapolates to removing ~915 s of the earlier 924 s flush on a 43k-blob batch), cut total batch time **6.16×** (`16m 25s → 2m 40s`), and cut small-blob cold-read p99 **2.26×** (`393.8 ms → 174.5 ms`). Because NVMe eliminates the flush bottleneck while keeping total LMDB size at `77.6 GiB`, **prioritize mirror-backed metadata recovery** (trailing self-describing pack footers for new packs + exported mirrored locator snapshot for frozen legacy packs + atomic mirrored commit log) **and an empty-SSD recovery drill** before production rollout. In Run B, **73% (`117.3 s`)** of remaining batch time is now cold HDD pack payload reads during pre-flush index lookups/updates (with `FlushCommit` down to `2.8%`).
+
 ## 2026-12-06 — Remaining Rust & TypeScript storage, network, transport, and resolver adapters
 
 Audited and optimized all storage, network, transport, and resolver adapters across Rust and TypeScript that had not been optimized in the recent LMDB/`PoolStore`, `FsBlobStore`, `hashtree-fuse`, and `@hashtree/dexie` passes.
