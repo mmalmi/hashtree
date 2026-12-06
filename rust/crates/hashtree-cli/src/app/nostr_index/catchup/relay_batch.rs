@@ -28,9 +28,9 @@ use tokio::task::JoinSet;
 
 use super::relay::RelaySource;
 
-const MAX_WORKERS_PER_RELAY: usize = 4;
-const MAX_PREFETCH_CHUNKS_AHEAD: usize = 8;
-const MAX_BATCH_PAGES: usize = 4;
+const MAX_WORKERS_PER_RELAY: usize = 8;
+const MAX_PREFETCH_CHUNKS_AHEAD: usize = 16;
+const MAX_BATCH_PAGES: usize = 6;
 
 #[async_trait]
 pub(super) trait BatchRelayClient: Send + 'static {

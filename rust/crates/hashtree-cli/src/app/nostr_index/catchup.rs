@@ -356,11 +356,11 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     } else {
         (None, None)
     };
-    // Use 8 parallel author fetch slots (matching pubsub max_active_subscriptions).
-    // When `--relay-fetch-batch-size 1`, each slot owns one persistent connection
-    // per relay; when `> 1`, independent per-relay workers feed `relay_batch_handle`
-    // while these 8 slots overlap pubsub/outbox supplementation with commits.
-    let sources: Vec<_> = (0..8)
+    // Use 16 parallel author fetch slots when batched per-relay prefetching is
+    // active so outbox supplementation and P2P intake overlap aggressively with
+    // commits; keep 8 slots in single-author mode to bound per-relay sockets.
+    let fetch_slots = if relay_batch_handle.is_some() { 16 } else { 8 };
+    let sources: Vec<_> = (0..fetch_slots)
         .map(|_| {
             if relay_batch_handle.is_some() {
                 Vec::new()

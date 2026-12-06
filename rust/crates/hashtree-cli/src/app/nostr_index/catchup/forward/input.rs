@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use super::super::coverage;
 
 pub(super) const MAX_BATCH: usize = 4 * 1024 * 1024;
+pub(super) const MAX_BATCH_EVENTS: usize = 512;
 pub(super) const MAX_GRAPH_AUTHORS: usize = 16 * 1024 * 1024;
 pub(super) const KINDS: [u32; 11] = [
     5, 21, 22, 7368, 30402, 30405, 30406, 31555, 34235, 34236, 38383,
@@ -59,8 +60,8 @@ pub(super) fn validate(
         _ => anyhow::bail!("invalid forward batch format or graph pin"),
     };
     ensure!(
-        !batch.events.is_empty() && batch.events.len() <= 32,
-        "forward batch needs 1..32 events"
+        !batch.events.is_empty() && batch.events.len() <= MAX_BATCH_EVENTS,
+        "forward batch needs 1..{MAX_BATCH_EVENTS} events"
     );
     let latest = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?

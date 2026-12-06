@@ -234,45 +234,98 @@ impl<S: Store> BTree<S> {
             targets.push((i as u64, PROBE_QUANTILES as u64));
         }
 
+        // Walk all quantile paths in lockstep level-by-level so each depth
+        // issues one batched `get_many` wave across distinct uncached nodes
+        // instead of ~100 serial single-node disk reads per tree.
+        struct ProbeCursor {
+            cur: Cid,
+            depth: usize,
+            cur_unary: usize,
+            best_unary: usize,
+            weighted_target: Option<u64>,
+            num: u64,
+            den: u64,
+            done: bool,
+        }
+
+        let mut cursors: Vec<ProbeCursor> = targets
+            .into_iter()
+            .map(|(num, den)| ProbeCursor {
+                cur: root.clone(),
+                depth: 0,
+                cur_unary: 0,
+                best_unary: 0,
+                weighted_target: total_entries.map(|total| {
+                    if total == 0 {
+                        0
+                    } else if num >= den {
+                        total - 1
+                    } else {
+                        ((total as u128 * num as u128) / den as u128) as u64
+                    }
+                }),
+                num,
+                den,
+                done: false,
+            })
+            .collect();
+
         let mut min_depth = usize::MAX;
         let mut max_depth = 0usize;
         let mut max_consecutive_unary = 0usize;
 
-        for (num, den) in targets {
-            let mut cur = root.clone();
-            let mut depth = 0usize;
-            let mut cur_unary = 0usize;
-            let mut best_unary = 0usize;
-            let mut weighted_target = total_entries.map(|total| {
-                if total == 0 {
-                    0
-                } else if num >= den {
-                    total - 1
-                } else {
-                    ((total as u128 * num as u128) / den as u128) as u64
+        while cursors.iter().any(|cursor| !cursor.done) {
+            let mut to_fetch: Vec<Cid> = Vec::new();
+            let mut seen_wave: std::collections::HashSet<(Hash, Option<ObjectKey>)> =
+                std::collections::HashSet::new();
+            for cursor in &cursors {
+                if cursor.done {
+                    continue;
                 }
-            });
-
-            loop {
-                depth += 1;
-                if depth > MAX_COMPACT_DEPTH {
+                if cursor.depth >= MAX_COMPACT_DEPTH {
                     return Err(BTreeError::InvalidLinkTree(format!(
                         "probed link tree exceeds maximum depth {MAX_COMPACT_DEPTH}"
                     )));
                 }
-                let entries = self.read_sorted_cached(&cur, &mut cache).await?;
-                if is_leaf_node(&entries) {
-                    break;
+                let key = (cursor.cur.hash, cursor.cur.key);
+                if !cache.contains_key(&key) && seen_wave.insert(key) {
+                    to_fetch.push(cursor.cur.clone());
                 }
-                if entries.len() == 1 {
-                    cur_unary += 1;
-                    best_unary = best_unary.max(cur_unary);
-                    cur = entry_cid(&entries[0]);
+            }
+
+            if !to_fetch.is_empty() {
+                let raw_batch = self.tree.list_directories_batch(&to_fetch, true).await?;
+                for (cid, raw_entries) in to_fetch.into_iter().zip(raw_batch) {
+                    let entries = sort_entries(raw_entries);
+                    validate_required_link_node(&entries)?;
+                    cache.insert((cid.hash, cid.key), entries);
+                }
+            }
+
+            for cursor in &mut cursors {
+                if cursor.done {
                     continue;
                 }
-                cur_unary = 0;
+                cursor.depth += 1;
+                let entries = cache
+                    .get(&(cursor.cur.hash, cursor.cur.key))
+                    .expect("probed node populated in wave cache");
+                if is_leaf_node(entries) {
+                    cursor.done = true;
+                    min_depth = min_depth.min(cursor.depth);
+                    max_depth = max_depth.max(cursor.depth);
+                    max_consecutive_unary = max_consecutive_unary.max(cursor.best_unary);
+                    continue;
+                }
+                if entries.len() == 1 {
+                    cursor.cur_unary += 1;
+                    cursor.best_unary = cursor.best_unary.max(cursor.cur_unary);
+                    cursor.cur = entry_cid(&entries[0]);
+                    continue;
+                }
+                cursor.cur_unary = 0;
 
-                let child_index = if let Some(mut remaining) = weighted_target {
+                let child_index = if let Some(mut remaining) = cursor.weighted_target {
                     if entries.iter().all(|entry| entry.size > 0) {
                         let mut chosen = entries.len() - 1;
                         for (idx, entry) in entries.iter().enumerate() {
@@ -282,26 +335,24 @@ impl<S: Store> BTree<S> {
                             }
                             remaining -= entry.size;
                         }
-                        weighted_target = Some(remaining);
+                        cursor.weighted_target = Some(remaining);
                         chosen
                     } else {
-                        weighted_target = None;
-                        if num >= den {
+                        cursor.weighted_target = None;
+                        if cursor.num >= cursor.den {
                             entries.len() - 1
                         } else {
-                            ((entries.len() - 1) as u128 * num as u128 / den as u128) as usize
+                            ((entries.len() - 1) as u128 * cursor.num as u128 / cursor.den as u128)
+                                as usize
                         }
                     }
-                } else if num >= den {
+                } else if cursor.num >= cursor.den {
                     entries.len() - 1
                 } else {
-                    ((entries.len() - 1) as u128 * num as u128 / den as u128) as usize
+                    ((entries.len() - 1) as u128 * cursor.num as u128 / cursor.den as u128) as usize
                 };
-                cur = entry_cid(&entries[child_index]);
+                cursor.cur = entry_cid(&entries[child_index]);
             }
-            min_depth = min_depth.min(depth);
-            max_depth = max_depth.max(depth);
-            max_consecutive_unary = max_consecutive_unary.max(best_unary);
         }
 
         Ok(LinkTreeDepthProbe {
@@ -695,5 +746,85 @@ impl<S: Store> BTree<S> {
             opaque_verified_subtrees,
             compacted: true,
         })
+    }
+}
+
+#[cfg(test)]
+mod probe_batch_tests {
+    use super::*;
+    use hashtree_core::MemoryStore;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingStore {
+        inner: MemoryStore,
+        get_calls: AtomicUsize,
+        get_many_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Store for CountingStore {
+        async fn put(&self, hash: Hash, data: Vec<u8>) -> Result<bool, StoreError> {
+            self.inner.put(hash, data).await
+        }
+        async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
+            self.get_calls.fetch_add(1, AtomicOrdering::Relaxed);
+            self.inner.get(hash).await
+        }
+        fn supports_batch_get(&self) -> bool {
+            true
+        }
+        async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+            self.get_many_calls.fetch_add(1, AtomicOrdering::Relaxed);
+            let mut out = Vec::with_capacity(hashes.len());
+            for h in hashes {
+                out.push(self.inner.get(h).await?);
+            }
+            Ok(out)
+        }
+        async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
+            self.inner.has(hash).await
+        }
+        async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {
+            self.inner.delete(hash).await
+        }
+    }
+
+    #[test]
+    fn probe_link_tree_depth_batches_reads_level_by_level() {
+        futures::executor::block_on(async {
+            let store = Arc::new(CountingStore {
+                inner: MemoryStore::new(),
+                get_calls: AtomicUsize::new(0),
+                get_many_calls: AtomicUsize::new(0),
+            });
+            let btree = BTree::new(Arc::clone(&store), BTreeOptions { order: Some(4) });
+            let entries: Vec<(String, Cid)> = (0..500u32)
+                .map(|i| {
+                    let mut hash = [0u8; 32];
+                    hash[..4].copy_from_slice(&i.to_be_bytes());
+                    (format!("k-{i:06}"), Cid::public(hash))
+                })
+                .collect();
+            let root = btree.build_links(entries).await.unwrap().unwrap();
+            store.get_calls.store(0, AtomicOrdering::Relaxed);
+            store.get_many_calls.store(0, AtomicOrdering::Relaxed);
+
+            let probe = btree.probe_link_tree_depth(&root).await.unwrap();
+            assert_eq!(probe.total_entries, Some(500));
+            assert!(probe.min_depth >= 4 && probe.min_depth <= probe.max_depth);
+            assert!(probe.nodes_read > 20);
+            // Root uses 1 single read; every lower level with >1 distinct node uses 1 batched get_many wave.
+            assert!(
+                store.get_calls.load(AtomicOrdering::Relaxed) <= 2,
+                "expected at most 2 single-node get calls, got {}",
+                store.get_calls.load(AtomicOrdering::Relaxed)
+            );
+            assert!(
+                store.get_many_calls.load(AtomicOrdering::Relaxed) <= probe.max_depth,
+                "expected <= {} batched waves, got {}",
+                probe.max_depth,
+                store.get_many_calls.load(AtomicOrdering::Relaxed)
+            );
+        });
     }
 }

@@ -81,6 +81,12 @@ pub(crate) async fn run_warm_tree(data_dir: &Path, opts: WarmTreeOptions) -> Res
 
     while !frontier.is_empty() {
         let level_started = Instant::now();
+        // Sort the entire depth frontier by content hash so multi-wave walks
+        // sweep LMDB key-space monotonically once instead of re-scanning all
+        // key prefixes on every wave.
+        if frontier.len() > 1 {
+            frontier.sort_unstable_by_key(|cid| cid.hash);
+        }
         let level_count = frontier.len();
         let mut level_cached = 0u64;
         let mut level_fetched = 0u64;

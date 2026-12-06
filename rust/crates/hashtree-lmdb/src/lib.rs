@@ -3434,37 +3434,48 @@ impl LmdbBlobStore {
             }
         }
 
-        // Phase 2b: sort all external pack reads globally by (pack_name, offset)
-        // so HDD reads sweep each pack monotonically in ascending offset order.
+        // Phase 2b: group external pack reads by pack file in ascending offset
+        // order, open each pack once per group, and coalesce nearby ranges into
+        // single contiguous preads to eliminate redundant HDD seeks.
         if !pack_pending.is_empty() {
             pack_pending.sort_unstable_by(|(_, a), (_, b)| {
                 a.name.cmp(&b.name).then_with(|| a.offset.cmp(&b.offset))
             });
-            if pack_pending.len() >= 16 {
-                const PACK_SLICE_LEN: usize = 8;
-                let workers = (pack_pending.len() / PACK_SLICE_LEN).clamp(2, 64);
+            let mut pack_groups: Vec<(usize, usize)> = Vec::new();
+            let mut group_start = 0usize;
+            while group_start < pack_pending.len() {
+                let pack_name = pack_pending[group_start].1.name.as_str();
+                let mut group_end = group_start + 1;
+                while group_end < pack_pending.len() && pack_pending[group_end].1.name == pack_name
+                {
+                    group_end += 1;
+                }
+                pack_groups.push((group_start, group_end));
+                group_start = group_end;
+            }
+            if pack_groups.len() >= 2 {
+                let workers = pack_groups.len().min(64);
                 let next = AtomicUsize::new(0);
                 let parts = std::thread::scope(
                     |scope| -> Result<Vec<Vec<(usize, Vec<u8>)>>, StoreError> {
                         let next = &next;
                         let pack_pending = &pack_pending;
+                        let pack_groups = &pack_groups;
                         let handles = (0..workers)
                             .map(|_| {
                                 scope.spawn(move || -> Result<Vec<(usize, Vec<u8>)>, StoreError> {
                                     let mut local = Vec::new();
+                                    let mut scratch = Vec::new();
                                     loop {
-                                        let start =
-                                            next.fetch_add(PACK_SLICE_LEN, Ordering::Relaxed);
-                                        if start >= pack_pending.len() {
+                                        let g = next.fetch_add(1, Ordering::Relaxed);
+                                        let Some(&(start, end)) = pack_groups.get(g) else {
                                             break;
-                                        }
-                                        let end = (start + PACK_SLICE_LEN).min(pack_pending.len());
-                                        for (idx, pack_ref) in &pack_pending[start..end] {
-                                            local.push((
-                                                *idx,
-                                                self.read_external_pack_blob(pack_ref)?,
-                                            ));
-                                        }
+                                        };
+                                        self.read_external_pack_group(
+                                            &pack_pending[start..end],
+                                            &mut scratch,
+                                            &mut local,
+                                        )?;
                                     }
                                     Ok(local)
                                 })
@@ -3487,8 +3498,11 @@ impl LmdbBlobStore {
                     }
                 }
             } else {
-                for (idx, pack_ref) in pack_pending {
-                    unique_values[idx] = Some(self.read_external_pack_blob(&pack_ref)?);
+                let mut local = Vec::with_capacity(pack_pending.len());
+                let mut scratch = Vec::new();
+                self.read_external_pack_group(&pack_pending, &mut scratch, &mut local)?;
+                for (idx, data) in local {
+                    unique_values[idx] = Some(data);
                 }
             }
         }
@@ -5414,6 +5428,104 @@ impl LmdbBlobStore {
         let mut data = vec![0; read_len];
         read_exact_at_offset(&file, &mut data, start)?;
         Ok(Some(data))
+    }
+
+    fn read_external_pack_group(
+        &self,
+        group: &[(usize, ExternalPackRef)],
+        scratch: &mut Vec<u8>,
+        out: &mut Vec<(usize, Vec<u8>)>,
+    ) -> Result<(), StoreError> {
+        const PACK_COALESCE_GAP_BYTES: u64 = 128 * 1024;
+        const PACK_COALESCE_MAX_SPAN_BYTES: u64 = 4 * 1024 * 1024;
+
+        let Some((_, first_ref)) = group.first() else {
+            return Ok(());
+        };
+        if group.len() == 1 {
+            out.push((group[0].0, self.read_external_pack_blob(first_ref)?));
+            return Ok(());
+        }
+        let config = self.external_blobs.as_ref().ok_or_else(|| {
+            StoreError::Other(
+                "external LMDB pack marker found but external blobs are disabled".into(),
+            )
+        })?;
+        #[cfg(unix)]
+        let cached_pack = config.open_pack_cached(&first_ref.name)?;
+        #[cfg(unix)]
+        let (file_handle, pack_len) = (&cached_pack.file, cached_pack.len);
+        #[cfg(not(unix))]
+        let owned_file =
+            config.open_relative(&ExternalBlobConfig::relative_pack_path(&first_ref.name))?;
+        #[cfg(not(unix))]
+        let (file_handle, pack_len) = {
+            let len = owned_file
+                .metadata()
+                .map_err(|e| StoreError::Other(format!("stat external pack failed: {e}")))?
+                .len();
+            (&owned_file, len)
+        };
+
+        let mut i = 0usize;
+        while i < group.len() {
+            let start_offset = group[i].1.offset;
+            let mut end_offset = start_offset
+                .checked_add(group[i].1.len)
+                .ok_or_else(|| StoreError::Other("external pack range overflow".to_string()))?;
+            if end_offset > pack_len {
+                return Err(StoreError::Other(
+                    "external pack blob exceeds pack file length".to_string(),
+                ));
+            }
+            let mut j = i + 1;
+            while j < group.len() {
+                let next_ref = &group[j].1;
+                let next_end = next_ref
+                    .offset
+                    .checked_add(next_ref.len)
+                    .ok_or_else(|| StoreError::Other("external pack range overflow".to_string()))?;
+                if next_end > pack_len {
+                    return Err(StoreError::Other(
+                        "external pack blob exceeds pack file length".to_string(),
+                    ));
+                }
+                let gap = next_ref.offset.saturating_sub(end_offset);
+                let merged_end = end_offset.max(next_end);
+                if gap <= PACK_COALESCE_GAP_BYTES
+                    && merged_end.saturating_sub(start_offset) <= PACK_COALESCE_MAX_SPAN_BYTES
+                {
+                    end_offset = merged_end;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+
+            if j == i + 1 {
+                let read_len = usize::try_from(group[i].1.len).map_err(|_| {
+                    StoreError::Other("external pack blob is too large to read".to_string())
+                })?;
+                let mut data = vec![0u8; read_len];
+                read_exact_at_offset(&file_handle, &mut data, start_offset)?;
+                out.push((group[i].0, data));
+            } else {
+                let span_len = usize::try_from(end_offset - start_offset).map_err(|_| {
+                    StoreError::Other("external pack coalesced span too large".to_string())
+                })?;
+                scratch.resize(span_len, 0);
+                read_exact_at_offset(&file_handle, &mut scratch[..span_len], start_offset)?;
+                for &(idx, ref pack_ref) in &group[i..j] {
+                    let rel_start = (pack_ref.offset - start_offset) as usize;
+                    let rel_len = usize::try_from(pack_ref.len).map_err(|_| {
+                        StoreError::Other("external pack blob is too large to read".to_string())
+                    })?;
+                    out.push((idx, scratch[rel_start..rel_start + rel_len].to_vec()));
+                }
+            }
+            i = j;
+        }
+        Ok(())
     }
 
     fn read_external_pack_blob(&self, pack_ref: &ExternalPackRef) -> Result<Vec<u8>, StoreError> {
@@ -7898,6 +8010,53 @@ mod tests {
         let reader = LmdbBlobReader::open(&db_path, Some(ext_opts)).expect("open reader");
         assert_eq!(
             reader.get_many_sync(&query).expect("reader get_many"),
+            expected
+        );
+    }
+
+    #[test]
+    fn get_many_sync_coalesces_nearby_pack_reads_and_splits_large_gaps() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("blobs");
+        let ext_dir = dir.path().join("ext");
+        let ext_opts = ExternalBlobOptions {
+            base_path: ext_dir,
+            min_bytes: 32,
+            sync: false,
+            pack_target_bytes: Some(2 * 1024 * 1024),
+        };
+        let store = LmdbBlobStore::with_map_size_and_external_blob_options(
+            &db_path,
+            16 * 1024 * 1024,
+            Some(ext_opts),
+        )
+        .expect("create packed store");
+
+        // Write a sequence of blobs into a single large pack: two tight clusters
+        // separated by >256 KiB of unread filler blobs so coalescing exercises
+        // both merged spans and gap splitting inside one pack.
+        let mut items = Vec::new();
+        for i in 0..40u32 {
+            let len = if (5..25).contains(&i) {
+                20 * 1024
+            } else {
+                1024
+            };
+            let mut bytes = vec![((i * 17) % 251) as u8; len];
+            bytes[..4].copy_from_slice(&i.to_le_bytes());
+            items.push((sha256(&bytes), bytes));
+        }
+        assert_eq!(store.put_many_sync(&items).expect("put pack"), 40);
+        store.force_sync().expect("sync store");
+
+        let selected: Vec<usize> = vec![0, 2, 4, 26, 28, 30, 39, 2];
+        let query: Vec<Hash> = selected.iter().map(|&idx| items[idx].0).collect();
+        let expected: Vec<Option<Vec<u8>>> = selected
+            .iter()
+            .map(|&idx| Some(items[idx].1.clone()))
+            .collect();
+        assert_eq!(
+            store.get_many_sync(&query).expect("coalesced get_many"),
             expected
         );
     }

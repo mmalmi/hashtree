@@ -166,7 +166,9 @@ fn batch_authenticates_exact_bytes_signatures_kinds_and_bounds() {
     assert!(validate(&batch(&[event(1, 20, 2)])).is_err());
     assert!(validate(&batch(&[event(21, 9, 2)])).is_err());
     assert!(validate(&batch(&[])).is_err());
-    assert!(validate(&batch(&vec![good.clone(); 33])).is_err());
+    assert!(validate(&batch(&vec![good.clone(); input::MAX_BATCH_EVENTS + 1])).is_err());
+    let wide_events: Vec<_> = (0..64u64).map(|i| event(21, 10 + i, 2)).collect();
+    assert_eq!(validate(&batch(&wide_events)).unwrap().events.len(), 64);
     assert!(validate(&batch(&[good.clone(), good.clone()])).is_err());
     let mut oversized = good;
     oversized.content = "x".repeat(128 * 1024);
