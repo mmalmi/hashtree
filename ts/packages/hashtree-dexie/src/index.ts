@@ -74,6 +74,7 @@ type PendingBatch =
 export class DexieStore implements Store {
   private db: HashTreeDB;
   private closed = false;
+  private readyBackend: IDBDatabase | null = null;
   private openPromise: Promise<IDBDatabase> | null = null;
   private pendingLastAccessUpdates = new Map<string, number>();
   private lastAccessFlushPromise: Promise<void> | null = null;
@@ -83,12 +84,19 @@ export class DexieStore implements Store {
 
   constructor(dbName: string = 'hashtree') {
     this.db = new HashTreeDB(dbName);
+    this.db.on('close', () => {
+      this.readyBackend = null;
+    });
   }
 
   private getOpenBackendSync(): IDBDatabase | null {
-    if (this.closed) return null;
-    const idb = this.db.backendDB();
-    return idb && this.db.isOpen() ? idb : null;
+    if (this.closed || this.openPromise) return null;
+    const idb = this.readyBackend;
+    if (!idb || this.db.backendDB() !== idb || !this.db.isOpen()) {
+      this.readyBackend = null;
+      return null;
+    }
+    return idb;
   }
 
   private ensureBackend(): Promise<IDBDatabase> {
@@ -98,13 +106,18 @@ export class DexieStore implements Store {
     const idb = this.getOpenBackendSync();
     if (idb) return Promise.resolve(idb);
     if (!this.openPromise) {
+      this.readyBackend = null;
       this.openPromise = this.db
         .open()
         .then(() => {
+          if (this.closed) {
+            throw new Error('DexieStore is closed');
+          }
           const opened = this.db.backendDB();
           if (!opened) {
             throw new Error('IndexedDB backend is not open');
           }
+          this.readyBackend = opened;
           return opened;
         })
         .finally(() => {
@@ -114,14 +127,45 @@ export class DexieStore implements Store {
     return this.openPromise;
   }
 
+  private isRetryableBackendStateError(err: unknown): boolean {
+    if (this.closed) return false;
+    const name = err && typeof err === 'object' && 'name' in err
+      ? String((err as { name?: unknown }).name)
+      : '';
+    return name === 'InvalidStateError' || name === 'DatabaseClosedError';
+  }
+
+  private recoverBackendAndRun<T>(
+    failedBackend: IDBDatabase,
+    operation: (idb: IDBDatabase) => Promise<T>,
+  ): Promise<T> {
+    if (this.readyBackend === failedBackend) {
+      this.readyBackend = null;
+    }
+    if (!this.openPromise && this.db.backendDB() === failedBackend && this.db.isOpen()) {
+      this.db.close({ disableAutoOpen: false });
+    }
+    return this.ensureBackend().then(operation);
+  }
+
   private runWithBackend<T>(operation: (idb: IDBDatabase) => Promise<T>): Promise<T> {
     const idb = this.getOpenBackendSync();
     if (idb) {
+      let attempt: Promise<T>;
       try {
-        return operation(idb);
+        attempt = operation(idb);
       } catch (err) {
-        return Promise.reject(err);
+        if (!this.isRetryableBackendStateError(err)) {
+          return Promise.reject(err);
+        }
+        return this.recoverBackendAndRun(idb, operation);
       }
+      return attempt.catch((err) => {
+        if (!this.isRetryableBackendStateError(err)) {
+          throw err;
+        }
+        return this.recoverBackendAndRun(idb, operation);
+      });
     }
     return this.ensureBackend().then(operation);
   }
@@ -711,6 +755,7 @@ export class DexieStore implements Store {
    */
   close(): void {
     this.closed = true;
+    this.readyBackend = null;
     this.openPromise = null;
     if (this.lastAccessFlushTimer !== null) {
       clearTimeout(this.lastAccessFlushTimer);

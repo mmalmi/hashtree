@@ -140,8 +140,12 @@ export function openIdbTransaction(
   if (mode === 'readwrite' && supportsDurabilityOption) {
     try {
       return idb.transaction(storeNames, mode, { durability: 'relaxed' });
-    } catch {
-      supportsDurabilityOption = false;
+    } catch (err) {
+      if (err instanceof TypeError || (err instanceof Error && err.name === 'TypeError')) {
+        supportsDurabilityOption = false;
+      } else {
+        throw err;
+      }
     }
   }
   return idb.transaction(storeNames, mode);

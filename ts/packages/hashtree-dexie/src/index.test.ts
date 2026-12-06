@@ -753,4 +753,104 @@ describe('DexieStore', () => {
     store.close();
     expect(await pendingGet).toBeNull();
   });
+
+  it('waits for open/versionchange to finish before starting raw IDB transactions', async () => {
+    const upgradeDbName = `${TEST_DB_NAME}-upgrade-race`;
+    await DexieStore.deleteDatabase(upgradeDbName);
+
+    // Seed a v4 database so opening DexieStore triggers an async v4 -> v5 versionchange transaction.
+    const legacyDb = new Dexie(upgradeDbName);
+    legacyDb.version(4).stores({
+      blobs: '&hashHex, lastAccess',
+      accesses: '&hashHex, lastAccess, [lastAccess+hashHex]',
+      stats: '&id',
+    });
+    const seedEntries = Array.from({ length: 16 }, (_, i) => {
+      const data = new Uint8Array([i + 1, i + 2, i + 3]);
+      return { hashHex: toHex(makeHash(data)), data };
+    });
+    await legacyDb.open();
+    await legacyDb.table('blobs').bulkPut(seedEntries.map(({ hashHex, data }) => ({ hashHex, data })));
+    await legacyDb.table('accesses').bulkPut(
+      seedEntries.map(({ hashHex, data }, i) => ({ hashHex, size: data.byteLength, lastAccess: 1000 + i })),
+    );
+    await legacyDb.table('stats').put({
+      id: 'bytes',
+      value: seedEntries.reduce((sum, e) => sum + e.data.byteLength, 0),
+    });
+    legacyDb.close();
+
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const upgradingStore = new DexieStore(upgradeDbName);
+    try {
+      const internalDb = (upgradingStore as unknown as { db: Dexie }).db;
+      // Trigger staggered batches during the versionchange transaction, including
+      // immediately after Dexie exposes `backendDB()` / `isOpen() === true` mid-upgrade.
+      const extraWrites: Array<{ hash: Uint8Array; data: Uint8Array }> = Array.from({ length: 24 }, (_, i) => {
+        const data = new Uint8Array(64).fill(i + 50);
+        return { hash: makeHash(data), data };
+      });
+
+      const ops: Array<Promise<unknown>> = [
+        upgradingStore.put(extraWrites[0]!.hash, extraWrites[0]!.data),
+      ];
+
+      // Poll across microtasks/macrotasks until open completes, dispatching writes
+      // right when `db.isOpen()` flips true during `onupgradeneeded`.
+      const racePoller = (async () => {
+        let sawMidUpgradeOpen = false;
+        for (let i = 1; i < extraWrites.length; i++) {
+          await new Promise((r) => setTimeout(r, 0));
+          if (internalDb.isOpen() && internalDb.backendDB()) {
+            sawMidUpgradeOpen = true;
+          }
+          ops.push(upgradingStore.putMany([extraWrites[i]!]));
+          ops.push(upgradingStore.get(extraWrites[0]!.hash));
+        }
+        return sawMidUpgradeOpen;
+      })();
+
+      await racePoller;
+      const results = await Promise.all(ops);
+
+      // First op and every putMany must succeed without InvalidStateError.
+      expect(results[0]).toBe(true);
+      for (let i = 1; i < results.length; i += 2) {
+        expect(results[i]).toBe(true);
+      }
+      expect(errorSpy).not.toHaveBeenCalled();
+
+      // Every seeded and newly written blob must be present and stats consistent.
+      for (const { hash, data } of extraWrites) {
+        expect(await upgradingStore.get(hash)).toEqual(data);
+      }
+      const stats = await upgradingStore.getStats();
+      expect(stats.count).toBe(seedEntries.length + extraWrites.length);
+    } finally {
+      errorSpy.mockRestore();
+      upgradingStore.close();
+      await DexieStore.deleteDatabase(upgradeDbName);
+    }
+  });
+
+  it('recovers when the cached backend throws InvalidStateError after external close', async () => {
+    const hash1 = makeHash(Uint8Array.of(101, 102));
+    const hash2 = makeHash(Uint8Array.of(103, 104));
+    expect(await store.put(hash1, Uint8Array.of(101, 102))).toBe(true);
+
+    // Simulate the browser closing the underlying IDBDatabase behind Dexie's back.
+    const internalDb = (store as unknown as { db: Dexie }).db;
+    const rawIdb = internalDb.backendDB()!;
+    rawIdb.close();
+
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(await store.put(hash2, Uint8Array.of(103, 104))).toBe(true);
+      expect(await store.get(hash1)).toEqual(Uint8Array.of(101, 102));
+      expect(await store.get(hash2)).toEqual(Uint8Array.of(103, 104));
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
 });
