@@ -6,8 +6,8 @@
  * Uses nsec directly when available, delegates to main thread otherwise.
  */
 
-import { finalizeEvent, nip44 } from 'nostr-tools';
-import type { EventTemplate } from 'nostr-tools';
+import * as nip44 from 'nostr-tools/nip44';
+import { finalizeEvent, type EventTemplate } from 'nostr-tools/pure';
 import { getSecretKey, getEphemeralSecretKey } from './identity';
 import type { SignedEvent, UnsignedEvent } from './protocol';
 

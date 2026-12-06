@@ -5,7 +5,8 @@
  * Provides signing, encryption, and gift wrap functions.
  * Uses nsec directly when available, delegates to main thread otherwise.
  */
-import { finalizeEvent, nip44 } from 'nostr-tools';
+import * as nip44 from 'nostr-tools/nip44';
+import { finalizeEvent } from 'nostr-tools/pure';
 import { getSecretKey, getEphemeralSecretKey } from './identity';
 // Pending NIP-07 requests (waiting for main thread)
 const pendingSignRequests = new Map();

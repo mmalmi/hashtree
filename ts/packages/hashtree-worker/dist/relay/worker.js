@@ -24,7 +24,7 @@ import { InFlightReads, copyBlobBytes } from '../inFlightReads';
 import Dexie from 'dexie';
 import { getErrorMessage } from './utils/errorMessage';
 import { DEFAULT_BOOTSTRAP_PUBKEY } from './utils/constants';
-import { nip19 } from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 // Dexie database for social graph persistence
 class SocialGraphDB extends Dexie {
     socialGraph;

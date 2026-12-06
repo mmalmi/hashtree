@@ -9,7 +9,7 @@ import { HASHTREE_LABEL, HASHTREE_ROOT_KINDS, isHashtreeRootKind, storeTreeEvent
 import { query, subscribe as nostrSubscribe, unsubscribe as nostrUnsubscribe } from './nostrRuntime';
 import { compareReplaceableEventOrder, flushCachedRoots, getCachedRoot, getCachedRootInfo, getTreeRootCacheStore, isRedundantRootEvent, peekCachedRootInfo, setCachedRoot, stageCachedRoot, } from './treeRootCache';
 import { CoalescingBatch } from './coalescingBatch';
-import { nip19 } from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 // Active subscriptions by pubkey
 const activeSubscriptions = new Map(); // pubkeyHex -> subId
 const inFlightRootResolutions = new Map();

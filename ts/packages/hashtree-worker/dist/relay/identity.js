@@ -6,7 +6,7 @@
  * - For nsec login: secret key available, sign directly
  * - For extension login: delegate to main thread via NIP-07
  */
-import { generateSecretKey, getPublicKey } from 'nostr-tools';
+import { generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 // User identity (set via init or setIdentity)
 let userPubkey = null;
 let userSecretKey = null;

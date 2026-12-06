@@ -1,5 +1,5 @@
 import { HASHTREE_ROOT_KINDS, parseHashtreeRootEvent } from '@hashtree/nostr';
-import { nip19 } from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 import { verifyEvent } from 'nostr-tools/pure';
 import { getCachedRootInfo, setCachedRoot } from '../relay/treeRootCache.js';
 export const DEFAULT_ROOT_RESOLVE_TIMEOUT_MS = 15_000;

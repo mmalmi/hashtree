@@ -8,7 +8,7 @@
  * Used for:
  * - Tree root resolution (kind 30064, with legacy 30078 support)
  */
-import { SimplePool } from 'nostr-tools';
+import { SimplePool } from 'nostr-tools/pool';
 export class NostrManager {
     pool;
     relays = [];

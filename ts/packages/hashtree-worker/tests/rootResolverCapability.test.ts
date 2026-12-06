@@ -9,10 +9,8 @@ const socketPlanMock = vi.hoisted(() => vi.fn());
 const socketSendMock = vi.hoisted(() => vi.fn());
 const socketCloseMock = vi.hoisted(() => vi.fn());
 
-vi.mock('nostr-tools', () => ({
-  nip19: {
-    decode: (...args: Parameters<typeof decodeMock>) => decodeMock(...args),
-  },
+vi.mock('nostr-tools/nip19', () => ({
+  decode: (...args: Parameters<typeof decodeMock>) => decodeMock(...args),
 }));
 
 import {

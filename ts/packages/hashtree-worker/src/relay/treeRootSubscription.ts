@@ -29,7 +29,7 @@ import {
 import { CoalescingBatch } from './coalescingBatch';
 import type { StoreEntry } from './rootStoreWriter';
 import type { SignedEvent, TreeVisibility } from './protocol';
-import { nip19 } from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 
 // Active subscriptions by pubkey
 const activeSubscriptions = new Map<string, string>(); // pubkeyHex -> subId

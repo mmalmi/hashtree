@@ -7,7 +7,7 @@
  * - For extension login: delegate to main thread via NIP-07
  */
 
-import { generateSecretKey, getPublicKey } from 'nostr-tools';
+import { generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 
 // User identity (set via init or setIdentity)
 let userPubkey: string | null = null;

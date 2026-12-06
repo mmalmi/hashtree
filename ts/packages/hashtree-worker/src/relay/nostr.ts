@@ -9,7 +9,9 @@
  * - Tree root resolution (kind 30064, with legacy 30078 support)
  */
 
-import { SimplePool, type Filter, type Event } from 'nostr-tools';
+import { SimplePool } from 'nostr-tools/pool';
+import type { Filter } from 'nostr-tools/filter';
+import type { Event } from 'nostr-tools/pure';
 import type { NostrFilter, SignedEvent, RelayStats } from './protocol';
 
 // Subscription entry

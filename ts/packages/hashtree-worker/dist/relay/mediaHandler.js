@@ -10,7 +10,7 @@ import { resolveTreeRootNow, subscribeToTreeRoots } from './treeRootSubscription
 import { getErrorMessage } from './utils/errorMessage';
 import { nhashDecode, toHex } from '@hashtree/core';
 import { readTreeEventSnapshot, resolveSnapshotRootCid } from '@hashtree/nostr';
-import { nip19 } from 'nostr-tools';
+import * as nip19 from 'nostr-tools/nip19';
 import { LRUCache } from './utils/lruCache';
 import { getEncryptedFileSize } from '../encryptedFileSize.js';
 import { parseHttpByteRange } from '../httpRange';

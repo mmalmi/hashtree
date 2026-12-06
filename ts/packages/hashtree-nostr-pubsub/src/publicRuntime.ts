@@ -1,7 +1,8 @@
 import { BlossomStore, type Store } from '@hashtree/core';
 import { DEFAULT_RELAYS, HASHTREE_ROOT_KIND, parseHashtreeRootEvent } from '@hashtree/nostr';
 import { createNostrRuntime as createRuntime, type NostrRuntime, type NostrRuntimeOptions, type RuntimeSource } from 'nostr-pubsub';
-import type { Event, Filter } from 'nostr-tools';
+import type { Filter } from 'nostr-tools/filter';
+import type { Event } from 'nostr-tools/pure';
 import { isSearchFilter, validateHashtreeNostrFilters } from './filterQuery.js';
 import { HashtreeNostrEventReader } from './reader.js';
 import type { HashtreeNostrRootEntry } from './types.js';

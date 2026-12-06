@@ -4,7 +4,7 @@
  * Provides signing, encryption, and gift wrap functions.
  * Uses nsec directly when available, delegates to main thread otherwise.
  */
-import type { EventTemplate } from 'nostr-tools';
+import { type EventTemplate } from 'nostr-tools/pure';
 import type { SignedEvent } from './protocol';
 export declare function setResponseSender(fn: (msg: unknown) => void): void;
 /**
