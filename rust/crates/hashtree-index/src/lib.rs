@@ -19,7 +19,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use hashtree_core::{
-    Cid, DirEntry, HashTree, HashTreeConfig, HashTreeError, LinkType, Store, TreeEntry,
+    Cid, DirEntry, Hash, HashTree, HashTreeConfig, HashTreeError, LinkType, Store, TreeEntry,
 };
 pub use search::{
     SearchError, SearchIndex, SearchIndexOptions, SearchLinkResult, SearchOptions, SearchResult,
@@ -102,6 +102,7 @@ enum InsertValue<'a> {
 type BTreeFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, BTreeError>> + 'a>>;
 
 pub struct BTree<S: Store> {
+    store: Arc<S>,
     tree: HashTree<S>,
     max_keys: usize,
     update_child_concurrency: usize,
@@ -133,7 +134,8 @@ impl<S: Store> BTree<S> {
     pub fn new(store: Arc<S>, options: BTreeOptions) -> Self {
         let order = options.order.unwrap_or(DEFAULT_ORDER).max(2);
         Self {
-            tree: HashTree::new(HashTreeConfig::new(store)),
+            tree: HashTree::new(HashTreeConfig::new(Arc::clone(&store))),
+            store,
             max_keys: order - 1,
             update_child_concurrency: UPDATE_CHILD_CONCURRENCY,
             read_child_concurrency: 1,
@@ -758,59 +760,118 @@ impl<S: Store> BTree<S> {
         level: &[BuiltNode],
     ) -> Result<Vec<BuiltNode>, BTreeError> {
         let chunk_count = level.len().div_ceil(self.max_keys);
-        if self.update_child_concurrency > 1 && chunk_count >= 64 {
-            let worker_count = self.update_child_concurrency.min(chunk_count);
+        if self.update_child_concurrency > 1 && chunk_count >= 16 {
+            let worker_count = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(self.update_child_concurrency)
+                .min(chunk_count)
+                .max(2);
             let chunks_per_worker = chunk_count.div_ceil(worker_count);
             let items_per_worker = chunks_per_worker * self.max_keys;
-            return std::thread::scope(|scope| {
+            let parts = std::thread::scope(|scope| {
                 let handles = level
                     .chunks(items_per_worker)
                     .map(|slice| {
                         scope.spawn(move || {
-                            futures::executor::block_on(async {
-                                let mut built =
-                                    Vec::with_capacity(slice.len().div_ceil(self.max_keys));
-                                for chunk in slice.chunks(self.max_keys) {
-                                    if self.max_keys >= 2 && chunk.len() == 1 {
-                                        built.push(chunk[0].clone());
-                                    } else {
-                                        let cid = self.create_internal_node(chunk).await?;
-                                        built.push(BuiltNode {
-                                            first_key: chunk[0].first_key.clone(),
-                                            cid,
-                                            count: chunk.iter().map(|child| child.count).sum(),
-                                        });
+                            let mut built =
+                                Vec::with_capacity(slice.len().div_ceil(self.max_keys));
+                            let mut blobs = Vec::with_capacity(slice.len().div_ceil(self.max_keys));
+                            let mut fallbacks: Vec<(usize, Vec<DirEntry>)> = Vec::new();
+                            for chunk in slice.chunks(self.max_keys) {
+                                if self.max_keys >= 2 && chunk.len() == 1 {
+                                    built.push(chunk[0].clone());
+                                } else {
+                                    let entries = Self::internal_node_dir_entries(chunk);
+                                    let first_key = chunk[0].first_key.clone();
+                                    let count = chunk.iter().map(|child| child.count).sum();
+                                    match self.tree.prepare_single_directory_node_owned(entries)? {
+                                        Ok((cid, hash, blob)) => {
+                                            blobs.push((hash, blob));
+                                            built.push(BuiltNode {
+                                                first_key,
+                                                cid,
+                                                count,
+                                            });
+                                        }
+                                        Err(entries) => {
+                                            let slot = built.len();
+                                            built.push(BuiltNode {
+                                                first_key,
+                                                cid: Cid::public([0u8; 32]),
+                                                count,
+                                            });
+                                            fallbacks.push((slot, entries));
+                                        }
                                     }
                                 }
-                                Ok::<_, BTreeError>(built)
-                            })
+                            }
+                            Ok::<_, BTreeError>((built, blobs, fallbacks))
                         })
                     })
                     .collect::<Vec<_>>();
-                let mut next_level = Vec::with_capacity(chunk_count);
+                let mut results = Vec::with_capacity(handles.len());
                 for handle in handles {
-                    next_level.extend(
+                    results.push(
                         handle
                             .join()
                             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
                     );
                 }
-                Ok(next_level)
-            });
+                Ok::<_, BTreeError>(results)
+            })?;
+            let mut next_level = Vec::with_capacity(chunk_count);
+            let mut all_blobs = Vec::with_capacity(chunk_count);
+            for (mut built, blobs, fallbacks) in parts {
+                for (slot, entries) in fallbacks {
+                    built[slot].cid = self.tree.put_directory(entries).await?;
+                }
+                next_level.extend(built);
+                all_blobs.extend(blobs);
+            }
+            if !all_blobs.is_empty() {
+                self.store
+                    .put_many(all_blobs)
+                    .await
+                    .map_err(|e| BTreeError::HashTree(HashTreeError::Store(e.to_string())))?;
+            }
+            return Ok(next_level);
         }
 
         let mut next_level = Vec::with_capacity(chunk_count);
+        let mut blobs = Vec::with_capacity(chunk_count);
         for chunk in level.chunks(self.max_keys) {
             if self.max_keys >= 2 && chunk.len() == 1 {
                 next_level.push(chunk[0].clone());
             } else {
-                let cid = self.create_internal_node(chunk).await?;
-                next_level.push(BuiltNode {
-                    first_key: chunk[0].first_key.clone(),
-                    cid,
-                    count: chunk.iter().map(|child| child.count).sum(),
-                });
+                let entries = Self::internal_node_dir_entries(chunk);
+                let first_key = chunk[0].first_key.clone();
+                let count = chunk.iter().map(|child| child.count).sum();
+                match self.tree.prepare_single_directory_node_owned(entries)? {
+                    Ok((cid, hash, blob)) => {
+                        blobs.push((hash, blob));
+                        next_level.push(BuiltNode {
+                            first_key,
+                            cid,
+                            count,
+                        });
+                    }
+                    Err(entries) => {
+                        let cid = self.tree.put_directory(entries).await?;
+                        next_level.push(BuiltNode {
+                            first_key,
+                            cid,
+                            count,
+                        });
+                    }
+                }
             }
+        }
+        if !blobs.is_empty() {
+            self.store
+                .put_many(blobs)
+                .await
+                .map_err(|e| BTreeError::HashTree(HashTreeError::Store(e.to_string())))?;
         }
         Ok(next_level)
     }
@@ -1127,43 +1188,87 @@ impl<S: Store> BTree<S> {
         }
 
         let chunk_count = sorted.len().div_ceil(self.max_keys);
-        let mut level = if self.update_child_concurrency > 1 && chunk_count >= 64 {
-            let worker_count = self.update_child_concurrency.min(chunk_count);
+        let mut level = if self.update_child_concurrency > 1 && chunk_count >= 16 {
+            let worker_count = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(self.update_child_concurrency)
+                .min(chunk_count)
+                .max(2);
             let chunks_per_worker = chunk_count.div_ceil(worker_count);
             let items_per_worker = chunks_per_worker * self.max_keys;
-            std::thread::scope(|scope| {
+            let parts = std::thread::scope(|scope| {
                 let handles = sorted
                     .chunks(items_per_worker)
                     .map(|slice| {
                         scope.spawn(move || {
-                            futures::executor::block_on(async {
-                                let mut built =
-                                    Vec::with_capacity(slice.len().div_ceil(self.max_keys));
-                                for chunk in slice.chunks(self.max_keys) {
-                                    let cid = self.create_leaf_with_links(chunk).await?;
-                                    built.push(BuiltNode {
-                                        first_key: chunk[0].0.clone(),
-                                        cid,
-                                        count: Some(chunk.len() as u64),
-                                    });
+                            let mut built =
+                                Vec::with_capacity(slice.len().div_ceil(self.max_keys));
+                            let mut blobs = Vec::with_capacity(slice.len().div_ceil(self.max_keys));
+                            let mut fallbacks: Vec<(usize, Vec<DirEntry>)> = Vec::new();
+                            for chunk in slice.chunks(self.max_keys) {
+                                let entries: Vec<DirEntry> = chunk
+                                    .iter()
+                                    .map(|(key, cid)| {
+                                        DirEntry::from_cid(escape_key(key), cid)
+                                            .with_link_type(LinkType::File)
+                                    })
+                                    .collect();
+                                let first_key = chunk[0].0.clone();
+                                let count = Some(chunk.len() as u64);
+                                match self.tree.prepare_single_directory_node_owned(entries)? {
+                                    Ok((cid, hash, blob)) => {
+                                        blobs.push((hash, blob));
+                                        built.push(BuiltNode {
+                                            first_key,
+                                            cid,
+                                            count,
+                                        });
+                                    }
+                                    Err(entries) => {
+                                        let slot = built.len();
+                                        built.push(BuiltNode {
+                                            first_key,
+                                            cid: Cid::public([0u8; 32]),
+                                            count,
+                                        });
+                                        fallbacks.push((slot, entries));
+                                    }
                                 }
-                                Ok::<_, BTreeError>(built)
-                            })
+                            }
+                            Ok::<_, BTreeError>((built, blobs, fallbacks))
                         })
                     })
                     .collect::<Vec<_>>();
-                let mut level = Vec::with_capacity(chunk_count);
+                let mut results = Vec::with_capacity(handles.len());
                 for handle in handles {
-                    level.extend(
+                    results.push(
                         handle
                             .join()
                             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
                     );
                 }
-                Ok::<_, BTreeError>(level)
-            })?
+                Ok::<_, BTreeError>(results)
+            })?;
+            let mut level = Vec::with_capacity(chunk_count);
+            let mut all_blobs = Vec::with_capacity(chunk_count);
+            for (mut built, blobs, fallbacks) in parts {
+                for (slot, entries) in fallbacks {
+                    built[slot].cid = self.tree.put_directory(entries).await?;
+                }
+                level.extend(built);
+                all_blobs.extend(blobs);
+            }
+            if !all_blobs.is_empty() {
+                self.store
+                    .put_many(all_blobs)
+                    .await
+                    .map_err(|e| BTreeError::HashTree(HashTreeError::Store(e.to_string())))?;
+            }
+            level
         } else {
             let mut level = Vec::with_capacity(chunk_count);
+            let mut blobs = Vec::with_capacity(chunk_count);
             let mut iter = sorted.into_iter();
             loop {
                 let mut entries = Vec::with_capacity(self.max_keys);
@@ -1181,12 +1286,24 @@ impl<S: Store> BTree<S> {
                     break;
                 };
                 let count = entries.len() as u64;
-                let cid = self.tree.put_directory(entries).await?;
+                let cid = match self.tree.prepare_single_directory_node_owned(entries)? {
+                    Ok((cid, hash, blob)) => {
+                        blobs.push((hash, blob));
+                        cid
+                    }
+                    Err(entries) => self.tree.put_directory(entries).await?,
+                };
                 level.push(BuiltNode {
                     first_key,
                     cid,
                     count: Some(count),
                 });
+            }
+            if !blobs.is_empty() {
+                self.store
+                    .put_many(blobs)
+                    .await
+                    .map_err(|e| BTreeError::HashTree(HashTreeError::Store(e.to_string())))?;
             }
             level
         };
@@ -1467,15 +1584,12 @@ impl<S: Store> BTree<S> {
         })
     }
 
-    async fn update_link_leaf(
+    pub(crate) fn prepare_update_link_leaf(
         &self,
         node: &Cid,
         entries: Vec<TreeEntry>,
         changes: &[(String, Option<Cid>)],
-    ) -> Result<Vec<BuiltNode>, BTreeError> {
-        // Both `entries` (sorted by unescaped key) and `changes` (strictly
-        // sorted by key) are already ordered; merge linearly without building
-        // an intermediate BTreeMap.
+    ) -> Result<(Vec<BuiltNode>, Vec<(Hash, Vec<u8>)>, Vec<(usize, Vec<DirEntry>)>), BTreeError> {
         let mut final_entries = Vec::with_capacity(entries.len() + changes.len());
         let mut existing = entries.into_iter().peekable();
         let mut change_idx = 0usize;
@@ -1539,64 +1653,138 @@ impl<S: Store> BTree<S> {
         }
 
         if final_entries.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
         if !changed && final_entries.len() <= self.max_keys {
             let count = final_entries.len() as u64;
             let first_key = final_entries.into_iter().next().unwrap().0;
-            return Ok(vec![BuiltNode {
-                first_key,
-                cid: node.clone(),
-                count: Some(count),
-            }]);
+            return Ok((
+                vec![BuiltNode {
+                    first_key,
+                    cid: node.clone(),
+                    count: Some(count),
+                }],
+                Vec::new(),
+                Vec::new(),
+            ));
         }
 
         let ranges = balanced_chunk_ranges(final_entries.len(), self.max_keys);
         let mut nodes = Vec::with_capacity(ranges.len());
+        let mut blobs = Vec::with_capacity(ranges.len());
+        let mut fallbacks = Vec::new();
         let mut iter = final_entries.into_iter();
         for range in ranges {
             let chunk_len = range.end - range.start;
-            let mut entries = Vec::with_capacity(chunk_len);
+            let mut dir_entries = Vec::with_capacity(chunk_len);
             let mut first_key = None;
             for (key, cid) in iter.by_ref().take(chunk_len) {
                 if first_key.is_none() {
                     first_key = Some(key.clone());
                 }
-                entries.push(
+                dir_entries.push(
                     DirEntry::from_cid(escape_key_owned(key), &cid).with_link_type(LinkType::File),
                 );
             }
-            let cid = self.tree.put_directory(entries).await?;
-            nodes.push(BuiltNode {
-                first_key: first_key.expect("non-empty balanced range"),
-                cid,
-                count: Some(chunk_len as u64),
-            });
+            let first_key = first_key.expect("non-empty balanced range");
+            match self.tree.prepare_single_directory_node_owned(dir_entries)? {
+                Ok((cid, hash, blob)) => {
+                    blobs.push((hash, blob));
+                    nodes.push(BuiltNode {
+                        first_key,
+                        cid,
+                        count: Some(chunk_len as u64),
+                    });
+                }
+                Err(dir_entries) => {
+                    let slot = nodes.len();
+                    nodes.push(BuiltNode {
+                        first_key,
+                        cid: Cid::public([0u8; 32]),
+                        count: Some(chunk_len as u64),
+                    });
+                    fallbacks.push((slot, dir_entries));
+                }
+            }
+        }
+        Ok((nodes, blobs, fallbacks))
+    }
+
+    async fn update_link_leaf(
+        &self,
+        node: &Cid,
+        entries: Vec<TreeEntry>,
+        changes: &[(String, Option<Cid>)],
+    ) -> Result<Vec<BuiltNode>, BTreeError> {
+        let (mut nodes, blobs, fallbacks) = self.prepare_update_link_leaf(node, entries, changes)?;
+        for (slot, dir_entries) in fallbacks {
+            nodes[slot].cid = self.tree.put_directory(dir_entries).await?;
+        }
+        if !blobs.is_empty() {
+            self.store
+                .put_many(blobs)
+                .await
+                .map_err(|e| BTreeError::HashTree(HashTreeError::Store(e.to_string())))?;
         }
         Ok(nodes)
+    }
+
+    pub(crate) fn prepare_link_node_level(
+        &self,
+        children: Vec<BuiltNode>,
+    ) -> Result<(Vec<BuiltNode>, Vec<(Hash, Vec<u8>)>, Vec<(usize, Vec<DirEntry>)>), BTreeError> {
+        if self.max_keys >= 2 && children.len() <= 1 {
+            return Ok((children, Vec::new(), Vec::new()));
+        }
+        let ranges = balanced_chunk_ranges(children.len(), self.max_keys);
+        let mut nodes = Vec::with_capacity(ranges.len());
+        let mut blobs = Vec::with_capacity(ranges.len());
+        let mut fallbacks = Vec::new();
+        for range in ranges {
+            let chunk = &children[range];
+            if self.max_keys >= 2 && chunk.len() == 1 {
+                nodes.push(chunk[0].clone());
+            } else {
+                let dir_entries = Self::internal_node_dir_entries(chunk);
+                let first_key = chunk[0].first_key.clone();
+                let count = chunk.iter().map(|child| child.count).sum();
+                match self.tree.prepare_single_directory_node_owned(dir_entries)? {
+                    Ok((cid, hash, blob)) => {
+                        blobs.push((hash, blob));
+                        nodes.push(BuiltNode {
+                            first_key,
+                            cid,
+                            count,
+                        });
+                    }
+                    Err(dir_entries) => {
+                        let slot = nodes.len();
+                        nodes.push(BuiltNode {
+                            first_key,
+                            cid: Cid::public([0u8; 32]),
+                            count,
+                        });
+                        fallbacks.push((slot, dir_entries));
+                    }
+                }
+            }
+        }
+        Ok((nodes, blobs, fallbacks))
     }
 
     async fn create_link_node_level(
         &self,
         children: Vec<BuiltNode>,
     ) -> Result<Vec<BuiltNode>, BTreeError> {
-        if self.max_keys >= 2 && children.len() <= 1 {
-            return Ok(children);
+        let (mut nodes, blobs, fallbacks) = self.prepare_link_node_level(children)?;
+        for (slot, dir_entries) in fallbacks {
+            nodes[slot].cid = self.tree.put_directory(dir_entries).await?;
         }
-        let ranges = balanced_chunk_ranges(children.len(), self.max_keys);
-        let mut nodes = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            let chunk = &children[range];
-            if self.max_keys >= 2 && chunk.len() == 1 {
-                nodes.push(chunk[0].clone());
-            } else {
-                let cid = self.create_internal_node(chunk).await?;
-                nodes.push(BuiltNode {
-                    first_key: chunk[0].first_key.clone(),
-                    cid,
-                    count: chunk.iter().map(|child| child.count).sum(),
-                });
-            }
+        if !blobs.is_empty() {
+            self.store
+                .put_many(blobs)
+                .await
+                .map_err(|e| BTreeError::HashTree(HashTreeError::Store(e.to_string())))?;
         }
         Ok(nodes)
     }
@@ -1870,15 +2058,19 @@ impl<S: Store> BTree<S> {
         Ok(self.tree.put_directory(entries).await?)
     }
 
-    async fn create_internal_node(&self, children: &[BuiltNode]) -> Result<Cid, BTreeError> {
-        let entries: Vec<DirEntry> = children
+    fn internal_node_dir_entries(children: &[BuiltNode]) -> Vec<DirEntry> {
+        children
             .iter()
             .map(|child| {
                 DirEntry::from_cid(escape_key(&child.first_key), &child.cid)
                     .with_size(child.count.unwrap_or(0))
                     .with_link_type(LinkType::Dir)
             })
-            .collect();
+            .collect()
+    }
+
+    async fn create_internal_node(&self, children: &[BuiltNode]) -> Result<Cid, BTreeError> {
+        let entries = Self::internal_node_dir_entries(children);
         Ok(self.tree.put_directory(entries).await?)
     }
 

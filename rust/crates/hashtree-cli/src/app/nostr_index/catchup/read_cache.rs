@@ -88,8 +88,8 @@ impl<S: Store> CatchupReadCache<S> {
         }
     }
 
-    fn insert_verified_locked(cache: &mut Cache, maximum_bytes: usize, hash: Hash, bytes: Vec<u8>) {
-        if maximum_bytes == 0 || bytes.len() > maximum_bytes || !verify(&hash, &bytes) {
+    fn insert_preverified_locked(cache: &mut Cache, maximum_bytes: usize, hash: Hash, bytes: Vec<u8>) {
+        if maximum_bytes == 0 || bytes.len() > maximum_bytes {
             return;
         }
         if let Some(previous) = cache.entries.pop(&hash) {
@@ -104,15 +104,44 @@ impl<S: Store> CatchupReadCache<S> {
         cache.entries.put(hash, bytes);
     }
 
+    fn verify_batch_flags(items: &[(Hash, &[u8])]) -> Vec<bool> {
+        if items.len() < 32 {
+            return items.iter().map(|(h, d)| verify(h, d)).collect();
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(16)
+            .min(items.len() / 16)
+            .max(1);
+        if workers <= 1 {
+            return items.iter().map(|(h, d)| verify(h, d)).collect();
+        }
+        let chunk_len = items.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = items
+                .chunks(chunk_len)
+                .map(|slice| {
+                    scope.spawn(move || slice.iter().map(|(h, d)| verify(h, d)).collect::<Vec<_>>())
+                })
+                .collect();
+            let mut flags = Vec::with_capacity(items.len());
+            for h in handles {
+                flags.extend(h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
+            }
+            flags
+        })
+    }
+
     /// Snapshot bounded, verified items eligible for write-through caching after
     /// the backing store commits them. Only keeps the tail up to `maximum_bytes`
     /// so a large flush never exceeds the cache budget.
     fn collect_write_through_candidates(&self, items: &[(Hash, Vec<u8>)]) -> Vec<(Hash, Vec<u8>)> {
-        if self.maximum_bytes == 0 {
+        if self.maximum_bytes == 0 || items.is_empty() {
             return Vec::new();
         }
         let max_item = self.maximum_bytes.min(MAX_WRITE_THROUGH_ITEM_BYTES);
-        let mut kept = Vec::new();
+        let mut eligible: Vec<(Hash, &[u8])> = Vec::new();
         let mut kept_bytes = 0usize;
         for (hash, data) in items.iter().rev() {
             if data.len() > max_item {
@@ -121,12 +150,19 @@ impl<S: Store> CatchupReadCache<S> {
             if kept_bytes + data.len() > self.maximum_bytes {
                 break;
             }
-            if verify(hash, data) {
-                kept_bytes += data.len();
-                kept.push((*hash, data.clone()));
+            kept_bytes += data.len();
+            eligible.push((*hash, data.as_slice()));
+        }
+        if eligible.is_empty() {
+            return Vec::new();
+        }
+        let valid = Self::verify_batch_flags(&eligible);
+        let mut kept = Vec::with_capacity(eligible.len());
+        for ((hash, data), is_valid) in eligible.into_iter().zip(valid).rev() {
+            if is_valid {
+                kept.push((hash, data.to_vec()));
             }
         }
-        kept.reverse();
         kept
     }
 
@@ -136,7 +172,7 @@ impl<S: Store> CatchupReadCache<S> {
         }
         let mut cache = self.cache.lock().unwrap();
         for (hash, bytes) in items {
-            Self::insert_verified_locked(&mut cache, self.maximum_bytes, hash, bytes);
+            Self::insert_preverified_locked(&mut cache, self.maximum_bytes, hash, bytes);
         }
     }
 }
@@ -158,7 +194,7 @@ impl<S: Store> Store for CatchupReadCache<S> {
         if let Some(bytes) = &result {
             if self.maximum_bytes > 0 && bytes.len() <= self.maximum_bytes && verify(hash, bytes) {
                 let mut cache = self.cache.lock().unwrap();
-                Self::insert_verified_locked(&mut cache, self.maximum_bytes, *hash, bytes.clone());
+                Self::insert_preverified_locked(&mut cache, self.maximum_bytes, *hash, bytes.clone());
             }
         }
         Ok(result)
@@ -196,17 +232,36 @@ impl<S: Store> Store for CatchupReadCache<S> {
             self.misses
                 .fetch_add(missing_hashes.len() as u64, Ordering::Relaxed);
             let fetched = self.base.get_many(&missing_hashes).await?;
+            let mut verify_inputs: Vec<(Hash, &[u8])> = Vec::new();
+            let mut verify_positions: Vec<usize> = Vec::new();
+            for (pos, ((&idx, &hash), bytes_opt)) in missing_indices
+                .iter()
+                .zip(missing_hashes.iter())
+                .zip(fetched.iter())
+                .enumerate()
+            {
+                if let Some(bytes) = bytes_opt {
+                    if self.maximum_bytes > 0 && bytes.len() <= self.maximum_bytes {
+                        verify_inputs.push((hash, bytes.as_slice()));
+                        verify_positions.push(pos);
+                    }
+                }
+                let _ = idx;
+            }
+            let verified_flags = Self::verify_batch_flags(&verify_inputs);
+            let mut cacheable = vec![false; fetched.len()];
+            for (pos, ok) in verify_positions.into_iter().zip(verified_flags) {
+                cacheable[pos] = ok;
+            }
             let mut to_cache = Vec::new();
-            for ((idx, hash), bytes_opt) in missing_indices
+            for (((idx, hash), bytes_opt), ok) in missing_indices
                 .into_iter()
                 .zip(missing_hashes.into_iter())
                 .zip(fetched)
+                .zip(cacheable)
             {
-                if let Some(bytes) = &bytes_opt {
-                    if self.maximum_bytes > 0
-                        && bytes.len() <= self.maximum_bytes
-                        && verify(&hash, bytes)
-                    {
+                if ok {
+                    if let Some(bytes) = &bytes_opt {
                         to_cache.push((hash, bytes.clone()));
                     }
                 }
@@ -215,7 +270,7 @@ impl<S: Store> Store for CatchupReadCache<S> {
             if !to_cache.is_empty() {
                 let mut cache = self.cache.lock().unwrap();
                 for (hash, bytes) in to_cache {
-                    Self::insert_verified_locked(&mut cache, self.maximum_bytes, hash, bytes);
+                    Self::insert_preverified_locked(&mut cache, self.maximum_bytes, hash, bytes);
                 }
             }
         }
@@ -236,7 +291,7 @@ impl<S: Store> Store for CatchupReadCache<S> {
             Ok(inserted) => {
                 if let Some(bytes) = cached {
                     let mut cache = self.cache.lock().unwrap();
-                    Self::insert_verified_locked(&mut cache, self.maximum_bytes, hash, bytes);
+                    Self::insert_preverified_locked(&mut cache, self.maximum_bytes, hash, bytes);
                 } else {
                     self.forget(&[hash]);
                 }
@@ -364,6 +419,190 @@ impl<S: Store> Store for CatchupReadCache<S> {
     }
     fn pin_count(&self, hash: &Hash) -> u32 {
         self.base.pin_count(hash)
+    }
+}
+
+/// Optional persistent NVMe tree-node blob cache layer underneath the
+/// process-local `CatchupReadCache` RAM LRU.
+pub(super) enum CatchupBackingStore<S: Store> {
+    Direct(Arc<S>),
+    #[cfg(feature = "lmdb")]
+    NvmeCached(Arc<hashtree_lmdb::NvmeBlobCache<S>>),
+}
+
+impl<S: Store> CatchupBackingStore<S> {
+    pub(super) fn open(
+        base: Arc<S>,
+        nvme_cache_dir: Option<&std::path::Path>,
+        nvme_cache_gib: u16,
+    ) -> Result<Self, StoreError> {
+        #[cfg(feature = "lmdb")]
+        if let Some(dir) = nvme_cache_dir {
+            let max_bytes = u64::from(nvme_cache_gib.max(1)) * 1024 * 1024 * 1024;
+            let cfg = hashtree_lmdb::NvmeBlobCacheConfig::new(dir, max_bytes);
+            let cache = hashtree_lmdb::NvmeBlobCache::open_or_reset(base, cfg)?;
+            return Ok(Self::NvmeCached(Arc::new(cache)));
+        }
+        #[cfg(not(feature = "lmdb"))]
+        let _ = (nvme_cache_dir, nvme_cache_gib);
+        Ok(Self::Direct(base))
+    }
+
+    #[cfg(feature = "lmdb")]
+    pub(super) fn nvme_stats(&self) -> Option<hashtree_lmdb::NvmeBlobCacheStats> {
+        match self {
+            Self::Direct(_) => None,
+            Self::NvmeCached(cache) => Some(cache.cache_stats()),
+        }
+    }
+}
+
+#[async_trait]
+impl<S: Store> Store for CatchupBackingStore<S> {
+    async fn put(&self, hash: Hash, data: Vec<u8>) -> Result<bool, StoreError> {
+        match self {
+            Self::Direct(s) => s.put(hash, data).await,
+            #[cfg(feature = "lmdb")]
+            Self::NvmeCached(c) => c.put(hash, data).await,
+        }
+    }
+    async fn put_many(&self, items: Vec<(Hash, Vec<u8>)>) -> Result<usize, StoreError> {
+        match self {
+            Self::Direct(s) => s.put_many(items).await,
+            #[cfg(feature = "lmdb")]
+            Self::NvmeCached(c) => c.put_many(items).await,
+        }
+    }
+    async fn put_many_optimistic(&self, items: Vec<(Hash, Vec<u8>)>) -> Result<usize, StoreError> {
+        match self {
+            Self::Direct(s) => s.put_many_optimistic(items).await,
+            #[cfg(feature = "lmdb")]
+            Self::NvmeCached(c) => c.put_many_optimistic(items).await,
+        }
+    }
+    async fn flush_pending(&self) -> Result<usize, StoreError> {
+        match self {
+            Self::Direct(s) => s.flush_pending().await,
+            #[cfg(feature = "lmdb")]
+            Self::NvmeCached(c) => c.flush_pending().await,
+        }
+    }
+    async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        match self {
+            Self::Direct(s) => s.get(hash).await,
+            #[cfg(feature = "lmdb")]
+            Self::NvmeCached(c) => c.get(hash).await,
+        }
+    }
+    fn supports_batch_get(&self) -> bool {
+        match self {
+            Self::Direct(s) => s.supports_batch_get(),
+            #[cfg(feature = "lmdb")]
+            Self::NvmeCached(c) => c.supports_batch_get(),
+        }
+    }
+    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        match self {
+            Self::Direct(s) => s.get_many(hashes).await,
+            #[cfg(feature = "lmdb")]
+            Self::NvmeCached(c) => c.get_many(hashes).await,
+        }
+    }
+    async fn get_range(
+        &self,
+        hash: &Hash,
+        start: u64,
+        end: u64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        match self {
+            Self::Direct(s) => s.get_range(hash, start, end).await,
+            #[cfg(feature = "lmdb")]
+            Self::NvmeCached(c) => c.get_range(hash, start, end).await,
+        }
+    }
+    async fn blob_size(&self, hash: &Hash) -> Result<Option<u64>, StoreError> {
+        match self {
+            Self::Direct(s) => s.blob_size(hash).await,
+            #[cfg(feature = "lmdb")]
+            Self::NvmeCached(c) => c.blob_size(hash).await,
+        }
+    }
+    async fn has(&self, hash: &Hash) -> Result<bool, StoreError> {
+        match self {
+            Self::Direct(s) => s.has(hash).await,
+            #[cfg(feature = "lmdb")]
+            Self::NvmeCached(c) => c.has(hash).await,
+        }
+    }
+    async fn has_committed_many(&self, hashes: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        match self {
+            Self::Direct(s) => s.has_committed_many(hashes).await,
+            #[cfg(feature = "lmdb")]
+            Self::NvmeCached(c) => c.has_committed_many(hashes).await,
+        }
+    }
+    async fn delete(&self, hash: &Hash) -> Result<bool, StoreError> {
+        match self {
+            Self::Direct(s) => s.delete(hash).await,
+            #[cfg(feature = "lmdb")]
+            Self::NvmeCached(c) => c.delete(hash).await,
+        }
+    }
+    async fn delete_many(&self, hashes: Vec<Hash>) -> Result<usize, StoreError> {
+        match self {
+            Self::Direct(s) => s.delete_many(hashes).await,
+            #[cfg(feature = "lmdb")]
+            Self::NvmeCached(c) => c.delete_many(hashes).await,
+        }
+    }
+    fn set_max_bytes(&self, max: u64) {
+        match self {
+            Self::Direct(s) => s.set_max_bytes(max),
+            #[cfg(feature = "lmdb")]
+            Self::NvmeCached(c) => c.set_max_bytes(max),
+        }
+    }
+    fn max_bytes(&self) -> Option<u64> {
+        match self {
+            Self::Direct(s) => s.max_bytes(),
+            #[cfg(feature = "lmdb")]
+            Self::NvmeCached(c) => c.max_bytes(),
+        }
+    }
+    async fn stats(&self) -> StoreStats {
+        match self {
+            Self::Direct(s) => s.stats().await,
+            #[cfg(feature = "lmdb")]
+            Self::NvmeCached(c) => c.stats().await,
+        }
+    }
+    async fn evict_if_needed(&self) -> Result<u64, StoreError> {
+        match self {
+            Self::Direct(s) => s.evict_if_needed().await,
+            #[cfg(feature = "lmdb")]
+            Self::NvmeCached(c) => c.evict_if_needed().await,
+        }
+    }
+    async fn pin(&self, hash: &Hash) -> Result<(), StoreError> {
+        match self {
+            Self::Direct(s) => s.pin(hash).await,
+            #[cfg(feature = "lmdb")]
+            Self::NvmeCached(c) => c.pin(hash).await,
+        }
+    }
+    async fn unpin(&self, hash: &Hash) -> Result<(), StoreError> {
+        match self {
+            Self::Direct(s) => s.unpin(hash).await,
+            #[cfg(feature = "lmdb")]
+            Self::NvmeCached(c) => c.unpin(hash).await,
+        }
+    }
+    fn pin_count(&self, hash: &Hash) -> u32 {
+        match self {
+            Self::Direct(s) => s.pin_count(hash),
+            #[cfg(feature = "lmdb")]
+            Self::NvmeCached(c) => c.pin_count(hash),
+        }
     }
 }
 

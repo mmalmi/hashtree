@@ -637,5 +637,96 @@ fn batch_get_bfs_lookup_and_update_match_serial_and_batch_per_level() {
             "unexpected single gets during batch BFS update: {}",
             batch_store.single_gets.load(Ordering::SeqCst)
         );
+
+        // Multi-tree unified wave lookup & update must match serial roots and superseded_nodes
+        // while combining all trees into a single BFS wave per tree depth.
+        let mut serial_roots = Vec::new();
+        let mut batch_roots = Vec::new();
+        let mut multi_queries = Vec::new();
+        let mut multi_changes = Vec::new();
+        for t in 0..4usize {
+            let init: Vec<(String, Cid)> = (0..512usize)
+                .map(|n| (format!("t{t}:k{n:05}"), target(t * 10_000 + n)))
+                .collect();
+            let sr = serial.build_links(init.clone()).await.unwrap();
+            let br = batch.build_links(init).await.unwrap();
+            assert_eq!(sr, br);
+            serial_roots.push(sr);
+            batch_roots.push(br);
+            multi_queries.push((
+                (0..512usize)
+                    .step_by(11)
+                    .map(|n| format!("t{t}:k{n:05}"))
+                    .chain([format!("t{t}:missing")])
+                    .collect::<Vec<_>>(),
+            ));
+            let ch: Vec<(String, Option<Cid>)> = (0..512usize)
+                .step_by(13)
+                .map(|n| {
+                    let v = if n % 2 == 0 {
+                        None
+                    } else {
+                        Some(target(500_000 + t * 10_000 + n))
+                    };
+                    (format!("t{t}:k{n:05}"), v)
+                })
+                .chain((0..32usize).map(|n| (format!("t{t}:new{n:04}"), Some(target(800_000 + n)))))
+                .collect();
+            multi_changes.push(ch);
+        }
+
+        let mut expected_multi_lookup = Vec::new();
+        for (root, (q,)) in serial_roots.iter().zip(&multi_queries) {
+            expected_multi_lookup.push(
+                serial
+                    .get_links_required(root.as_ref().unwrap(), q.clone())
+                    .await
+                    .unwrap(),
+            );
+        }
+        batch_store.batch_calls.store(0, Ordering::SeqCst);
+        let actual_multi_lookup = batch
+            .get_many_tree_links(
+                batch_roots
+                    .iter()
+                    .cloned()
+                    .zip(multi_queries.into_iter().map(|(q,)| q))
+                    .collect(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(actual_multi_lookup, expected_multi_lookup);
+        assert!(
+            batch_store.batch_calls.load(Ordering::SeqCst) <= 6,
+            "expected unified waves across all 4 trees, got {}",
+            batch_store.batch_calls.load(Ordering::SeqCst)
+        );
+
+        let mut expected_multi_upd = Vec::new();
+        for (root, ch) in serial_roots.iter().zip(&multi_changes) {
+            expected_multi_upd.push(
+                serial
+                    .update_links_with_superseded(root.as_ref(), ch.clone())
+                    .await
+                    .unwrap(),
+            );
+        }
+        batch_store.batch_calls.store(0, Ordering::SeqCst);
+        let actual_multi_upd = batch
+            .update_many_links_with_superseded(
+                batch_roots.into_iter().zip(multi_changes).collect(),
+            )
+            .await
+            .unwrap();
+        for (actual, expected) in actual_multi_upd.iter().zip(&expected_multi_upd) {
+            assert_eq!(actual.root, expected.root);
+            assert_eq!(actual.superseded_nodes, expected.superseded_nodes);
+        }
+        assert!(
+            batch_store.batch_calls.load(Ordering::SeqCst) <= 6,
+            "expected unified update waves across all 4 trees, got {}",
+            batch_store.batch_calls.load(Ordering::SeqCst)
+        );
     });
 }

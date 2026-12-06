@@ -5,6 +5,7 @@ mod external_file;
 mod managed_env;
 mod migration;
 mod migration_audit;
+pub mod nvme_cache;
 pub mod pack_footer;
 mod parallel_key_scan;
 mod physical_space;
@@ -32,6 +33,7 @@ pub use migration::{
     PoolMigrationBatch, DEFAULT_POOL_MIGRATION_MAX_BUFFER_BYTES,
 };
 pub use migration_audit::{PoolMigrationAuditStore, PoolMigrationAuditSummary};
+pub use nvme_cache::{NvmeBlobCache, NvmeBlobCacheConfig, NvmeBlobCacheStats};
 pub use pack_footer::{
     encode_pack_footer, read_pack_footer, read_pack_footer_path, PackFooterEntry,
 };

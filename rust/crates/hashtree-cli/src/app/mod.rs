@@ -1,6 +1,7 @@
 pub(crate) mod add;
 pub(crate) mod args;
 pub(crate) mod blossom;
+pub(crate) mod cache_warm;
 pub(crate) mod cashu_delegate;
 pub(crate) mod content;
 pub(crate) mod daemonize;

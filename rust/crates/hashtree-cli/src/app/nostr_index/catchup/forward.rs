@@ -45,6 +45,13 @@ pub(crate) struct AppendForwardArgs {
     /// Coalesce index projection writes below this MiB threshold (0 disables; runtime tuning only).
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u16).range(0..=512))]
     index_write_buffer_mib: u16,
+    /// Optional disposable persistent 2-generation NVMe blob cache directory for
+    /// small Merkle tree/index nodes (runtime tuning only).
+    #[arg(long, env = "HTREE_NVME_BLOB_CACHE_DIR")]
+    nvme_blob_cache_dir: Option<PathBuf>,
+    /// Total budget in GiB for `--nvme-blob-cache-dir` across both generations.
+    #[arg(long, env = "HTREE_NVME_BLOB_CACHE_GIB", default_value_t = 96, value_parser = clap::value_parser!(u16).range(1..=2048))]
+    nvme_blob_cache_gib: u16,
     #[arg(long, default_value_t = 10 * 1024 * 1024 * 1024u64)]
     min_free_bytes: u64,
 }
@@ -161,8 +168,16 @@ async fn append(
     let coverage_directory = directory.join("catchup-coverage");
     coverage::validate_head(&coverage_directory, &before, &author_keys)?;
     let root = parse_root_text(&before.root)?;
+    let backing_store = Arc::new(
+        read_cache::CatchupBackingStore::open(
+            store.store_arc(),
+            args.nvme_blob_cache_dir.as_deref(),
+            args.nvme_blob_cache_gib,
+        )
+        .context("open forward NVMe blob cache")?,
+    );
     let read_cache = Arc::new(read_cache::CatchupReadCache::new(
-        store.store_arc(),
+        backing_store,
         usize::from(args.read_cache_mib) * 1024 * 1024,
     ));
     let writer = NostrEventStore::with_options(

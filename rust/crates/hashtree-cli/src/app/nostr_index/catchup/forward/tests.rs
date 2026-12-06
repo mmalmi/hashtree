@@ -114,6 +114,8 @@ impl Fixture {
             min_free_bytes: 0,
             read_cache_mib: 64,
             index_write_buffer_mib: 16,
+            nvme_blob_cache_dir: None,
+            nvme_blob_cache_gib: 96,
         };
         std::fs::write(&args.authors_file, &authors).unwrap();
         std::fs::write(&args.batch, &bytes).unwrap();

@@ -3325,7 +3325,7 @@ fn clear_checkpoint(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn parse_root_text(value: &str) -> Result<Cid> {
+pub(crate) fn parse_root_text(value: &str) -> Result<Cid> {
     if value.starts_with("nhash1") {
         let decoded = nhash_decode(value).context("decode nhash root")?;
         return Ok(Cid {

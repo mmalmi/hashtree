@@ -21,7 +21,7 @@
 //! - m: metadata (optional)
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use crate::encryption::ObjectKey;
 use crate::hash::sha256;
@@ -48,66 +48,206 @@ pub enum CodecError {
     InvalidHashLength(usize),
 }
 
-/// Wire format for a link (compact keys)
+/// Borrowed wire format for encoding a link without cloning hashes, names, keys, or metadata.
 /// Fields are ordered alphabetically for canonical encoding: h, k?, m?, n?, s, t
-#[derive(Serialize, Deserialize)]
-struct WireLink {
-    /// Hash (required) - use serde_bytes for proper MessagePack binary encoding
+#[derive(Serialize)]
+struct WireLinkRef<'a> {
     #[serde(with = "serde_bytes")]
-    h: Vec<u8>,
-    /// Encryption key (optional) - use serde_bytes for proper MessagePack binary encoding
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "option_bytes"
-    )]
-    k: Option<Vec<u8>>,
-    /// Metadata (optional) - uses BTreeMap for deterministic key ordering
+    h: &'a [u8],
     #[serde(
         skip_serializing_if = "Option::is_none",
-        serialize_with = "crate::canonical::serialize_metadata"
+        with = "option_bytes_ref"
     )]
-    m: Option<BTreeMap<String, serde_json::Value>>,
-    /// Name (optional)
+    k: Option<&'a [u8]>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::canonical::serialize_metadata_map"
+    )]
+    m: Option<&'a HashMap<String, serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    n: Option<String>,
-    /// Size (required)
+    n: Option<&'a str>,
     s: u64,
-    /// Link type (0 = Blob, 1 = File, 2 = Dir, 3 = Fanout)
-    #[serde(default)]
     t: u8,
 }
 
-/// Helper module for optional bytes serialization
-mod option_bytes {
-    use serde::{Deserialize, Deserializer, Serializer};
+#[derive(Serialize)]
+struct WireTreeNodeRef<'a> {
+    l: Vec<WireLinkRef<'a>>,
+    t: u8,
+}
 
-    pub fn serialize<S>(data: &Option<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
+mod option_bytes_ref {
+    use serde::Serializer;
+
+    pub fn serialize<S>(data: &Option<&[u8]>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         match data {
-            Some(bytes) => serde_bytes::serialize(bytes, serializer),
+            Some(bytes) => serde_bytes::serialize(*bytes, serializer),
             None => serializer.serialize_none(),
         }
     }
+}
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
+/// Zero-allocation hash decoder that borrows the MessagePack binary slice directly into `[u8; 32]`
+/// (preserving invalid lengths for exact `CodecError::InvalidHashLength` reporting).
+enum DecodedHash {
+    Valid(Hash),
+    InvalidLen(usize),
+}
+
+impl<'de> Deserialize<'de> for DecodedHash {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
-        D: Deserializer<'de>,
+        D: serde::Deserializer<'de>,
     {
-        Option::<serde_bytes::ByteBuf>::deserialize(deserializer)
-            .map(|opt| opt.map(|bb| bb.into_vec()))
+        struct HashVisitor;
+        impl<'de> serde::de::Visitor<'de> for HashVisitor {
+            type Value = DecodedHash;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a byte slice")
+            }
+
+            fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                if v.len() == 32 {
+                    let mut hash = [0u8; 32];
+                    hash.copy_from_slice(v);
+                    Ok(DecodedHash::Valid(hash))
+                } else {
+                    Ok(DecodedHash::InvalidLen(v.len()))
+                }
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut hash = [0u8; 32];
+                let mut len = 0usize;
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    if len < 32 {
+                        hash[len] = byte;
+                    }
+                    len += 1;
+                }
+                if len == 32 {
+                    Ok(DecodedHash::Valid(hash))
+                } else {
+                    Ok(DecodedHash::InvalidLen(len))
+                }
+            }
+        }
+        deserializer.deserialize_bytes(HashVisitor)
     }
 }
 
-/// Wire format for a tree node (compact keys)
-/// Fields are ordered alphabetically for canonical encoding: l, t
-#[derive(Serialize, Deserialize)]
-struct WireTreeNode {
-    /// Links
-    l: Vec<WireLink>,
-    /// Type (1 = File, 2 = Dir, 3 = Fanout)
+/// Zero-allocation optional key decoder directly into `ObjectKey` (up to 33 bytes on stack).
+enum DecodedOptKey {
+    None,
+    Valid(ObjectKey),
+    Invalid(crate::crypto::CryptoError),
+}
+
+impl Default for DecodedOptKey {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+impl<'de> Deserialize<'de> for DecodedOptKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct OptKeyVisitor;
+        impl<'de> serde::de::Visitor<'de> for OptKeyVisitor {
+            type Value = DecodedOptKey;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an optional encryption key byte slice")
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(DecodedOptKey::None)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(DecodedOptKey::None)
+            }
+
+            fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+            where
+                D2: serde::Deserializer<'de>,
+            {
+                struct KeyBytesVisitor;
+                impl<'de> serde::de::Visitor<'de> for KeyBytesVisitor {
+                    type Value = DecodedOptKey;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        formatter.write_str("encryption key bytes")
+                    }
+
+                    fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        Ok(match ObjectKey::from_bytes(v) {
+                            Ok(k) => DecodedOptKey::Valid(k),
+                            Err(e) => DecodedOptKey::Invalid(e),
+                        })
+                    }
+
+                    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                    where
+                        A: serde::de::SeqAccess<'de>,
+                    {
+                        let mut buf = Vec::with_capacity(33);
+                        while let Some(b) = seq.next_element::<u8>()? {
+                            buf.push(b);
+                        }
+                        Ok(match ObjectKey::from_bytes(&buf) {
+                            Ok(k) => DecodedOptKey::Valid(k),
+                            Err(e) => DecodedOptKey::Invalid(e),
+                        })
+                    }
+                }
+                deserializer.deserialize_bytes(KeyBytesVisitor)
+            }
+        }
+        deserializer.deserialize_option(OptKeyVisitor)
+    }
+}
+
+/// Wire format for decoding a link without per-hash/per-key heap allocations.
+#[derive(Deserialize)]
+struct WireLinkDe {
+    h: DecodedHash,
+    #[serde(default)]
+    k: DecodedOptKey,
+    #[serde(default)]
+    m: Option<HashMap<String, serde_json::Value>>,
+    #[serde(default)]
+    n: Option<String>,
+    s: u64,
+    #[serde(default)]
+    t: u8,
+}
+
+/// Wire format for decoding a tree node.
+#[derive(Deserialize)]
+struct WireTreeNodeDe {
+    l: Vec<WireLinkDe>,
     t: u8,
 }
 
@@ -115,8 +255,7 @@ struct WireTreeNode {
 #[derive(Deserialize)]
 #[allow(dead_code)]
 struct WireLinkShape {
-    #[serde(with = "serde_bytes")]
-    h: Vec<u8>,
+    h: DecodedHash,
     #[serde(default)]
     t: u8,
 }
@@ -130,39 +269,49 @@ struct WireTreeShape {
 
 /// Encode a tree node to MessagePack
 pub fn encode_tree_node(node: &TreeNode) -> Result<Vec<u8>, CodecError> {
-    let links = links_for_encoding(node);
-    let wire = WireTreeNode {
-        t: node.node_type as u8,
-        l: links
-            .iter()
-            .map(|link| {
-                // Convert HashMap to BTreeMap for deterministic key ordering
-                let sorted_meta = link
-                    .meta
-                    .as_ref()
-                    .map(|m| m.iter().collect::<BTreeMap<_, _>>());
-                WireLink {
-                    h: link.hash.to_vec(),
-                    t: link.link_type as u8,
-                    n: link.name.clone(),
-                    s: link.size,
-                    k: link.key.map(|k| k.as_bytes().to_vec()),
-                    m: sorted_meta
-                        .map(|m| m.into_iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
-                }
+    let needs_sort = node.node_type == LinkType::Dir
+        && node.links.len() > 1
+        && !node
+            .links
+            .windows(2)
+            .all(|pair| dir_link_sort_name(&pair[0]) <= dir_link_sort_name(&pair[1]));
+
+    let wire_links: Vec<WireLinkRef<'_>> = if needs_sort {
+        let mut links = node.links.iter().collect::<Vec<_>>();
+        links.sort_by(|left, right| dir_link_sort_name(left).cmp(dir_link_sort_name(right)));
+        links
+            .into_iter()
+            .map(|link| WireLinkRef {
+                h: &link.hash,
+                t: link.link_type as u8,
+                n: link.name.as_deref(),
+                s: link.size,
+                k: link.key.as_ref().map(|k| k.as_bytes()),
+                m: link.meta.as_ref(),
             })
-            .collect(),
+            .collect()
+    } else {
+        node.links
+            .iter()
+            .map(|link| WireLinkRef {
+                h: &link.hash,
+                t: link.link_type as u8,
+                n: link.name.as_deref(),
+                s: link.size,
+                k: link.key.as_ref().map(|k| k.as_bytes()),
+                m: link.meta.as_ref(),
+            })
+            .collect()
     };
 
-    rmp_serde::to_vec_named(&wire).map_err(|e| CodecError::MsgpackEncode(e.to_string()))
-}
-
-fn links_for_encoding(node: &TreeNode) -> Vec<&Link> {
-    let mut links = node.links.iter().collect::<Vec<_>>();
-    if node.node_type == LinkType::Dir {
-        links.sort_by(|left, right| dir_link_sort_name(left).cmp(dir_link_sort_name(right)));
-    }
-    links
+    let wire = WireTreeNodeRef {
+        l: wire_links,
+        t: node.node_type as u8,
+    };
+    let mut buf = Vec::with_capacity(node.links.len().saturating_mul(112).saturating_add(16));
+    rmp_serde::encode::write_named(&mut buf, &wire)
+        .map_err(|e| CodecError::MsgpackEncode(e.to_string()))?;
+    Ok(buf)
 }
 
 fn dir_link_sort_name(link: &Link) -> &str {
@@ -171,7 +320,7 @@ fn dir_link_sort_name(link: &Link) -> &str {
 
 /// Decode MessagePack to a tree node
 pub fn decode_tree_node(data: &[u8]) -> Result<TreeNode, CodecError> {
-    let wire: WireTreeNode =
+    let wire: WireTreeNodeDe =
         rmp_serde::from_slice(data).map_err(|e| CodecError::MsgpackDecode(e.to_string()))?;
 
     // Validate node type (must be File=1, Dir=2, or Fanout=3)
@@ -181,22 +330,18 @@ pub fn decode_tree_node(data: &[u8]) -> Result<TreeNode, CodecError> {
 
     let mut links = Vec::with_capacity(wire.l.len());
     for wl in wire.l {
-        if wl.h.len() != 32 {
-            return Err(CodecError::InvalidHashLength(wl.h.len()));
-        }
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(&wl.h);
+        let hash = match wl.h {
+            DecodedHash::Valid(h) => h,
+            DecodedHash::InvalidLen(len) => return Err(CodecError::InvalidHashLength(len)),
+        };
 
-        let key =
-            wl.k.as_deref()
-                .map(ObjectKey::from_bytes)
-                .transpose()
-                .map_err(|e| CodecError::InvalidEncryptionKey(e.to_string()))?;
+        let key = match wl.k {
+            DecodedOptKey::None => None,
+            DecodedOptKey::Valid(k) => Some(k),
+            DecodedOptKey::Invalid(e) => return Err(CodecError::InvalidEncryptionKey(e.to_string())),
+        };
 
         let link_type = LinkType::from_u8(wl.t).ok_or(CodecError::InvalidLinkType(wl.t))?;
-
-        // Convert BTreeMap back to HashMap for the public API
-        let meta = wl.m.map(|m| m.into_iter().collect::<HashMap<_, _>>());
 
         links.push(Link {
             hash,
@@ -204,11 +349,26 @@ pub fn decode_tree_node(data: &[u8]) -> Result<TreeNode, CodecError> {
             size: wl.s,
             key,
             link_type,
-            meta,
+            meta: wl.m,
         });
     }
 
     Ok(TreeNode { node_type, links })
+}
+
+/// Decode a tree node in a single pass, distinguishing valid tree nodes (`Ok(Some)`),
+/// non-tree raw blobs (`Ok(None)`), and malformed tree-shaped payloads (`Err`).
+pub(crate) fn decode_tree_node_or_raw(data: &[u8]) -> Result<Option<TreeNode>, CodecError> {
+    match decode_tree_node(data) {
+        Ok(node) => Ok(Some(node)),
+        Err(err) => {
+            if rmp_serde::from_slice::<WireTreeShape>(data).is_ok() {
+                Err(err)
+            } else {
+                Ok(None)
+            }
+        }
+    }
 }
 
 /// Encode a tree node and compute its hash
@@ -393,7 +553,7 @@ mod tests {
 
     #[test]
     fn test_is_tree_node_unknown_node_type() {
-        let bytes = rmp_serde::to_vec_named(&WireTreeNode { l: vec![], t: 99 }).unwrap();
+        let bytes = rmp_serde::to_vec_named(&WireTreeNodeRef { l: vec![], t: 99 }).unwrap();
 
         assert!(is_tree_node(&bytes));
         assert!(matches!(
@@ -404,9 +564,10 @@ mod tests {
 
     #[test]
     fn test_is_tree_node_unknown_link_type() {
-        let bytes = rmp_serde::to_vec_named(&WireTreeNode {
-            l: vec![WireLink {
-                h: vec![1u8; 32],
+        let hash = [1u8; 32];
+        let bytes = rmp_serde::to_vec_named(&WireTreeNodeRef {
+            l: vec![WireLinkRef {
+                h: &hash,
                 k: None,
                 m: None,
                 n: None,

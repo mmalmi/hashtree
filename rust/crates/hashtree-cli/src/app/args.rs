@@ -1009,6 +1009,11 @@ pub(crate) enum StorageCommands {
         #[command(subcommand)]
         command: PoolCommands,
     },
+    /// Manage the disposable persistent NVMe tree-node blob cache
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommands,
+    },
     /// Show configured storage buckets and physical store capacity
     Buckets {
         /// Output JSON
@@ -1127,6 +1132,34 @@ pub(crate) enum GrantCommands {
     },
     /// Sweep expired/revoked grants past grace and release unclaimed blobs
     Sweep,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum CacheCommands {
+    /// Pre-warm a disposable 2-generation NVMe blob cache with all Merkle directory/index nodes of a tree root
+    WarmTree {
+        /// Exact root CID / nhash to pre-warm
+        #[arg(long)]
+        root: Option<String>,
+        /// Read the exact `root` field from a catchup-state.json file
+        #[arg(long)]
+        state_file: Option<PathBuf>,
+        /// Directory on NVMe for the disposable 2-generation blob cache
+        #[arg(long, env = "HTREE_NVME_BLOB_CACHE_DIR")]
+        cache_dir: PathBuf,
+        /// Total NVMe cache budget across both generations in GiB
+        #[arg(long, env = "HTREE_NVME_BLOB_CACHE_GIB", default_value_t = 96, value_parser = clap::value_parser!(u16).range(1..=2048))]
+        cache_gib: u16,
+        /// Optional maximum BFS depth to warm (default: all Merkle directory/index levels)
+        #[arg(long)]
+        max_depth: Option<usize>,
+        /// Nodes fetched per unified elevator-sorted batch wave
+        #[arg(long, default_value_t = 32_768)]
+        wave_size: usize,
+        /// Maximum single blob size cached in KiB (default: 64 KiB, excluding large media)
+        #[arg(long, default_value_t = 64)]
+        max_item_kib: usize,
+    },
 }
 
 #[derive(Subcommand)]

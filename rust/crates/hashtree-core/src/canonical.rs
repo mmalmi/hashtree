@@ -1,17 +1,19 @@
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-pub(crate) fn serialize_metadata<S: Serializer>(
-    metadata: &Option<BTreeMap<String, Value>>,
+pub(crate) fn serialize_metadata_map<S: Serializer>(
+    metadata: &Option<&HashMap<String, Value>>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match metadata {
         None => serializer.serialize_none(),
         Some(metadata) => {
-            let mut map = serializer.serialize_map(Some(metadata.len()))?;
-            for (key, value) in metadata {
+            let sorted: BTreeMap<&str, &Value> =
+                metadata.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let mut map = serializer.serialize_map(Some(sorted.len()))?;
+            for (key, value) in sorted {
                 map.serialize_entry(key, &CanonicalValue(value))?;
             }
             map.end()

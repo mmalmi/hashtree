@@ -478,9 +478,8 @@ impl<S: Store> HashTree<S> {
             None => return Ok(None),
         };
 
-        // Check if it's a tree node
-        if is_tree_node(&decrypted) {
-            let node = decode_tree_node(&decrypted)?;
+        // Check if it's a tree node (single-pass decode)
+        if let Some(node) = crate::codec::decode_tree_node_or_raw(&decrypted)? {
             let declared_size: u64 = node
                 .links
                 .iter()
@@ -582,15 +581,40 @@ impl<S: Store> HashTree<S> {
         self.put(data).await
     }
 
+    /// Pure-CPU prepare for a single-chunk file (`data.len() <= chunk_size`)
+    /// without touching the backing store, enabling parallel batch encoding + `put_many`.
+    pub fn prepare_single_chunk_file(
+        &self,
+        data: &[u8],
+    ) -> Result<Option<(Cid, Hash, Vec<u8>)>, HashTreeError> {
+        if data.len() > self.chunk_size {
+            return Ok(None);
+        }
+        let (hash, blob, key) = self.prepare_chunk_for_store(data)?;
+        Ok(Some((Cid { hash, key }, hash, blob)))
+    }
+
     /// Build a directory from entries
     /// Returns Cid with key if encrypted
     ///
     /// Large directories are split into BUD-17 fanout nodes.
     pub async fn put_directory(&self, entries: Vec<DirEntry>) -> Result<Cid, HashTreeError> {
-        // Sort entries by name for deterministic hashing
-        let mut sorted = entries;
-        sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        let entries = match self.prepare_single_directory_node_owned(entries)? {
+            Ok((cid, hash, blob)) => {
+                self.store
+                    .put(hash, blob)
+                    .await
+                    .map_err(|e| HashTreeError::Store(e.to_string()))?;
+                return Ok(cid);
+            }
+            Err(entries) => entries,
+        };
 
+        // Large directory exceeding `max_links`: sort and split into BUD-17 fanout nodes.
+        let mut sorted = entries;
+        if sorted.len() > 1 && !sorted.windows(2).all(|w| w[0].name <= w[1].name) {
+            sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        }
         let links: Vec<Link> = sorted
             .into_iter()
             .map(|e| Link {
@@ -603,15 +627,101 @@ impl<S: Store> HashTree<S> {
             })
             .collect();
 
-        if links.len() <= self.max_links {
-            return self.put_directory_node(links).await;
-        }
-
         self.build_directory_by_chunks(links).await
     }
 
-    async fn put_directory_node(&self, links: Vec<Link>) -> Result<Cid, HashTreeError> {
-        self.put_tree_node_with_type(LinkType::Dir, links).await
+    /// Pure-CPU encode (+ optional CHK encrypt + SHA-256) for a single-node directory
+    /// without touching the backing store. Returns `Ok(None)` only when `entries.len() > max_links`
+    /// (requiring multi-chunk BUD-17 fanout via [`Self::put_directory`]).
+    ///
+    /// Callers can run this in parallel across threads and submit all resulting blobs via
+    /// a single `Store::put_many` / `Store::put_many_optimistic` call.
+    pub fn prepare_single_directory_node(
+        &self,
+        entries: &[DirEntry],
+    ) -> Result<Option<(Cid, Hash, Vec<u8>)>, HashTreeError> {
+        if entries.len() > self.max_links {
+            return Ok(None);
+        }
+        let mut links: Vec<Link> = entries
+            .iter()
+            .map(|e| Link {
+                hash: e.hash,
+                name: Some(e.name.clone()),
+                size: e.size,
+                key: e.key,
+                link_type: e.link_type,
+                meta: e.meta.clone(),
+            })
+            .collect();
+        if links.len() > 1
+            && !links
+                .windows(2)
+                .all(|w| w[0].name.as_deref() <= w[1].name.as_deref())
+        {
+            links.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        let (cid, blob) = self.encode_tree_node_blob(LinkType::Dir, links)?;
+        let hash = cid.hash;
+        Ok(Some((cid, hash, blob)))
+    }
+
+    /// Owned variant of [`Self::prepare_single_directory_node`] that moves entry names
+    /// without cloning them.
+    pub fn prepare_single_directory_node_owned(
+        &self,
+        entries: Vec<DirEntry>,
+    ) -> Result<Result<(Cid, Hash, Vec<u8>), Vec<DirEntry>>, HashTreeError> {
+        if entries.len() > self.max_links {
+            return Ok(Err(entries));
+        }
+        let mut sorted = entries;
+        if sorted.len() > 1 && !sorted.windows(2).all(|w| w[0].name <= w[1].name) {
+            sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        let links: Vec<Link> = sorted
+            .into_iter()
+            .map(|e| Link {
+                hash: e.hash,
+                name: Some(e.name),
+                size: e.size,
+                key: e.key,
+                link_type: e.link_type,
+                meta: e.meta,
+            })
+            .collect();
+        let (cid, blob) = self.encode_tree_node_blob(LinkType::Dir, links)?;
+        let hash = cid.hash;
+        Ok(Ok((cid, hash, blob)))
+    }
+
+    fn encode_tree_node_blob(
+        &self,
+        node_type: LinkType,
+        links: Vec<Link>,
+    ) -> Result<(Cid, Vec<u8>), HashTreeError> {
+        let node = TreeNode { node_type, links };
+        if self.encrypted {
+            let data = crate::codec::encode_tree_node(&node)?;
+            let (encrypted, key) = crate::encryption::encrypt_object(&data, self.encryption_mode)
+                .map_err(|e| HashTreeError::Encryption(e.to_string()))?;
+            let hash = sha256(&encrypted);
+            return Ok((
+                Cid {
+                    hash,
+                    key: Some(key),
+                },
+                encrypted,
+            ));
+        }
+        let (data, plain_hash) = encode_and_hash(&node)?;
+        Ok((
+            Cid {
+                hash: plain_hash,
+                key: None,
+            },
+            data,
+        ))
     }
 
     async fn put_tree_node_with_type(
@@ -619,31 +729,12 @@ impl<S: Store> HashTree<S> {
         node_type: LinkType,
         links: Vec<Link>,
     ) -> Result<Cid, HashTreeError> {
-        let node = TreeNode { node_type, links };
-        let (data, plain_hash) = encode_and_hash(&node)?;
-
-        if self.encrypted {
-            let (encrypted, key) = crate::encryption::encrypt_object(&data, self.encryption_mode)
-                .map_err(|e| HashTreeError::Encryption(e.to_string()))?;
-            let hash = sha256(&encrypted);
-            self.store
-                .put(hash, encrypted)
-                .await
-                .map_err(|e| HashTreeError::Store(e.to_string()))?;
-            return Ok(Cid {
-                hash,
-                key: Some(key),
-            });
-        }
-
+        let (cid, blob) = self.encode_tree_node_blob(node_type, links)?;
         self.store
-            .put(plain_hash, data)
+            .put(cid.hash, blob)
             .await
             .map_err(|e| HashTreeError::Store(e.to_string()))?;
-        Ok(Cid {
-            hash: plain_hash,
-            key: None,
-        })
+        Ok(cid)
     }
 
     async fn build_directory_by_chunks(&self, links: Vec<Link>) -> Result<Cid, HashTreeError> {
@@ -1336,37 +1427,36 @@ impl<S: Store> HashTree<S> {
             )));
         }
 
-        let mut out = Vec::with_capacity(cids.len());
-        for (cid, raw_opt) in cids.iter().zip(raw_blobs) {
+        enum DecodedBatchItem {
+            Entries(Vec<TreeEntry>),
+            Fallback,
+        }
+
+        fn decode_one(
+            cid: &Cid,
+            raw_opt: Option<Vec<u8>>,
+            required: bool,
+        ) -> Result<DecodedBatchItem, HashTreeError> {
             let Some(raw) = raw_opt else {
                 if required {
                     return Err(HashTreeError::MissingChunk(to_hex(&cid.hash)));
                 }
-                out.push(Vec::new());
-                continue;
+                return Ok(DecodedBatchItem::Entries(Vec::new()));
             };
             let decrypted = decrypt_cid_root_bytes(cid, raw)?;
-            if !is_tree_node(&decrypted) {
+            let Some(node) = crate::codec::decode_tree_node_or_raw(&decrypted)? else {
                 if required {
                     return Err(HashTreeError::MissingChunk(to_hex(&cid.hash)));
                 }
-                out.push(Vec::new());
-                continue;
-            }
-            let node = decode_tree_node(&decrypted)?;
+                return Ok(DecodedBatchItem::Entries(Vec::new()));
+            };
             if node.node_type == LinkType::File
                 || node
                     .links
                     .iter()
                     .any(|link| is_internal_directory_link(&node, link))
             {
-                let entries = if required {
-                    self.list_directory_required(cid).await?
-                } else {
-                    self.list_directory(cid).await?
-                };
-                out.push(entries);
-                continue;
+                return Ok(DecodedBatchItem::Fallback);
             }
             let entries = node
                 .links
@@ -1380,7 +1470,75 @@ impl<S: Store> HashTree<S> {
                     meta: link.meta,
                 })
                 .collect();
-            out.push(entries);
+            Ok(DecodedBatchItem::Entries(entries))
+        }
+
+        let decoded: Vec<DecodedBatchItem> = if cids.len() >= 32 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(16)
+                .min(cids.len() / 16)
+                .max(1);
+            if workers > 1 {
+                let mut pairs: Vec<(&Cid, Option<Vec<u8>>)> =
+                    cids.iter().zip(raw_blobs).collect();
+                let chunk_len = pairs.len().div_ceil(workers);
+                let mut results: Vec<Result<Vec<DecodedBatchItem>, HashTreeError>> =
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = pairs
+                            .chunks_mut(chunk_len)
+                            .map(|chunk| {
+                                scope.spawn(move || {
+                                    let mut local = Vec::with_capacity(chunk.len());
+                                    for (cid, raw_opt) in chunk.iter_mut() {
+                                        local.push(decode_one(cid, raw_opt.take(), required)?);
+                                    }
+                                    Ok::<_, HashTreeError>(local)
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| {
+                                h.join()
+                                    .unwrap_or_else(|p| std::panic::resume_unwind(p))
+                            })
+                            .collect()
+                    });
+                let mut all = Vec::with_capacity(cids.len());
+                for part in results.drain(..) {
+                    all.extend(part?);
+                }
+                all
+            } else {
+                let mut all = Vec::with_capacity(cids.len());
+                for (cid, raw_opt) in cids.iter().zip(raw_blobs) {
+                    all.push(decode_one(cid, raw_opt, required)?);
+                }
+                all
+            }
+        } else {
+            let mut all = Vec::with_capacity(cids.len());
+            for (cid, raw_opt) in cids.iter().zip(raw_blobs) {
+                all.push(decode_one(cid, raw_opt, required)?);
+            }
+            all
+        };
+
+        let mut out = Vec::with_capacity(cids.len());
+        for (cid, item) in cids.iter().zip(decoded) {
+            match item {
+                DecodedBatchItem::Entries(entries) => out.push(entries),
+                DecodedBatchItem::Fallback => {
+                    let entries = if required {
+                        self.list_directory_required(cid).await?
+                    } else {
+                        self.list_directory(cid).await?
+                    };
+                    out.push(entries);
+                }
+            }
         }
         Ok(out)
     }

@@ -71,7 +71,7 @@ pub(crate) struct CatchupArgs {
     index_commit_batch_size: usize,
     /// Commit up to this many consecutive authors together in one index build when
     /// their combined events fit within `--index-commit-batch-size` (runtime tuning only).
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=256))]
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=4096))]
     author_commit_batch_size: u16,
     /// Query up to this many consecutive authors per batched REQ on independent
     /// per-relay workers with automatic per-author fallback on saturation or
@@ -83,8 +83,15 @@ pub(crate) struct CatchupArgs {
     read_cache_mib: u16,
     /// Coalesce index projection writes below this MiB threshold (0 disables).
     /// Runtime tuning only; every event commit still flushes before checkpointing.
-    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u16).range(0..=512))]
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u16).range(0..=2048))]
     index_write_buffer_mib: u16,
+    /// Optional disposable persistent 2-generation NVMe blob cache directory for
+    /// small Merkle tree/index nodes (runtime tuning only; not resume policy).
+    #[arg(long, env = "HTREE_NVME_BLOB_CACHE_DIR")]
+    nvme_blob_cache_dir: Option<PathBuf>,
+    /// Total budget in GiB for `--nvme-blob-cache-dir` across both generations.
+    #[arg(long, env = "HTREE_NVME_BLOB_CACHE_GIB", default_value_t = 96, value_parser = clap::value_parser!(u16).range(1..=2048))]
+    nvme_blob_cache_gib: u16,
     /// Query up to this many NIP-65 (kind 10002, falling back to legacy kind 3)
     /// public write relays per author as best-effort supplemental sources
     /// (0 disables; runtime tuning only, not resume policy).
@@ -244,8 +251,16 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
         config.storage.max_size_gb * 1024 * 1024 * 1024,
         args.min_free_bytes,
     ).with_context(|| format!("open catch-up storage: physical-space floor={} metadata_margin=16777216 max_write_quantum=67108864", args.min_free_bytes))?);
+    let backing_store = Arc::new(
+        read_cache::CatchupBackingStore::open(
+            store.store_arc(),
+            args.nvme_blob_cache_dir.as_deref(),
+            args.nvme_blob_cache_gib,
+        )
+        .context("open catch-up NVMe blob cache")?,
+    );
     let read_cache = Arc::new(read_cache::CatchupReadCache::new(
-        store.store_arc(),
+        Arc::clone(&backing_store),
         usize::from(args.read_cache_mib) * 1024 * 1024,
     ));
     let local_only = config.storage.s3.is_none();
@@ -745,6 +760,20 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
         .await?;
     }
     let _ = root;
+    #[cfg(feature = "lmdb")]
+    if let Some(nvme_stats) = backing_store.nvme_stats() {
+        eprintln!(
+            "Nostr catchup nvme cache: hits={} misses={} warm_promotions={} writes={} corrupt_fallbacks={} rotations={} active_mib={} warm_mib={}",
+            nvme_stats.hits,
+            nvme_stats.misses,
+            nvme_stats.warm_promotions,
+            nvme_stats.writes,
+            nvme_stats.corrupt_fallbacks,
+            nvme_stats.rotations,
+            nvme_stats.active_bytes / (1024 * 1024),
+            nvme_stats.warm_bytes / (1024 * 1024),
+        );
+    }
     let mut output = serde_json::json!({
         "format": "hashtree/nostr-index-catchup@2",
         "root": state.root,

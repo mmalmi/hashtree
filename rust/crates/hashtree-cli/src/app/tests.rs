@@ -4,6 +4,7 @@ use super::add::{
     build_sites_iris_to_url_for_published_ref, detect_site_entry_for_path, render_add_output,
     PublishedAddSummary,
 };
+use super::args::CacheCommands;
 use super::daemonize::{
     build_daemon_args, format_daemon_status, parse_pid, read_pid_file, write_pid_file,
 };
@@ -1143,6 +1144,46 @@ fn test_storage_pool_delete_protection_args_require_exact_identities() {
             lease_id: parsed_lease,
             record_sha256: parsed_record,
         } if parsed_lease == lease_id && parsed_record == record_sha256
+    ));
+}
+
+#[test]
+fn test_parse_storage_cache_warm_tree_command() {
+    let cli = Cli::try_parse_from([
+        "htree",
+        "storage",
+        "cache",
+        "warm-tree",
+        "--state-file",
+        "/tmp/catchup-state.json",
+        "--cache-dir",
+        "/tmp/nvme-cache",
+        "--cache-gib",
+        "128",
+        "--max-depth",
+        "7",
+        "--wave-size",
+        "16384",
+    ])
+    .expect("parse storage cache warm-tree");
+    let Commands::Storage {
+        command: DeferredSubcommand(StorageCommands::Cache { command }),
+    } = cli.command
+    else {
+        panic!("expected storage cache command");
+    };
+    assert!(matches!(
+        command,
+        CacheCommands::WarmTree {
+            root: None,
+            state_file: Some(state_file),
+            cache_dir,
+            cache_gib: 128,
+            max_depth: Some(7),
+            wave_size: 16384,
+            max_item_kib: 64,
+        } if state_file == PathBuf::from("/tmp/catchup-state.json")
+            && cache_dir == PathBuf::from("/tmp/nvme-cache")
     ));
 }
 

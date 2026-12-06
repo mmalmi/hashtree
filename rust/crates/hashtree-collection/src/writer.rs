@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use hashtree_core::{Cid, DirEntry, HashTree, HashTreeConfig, LinkType, Store};
@@ -260,7 +260,9 @@ impl<S: Store, T: Clone> CollectionWriter<S, T> {
         self.delete_normalized_with_context(&next_item, context)
             .await
     }
+}
 
+impl<S: Store, T: Clone + Sync> CollectionWriter<S, T> {
     /// Apply a batch to the id and derived key indexes in one pass per B-tree.
     ///
     /// Callers must provide the previous item for every replacement, just as
@@ -303,6 +305,26 @@ impl<S: Store, T: Clone> CollectionWriter<S, T> {
         I: IntoIterator<Item = (T, Cid, Option<T>)>,
         K: IntoIterator<Item = String>,
     {
+        fn sort_and_dedup_changes(mut changes: Vec<(String, Option<Cid>)>) -> Vec<(String, Option<Cid>)> {
+            if changes.len() <= 1 {
+                return changes;
+            }
+            changes.sort_by(|left, right| left.0.cmp(&right.0));
+            let mut write = 0usize;
+            for read in 1..changes.len() {
+                if changes[write].0 == changes[read].0 {
+                    changes.swap(write, read);
+                } else {
+                    write += 1;
+                    if write != read {
+                        changes.swap(write, read);
+                    }
+                }
+            }
+            changes.truncate(write + 1);
+            changes
+        }
+
         let observe = |phase| {
             if let Some(observer) = observer {
                 observer(phase);
@@ -315,11 +337,13 @@ impl<S: Store, T: Clone> CollectionWriter<S, T> {
             ));
         }
 
-        let known_absent_ids = known_absent_ids.into_iter().collect::<BTreeSet<_>>();
-        let mut normalized_entries = Vec::new();
-        let mut ids_without_previous = BTreeSet::new();
-        let mut seen_ids = BTreeSet::new();
-        for (item, cid, previous) in entries {
+        let known_absent_ids = known_absent_ids.into_iter().collect::<HashSet<_>>();
+        let iter = entries.into_iter();
+        let (lower_hint, _) = iter.size_hint();
+        let mut normalized_entries = Vec::with_capacity(lower_hint);
+        let mut ids_without_previous = Vec::new();
+        let mut seen_ids = HashSet::with_capacity(lower_hint);
+        for (item, cid, previous) in iter {
             let item = self.normalize(&item)?;
             let id = self.definition.item_id(&item)?;
             if !seen_ids.insert(id.clone()) {
@@ -335,128 +359,149 @@ impl<S: Store, T: Clone> CollectionWriter<S, T> {
                 })
                 .transpose()?;
             if previous.is_none() && !known_absent_ids.contains(&id) {
-                ids_without_previous.insert(id.clone());
+                ids_without_previous.push(id.clone());
             }
             normalized_entries.push((id, item, cid, previous));
         }
-        normalized_entries.sort_by(|left, right| left.0.cmp(&right.0));
+        normalized_entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
 
         observe(CollectionBatchPhase::LookupExistingIds);
-        let existing_without_previous = self
-            .index
-            .get_links(self.state.by_id_root.as_ref(), ids_without_previous)
-            .await?;
-        if let Some(id) = existing_without_previous.keys().next() {
-            return Err(CollectionError::MissingPreviousForOverwrite { id: id.clone() });
+        if !ids_without_previous.is_empty() {
+            let existing_without_previous = self
+                .index
+                .get_links(self.state.by_id_root.as_ref(), ids_without_previous)
+                .await?;
+            if let Some(id) = existing_without_previous.keys().next() {
+                return Err(CollectionError::MissingPreviousForOverwrite { id: id.clone() });
+            }
         }
 
         let key_indexes = self.definition.key_indexes();
-        let mut index_jobs: Vec<(usize, Option<Cid>, BTreeMap<String, Option<Cid>>)> =
+        let mut index_jobs: Vec<(usize, Option<Cid>, Vec<(String, Option<Cid>)>)> =
             Vec::with_capacity(1 + key_indexes.len());
 
-        observe(CollectionBatchPhase::PrepareIndex { index: 0 });
-        let mut by_id_changes = BTreeMap::<String, Option<Cid>>::new();
-        for (_, _, _, previous) in &normalized_entries {
-            if let Some((previous_id, _)) = previous {
-                by_id_changes.insert(previous_id.clone(), None);
+        let parallelize_prepare =
+            normalized_entries.len() >= 128 && self.index.update_concurrency() > 1;
+        if parallelize_prepare {
+            for ordinal in 0..=key_indexes.len() {
+                observe(CollectionBatchPhase::PrepareIndex { index: ordinal });
             }
-        }
-        for (id, _, cid, _) in &normalized_entries {
-            by_id_changes.insert(id.clone(), Some(cid.clone()));
-        }
-        index_jobs.push((0, self.state.by_id_root.clone(), by_id_changes));
-
-        for (ordinal, index) in key_indexes.iter().enumerate() {
-            observe(CollectionBatchPhase::PrepareIndex { index: ordinal + 1 });
-            let mut changes = BTreeMap::<String, Option<Cid>>::new();
-            for (_, _, _, previous) in &normalized_entries {
-                if let Some((_, previous)) = previous {
-                    for key in index.materialize_keys(previous) {
-                        changes.insert(key, None);
+            let entries_ref = &normalized_entries;
+            let mut prepared: Vec<(usize, Vec<(String, Option<Cid>)>)> =
+                std::thread::scope(|scope| {
+                    let by_id_handle = scope.spawn(move || {
+                        let mut changes = Vec::with_capacity(entries_ref.len());
+                        for (_, _, _, previous) in entries_ref {
+                            if let Some((previous_id, _)) = previous {
+                                changes.push((previous_id.clone(), None));
+                            }
+                        }
+                        for (id, _, cid, _) in entries_ref {
+                            changes.push((id.clone(), Some(cid.clone())));
+                        }
+                        (0usize, sort_and_dedup_changes(changes))
+                    });
+                    let key_handles: Vec<_> = key_indexes
+                        .iter()
+                        .enumerate()
+                        .map(|(ordinal, index)| {
+                            scope.spawn(move || {
+                                let mut changes = Vec::with_capacity(entries_ref.len());
+                                for (_, _, _, previous) in entries_ref {
+                                    if let Some((_, previous)) = previous {
+                                        for key in index.materialize_keys(previous) {
+                                            changes.push((key, None));
+                                        }
+                                    }
+                                }
+                                for (_, item, cid, _) in entries_ref {
+                                    for key in index.materialize_keys(item) {
+                                        changes.push((key, Some(cid.clone())));
+                                    }
+                                }
+                                (ordinal + 1, sort_and_dedup_changes(changes))
+                            })
+                        })
+                        .collect();
+                    let mut out = Vec::with_capacity(1 + key_handles.len());
+                    out.push(
+                        by_id_handle
+                            .join()
+                            .unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                    );
+                    for h in key_handles {
+                        out.push(h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
                     }
+                    out
+                });
+            prepared.sort_unstable_by_key(|(ord, _)| *ord);
+            for (ordinal, changes) in prepared {
+                let root = if ordinal == 0 {
+                    self.state.by_id_root.clone()
+                } else {
+                    self.state
+                        .key_root(key_indexes[ordinal - 1].name())
+                        .cloned()
+                };
+                index_jobs.push((ordinal, root, changes));
+            }
+        } else {
+            observe(CollectionBatchPhase::PrepareIndex { index: 0 });
+            let mut by_id_changes = Vec::with_capacity(normalized_entries.len());
+            for (_, _, _, previous) in &normalized_entries {
+                if let Some((previous_id, _)) = previous {
+                    by_id_changes.push((previous_id.clone(), None));
                 }
             }
-            for (_, item, cid, _) in &normalized_entries {
-                for key in index.materialize_keys(item) {
-                    changes.insert(key, Some(cid.clone()));
-                }
+            for (id, _, cid, _) in &normalized_entries {
+                by_id_changes.push((id.clone(), Some(cid.clone())));
             }
             index_jobs.push((
-                ordinal + 1,
-                self.state.key_root(index.name()).cloned(),
-                changes,
+                0,
+                self.state.by_id_root.clone(),
+                sort_and_dedup_changes(by_id_changes),
             ));
+
+            for (ordinal, index) in key_indexes.iter().enumerate() {
+                observe(CollectionBatchPhase::PrepareIndex { index: ordinal + 1 });
+                let mut changes = Vec::with_capacity(normalized_entries.len());
+                for (_, _, _, previous) in &normalized_entries {
+                    if let Some((_, previous)) = previous {
+                        for key in index.materialize_keys(previous) {
+                            changes.push((key, None));
+                        }
+                    }
+                }
+                for (_, item, cid, _) in &normalized_entries {
+                    for key in index.materialize_keys(item) {
+                        changes.push((key, Some(cid.clone())));
+                    }
+                }
+                index_jobs.push((
+                    ordinal + 1,
+                    self.state.key_root(index.name()).cloned(),
+                    sort_and_dedup_changes(changes),
+                ));
+            }
         }
 
-        let max_changes = index_jobs
-            .iter()
-            .map(|(_, _, c)| c.len())
-            .max()
-            .unwrap_or(0);
-        let parallel_indexes = self.index.read_concurrency() > 1
-            && self.index.update_concurrency() > 1
-            && index_jobs.len() > 1
-            && (!self.store.supports_batch_get() || max_changes < 256);
-        if parallel_indexes {
+        if self.store.supports_batch_get() && index_jobs.len() > 1 {
             for (index_ordinal, _, changes) in &index_jobs {
                 observe(CollectionBatchPhase::UpdateIndex {
                     index: *index_ordinal,
                     changes: changes.len(),
                 });
             }
-            // Run all independent index B-tree updates concurrently within the
-            // caller's bounded worker budget so narrow/tail trees (by-time,
-            // by-kind-time, replaceable) overlap their top-level reads with
-            // wide trees (by-id, by-tag) instead of stalling sequentially.
-            let total_budget = self.index.update_concurrency();
-            let active_trees = index_jobs
-                .iter()
-                .filter(|(_, _, c)| !c.is_empty())
-                .count()
-                .max(1);
-            let total_changes: usize = index_jobs
-                .iter()
-                .map(|(_, _, c)| c.len())
-                .sum::<usize>()
-                .max(1);
-            let order = Some(self.index.order());
-            let read_conc = (self.index.read_concurrency() / active_trees).max(1);
-            let store_ref = &self.store;
-            let update_results: Vec<
-                Result<(usize, hashtree_index::BTreeLinkUpdate), CollectionError>,
-            > = std::thread::scope(|scope| {
-                let handles = index_jobs
-                    .into_iter()
-                    .map(|(index_ordinal, root, changes)| {
-                        let per_tree_update = if changes.is_empty() {
-                            1
-                        } else {
-                            ((total_budget.saturating_mul(changes.len()) + total_changes - 1)
-                                / total_changes)
-                                .clamp(1, total_budget)
-                        };
-                        scope.spawn(move || {
-                            let btree = BTree::new(Arc::clone(store_ref), BTreeOptions { order })
-                                .with_read_concurrency(read_conc)
-                                .with_update_concurrency(per_tree_update);
-                            let update = futures::executor::block_on(
-                                btree.update_links_with_superseded(root.as_ref(), changes),
-                            )?;
-                            Ok::<_, CollectionError>((index_ordinal, update))
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                handles
-                    .into_iter()
-                    .map(|handle| {
-                        handle
-                            .join()
-                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                    })
-                    .collect()
-            });
-            for result in update_results {
-                let (index_ordinal, update) = result?;
+            let ordinals: Vec<usize> = index_jobs.iter().map(|(ord, _, _)| *ord).collect();
+            let batch_jobs: Vec<(Option<Cid>, Vec<(String, Option<Cid>)>)> = index_jobs
+                .into_iter()
+                .map(|(_, root, changes)| (root, changes))
+                .collect();
+            let updates = self
+                .index
+                .update_many_links_with_superseded(batch_jobs)
+                .await?;
+            for (index_ordinal, update) in ordinals.into_iter().zip(updates) {
                 if index_ordinal == 0 {
                     self.state.by_id_root = update.root;
                 } else {
@@ -470,31 +515,114 @@ impl<S: Store, T: Clone> CollectionWriter<S, T> {
             }
             self.flush_index_writes().await?;
         } else {
-            for (index_ordinal, root, changes) in index_jobs {
-                observe(CollectionBatchPhase::UpdateIndex {
-                    index: index_ordinal,
-                    changes: changes.len(),
-                });
-                let update = self
-                    .index
-                    .update_links_with_superseded(root.as_ref(), changes)
-                    .await?;
-                if index_ordinal == 0 {
-                    self.state.by_id_root = update.root;
-                } else {
-                    let name = key_indexes[index_ordinal - 1].name().to_string();
-                    self.state.key_roots.insert(name, update.root);
+            let max_changes = index_jobs
+                .iter()
+                .map(|(_, _, c)| c.len())
+                .max()
+                .unwrap_or(0);
+            let parallel_indexes = self.index.read_concurrency() > 1
+                && self.index.update_concurrency() > 1
+                && index_jobs.len() > 1
+                && (!self.store.supports_batch_get() || max_changes < 256);
+            if parallel_indexes {
+                for (index_ordinal, _, changes) in &index_jobs {
+                    observe(CollectionBatchPhase::UpdateIndex {
+                        index: *index_ordinal,
+                        changes: changes.len(),
+                    });
                 }
-                self.superseded_index_nodes.extend(update.superseded_nodes);
-                observe(CollectionBatchPhase::FlushIndex {
-                    index: index_ordinal,
+                let total_budget = self.index.update_concurrency();
+                let active_trees = index_jobs
+                    .iter()
+                    .filter(|(_, _, c)| !c.is_empty())
+                    .count()
+                    .max(1);
+                let total_changes: usize = index_jobs
+                    .iter()
+                    .map(|(_, _, c)| c.len())
+                    .sum::<usize>()
+                    .max(1);
+                let order = Some(self.index.order());
+                let read_conc = (self.index.read_concurrency() / active_trees).max(1);
+                let store_ref = &self.store;
+                let update_results: Vec<
+                    Result<(usize, hashtree_index::BTreeLinkUpdate), CollectionError>,
+                > = std::thread::scope(|scope| {
+                    let handles = index_jobs
+                        .into_iter()
+                        .map(|(index_ordinal, root, changes)| {
+                            let per_tree_update = if changes.is_empty() {
+                                1
+                            } else {
+                                ((total_budget.saturating_mul(changes.len()) + total_changes - 1)
+                                    / total_changes)
+                                    .clamp(1, total_budget)
+                            };
+                            scope.spawn(move || {
+                                let btree =
+                                    BTree::new(Arc::clone(store_ref), BTreeOptions { order })
+                                        .with_read_concurrency(read_conc)
+                                        .with_update_concurrency(per_tree_update);
+                                let update = futures::executor::block_on(
+                                    btree.update_links_with_superseded(root.as_ref(), changes),
+                                )?;
+                                Ok::<_, CollectionError>((index_ordinal, update))
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle
+                                .join()
+                                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                        })
+                        .collect()
                 });
+                for result in update_results {
+                    let (index_ordinal, update) = result?;
+                    if index_ordinal == 0 {
+                        self.state.by_id_root = update.root;
+                    } else {
+                        let name = key_indexes[index_ordinal - 1].name().to_string();
+                        self.state.key_roots.insert(name, update.root);
+                    }
+                    self.superseded_index_nodes.extend(update.superseded_nodes);
+                    observe(CollectionBatchPhase::FlushIndex {
+                        index: index_ordinal,
+                    });
+                }
                 self.flush_index_writes().await?;
+            } else {
+                for (index_ordinal, root, changes) in index_jobs {
+                    observe(CollectionBatchPhase::UpdateIndex {
+                        index: index_ordinal,
+                        changes: changes.len(),
+                    });
+                    let update = self
+                        .index
+                        .update_links_with_superseded(root.as_ref(), changes)
+                        .await?;
+                    if index_ordinal == 0 {
+                        self.state.by_id_root = update.root;
+                    } else {
+                        let name = key_indexes[index_ordinal - 1].name().to_string();
+                        self.state.key_roots.insert(name, update.root);
+                    }
+                    self.superseded_index_nodes.extend(update.superseded_nodes);
+                    observe(CollectionBatchPhase::FlushIndex {
+                        index: index_ordinal,
+                    });
+                    self.flush_index_writes().await?;
+                }
             }
         }
 
         Ok(self.snapshot())
     }
+}
+
+impl<S: Store, T: Clone> CollectionWriter<S, T> {
 
     async fn flush_index_writes(&self) -> Result<(), CollectionError> {
         self.store.flush_pending_if_needed().await.map_err(|err| {

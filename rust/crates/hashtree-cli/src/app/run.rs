@@ -23,9 +23,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::add::{run_add, AddOptions};
 use super::args::{
-    Cli, Commands, GrantCommands, IssueCommands, LeaseCommands, MirrorCommands, NostrIndexCommands,
-    PoolCommands, PoolMigrationControllerArgs, PrCommands, PwaCommands, ReleaseCommands,
-    SocialGraphCommands, SocialGraphIndexArgs, StorageCommands,
+    CacheCommands, Cli, Commands, GrantCommands, IssueCommands, LeaseCommands, MirrorCommands,
+    NostrIndexCommands, PoolCommands, PoolMigrationControllerArgs, PrCommands, PwaCommands,
+    ReleaseCommands, SocialGraphCommands, SocialGraphIndexArgs, StorageCommands,
 };
 use super::blossom::push_to_blossom;
 use super::cashu_delegate::run_cashu_helper;
@@ -2494,6 +2494,31 @@ fn run_command(
                 StorageCommands::Pool { command } => {
                     run_pool_command(&data_dir, command)?;
                 }
+                StorageCommands::Cache { command } => match command {
+                    CacheCommands::WarmTree {
+                        root,
+                        state_file,
+                        cache_dir,
+                        cache_gib,
+                        max_depth,
+                        wave_size,
+                        max_item_kib,
+                    } => {
+                        super::cache_warm::run_warm_tree(
+                            &data_dir,
+                            super::cache_warm::WarmTreeOptions {
+                                root,
+                                state_file,
+                                cache_dir,
+                                cache_gib,
+                                max_depth,
+                                wave_size,
+                                max_item_kib,
+                            },
+                        )
+                        .await?;
+                    }
+                },
                 StorageCommands::Buckets { json } => {
                     let buckets = hashtree_cli::storage_buckets::open_bucket_manager(
                         &data_dir,

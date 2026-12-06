@@ -88,6 +88,83 @@ impl<S: Store> BTree<S> {
         })
     }
 
+    /// Look up sorted keys across multiple independent B-tree roots in unified
+    /// depth-by-depth BFS waves (`list_directories_batch`), minimizing backing
+    /// store sweeps across queries such as `by-id` + `replaceable` + `parameterized`.
+    pub async fn get_many_tree_links(
+        &self,
+        queries: Vec<(Option<Cid>, Vec<String>)>,
+        required: bool,
+    ) -> Result<Vec<BTreeMap<String, Cid>>, BTreeError> {
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let normalized: Vec<(Option<Cid>, Vec<String>)> = queries
+            .into_iter()
+            .map(|(root, mut keys)| {
+                if keys.len() > 1 {
+                    if !keys.windows(2).all(|w| w[0] < w[1]) {
+                        keys.sort_unstable();
+                        keys.dedup();
+                    }
+                }
+                (root, keys)
+            })
+            .collect();
+
+        if !self.tree.supports_batch_get() {
+            let mut out = Vec::with_capacity(normalized.len());
+            for (root, keys) in normalized {
+                let map = if let Some(root_cid) = root {
+                    if keys.is_empty() {
+                        BTreeMap::new()
+                    } else {
+                        self.get_links_recursive(root_cid, &keys, required, true)
+                            .await?
+                    }
+                } else {
+                    BTreeMap::new()
+                };
+                out.push(map);
+            }
+            return Ok(out);
+        }
+
+        const MAX_BATCH_WAVE_NODES: usize = 65_536;
+        let mut results: Vec<BTreeMap<String, Cid>> =
+            (0..normalized.len()).map(|_| BTreeMap::new()).collect();
+        let mut work: Vec<(usize, Cid, usize, usize)> = Vec::new();
+        for (q_idx, (root, keys)) in normalized.iter().enumerate() {
+            if let Some(root_cid) = root {
+                if !keys.is_empty() {
+                    work.push((q_idx, root_cid.clone(), 0, keys.len()));
+                }
+            }
+        }
+        while !work.is_empty() {
+            let wave = std::mem::take(&mut work);
+            for chunk in wave.chunks(MAX_BATCH_WAVE_NODES) {
+                let cids: Vec<Cid> = chunk.iter().map(|(_, cid, _, _)| cid.clone()).collect();
+                let batch_entries = self.tree.list_directories_batch(&cids, required).await?;
+                for ((q_idx, _, start, end), raw_entries) in chunk.iter().zip(batch_entries) {
+                    let entries = sort_entries(raw_entries);
+                    if required {
+                        validate_required_link_node(&entries)?;
+                    }
+                    let keys = &normalized[*q_idx].1[*start..*end];
+                    if is_leaf_node(&entries) {
+                        collect_leaf_links(&entries, keys, &mut results[*q_idx]);
+                    } else {
+                        for (child_cid, begin, finish) in partition_lookup_children(&entries, keys) {
+                            work.push((*q_idx, child_cid, start + begin, start + finish));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+
     async fn lookup_children_parallel(
         &self,
         mut work: Vec<(Cid, usize, usize)>,
@@ -95,7 +172,7 @@ impl<S: Store> BTree<S> {
         required: bool,
     ) -> Result<BTreeMap<String, Cid>, BTreeError> {
         if self.tree.supports_batch_get() {
-            const MAX_BATCH_WAVE_NODES: usize = 8192;
+            const MAX_BATCH_WAVE_NODES: usize = 65_536;
             let mut found = BTreeMap::new();
             while !work.is_empty() {
                 let wave = std::mem::take(&mut work);
@@ -104,6 +181,9 @@ impl<S: Store> BTree<S> {
                     let batch_entries = self.tree.list_directories_batch(&cids, required).await?;
                     for ((_, start, end), raw_entries) in chunk.iter().zip(batch_entries) {
                         let entries = sort_entries(raw_entries);
+                        if required {
+                            validate_required_link_node(&entries)?;
+                        }
                         if is_leaf_node(&entries) {
                             collect_leaf_links(&entries, &keys[*start..*end], &mut found);
                         } else {

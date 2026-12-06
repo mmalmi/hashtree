@@ -1706,61 +1706,100 @@ impl<S: Store> NostrEventStore<S> {
             observe(NostrAppendPhase::ReadManifest);
             let mut manifest = buffered_writer.get_manifest(root).await?;
             observe(NostrAppendPhase::ValidateEvents);
-            let mut normalized_events = Vec::with_capacity(events.len());
-            for (sequence, event) in events.into_iter().enumerate() {
-                let normalized = buffered_writer.validate_event(event).await?;
-                normalized_events.push((sequence, normalized));
-            }
+            let normalized_events = if events.len() >= 64 {
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(16)
+                    .min(events.len() / 32)
+                    .max(1);
+                if workers > 1 {
+                    let mut indexed: Vec<Option<(usize, StoredNostrEvent)>> =
+                        events.into_iter().enumerate().map(Some).collect();
+                    let chunk_len = indexed.len().div_ceil(workers);
+                    let parts: Vec<Result<Vec<(usize, StoredNostrEvent)>, NostrEventStoreError>> =
+                        std::thread::scope(|scope| {
+                            let handles: Vec<_> = indexed
+                                .chunks_mut(chunk_len)
+                                .map(|slice| {
+                                    scope.spawn(move || {
+                                        let mut local = Vec::with_capacity(slice.len());
+                                        for slot in slice.iter_mut() {
+                                            if let Some((sequence, event)) = slot.take() {
+                                                let normalized = validate_event_sync(event)?;
+                                                local.push((sequence, normalized));
+                                            }
+                                        }
+                                        Ok::<_, NostrEventStoreError>(local)
+                                    })
+                                })
+                                .collect();
+                            handles
+                                .into_iter()
+                                .map(|h| {
+                                    h.join()
+                                        .unwrap_or_else(|p| std::panic::resume_unwind(p))
+                                })
+                                .collect()
+                        });
+                    let mut out = Vec::with_capacity(indexed.len());
+                    for part in parts {
+                        out.extend(part?);
+                    }
+                    out
+                } else {
+                    let mut out = Vec::with_capacity(events.len());
+                    for (sequence, event) in events.into_iter().enumerate() {
+                        out.push((sequence, validate_event_sync(event)?));
+                    }
+                    out
+                }
+            } else {
+                let mut out = Vec::with_capacity(events.len());
+                for (sequence, event) in events.into_iter().enumerate() {
+                    out.push((sequence, validate_event_sync(event)?));
+                }
+                out
+            };
 
             observe(NostrAppendPhase::LookupIds);
-            let existing_by_id = buffered_writer
+            let mut by_id_keys = Vec::with_capacity(normalized_events.len());
+            let mut replaceable_keys = Vec::new();
+            let mut parameterized_keys = Vec::new();
+            for (_, event) in &normalized_events {
+                by_id_keys.push(event.id.clone());
+                if is_replaceable_kind(event.kind) {
+                    replaceable_keys.push(replaceable_key(&event.pubkey, event.kind));
+                } else if is_parameterized_replaceable_kind(event.kind) {
+                    parameterized_keys.push(parameterized_replaceable_key(
+                        &event.pubkey,
+                        event.kind,
+                        &parameterized_replaceable_d_tag(event),
+                    ));
+                }
+            }
+            let mut lookup_results = buffered_writer
                 .index
-                .get_links(
-                    manifest.by_id.as_ref(),
-                    normalized_events
-                        .iter()
-                        .filter(|(_, event)| {
-                            !is_replaceable_kind(event.kind)
-                                && !is_parameterized_replaceable_kind(event.kind)
-                        })
-                        .map(|(_, event)| event.id.clone()),
+                .get_many_tree_links(
+                    vec![
+                        (manifest.by_id.clone(), by_id_keys),
+                        (manifest.replaceable.clone(), replaceable_keys),
+                        (
+                            manifest.parameterized_replaceable.clone(),
+                            parameterized_keys,
+                        ),
+                    ],
+                    false,
                 )
                 .await?;
+            let existing_parameterized = lookup_results.pop().unwrap_or_default();
+            let existing_replaceable = lookup_results.pop().unwrap_or_default();
+            let existing_by_id = lookup_results.pop().unwrap_or_default();
             observe(NostrAppendPhase::LookupReplaceable);
-            let existing_replaceable = buffered_writer
-                .index
-                .get_links(
-                    manifest.replaceable.as_ref(),
-                    normalized_events
-                        .iter()
-                        .filter(|(_, event)| is_replaceable_kind(event.kind))
-                        .map(|(_, event)| replaceable_key(&event.pubkey, event.kind)),
-                )
-                .await?;
             observe(NostrAppendPhase::LookupParameterized);
-            let existing_parameterized = buffered_writer
-                .index
-                .get_links(
-                    manifest.parameterized_replaceable.as_ref(),
-                    normalized_events
-                        .iter()
-                        .filter(|(_, event)| is_parameterized_replaceable_kind(event.kind))
-                        .map(|(_, event)| {
-                            parameterized_replaceable_key(
-                                &event.pubkey,
-                                event.kind,
-                                &parameterized_replaceable_d_tag(event),
-                            )
-                        }),
-                )
-                .await?;
             let known_absent_by_id = normalized_events
                 .iter()
-                .filter(|(_, event)| {
-                    !is_replaceable_kind(event.kind)
-                        && !is_parameterized_replaceable_kind(event.kind)
-                        && !existing_by_id.contains_key(&event.id)
-                })
+                .filter(|(_, event)| !existing_by_id.contains_key(&event.id))
                 .map(|(_, event)| event.id.clone())
                 .collect::<BTreeSet<_>>();
 
@@ -1888,7 +1927,8 @@ impl<S: Store> NostrEventStore<S> {
                     results
                 };
 
-            let mut prepared_events = Vec::with_capacity(pending_existing.len());
+            let mut to_prepare: Vec<(usize, StoredNostrEvent, Option<StoredNostrEvent>)> =
+                Vec::with_capacity(pending_existing.len());
             for (slot, (sequence, normalized, existing_cid)) in
                 pending_existing.into_iter().enumerate()
             {
@@ -1919,13 +1959,12 @@ impl<S: Store> NostrEventStore<S> {
                     }
                     None => None,
                 };
-                prepared_events
-                    .push(buffered_writer.prepare_event_blob(sequence, normalized, previous)?);
+                to_prepare.push((sequence, normalized, previous));
             }
 
             observe(NostrAppendPhase::BufferEvents);
             let indexed_events = buffered_writer
-                .put_prepared_event_blobs_parallel(prepared_events)
+                .put_events_encoded_parallel(to_prepare)
                 .await?;
             observe(NostrAppendPhase::FlushPayload);
             buffered_store
@@ -2863,6 +2902,150 @@ impl<S: Store> NostrEventStore<S> {
         })
     }
 
+    async fn put_events_encoded_parallel(
+        &self,
+        events: Vec<(usize, StoredNostrEvent, Option<StoredNostrEvent>)>,
+    ) -> Result<Vec<(usize, StoredNostrEvent, Cid, Option<StoredNostrEvent>)>, NostrEventStoreError>
+    {
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tree = &self.tree;
+        let prepare_one = |(sequence, event, previous): (
+            usize,
+            StoredNostrEvent,
+            Option<StoredNostrEvent>,
+        )|
+         -> Result<
+            (
+                usize,
+                StoredNostrEvent,
+                Option<StoredNostrEvent>,
+                Result<(Cid, Hash, Vec<u8>), Vec<u8>>,
+            ),
+            NostrEventStoreError,
+        > {
+            let bytes = self.encode_validated_event(&event)?;
+            match tree.prepare_single_chunk_file(&bytes)? {
+                Some(prepared) => Ok((sequence, event, previous, Ok(prepared))),
+                None => Ok((sequence, event, previous, Err(bytes))),
+            }
+        };
+
+        let mut blobs_to_put: Vec<(Hash, Vec<u8>)> = Vec::with_capacity(events.len());
+        let mut fallback_events: Vec<PreparedEventBlob> = Vec::new();
+        let mut indexed_events: Vec<(usize, StoredNostrEvent, Cid, Option<StoredNostrEvent>)> =
+            Vec::with_capacity(events.len());
+
+        if events.len() >= 64 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(16)
+                .min(events.len() / 32)
+                .max(1);
+            if workers > 1 {
+                let mut slots: Vec<Option<(usize, StoredNostrEvent, Option<StoredNostrEvent>)>> =
+                    events.into_iter().map(Some).collect();
+                let chunk_len = slots.len().div_ceil(workers);
+                let parts = std::thread::scope(|scope| {
+                    let handles: Vec<_> = slots
+                        .chunks_mut(chunk_len)
+                        .map(|slice| {
+                            scope.spawn(move || {
+                                let mut local_indexed = Vec::with_capacity(slice.len());
+                                let mut local_blobs = Vec::with_capacity(slice.len());
+                                let mut local_fallback = Vec::new();
+                                for slot in slice.iter_mut() {
+                                    if let Some(item) = slot.take() {
+                                        match prepare_one(item)? {
+                                            (seq, ev, prev, Ok((cid, hash, blob))) => {
+                                                local_blobs.push((hash, blob));
+                                                local_indexed.push((seq, ev, cid, prev));
+                                            }
+                                            (seq, ev, prev, Err(bytes)) => {
+                                                local_fallback.push(PreparedEventBlob {
+                                                    sequence: seq,
+                                                    event: ev,
+                                                    bytes,
+                                                    previous: prev,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok::<_, NostrEventStoreError>((
+                                    local_indexed,
+                                    local_blobs,
+                                    local_fallback,
+                                ))
+                            })
+                        })
+                        .collect();
+                    let mut out = Vec::with_capacity(handles.len());
+                    for h in handles {
+                        out.push(h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?);
+                    }
+                    Ok::<_, NostrEventStoreError>(out)
+                })?;
+                for (local_indexed, local_blobs, local_fallback) in parts {
+                    indexed_events.extend(local_indexed);
+                    blobs_to_put.extend(local_blobs);
+                    fallback_events.extend(local_fallback);
+                }
+            } else {
+                for item in events {
+                    match prepare_one(item)? {
+                        (seq, ev, prev, Ok((cid, hash, blob))) => {
+                            blobs_to_put.push((hash, blob));
+                            indexed_events.push((seq, ev, cid, prev));
+                        }
+                        (seq, ev, prev, Err(bytes)) => {
+                            fallback_events.push(PreparedEventBlob {
+                                sequence: seq,
+                                event: ev,
+                                bytes,
+                                previous: prev,
+                            });
+                        }
+                    }
+                }
+            }
+        } else {
+            for item in events {
+                match prepare_one(item)? {
+                    (seq, ev, prev, Ok((cid, hash, blob))) => {
+                        blobs_to_put.push((hash, blob));
+                        indexed_events.push((seq, ev, cid, prev));
+                    }
+                    (seq, ev, prev, Err(bytes)) => {
+                        fallback_events.push(PreparedEventBlob {
+                            sequence: seq,
+                            event: ev,
+                            bytes,
+                            previous: prev,
+                        });
+                    }
+                }
+            }
+        }
+
+        if !blobs_to_put.is_empty() {
+            self.store
+                .put_many(blobs_to_put)
+                .await
+                .map_err(|err| HashTreeError::Store(err.to_string()))?;
+        }
+        if !fallback_events.is_empty() {
+            indexed_events.extend(
+                self.put_prepared_event_blobs_parallel(fallback_events)
+                    .await?,
+            );
+        }
+        indexed_events.sort_unstable_by_key(|(sequence, _, _, _)| *sequence);
+        Ok(indexed_events)
+    }
+
     async fn put_prepared_event_blobs_parallel(
         &self,
         prepared_events: Vec<PreparedEventBlob>,
@@ -3127,22 +3310,7 @@ impl<S: Store> NostrEventStore<S> {
         &self,
         event: StoredNostrEvent,
     ) -> Result<StoredNostrEvent, NostrEventStoreError> {
-        let normalized = self.validate_event_shape(event)?;
-        let payload = serde_json::to_string(&(
-            0u8,
-            &normalized.pubkey,
-            normalized.created_at,
-            normalized.kind,
-            &normalized.tags,
-            &normalized.content,
-        ))?;
-        let computed = hex::encode(sha256(payload.as_bytes()));
-        if computed != normalized.id {
-            return Err(NostrEventStoreError::Validation(
-                "event id does not match canonical nostr payload".to_string(),
-            ));
-        }
-        Ok(normalized)
+        validate_event_sync(event)
     }
 
     fn encode_validated_event(
@@ -3158,6 +3326,27 @@ impl<S: Store> NostrEventStore<S> {
     ) -> Result<StoredNostrEvent, NostrEventStoreError> {
         normalize_signed_event(event)
     }
+}
+
+fn validate_event_sync(
+    event: StoredNostrEvent,
+) -> Result<StoredNostrEvent, NostrEventStoreError> {
+    let normalized = normalize_signed_event(event)?;
+    let payload = serde_json::to_string(&(
+        0u8,
+        &normalized.pubkey,
+        normalized.created_at,
+        normalized.kind,
+        &normalized.tags,
+        &normalized.content,
+    ))?;
+    let computed = hex::encode(sha256(payload.as_bytes()));
+    if computed != normalized.id {
+        return Err(NostrEventStoreError::Validation(
+            "event id does not match canonical nostr payload".to_string(),
+        ));
+    }
+    Ok(normalized)
 }
 
 fn normalize_signed_event(
