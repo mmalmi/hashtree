@@ -79,3 +79,72 @@ export type {
   BlossomBandwidthServerStats,
   BlobSource,
 } from './protocol.js';
+export {
+  buildImmutableFileRequest,
+  buildMutableFileRequest,
+  createSequentialStreamWriter,
+  lookupWorkerPort,
+  waitForWorkerPort,
+  addCORPHeader,
+  addCrossOriginHeaders,
+  addHtreeSecurityHeaders,
+  applyCrossOriginSwHeaders,
+  hardenHtreeResponseHeaders,
+  createSwFileBridge,
+} from './sw.js';
+export type {
+  FileRequest,
+  ImmutableFileRequestInput,
+  MutableFileRequestInput,
+  SequentialStreamWriter,
+  SequentialStreamWriterOptions,
+  StreamWriterLike,
+  WorkerPortRegistry,
+  SwClientLike,
+  SwClientsLike,
+  SwFileBridge,
+  SwFileBridgeOptions,
+  SwGlobalScopeLike,
+  SwMessageEventLike,
+} from './sw.js';
+export {
+  DEFAULT_RELAY_BANDWIDTH,
+  DEFAULT_SOURCE_REFRESH_INTERVAL_MS,
+  DEFAULT_TRANSPORT_USAGE_STORAGE_KEY,
+  TRANSPORT_KINDS,
+  TransportUsageLedger,
+  classifyPeerTransport,
+  createEmptyTransportUsageMap,
+  getDefaultTransportUsageStorage,
+  getTransportUsageTotals,
+} from './transportUsage.js';
+export type {
+  PeerUsageSample,
+  RelayBandwidthServerUsage,
+  RelayBandwidthState,
+  TransportKind,
+  TransportUsageLedgerOptions,
+  TransportUsageMap,
+  TransportUsageSourceEntry,
+  TransportUsageState,
+  TransportUsageStorageLike,
+  TransportUsageTotals,
+} from './transportUsage.js';
+export {
+  DEFAULT_IGNORE_PATTERNS,
+  filterByGitignore,
+  isIgnored,
+  parseGitignore,
+} from './gitignore.js';
+export type { GitignorePattern } from './gitignore.js';
+export {
+  applyDefaultIgnoreFilter,
+  applyGitignoreFilter,
+  findGitignoreFile,
+  hasDirectoryItems,
+  parseGitignoreFromFile,
+  readFilesFromDataTransfer,
+  readFilesFromWebkitDirectory,
+  supportsDirectoryUpload,
+} from './directory.js';
+export type { DirectoryReadResult, FileWithPath } from './directory.js';

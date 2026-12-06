@@ -124,5 +124,10 @@ export {
   type ReplaceablePublishOutcome,
 } from './replaceablePublish.js';
 
+export {
+  resolvePublishLabels,
+  type ResolvePublishLabelsOptions,
+} from './publishLabels.js';
+
 // Routed full-text Nostr event search catalog, projection, overlay, and query engine
 export * from './search/index.js';

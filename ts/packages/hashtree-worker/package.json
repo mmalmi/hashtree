@@ -1,6 +1,6 @@
 {
   "name": "@hashtree/worker",
-  "version": "0.4.42",
+  "version": "0.4.43",
   "description": "Modular browser worker for hashtree blob caching, tree-root state, and Blossom connectivity",
   "type": "module",
   "main": "dist/index.js",
@@ -57,6 +57,46 @@
     "./event-store": {
       "types": "./dist/relay/eventIndex.d.ts",
       "import": "./dist/relay/eventIndex.js"
+    },
+    "./sw": {
+      "types": "./dist/sw.d.ts",
+      "import": "./dist/sw.js"
+    },
+    "./sw-file-bridge": {
+      "types": "./dist/swFileBridge.d.ts",
+      "import": "./dist/swFileBridge.js"
+    },
+    "./sw-file-request": {
+      "types": "./dist/swFileRequest.d.ts",
+      "import": "./dist/swFileRequest.js"
+    },
+    "./sw-worker-port": {
+      "types": "./dist/swWorkerPort.d.ts",
+      "import": "./dist/swWorkerPort.js"
+    },
+    "./sw-response-headers": {
+      "types": "./dist/swResponseHeaders.d.ts",
+      "import": "./dist/swResponseHeaders.js"
+    },
+    "./sequential-stream-writer": {
+      "types": "./dist/sequentialStreamWriter.d.ts",
+      "import": "./dist/sequentialStreamWriter.js"
+    },
+    "./htree-debug": {
+      "types": "./dist/htreeDebug.d.ts",
+      "import": "./dist/htreeDebug.js"
+    },
+    "./transport-usage": {
+      "types": "./dist/transportUsage.d.ts",
+      "import": "./dist/transportUsage.js"
+    },
+    "./gitignore": {
+      "types": "./dist/gitignore.d.ts",
+      "import": "./dist/gitignore.js"
+    },
+    "./directory": {
+      "types": "./dist/directory.d.ts",
+      "import": "./dist/directory.js"
     }
   },
   "files": [
