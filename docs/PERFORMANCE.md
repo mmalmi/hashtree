@@ -1,7 +1,7 @@
 # Hashtree public edge performance
 
 This note summarizes the current operational model for public hashtree and
-Blossom traffic. Detailed measurements belong in `docs/EXPERIMENTS.md`.
+Blossom traffic.
 
 ## Current model
 
@@ -203,8 +203,3 @@ Preferred origin TLS options:
 Do not expose the raw hashtree daemon to the Internet for certificate issuance.
 TLS should terminate at the reverse proxy, which then proxies to the daemon over
 localhost or a private link.
-
-## Evidence
-
-See `docs/EXPERIMENTS.md` for measured Worker, Workerless tunnel, HTTP/2 tunnel,
-direct-ingress, write-queue, read-cache, and git pack/tail-pack experiments.
