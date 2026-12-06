@@ -2,6 +2,33 @@
 
 This file records performance and behavior experiments without identifying data. Do not store pubkeys, secrets, IP addresses, private hostnames, exact private repo names, or raw content hashes here unless explicitly requested.
 
+## 2026-12-06 — `PoolStore` mirror-backed metadata recovery & empty-SSD recovery drills (mixed workload + 179.3M-blob scale)
+
+Implemented mirror-backed metadata recovery so `PoolStore`'s global catalog LMDB and active writable member LMDB can safely run on unmirrored NVMe while keeping all authoritative blobs, packs, and recovery metadata on mirrored RAID1 HDD:
+- **Self-describing trailing pack footers (`HTPACKF1` v1)** in `hashtree-lmdb` (`pack_footer.rs`): newly written 64 MiB external packs append an authenticated `(hash[32], offset[8], len[8])` table + SHA-256 trailer before `sync_all()` and atomic publish. Existing raw legacy packs remain 100% readable without rewriting.
+- **Read-only mirror recovery snapshot (`htree storage pool export-mirror-recovery`)**: exports verbatim `manifest.msgpack`, optional `pool-delete-protection-v1` record, optional catalog pins, a streaming sorted `HTLOCS01` locator snapshot + `HTKPK001` known-pack set for snapshotted external members, and an LMDB-transaction-stamped (`last_txn_id`, `last_page_number`, `metadata.len()`) `HTCKYS01` sequential catalog-keys file for intact HDD members using 16 parallel 12-bit hash-prefix workers with `MDB_NORDAHEAD`.
+- **Empty-SSD streaming rebuild (`htree storage pool rebuild-from-mirror`)**: verifies SHA-256 checksums fail-closed before writing, skips already-snapshotted legacy packs and untouched loose subdirectories (parallel 16-thread scan with 5-minute mtime safety margin), stream-merges legacy locators + post-snapshot footer packs + post-snapshot loose files into a fresh member LMDB using `PutFlags::APPEND` across `blobs`/`metadata`/`eviction_order`/`pins`, and rebuilds the global catalog LMDB (`locations` + `by_member` via `PutFlags::APPEND`) in a single k-way merge pass using the verified `catalog-keys` fast path for unchanged intact HDD members (falling back automatically to live `metadata` scan if an intact member mutated).
+
+### Drill 1 — Full-stack mixed-workload empty-SSD recovery (NVMe LMDBs + mirrored RAID1 HDD packs)
+- **Workload**: intact mirrored-HDD Member 1 (seeded via `htree add`) + active NVMe-LMDB / HDD-pack Member 2 (`external_blob_min_bytes=1`) + active `protect-deletes`; seeded multi-chunk files, 2 MiB packed media, and a 65-event 9-index Nostr archive root (`root_before`), stripped pre-snapshot pack footers to simulate legacy raw packs, exported mirror recovery snapshot onto HDD, then wrote post-snapshot multi-chunk file, 2 MiB footer-packed media, 2 MiB loose media, 48 appended Nostr events (`root_after`), and an orphan `.tmp` pack file.
+- **Wipe & rebuild**: `rm -rf` of both NVMe catalog LMDB and NVMe Member 2 LMDB -> `htree storage pool rebuild-from-mirror --verify-new-payloads` completed in **`45 ms`** (`member_rebuild_ms = 29`, `catalog_rebuild_ms = 13`, `validation_ms = 1`, `used_catalog_keys_fast_path = true` for intact HDD Member 1).
+- **Verified post-wipe**: bit-for-bit identical `manifest` SHA-256, restored delete-protection record actively rejecting `delete_sync`, `ReadOnlyPoolStore::validate_committed_catalog()` + full `PoolStoreReader::validate_terminal_catalog_and_payloads()` across all `187` blobs (`94` legacy + `90` footer-pack + `2` loose + `1` intact HDD), all `3` files (`htree cat` + `HashTree::get`), all `3` 4 KiB media byte-range reads (legacy pack, footer pack, loose file), and exact 9-index canonical manifest + event reads on both `root_before` and `root_after`.
+
+### Drill 2 — Production-scale (`179.3M`-blob) empty-SSD recovery timing & real-scale optimizations
+
+Isolated test using MVCC sequential hot-copies of the live catalog (`51 GiB`) and active member (`30 GiB`) onto NVMe, exporting onto mirrored RAID1 HDD, wiping both NVMe copies completely, rebuilding onto brand-new NVMe paths from mirrored HDD alone, and verifying against the untouched live archive (`105,297,626` static HDD Member 1 locations + `74,010,901` active Member 2 blobs across `39,514` packs and `19,690` loose files). Live archive remained untouched on its mirrored-HDD configuration throughout.
+
+| Stage / Metric | Initial Prototype (Measured at Real Scale) | Optimized Engine (Measured at Real Scale) | Improvement / Output |
+| --- | ---: | ---: | --- |
+| **Mirror recovery export** (`179.3M` blobs -> mirrored HDD) | `313 blobs/s` on HDD (~64 hr est.) | **`145.3 s` (2m 25s)** from NVMe | **`7.6 GiB` total mirror snapshot** (`3.7 GiB` locators + `4.0 GiB` Member 1 catalog-keys + `2.9 MiB` known-packs) |
+| **External pack/loose dir scan** (`39,514` packs + `65,536` subdirs on HDD) | `2,515 s` (42m) | **`35 s`** | **72× faster** (`known-packs` skip + 16-thread parallel walk + `<aa>/<bb>` mtime cutoff) |
+| **Active member rebuild** (`74.0M` blobs via `PutFlags::APPEND`) | `~80 s` (after 42m scan) | **`143.4 s` (2m 23s)** incl. 35s scan | Compact **`21 GiB`** LMDB (down from `30 GiB`, **-30%**) |
+| **Global catalog rebuild** (`179.3M` `locations` + `by_member` via `PutFlags::APPEND`) | `~1,512 keys/s` on HDD (~30 hr est.) | **`173.7 s` (2m 54s)** | **~600× faster** (verified `catalog-keys` fast path); compact **`22 GiB`** LMDB (down from `51 GiB`, **-57%**) |
+| **Total empty-SSD rebuild wall time** (SHA-256 verify + scan + both LMDBs + `fsync`) | — | **`368.7 s` (6m 08.7s)** | Total NVMe LMDB footprint compacted **`81 GiB → 43 GiB` (-47%)** |
+| **Post-rebuild full catalog audit & parity check** | — | **`198.2 s` (3m 18s)** (`152.5 s` audit) | `179,308,527` stored locations valid; retained historical & latest live 9-index Nostr roots exact match; `100/100` small blobs + `100/100` 4 KiB media ranges match live |
+
+Peak RSS was `12.5 GiB` during export and `15.4 GiB` during rebuild (including mmap file cache pages from `51 GiB`/`30 GiB` LMDBs; `0` swaps). Total empty-SSD recovery at full `179.3M`-blob scale is **6 minutes 9 seconds** (plus ~2.5 min for full catalog audit), with every live root, file, and media byte-range verified against the live archive.
+
 ## 2026-12-06 — Isolated A/B benchmark: `PoolStore` global catalog + active member LMDB on NVMe vs mirrored HDD (packs on mirrored HDD)
 
 Measured how much of the historical Nostr archive catch-up flush and cold-read cost is removed by moving only `PoolStore`'s global catalog LMDB (`49.54 GiB`) and active writable member LMDB (`28.03 GiB`) onto NVMe while keeping all 64 MiB event/media packs, static full member, read-only fallback pool, and archive checkpoints on mirrored HDD (RAID1).

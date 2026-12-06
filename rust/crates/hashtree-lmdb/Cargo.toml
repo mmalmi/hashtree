@@ -17,6 +17,7 @@ serde.workspace = true
 rmp-serde.workspace = true
 uuid.workspace = true
 sha2.workspace = true
+serde_json.workspace = true
 libc = "0.2"
 
 # iOS rejects System V semaphore syscalls. Keep LMDB's normal cross-process
@@ -26,6 +27,5 @@ heed = { package = "hashtree-heed", version = "=0.20.5-hashtree.3", path = "../.
 
 [dev-dependencies]
 futures.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

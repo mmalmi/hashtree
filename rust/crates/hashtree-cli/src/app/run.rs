@@ -357,7 +357,10 @@ pub(crate) fn should_spawn_background_update(cli: &Cli) -> bool {
         &cli.command,
         Commands::Storage {
             command: DeferredSubcommand(StorageCommands::Pool {
-                command: PoolCommands::MigrateLmdb { .. } | PoolCommands::LaunchMigrateLmdbV3(_),
+                command: PoolCommands::MigrateLmdb { .. }
+                    | PoolCommands::LaunchMigrateLmdbV3(_)
+                    | PoolCommands::ExportMirrorRecovery { .. }
+                    | PoolCommands::RebuildFromMirror { .. },
             }),
         }
     )
@@ -3648,6 +3651,92 @@ fn run_pool_command(data_dir: &Path, command: PoolCommands) -> Result<()> {
                 let id: PoolMemberId = id.parse()?;
                 pool.remove_member(id)?;
                 println!("Removed pool member {id}");
+            }
+            PoolCommands::ExportMirrorRecovery {
+                out,
+                catalog_path,
+                members,
+                member_paths,
+            } => {
+                let snapshot_members = members
+                    .into_iter()
+                    .map(|raw| raw.parse::<PoolMemberId>())
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let mut member_path_overrides = std::collections::HashMap::new();
+                for raw in member_paths {
+                    let (id_str, path_str) = raw.split_once('=').ok_or_else(|| {
+                        anyhow::anyhow!("--member-path must have format UUID=PATH, got {raw:?}")
+                    })?;
+                    let id: PoolMemberId = id_str.parse()?;
+                    if path_str.is_empty() {
+                        bail!("--member-path path for member {id} must not be empty");
+                    }
+                    if member_path_overrides
+                        .insert(id, PathBuf::from(path_str))
+                        .is_some()
+                    {
+                        bail!("duplicate --member-path override for member {id}");
+                    }
+                }
+                let source_catalog = catalog_path.unwrap_or_else(|| pool_path.clone());
+                let report = hashtree_lmdb::export_pool_mirror_recovery(
+                    &source_catalog,
+                    &out,
+                    hashtree_lmdb::PoolMirrorRecoveryExportOptions {
+                        snapshot_members,
+                        member_path_overrides,
+                    },
+                )?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            PoolCommands::RebuildFromMirror {
+                recovery_dir,
+                catalog_path,
+                member_paths,
+                member_external_dirs,
+                update_manifest_paths,
+                verify_new_payloads,
+                skip_validation,
+            } => {
+                let parse_member_override =
+                    |raw: &str, flag: &str| -> Result<(PoolMemberId, PathBuf)> {
+                        let (id_str, path_str) = raw.split_once('=').ok_or_else(|| {
+                            anyhow::anyhow!("{flag} must have format UUID=PATH, got {raw:?}")
+                        })?;
+                        let id: PoolMemberId = id_str.parse()?;
+                        if path_str.is_empty() {
+                            bail!("{flag} path for member {id} must not be empty");
+                        }
+                        Ok((id, PathBuf::from(path_str)))
+                    };
+                let mut member_path_overrides = std::collections::HashMap::new();
+                for raw in member_paths {
+                    let (id, path) = parse_member_override(&raw, "--member-path")?;
+                    if member_path_overrides.insert(id, path).is_some() {
+                        bail!("duplicate --member-path override for member {id}");
+                    }
+                }
+                let mut member_external_dir_overrides = std::collections::HashMap::new();
+                for raw in member_external_dirs {
+                    let (id, path) = parse_member_override(&raw, "--member-external-dir")?;
+                    if member_external_dir_overrides.insert(id, path).is_some() {
+                        bail!("duplicate --member-external-dir override for member {id}");
+                    }
+                }
+                let target_catalog = catalog_path.unwrap_or_else(|| pool_path.clone());
+                let report = hashtree_lmdb::rebuild_pool_from_mirror_recovery(
+                    &recovery_dir,
+                    &target_catalog,
+                    hashtree_lmdb::PoolMirrorRebuildOptions {
+                        catalog_map_size_bytes: None,
+                        member_path_overrides,
+                        member_external_dir_overrides,
+                        update_manifest_paths,
+                        verify_new_payloads,
+                        validate_after_rebuild: !skip_validation,
+                    },
+                )?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
             }
         }
         Ok(())

@@ -5,6 +5,7 @@ mod external_file;
 mod managed_env;
 mod migration;
 mod migration_audit;
+pub mod pack_footer;
 mod parallel_key_scan;
 mod physical_space;
 pub use physical_space::{
@@ -31,11 +32,17 @@ pub use migration::{
     PoolMigrationBatch, DEFAULT_POOL_MIGRATION_MAX_BUFFER_BYTES,
 };
 pub use migration_audit::{PoolMigrationAuditStore, PoolMigrationAuditSummary};
+pub use pack_footer::{
+    encode_pack_footer, read_pack_footer, read_pack_footer_path, PackFooterEntry,
+};
 pub use parallel_key_scan::{LmdbParallelRawKeyScanner, MAX_PARALLEL_RAW_KEY_SCAN_CONCURRENCY};
 pub use pool::{
-    PoolCatalogLocation, PoolDeleteProtectionChange, PoolDeleteProtectionGuard,
-    PoolDeleteProtectionStatus, PoolMaintenanceReport, PoolManifestIdentity, PoolMemberConfig,
-    PoolMemberId, PoolMemberRuntimePaths, PoolMemberState, PoolMemberStatus, PoolPhysicalAudit,
+    export_pool_mirror_recovery, rebuild_pool_from_mirror_recovery, PoolCatalogLocation,
+    PoolDeleteProtectionChange, PoolDeleteProtectionGuard, PoolDeleteProtectionStatus,
+    PoolMaintenanceReport, PoolManifestIdentity, PoolMemberConfig, PoolMemberId,
+    PoolMemberRuntimePaths, PoolMemberState, PoolMemberStatus, PoolMirrorMemberExportSummary,
+    PoolMirrorMemberRebuildSummary, PoolMirrorRebuildOptions, PoolMirrorRebuildReport,
+    PoolMirrorRecoveryExportOptions, PoolMirrorRecoveryExportReport, PoolPhysicalAudit,
     PoolReadBatchItem, PoolStalePending, PoolStalePendingCleanupReport, PoolStore, PoolStoreConfig,
     PoolStoreReader, PoolTemperatureConfig, PoolTemperatureReport, PoolTerminalAudit,
     ReadOnlyPoolCatalogAudit, ReadOnlyPoolManifestMember, ReadOnlyPoolManifestSnapshot,
@@ -91,8 +98,8 @@ pub use hashtree_core::hash::sha256 as compute_sha256;
 const DEFAULT_MAP_SIZE: usize = 10 * 1024 * 1024 * 1024;
 #[cfg(target_pointer_width = "32")]
 const DEFAULT_MAP_SIZE: usize = 1024 * 1024 * 1024;
-const DEFAULT_MAX_READERS: u32 = 1024;
-const DATABASE_COUNT: u32 = 5;
+pub(crate) const DEFAULT_MAX_READERS: u32 = 1024;
+pub(crate) const DATABASE_COUNT: u32 = 5;
 const REOPEN_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 const EVICTION_BATCH_TARGET_BYTES: u64 = 256 * 1024 * 1024;
 const EVICTION_BATCH_MAX_ITEMS: usize = 4096;
@@ -101,9 +108,9 @@ const BLOB_META_BYTES: usize = 24;
 const ORDER_KEY_BYTES: usize = 40;
 const PIN_COUNT_BYTES: usize = 4;
 const STORE_TOTALS_BYTES: usize = 32;
-const STORE_TOTALS_KEY: &[u8] = b"totals";
+pub(crate) const STORE_TOTALS_KEY: &[u8] = b"totals";
 const NEXT_ORDER_BYTES: usize = 8;
-const NEXT_ORDER_KEY: &[u8] = b"next_order";
+pub(crate) const NEXT_ORDER_KEY: &[u8] = b"next_order";
 const NEXT_ORDER_MIGRATION_FLOOR: u64 = 1 << 48;
 const EXTERNAL_BLOB_MARKER_PREFIX: &[u8] = b"\0hashtree-lmdb-external-blob-v1\0";
 const EXTERNAL_PACK_MARKER_PREFIX: &[u8] = b"\0hashtree-lmdb-external-pack-v1\0";
@@ -117,18 +124,18 @@ const LMDB_EXTERNAL_BLOB_PACK_TARGET_BYTES_ENV: &str = "HTREE_LMDB_EXTERNAL_BLOB
 static EXTERNAL_PACK_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy)]
-struct BlobMeta {
-    order: u64,
-    size: u64,
-    last_accessed_at: u64,
+pub(crate) struct BlobMeta {
+    pub(crate) order: u64,
+    pub(crate) size: u64,
+    pub(crate) last_accessed_at: u64,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct StoreTotals {
-    count: u64,
-    total_bytes: u64,
-    pinned_count: u64,
-    pinned_bytes: u64,
+pub(crate) struct StoreTotals {
+    pub(crate) count: u64,
+    pub(crate) total_bytes: u64,
+    pub(crate) pinned_count: u64,
+    pub(crate) pinned_bytes: u64,
 }
 
 const PACK_FD_CACHE_CAPACITY: usize = 256;
@@ -743,10 +750,10 @@ impl PinnedExternalRoot {
 }
 
 #[derive(Debug, Clone)]
-struct ExternalPackRef {
-    name: String,
-    offset: u64,
-    len: u64,
+pub(crate) struct ExternalPackRef {
+    pub(crate) name: String,
+    pub(crate) offset: u64,
+    pub(crate) len: u64,
 }
 
 #[derive(Debug)]
@@ -2009,7 +2016,9 @@ impl LmdbBlobStore {
         Ok(next_order)
     }
 
-    fn validate_exact_member_state(&self) -> Result<LmdbTerminalMemberKeysetAudit, StoreError> {
+    pub(crate) fn validate_exact_member_state(
+        &self,
+    ) -> Result<LmdbTerminalMemberKeysetAudit, StoreError> {
         let rtxn = self.env.read_txn().map_err(map_heed_error)?;
         let persisted = Self::read_store_totals(self.stats, &rtxn)?.ok_or_else(|| {
             StoreError::Other("LMDB member is missing persisted aggregate totals".into())
@@ -4825,7 +4834,7 @@ impl LmdbBlobStore {
             .unwrap_or(0))
     }
 
-    fn encode_blob_meta(meta: BlobMeta) -> [u8; BLOB_META_BYTES] {
+    pub(crate) fn encode_blob_meta(meta: BlobMeta) -> [u8; BLOB_META_BYTES] {
         let mut encoded = [0u8; BLOB_META_BYTES];
         encoded[..8].copy_from_slice(&meta.order.to_be_bytes());
         encoded[8..16].copy_from_slice(&meta.size.to_be_bytes());
@@ -4833,7 +4842,7 @@ impl LmdbBlobStore {
         encoded
     }
 
-    fn decode_blob_meta(bytes: &[u8]) -> Result<BlobMeta, StoreError> {
+    pub(crate) fn decode_blob_meta(bytes: &[u8]) -> Result<BlobMeta, StoreError> {
         if bytes.len() != LEGACY_BLOB_META_BYTES && bytes.len() != BLOB_META_BYTES {
             return Err(StoreError::Other(format!(
                 "invalid blob metadata length: {}",
@@ -4859,7 +4868,7 @@ impl LmdbBlobStore {
         })
     }
 
-    fn encode_store_totals(totals: StoreTotals) -> [u8; STORE_TOTALS_BYTES] {
+    pub(crate) fn encode_store_totals(totals: StoreTotals) -> [u8; STORE_TOTALS_BYTES] {
         let mut encoded = [0u8; STORE_TOTALS_BYTES];
         encoded[0..8].copy_from_slice(&totals.count.to_be_bytes());
         encoded[8..16].copy_from_slice(&totals.total_bytes.to_be_bytes());
@@ -4886,7 +4895,7 @@ impl LmdbBlobStore {
         })
     }
 
-    fn encode_next_order(next_order: u64) -> [u8; NEXT_ORDER_BYTES] {
+    pub(crate) fn encode_next_order(next_order: u64) -> [u8; NEXT_ORDER_BYTES] {
         next_order.to_be_bytes()
     }
 
@@ -4902,7 +4911,7 @@ impl LmdbBlobStore {
         Some(u64::from_be_bytes(bytes.try_into().ok()?))
     }
 
-    fn encode_order_key(order: u64, hash: &Hash) -> [u8; ORDER_KEY_BYTES] {
+    pub(crate) fn encode_order_key(order: u64, hash: &Hash) -> [u8; ORDER_KEY_BYTES] {
         let mut key = [0u8; ORDER_KEY_BYTES];
         key[..8].copy_from_slice(&order.to_be_bytes());
         key[8..].copy_from_slice(hash);
@@ -4933,7 +4942,7 @@ impl LmdbBlobStore {
         Ok(hash)
     }
 
-    fn decode_pin_count(bytes: &[u8]) -> Result<u32, StoreError> {
+    pub(crate) fn decode_pin_count(bytes: &[u8]) -> Result<u32, StoreError> {
         Self::decode_pin_count_lossy(bytes)
             .ok_or_else(|| StoreError::Other(format!("invalid pin count length: {}", bytes.len())))
     }
@@ -4945,14 +4954,14 @@ impl LmdbBlobStore {
         Some(u32::from_be_bytes(bytes.try_into().ok()?))
     }
 
-    fn external_blob_ref(hash: &Hash) -> Vec<u8> {
+    pub(crate) fn external_blob_ref(hash: &Hash) -> Vec<u8> {
         let mut marker = Vec::with_capacity(EXTERNAL_BLOB_MARKER_PREFIX.len() + hash.len());
         marker.extend_from_slice(EXTERNAL_BLOB_MARKER_PREFIX);
         marker.extend_from_slice(hash);
         marker
     }
 
-    fn external_pack_blob_ref(
+    pub(crate) fn external_pack_blob_ref(
         pack_name: &str,
         offset: u64,
         len: u64,
@@ -4969,13 +4978,19 @@ impl LmdbBlobStore {
         Ok(marker)
     }
 
-    fn is_external_blob_ref(&self, hash: &Hash, value: &[u8]) -> bool {
+    pub(crate) fn is_external_blob_ref_value(hash: &Hash, value: &[u8]) -> bool {
         value.len() == EXTERNAL_BLOB_MARKER_PREFIX.len() + hash.len()
             && value.starts_with(EXTERNAL_BLOB_MARKER_PREFIX)
             && &value[EXTERNAL_BLOB_MARKER_PREFIX.len()..] == hash
     }
 
-    fn decode_external_pack_ref(value: &[u8]) -> Result<Option<ExternalPackRef>, StoreError> {
+    fn is_external_blob_ref(&self, hash: &Hash, value: &[u8]) -> bool {
+        Self::is_external_blob_ref_value(hash, value)
+    }
+
+    pub(crate) fn decode_external_pack_ref(
+        value: &[u8],
+    ) -> Result<Option<ExternalPackRef>, StoreError> {
         if !value.starts_with(EXTERNAL_PACK_MARKER_PREFIX) {
             return Ok(None);
         }
@@ -5207,6 +5222,7 @@ impl LmdbBlobStore {
                 self.physical_space.as_ref(),
                 |file| {
                     let mut markers = Vec::with_capacity(entries.len());
+                    let mut footer_entries = Vec::with_capacity(entries.len());
                     let mut offset = 0u64;
                     let total_bytes: usize = entries
                         .iter()
@@ -5214,7 +5230,7 @@ impl LmdbBlobStore {
                         .fold(0usize, usize::saturating_add);
                     let mut write_buf =
                         Vec::with_capacity(total_bytes.min(PACK_WRITE_BUFFER_BYTES));
-                    for (index, _, data) in entries {
+                    for (index, hash, data) in entries {
                         let len = data.len() as u64;
                         if data.len() >= PACK_WRITE_BUFFER_BYTES {
                             flush_pack_buffer(file, &mut write_buf, self.physical_space.as_ref())?;
@@ -5238,9 +5254,20 @@ impl LmdbBlobStore {
                             *index,
                             Self::external_pack_blob_ref(&pack_name, offset, len)?,
                         ));
+                        footer_entries.push(PackFooterEntry {
+                            hash: *hash,
+                            offset,
+                            len,
+                        });
                         offset = offset.saturating_add(len);
                     }
                     flush_pack_buffer(file, &mut write_buf, self.physical_space.as_ref())?;
+                    let footer = encode_pack_footer(&footer_entries, offset)?;
+                    if let Some(guard) = &self.physical_space {
+                        guard.write_all(file, &footer)?;
+                    } else {
+                        file.write_all(&footer).map_err(StoreError::Io)?;
+                    }
                     Ok(markers)
                 },
             );
@@ -5262,13 +5289,14 @@ impl LmdbBlobStore {
                 .write(true)
                 .create_new(true)
                 .open(&temp_path)?;
+            let mut footer_entries = Vec::with_capacity(entries.len());
             let mut offset = 0u64;
             let total_bytes: usize = entries
                 .iter()
                 .map(|(_, _, data)| data.len())
                 .fold(0usize, usize::saturating_add);
             let mut write_buf = Vec::with_capacity(total_bytes.min(PACK_WRITE_BUFFER_BYTES));
-            for (index, _, data) in entries {
+            for (index, hash, data) in entries {
                 let len = data.len() as u64;
                 if data.len() >= PACK_WRITE_BUFFER_BYTES {
                     flush_pack_buffer(&mut file, &mut write_buf, self.physical_space.as_ref())?;
@@ -5287,9 +5315,20 @@ impl LmdbBlobStore {
                     *index,
                     Self::external_pack_blob_ref(&pack_name, offset, len)?,
                 ));
+                footer_entries.push(PackFooterEntry {
+                    hash: *hash,
+                    offset,
+                    len,
+                });
                 offset = offset.saturating_add(len);
             }
             flush_pack_buffer(&mut file, &mut write_buf, self.physical_space.as_ref())?;
+            let footer = encode_pack_footer(&footer_entries, offset)?;
+            if let Some(guard) = &self.physical_space {
+                guard.write_all(&mut file, &footer)?;
+            } else {
+                file.write_all(&footer)?;
+            }
             if config.sync {
                 file.sync_all()?;
             }
@@ -6104,9 +6143,25 @@ mod tests {
 
         let pack_path = store.external_pack_path(&first_pack).unwrap();
         assert!(pack_path.exists());
+        let pack_bytes = std::fs::read(&pack_path)?;
+        let expected_payload = [first.as_slice(), second.as_slice()].concat();
+        assert!(pack_bytes.starts_with(&expected_payload));
+        let footer_entries = read_pack_footer_path(&pack_path)?
+            .expect("newly written pack must carry self-describing footer");
         assert_eq!(
-            std::fs::read(&pack_path)?,
-            [first.as_slice(), second.as_slice()].concat()
+            footer_entries,
+            vec![
+                PackFooterEntry {
+                    hash: first_hash,
+                    offset: 0,
+                    len: first.len() as u64,
+                },
+                PackFooterEntry {
+                    hash: second_hash,
+                    offset: first.len() as u64,
+                    len: second.len() as u64,
+                },
+            ]
         );
         let pack_count_after_first_write = count_files_under(&external_dir.join("packs"))?;
 
@@ -6234,11 +6289,11 @@ mod tests {
             LmdbBlobStore::decode_external_pack_ref(marker)?.expect("decoded external pack marker");
         drop(rtxn);
         let pack_path = store.external_pack_path(&pack).expect("external pack path");
-        let pack_len = std::fs::metadata(&pack_path)?.len();
+        let payload_end = (items[0].1.len() + items[1].1.len()) as u64;
         std::fs::OpenOptions::new()
             .write(true)
             .open(pack_path)?
-            .set_len(pack_len - 1)?;
+            .set_len(payload_end - 1)?;
 
         let error = store
             .validate_exact_member_state()

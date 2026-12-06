@@ -1147,6 +1147,78 @@ fn test_storage_pool_delete_protection_args_require_exact_identities() {
 }
 
 #[test]
+fn test_parse_storage_pool_mirror_recovery_commands() {
+    let member_id = "11111111-2222-3333-4444-555555555555";
+    let cli = Cli::try_parse_from([
+        "htree",
+        "storage",
+        "pool",
+        "export-mirror-recovery",
+        "--out",
+        "/tmp/recovery-snap",
+        "--member",
+        member_id,
+    ])
+    .expect("parse export-mirror-recovery");
+    assert!(!should_spawn_background_update(&cli));
+    let Commands::Storage {
+        command: DeferredSubcommand(StorageCommands::Pool { command }),
+    } = cli.command
+    else {
+        panic!("expected storage pool command");
+    };
+    assert!(matches!(
+        command,
+        PoolCommands::ExportMirrorRecovery {
+            out,
+            catalog_path: None,
+            members,
+            member_paths,
+        } if out == PathBuf::from("/tmp/recovery-snap")
+            && members == vec![member_id.to_string()]
+            && member_paths.is_empty()
+    ));
+
+    let cli = Cli::try_parse_from([
+        "htree",
+        "storage",
+        "pool",
+        "rebuild-from-mirror",
+        "--recovery-dir",
+        "/tmp/recovery-snap",
+        "--catalog-path",
+        "/tmp/nvme-catalog",
+        "--member-path",
+        &format!("{member_id}=/tmp/nvme-member"),
+        "--update-manifest-paths",
+        "--verify-new-payloads",
+    ])
+    .expect("parse rebuild-from-mirror");
+    assert!(!should_spawn_background_update(&cli));
+    let Commands::Storage {
+        command: DeferredSubcommand(StorageCommands::Pool { command }),
+    } = cli.command
+    else {
+        panic!("expected storage pool command");
+    };
+    assert!(matches!(
+        command,
+        PoolCommands::RebuildFromMirror {
+            recovery_dir,
+            catalog_path,
+            member_paths,
+            member_external_dirs,
+            update_manifest_paths: true,
+            verify_new_payloads: true,
+            skip_validation: false,
+        } if recovery_dir == PathBuf::from("/tmp/recovery-snap")
+            && catalog_path == Some(PathBuf::from("/tmp/nvme-catalog"))
+            && member_paths == vec![format!("{member_id}=/tmp/nvme-member")]
+            && member_external_dirs.is_empty()
+    ));
+}
+
+#[test]
 fn test_build_daemon_args_with_addr_override() {
     let args = args_to_strings(build_daemon_args(Some("0.0.0.0:8080"), None, None, None));
     assert_eq!(args, vec!["--addr", "0.0.0.0:8080"]);

@@ -16,7 +16,7 @@ use {
 };
 
 pub const POOL_DELETE_PROTECTED: &str = "PoolStore logical deletion is durably protected";
-const DELETE_PROTECTION_KEY: &[u8] = b"pool-delete-protection-v1";
+pub(super) const DELETE_PROTECTION_KEY: &[u8] = b"pool-delete-protection-v1";
 const DELETE_COORDINATION_FILE: &str = ".hashtree-pool-delete-coordination-v1";
 const DELETE_PROTECTION_VERSION: u32 = 1;
 const MAX_DELETE_PROTECTION_REASON_BYTES: usize = 256;
@@ -303,7 +303,7 @@ fn encode_stored(stored: &StoredDeleteProtection) -> Result<Vec<u8>, StoreError>
         .map_err(|error| StoreError::Other(format!("encode PoolStore delete protection: {error}")))
 }
 
-fn decode_status(encoded: &[u8]) -> Result<PoolDeleteProtectionStatus, StoreError> {
+pub(super) fn decode_status(encoded: &[u8]) -> Result<PoolDeleteProtectionStatus, StoreError> {
     let stored: StoredDeleteProtection = rmp_serde::from_slice(encoded).map_err(|error| {
         StoreError::Other(format!("decode PoolStore delete protection: {error}"))
     })?;

@@ -13,6 +13,7 @@ mod model;
 mod move_catalog;
 mod read_only;
 mod reader;
+mod recovery;
 mod temperature;
 mod temperature_balancer;
 mod temperature_catalog;
@@ -42,6 +43,11 @@ pub use self::read_only::{
 pub use self::reader::{
     PoolCatalogLocation, PoolManifestIdentity, PoolPhysicalAudit, PoolReadBatchItem,
     PoolStoreReader, PoolTerminalAudit,
+};
+pub use self::recovery::{
+    export_pool_mirror_recovery, rebuild_pool_from_mirror_recovery, PoolMirrorMemberExportSummary,
+    PoolMirrorMemberRebuildSummary, PoolMirrorRebuildOptions, PoolMirrorRebuildReport,
+    PoolMirrorRecoveryExportOptions, PoolMirrorRecoveryExportReport,
 };
 use self::temperature::{AccessRecord, TemperatureRuntime};
 use self::temperature_worker::TemperatureWorker;

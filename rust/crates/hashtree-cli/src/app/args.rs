@@ -1268,6 +1268,45 @@ pub(crate) enum PoolCommands {
     LaunchMigrateLmdbV3(Box<PoolMigrationControllerArgs>),
     /// Remove a fully drained member from the manifest
     Remove { id: String },
+    /// Export a strictly read-only, SHA-256 verified mirror recovery snapshot
+    ExportMirrorRecovery {
+        /// Fresh destination directory on mirrored storage for the snapshot
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional source catalog directory override (defaults to `<data_dir>/blob-pool-v1`)
+        #[arg(long)]
+        catalog_path: Option<PathBuf>,
+        /// Specific member UUID(s) whose legacy locator table to export (defaults to all external-backed members)
+        #[arg(long = "member", value_name = "UUID")]
+        members: Vec<String>,
+        /// Override a member's LMDB read directory during export as UUID=PATH (repeatable)
+        #[arg(long = "member-path", value_name = "UUID=PATH")]
+        member_paths: Vec<String>,
+    },
+    /// Rebuild missing member LMDB(s) and the global catalog LMDB from a mirrored recovery snapshot
+    RebuildFromMirror {
+        /// Mirrored recovery snapshot directory created by `export-mirror-recovery`
+        #[arg(long)]
+        recovery_dir: PathBuf,
+        /// Optional destination catalog directory (defaults to `<data_dir>/blob-pool-v1`)
+        #[arg(long)]
+        catalog_path: Option<PathBuf>,
+        /// Override a member's LMDB destination directory as UUID=PATH (repeatable)
+        #[arg(long = "member-path", value_name = "UUID=PATH")]
+        member_paths: Vec<String>,
+        /// Override a member's external blob directory as UUID=PATH (repeatable)
+        #[arg(long = "member-external-dir", value_name = "UUID=PATH")]
+        member_external_dirs: Vec<String>,
+        /// Re-encode the catalog manifest with overridden member paths instead of preserving exact manifest bytes
+        #[arg(long)]
+        update_manifest_paths: bool,
+        /// SHA-256 verify every post-snapshot external pack and loose blob discovered on disk
+        #[arg(long)]
+        verify_new_payloads: bool,
+        /// Skip post-rebuild full catalog and member state validation
+        #[arg(long)]
+        skip_validation: bool,
+    },
 }
 
 #[derive(Args)]

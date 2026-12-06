@@ -82,7 +82,7 @@ fn prepare_identity_path(
     Ok(proposed)
 }
 
-fn read_member_marker(path: &Path) -> Result<PoolMemberId, StoreError> {
+pub(super) fn read_member_marker(path: &Path) -> Result<PoolMemberId, StoreError> {
     let value = fs::read_to_string(path).map_err(StoreError::Io)?;
     value.trim().parse()
 }
