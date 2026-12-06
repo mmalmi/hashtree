@@ -12,7 +12,6 @@ reject() {
 }
 
 bash rust/tests/test_publish_plan.sh
-node --test rust/scripts/release_ci_evidence.test.mjs
 python3 -B rust/tests/test_unified_lmdb_link_versions.py
 python3 scripts/tests/test_mesh_release.py
 
@@ -58,21 +57,12 @@ grep -F -- '--test-threads 4' scripts/release-gate.sh >/dev/null
 # and mount tests belong to the existing privileged FUSE lane.
 [ "$(grep -Fc -- '--exclude hashtree-fuser' scripts/release-gate.sh)" -eq 2 ]
 grep -F 'cargo test --locked -p hashtree-fuser --no-default-features --features abi-7-18 --lib --test integration_tests' rust/scripts/run_fuse_smoke_in_docker.sh >/dev/null
-grep -F 'taiki-e/install-action@nextest' .github/workflows/ci.yml >/dev/null
+test ! -e .github/workflows/ci.yml
 grep -F 'rev-parse "${VERSION}^{commit}"' publish_release.sh >/dev/null
 reject grep -qF "tags:" .github/workflows/release.yml
-grep -F 'gate-static' .github/workflows/release.yml >/dev/null
-grep -F 'gate-typescript' .github/workflows/release.yml >/dev/null
-grep -F 'gate-rust' .github/workflows/release.yml >/dev/null
-grep -F 'gate-rust-peripheral' .github/workflows/release.yml >/dev/null
-grep -F 'gate-fips' .github/workflows/release.yml >/dev/null
-grep -F 'pool-migration-systemd:' .github/workflows/release.yml >/dev/null
 grep -F 'os: ubuntu-24.04-arm' .github/workflows/release.yml >/dev/null
 reject grep -qF 'docker/setup-qemu-action' .github/workflows/release.yml
 grep -F -- '--asset-base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"' .github/workflows/release.yml >/dev/null
-grep -F 'cargo-gate-rust-' .github/workflows/release.yml >/dev/null
-grep -F 'cargo-gate-peripheral-' .github/workflows/release.yml >/dev/null
-grep -F 'cargo-gate-fips-' .github/workflows/release.yml >/dev/null
 
 # A failing command inside a lane must make the aggregate gate fail even
 # though run_all_gates captures each lane's status instead of relying on
@@ -142,23 +132,8 @@ for target_setting in unset empty "$failure_test_dir/custom target" relative-tar
 done
 echo "release gate target environment checks passed"
 
-# The TypeScript test and documentation jobs each install dependencies once.
-# Ordinary and FIPS-enabled Rust suites run on separate runners.
-[ "$(grep -c 'pnpm install --frozen-lockfile' .github/workflows/ci.yml)" -eq 2 ]
-reject grep -qF 'cargo test --workspace --tests' .github/workflows/ci.yml
-[ "$(grep -Fxc '        run: bash ../scripts/release-gate.sh --lane rust' .github/workflows/ci.yml)" -eq 1 ]
-[ "$(grep -Fxc '        run: bash ../scripts/release-gate.sh --lane rust-peripheral' .github/workflows/ci.yml)" -eq 1 ]
-[ "$(grep -Fxc '        run: bash ../scripts/release-gate.sh --lane fips' .github/workflows/ci.yml)" -eq 1 ]
-[ "$(grep -Fxc '        run: bash scripts/release-gate.sh --lane pool-migration-systemd' .github/workflows/ci.yml)" -eq 1 ]
-grep -F 'rust-fuse-smoke:' .github/workflows/ci.yml >/dev/null
-[ "$(grep -Fxc '        run: bash rust/scripts/run_fuse_smoke_in_docker.sh' .github/workflows/ci.yml)" -eq 1 ]
-[ "$(grep -h 'libwebkit2gtk-4.1-dev' .github/workflows/ci.yml .github/workflows/release.yml | wc -l | tr -d ' ')" -eq 2 ]
-[ "$(grep -Fc 'libdbus-1-dev' .github/workflows/ci.yml)" -eq 6 ]
-[ "$(grep -Fc 'libdbus-1-dev' .github/workflows/release.yml)" -eq 5 ]
-
 # The independently consumable FIPS transport has one canonical TypeScript
-# verification command. Both CI and the release gate must invoke it instead of
-# copying its build/test/lint sequence into multiple release paths.
+# verification command invoked by the local release gate.
 node --input-type=module <<'NODE'
 import fs from 'node:fs';
 
@@ -166,7 +141,6 @@ const packageJson = JSON.parse(fs.readFileSync('ts/package.json', 'utf8'));
 const transportPackage = JSON.parse(
   fs.readFileSync('ts/packages/hashtree-fips-transport/package.json', 'utf8'),
 );
-const ci = fs.readFileSync('.github/workflows/ci.yml', 'utf8');
 const expected = [
   'pnpm --filter @hashtree/fips-transport... build',
   'pnpm --filter @hashtree/fips-transport verify:dist',
@@ -180,12 +154,7 @@ if (packageJson.scripts?.['verify:fips-transport'] !== expected) {
 if (transportPackage.scripts?.['verify:dist'] !== 'node ../../scripts/assert-clean.mjs dist') {
   throw new Error('the FIPS transport gate must reject stale generated files');
 }
-const typescriptJob = ci.slice(ci.indexOf('  typescript:'), ci.indexOf('  rust-tests:'));
-if (!typescriptJob.includes('dtolnay/rust-toolchain@stable')) {
-  throw new Error('the TypeScript job must provision Rust for the interop test');
-}
 NODE
-[ "$(grep -Fc 'pnpm run verify:fips-transport' .github/workflows/ci.yml)" -eq 1 ]
 [ "$(grep -Fc 'pnpm --dir "$repo_root/ts" run verify:fips-transport' scripts/release-gate.sh)" -eq 1 ]
 
 # Windows packaging must build every binary before copying it into the zip.

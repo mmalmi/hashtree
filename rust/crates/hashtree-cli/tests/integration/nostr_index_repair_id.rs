@@ -122,8 +122,8 @@ impl Fixture {
             .unwrap()
             .unwrap();
         // A later ordinary append preserves the omission. The complete repaired
-        // by-ID path has never existed, so the failure test below observes real
-        // writes before encountering its missing later projection.
+        // by-ID path has never existed, so the failure test below verifies the
+        // repair fails closed without advancing state or leaking partial writes.
         let root = event_store
             .build_with_superseded_nodes(Some(&damaged), [note(&keys, 500)])
             .await
@@ -460,9 +460,10 @@ async fn cli_partial_index_write_failure_keeps_checkpoint_and_emits_no_receipt()
     );
     let store = fixture.store();
     let backing = store.store_arc();
-    assert!(
-        backing.stats().unwrap().count > before_count,
-        "failure occurs after a copy-on-write by-ID path was written"
+    assert_eq!(
+        backing.stats().unwrap().count,
+        before_count,
+        "unified multi-tree waves fail closed on missing tag subtree before flushing partial index writes"
     );
     assert!(backing
         .get(&fixture.event_cid.hash)

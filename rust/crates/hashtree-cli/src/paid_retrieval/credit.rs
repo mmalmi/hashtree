@@ -50,8 +50,14 @@ impl CreditConfig {
         data_dir: &Path,
         keys: &nostr::Keys,
     ) -> Result<peer_payments::AccountBalance> {
+        let mut path = self.path(data_dir);
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            if let Ok(canonical_parent) = fs::canonicalize(parent) {
+                path = canonical_parent.join(name);
+            }
+        }
         Ok(AccountStore::read_balance(
-            self.path(data_dir),
+            path,
             &keys.public_key().to_hex(),
         )?)
     }
