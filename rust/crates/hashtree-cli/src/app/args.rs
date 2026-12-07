@@ -1722,6 +1722,11 @@ pub(crate) enum NostrIndexCommands {
         #[command(flatten)]
         options: super::nostr_index::catchup::CatchupArgs,
     },
+    /// Continuously subscribe to relays, index directly to local storage, verify, and publish roots
+    Sync {
+        #[command(flatten)]
+        options: super::nostr_index::sync::SyncArgs,
+    },
     /// Import signed Nostr events into the local hashtree-backed index
     Import {
         /// Stored event index root to append to (nhash or raw CID; defaults to latest local index root)

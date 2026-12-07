@@ -352,6 +352,7 @@ pub(crate) fn should_spawn_background_update(cli: &Cli) -> bool {
                     | NostrIndexCommands::RepairBulkProjectionEventBlobs { .. }
                     | NostrIndexCommands::RepairId { .. }
                     | NostrIndexCommands::AppendForward { .. }
+                    | NostrIndexCommands::Sync { .. }
             )
     ) && !matches!(
         &cli.command,
@@ -1301,6 +1302,9 @@ fn run_command(
             }
             NostrIndexCommands::CatchUp { options } => {
                 super::nostr_index::catchup::run(data_dir, options).await?;
+            }
+            NostrIndexCommands::Sync { options } => {
+                super::nostr_index::sync::run(data_dir, options).await?;
             }
             NostrIndexCommands::Import {
                 root,

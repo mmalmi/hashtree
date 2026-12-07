@@ -22,7 +22,7 @@ struct Cache {
     max_entries: usize,
 }
 
-pub(super) struct CatchupReadCache<S: Store> {
+pub(in crate::app::nostr_index) struct CatchupReadCache<S: Store> {
     base: Arc<S>,
     maximum_bytes: usize,
     cache: Mutex<Cache>,
@@ -33,11 +33,11 @@ pub(super) struct CatchupReadCache<S: Store> {
 }
 
 impl<S: Store> CatchupReadCache<S> {
-    pub(super) fn new(base: Arc<S>, maximum_bytes: usize) -> Self {
+    pub(in crate::app::nostr_index) fn new(base: Arc<S>, maximum_bytes: usize) -> Self {
         Self::with_max_entries(base, maximum_bytes, MAX_ENTRIES)
     }
 
-    pub(super) fn with_max_entries(base: Arc<S>, maximum_bytes: usize, max_entries: usize) -> Self {
+    pub(in crate::app::nostr_index) fn with_max_entries(base: Arc<S>, maximum_bytes: usize, max_entries: usize) -> Self {
         let max_entries = max_entries.max(1);
         Self {
             base,
@@ -55,7 +55,7 @@ impl<S: Store> CatchupReadCache<S> {
     }
 
     /// Cumulative counters for this process; payload bytes exclude bounded LRU metadata.
-    pub(super) fn read_stats(&self) -> (u64, u64, usize, usize) {
+    pub(in crate::app::nostr_index) fn read_stats(&self) -> (u64, u64, usize, usize) {
         let cache = self.cache.lock().unwrap();
         (
             self.hits.load(Ordering::Relaxed),
@@ -66,7 +66,7 @@ impl<S: Store> CatchupReadCache<S> {
     }
 
     /// Attempted backing writes, not inserted payload or physical disk bytes.
-    pub(super) fn write_stats(&self) -> (u64, u64) {
+    pub(in crate::app::nostr_index) fn write_stats(&self) -> (u64, u64) {
         (
             self.write_calls.load(Ordering::Relaxed),
             self.submitted_write_bytes.load(Ordering::Relaxed),
@@ -434,14 +434,14 @@ impl<S: Store> Store for CatchupReadCache<S> {
 
 /// Optional persistent NVMe tree-node blob cache layer underneath the
 /// process-local `CatchupReadCache` RAM LRU.
-pub(super) enum CatchupBackingStore<S: Store> {
+pub(in crate::app::nostr_index) enum CatchupBackingStore<S: Store> {
     Direct(Arc<S>),
     #[cfg(feature = "lmdb")]
     NvmeCached(Arc<hashtree_lmdb::NvmeBlobCache<S>>),
 }
 
 impl<S: Store> CatchupBackingStore<S> {
-    pub(super) fn open(
+    pub(in crate::app::nostr_index) fn open(
         base: Arc<S>,
         nvme_cache_dir: Option<&std::path::Path>,
         nvme_cache_gib: u16,
@@ -459,7 +459,7 @@ impl<S: Store> CatchupBackingStore<S> {
     }
 
     #[cfg(feature = "lmdb")]
-    pub(super) fn nvme_stats(&self) -> Option<hashtree_lmdb::NvmeBlobCacheStats> {
+    pub(in crate::app::nostr_index) fn nvme_stats(&self) -> Option<hashtree_lmdb::NvmeBlobCacheStats> {
         match self {
             Self::Direct(_) => None,
             Self::NvmeCached(cache) => Some(cache.cache_stats()),

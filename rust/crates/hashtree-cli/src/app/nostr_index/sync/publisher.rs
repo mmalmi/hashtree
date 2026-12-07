@@ -1,0 +1,351 @@
+//! Crash-safe kind-30064 (`HASHTREE_ROOT_KIND`) Nostr root publisher with
+//! competing-head detection and independent relay readback confirmation.
+
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, bail, Context, Result};
+use futures::{SinkExt, StreamExt};
+use hashtree_cli::config::ensure_keys;
+use hashtree_core::Cid;
+use hashtree_nostr::{HASHTREE_LABEL, HASHTREE_ROOT_KIND};
+use nostr::{Alphabet, Event, EventBuilder, Keys, Kind, PublicKey, SingleLetterTag, Tag, TagKind, Timestamp};
+use serde::{Deserialize, Serialize};
+use tokio_tungstenite::tungstenite::Message;
+
+const LEGACY_ROOT_KIND: u16 = 30_078;
+const RELAY_OP_TIMEOUT: Duration = Duration::from_secs(12);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct PublishedHead {
+    pub(super) event_id: String,
+    pub(super) root: String,
+    pub(super) created_at: u64,
+    pub(super) confirmed_relays: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PublishConfig {
+    pub(super) tree_name: String,
+    pub(super) relays: Vec<String>,
+    pub(super) min_confirmed_relays: usize,
+    pub(super) check_competing_head: bool,
+}
+
+/// Load publisher `Keys` from `--keys-file` (extracting the `nsec1...` token and
+/// zeroing the raw buffer immediately) or fall back to `htree`'s default keys.
+pub(super) fn load_publisher_keys(keys_file: Option<&Path>) -> Result<Keys> {
+    if let Some(path) = keys_file {
+        let mut raw = std::fs::read(path)
+            .with_context(|| format!("read publisher keys file {}", path.display()))?;
+        if raw.len() > 8192 {
+            raw.fill(0);
+            bail!("publisher keys file exceeds 8 KiB");
+        }
+        let parsed = std::str::from_utf8(&raw)
+            .ok()
+            .and_then(|text| {
+                text.split_whitespace()
+                    .find(|tok| tok.starts_with("nsec1"))
+                    .or_else(|| text.split_whitespace().next())
+            })
+            .map(Keys::parse);
+        raw.fill(0);
+        match parsed {
+            Some(Ok(keys)) => Ok(keys),
+            _ => bail!("publisher keys file does not contain a valid secret key"),
+        }
+    } else {
+        let (keys, _) = ensure_keys().context("load default htree publisher keys")?;
+        Ok(keys)
+    }
+}
+
+pub(super) fn build_public_root_event(
+    keys: &Keys,
+    tree_name: &str,
+    cid: &Cid,
+    created_at: u64,
+) -> Result<Event> {
+    let mut tags = vec![
+        Tag::identifier(tree_name.to_owned()),
+        Tag::custom(
+            TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::L)),
+            vec![HASHTREE_LABEL],
+        ),
+        Tag::custom(TagKind::Custom("hash".into()), vec![hex::encode(cid.hash)]),
+    ];
+    if let Some(key) = cid.key {
+        tags.push(Tag::custom(
+            TagKind::Custom("key".into()),
+            vec![hex::encode(key)],
+        ));
+    }
+    EventBuilder::new(Kind::Custom(HASHTREE_ROOT_KIND as u16), "")
+        .tags(tags)
+        .custom_created_at(Timestamp::from(created_at))
+        .sign_with_keys(keys)
+        .map_err(|err| anyhow!("sign kind-{HASHTREE_ROOT_KIND} root event: {err}"))
+}
+
+fn is_valid_head_for(event: &Event, pubkey: &PublicKey, tree_name: &str) -> bool {
+    if event.pubkey != *pubkey {
+        return false;
+    }
+    let kind_u16 = event.kind.as_u16();
+    if kind_u16 != HASHTREE_ROOT_KIND as u16 && kind_u16 != LEGACY_ROOT_KIND {
+        return false;
+    }
+    let mut d_count = 0usize;
+    let mut d_matches = false;
+    for tag in event.tags.iter() {
+        let slice = tag.as_slice();
+        if slice.first().map(String::as_str) == Some("d") {
+            d_count += 1;
+            if slice.get(1).map(String::as_str) == Some(tree_name) {
+                d_matches = true;
+            }
+        }
+    }
+    d_count == 1 && d_matches && event.verify().is_ok()
+}
+
+async fn query_relay_heads(
+    relay: &str,
+    pubkey: PublicKey,
+    tree_name: &str,
+) -> Result<Vec<Event>> {
+    let pubkey_hex = pubkey.to_hex();
+    let sub_id = format!("htree-head-{}", uuid::Uuid::new_v4().simple());
+    let req = serde_json::json!([
+        "REQ",
+        &sub_id,
+        {
+            "authors": [pubkey_hex],
+            "kinds": [HASHTREE_ROOT_KIND, LEGACY_ROOT_KIND],
+            "#d": [tree_name],
+        }
+    ])
+    .to_string();
+    let close = serde_json::json!(["CLOSE", &sub_id]).to_string();
+
+    let fut = async {
+        let (mut ws, _) = tokio_tungstenite::connect_async(relay)
+            .await
+            .with_context(|| format!("connect publish relay {relay}"))?;
+        ws.send(Message::Text(req.into())).await?;
+        let mut heads = Vec::new();
+        while let Some(msg) = ws.next().await {
+            let msg = msg?;
+            if let Message::Text(text) = msg {
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                match val.get(0).and_then(|v| v.as_str()) {
+                    Some("EVENT") if val.get(1).and_then(|v| v.as_str()) == Some(sub_id.as_str()) => {
+                        if let Some(ev_val) = val.get(2) {
+                            if let Ok(ev) = serde_json::from_value::<Event>(ev_val.clone()) {
+                                if is_valid_head_for(&ev, &pubkey, tree_name) {
+                                    heads.push(ev);
+                                }
+                            }
+                        }
+                    }
+                    Some("EOSE") if val.get(1).and_then(|v| v.as_str()) == Some(sub_id.as_str()) => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let _ = ws.send(Message::Text(close.into())).await;
+        let _ = ws.close(None).await;
+        Ok::<Vec<Event>, anyhow::Error>(heads)
+    };
+
+    tokio::time::timeout(RELAY_OP_TIMEOUT, fut)
+        .await
+        .map_err(|_| anyhow!("query heads on {relay} timed out"))?
+}
+
+async fn send_and_confirm_on_relay(
+    relay: &str,
+    event: &Event,
+    pubkey: PublicKey,
+    tree_name: &str,
+) -> Result<bool> {
+    let expected_id = event.id.to_hex();
+    let send_payload = serde_json::json!(["EVENT", event]).to_string();
+    let sub_id = format!("htree-confirm-{}", uuid::Uuid::new_v4().simple());
+    let req_payload = serde_json::json!([
+        "REQ",
+        &sub_id,
+        {
+            "authors": [pubkey.to_hex()],
+            "kinds": [HASHTREE_ROOT_KIND, LEGACY_ROOT_KIND],
+            "#d": [tree_name],
+        }
+    ])
+    .to_string();
+    let close_payload = serde_json::json!(["CLOSE", &sub_id]).to_string();
+
+    let fut = async {
+        let (mut ws, _) = tokio_tungstenite::connect_async(relay)
+            .await
+            .with_context(|| format!("connect publish relay {relay}"))?;
+        ws.send(Message::Text(send_payload.into())).await?;
+        let mut accepted = false;
+        while let Some(msg) = ws.next().await {
+            let msg = msg?;
+            if let Message::Text(text) = msg {
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                if val.get(0).and_then(|v| v.as_str()) == Some("OK")
+                    && val.get(1).and_then(|v| v.as_str()) == Some(expected_id.as_str())
+                {
+                    accepted = val.get(2).and_then(|v| v.as_bool()) == Some(true);
+                    break;
+                }
+            }
+        }
+        if !accepted {
+            let _ = ws.close(None).await;
+            return Ok(false);
+        }
+
+        // Read back the head from the same relay to confirm persistence and absence of a competing newer head.
+        ws.send(Message::Text(req_payload.into())).await?;
+        let mut observed = Vec::new();
+        while let Some(msg) = ws.next().await {
+            let msg = msg?;
+            if let Message::Text(text) = msg {
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                match val.get(0).and_then(|v| v.as_str()) {
+                    Some("EVENT") if val.get(1).and_then(|v| v.as_str()) == Some(sub_id.as_str()) => {
+                        if let Some(ev_val) = val.get(2) {
+                            if let Ok(ev) = serde_json::from_value::<Event>(ev_val.clone()) {
+                                if is_valid_head_for(&ev, &pubkey, tree_name) {
+                                    observed.push(ev);
+                                }
+                            }
+                        }
+                    }
+                    Some("EOSE") if val.get(1).and_then(|v| v.as_str()) == Some(sub_id.as_str()) => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let _ = ws.send(Message::Text(close_payload.into())).await;
+        let _ = ws.close(None).await;
+
+        observed.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.id.to_hex().cmp(&b.id.to_hex()))
+        });
+        Ok::<bool, anyhow::Error>(observed.first().is_some_and(|head| head.id == event.id))
+    };
+
+    tokio::time::timeout(RELAY_OP_TIMEOUT, fut)
+        .await
+        .map_err(|_| anyhow!("confirm publish on {relay} timed out"))?
+}
+
+/// Publish a signed kind-30064 root pointer for `cid` to configured relays,
+/// checking for competing heads first and requiring at least
+/// `config.min_confirmed_relays` independent OK + readback confirmations.
+pub(super) async fn publish_root_pointer(
+    keys: &Keys,
+    config: &PublishConfig,
+    cid: &Cid,
+    root_text: &str,
+    previous: Option<&PublishedHead>,
+) -> Result<PublishedHead> {
+    if config.relays.is_empty() || config.min_confirmed_relays == 0 {
+        bail!("invalid publish relay configuration");
+    }
+    if config.relays.len() < config.min_confirmed_relays {
+        bail!(
+            "min_confirmed_relays ({}) exceeds configured publish relay count ({})",
+            config.min_confirmed_relays,
+            config.relays.len()
+        );
+    }
+
+    let pubkey = keys.public_key();
+    let mut max_observed_ts = previous.map_or(0u64, |prev| prev.created_at);
+
+    if config.check_competing_head {
+        let mut head_futs = Vec::with_capacity(config.relays.len());
+        for relay in &config.relays {
+            let relay_url = relay.clone();
+            let tree_name = config.tree_name.clone();
+            head_futs.push(async move {
+                let res = query_relay_heads(&relay_url, pubkey, &tree_name).await;
+                (relay_url, res)
+            });
+        }
+        for (relay_url, res) in futures::future::join_all(head_futs).await {
+            if let Ok(heads) = res {
+                for head in heads {
+                    let head_ts = head.created_at.as_secs();
+                    let head_id = head.id.to_hex();
+                    if let Some(prev) = previous {
+                        if head_id != prev.event_id && head_ts >= prev.created_at {
+                            bail!(
+                                "competing signed head {head_id} (created_at={head_ts}) observed on {relay_url}; refusing to overwrite"
+                            );
+                        }
+                    }
+                    max_observed_ts = max_observed_ts.max(head_ts);
+                }
+            }
+        }
+    }
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let created_at = now_secs.max(max_observed_ts.saturating_add(1));
+    let event = build_public_root_event(keys, &config.tree_name, cid, created_at)?;
+
+    let mut send_futs = Vec::with_capacity(config.relays.len());
+    for relay in &config.relays {
+        let relay_url = relay.clone();
+        let tree_name = config.tree_name.clone();
+        let ev_clone = event.clone();
+        send_futs.push(async move {
+            let confirmed = send_and_confirm_on_relay(&relay_url, &ev_clone, pubkey, &tree_name)
+                .await
+                .unwrap_or(false);
+            (relay_url, confirmed)
+        });
+    }
+    let mut confirmed_relays = Vec::new();
+    for (relay_url, confirmed) in futures::future::join_all(send_futs).await {
+        if confirmed {
+            confirmed_relays.push(relay_url);
+        }
+    }
+    if confirmed_relays.len() < config.min_confirmed_relays {
+        bail!(
+            "root publication unconfirmed: {}/{} relays confirmed (required {})",
+            confirmed_relays.len(),
+            config.relays.len(),
+            config.min_confirmed_relays
+        );
+    }
+
+    Ok(PublishedHead {
+        event_id: event.id.to_hex(),
+        root: root_text.to_owned(),
+        created_at,
+        confirmed_relays,
+    })
+}

@@ -21,7 +21,7 @@ mod outbox;
 mod pipeline;
 mod progress;
 mod pubsub;
-mod read_cache;
+pub(in crate::app::nostr_index) mod read_cache;
 mod relay;
 mod relay_batch;
 mod repair_witness;
@@ -821,7 +821,7 @@ impl PendingAuthorBatch {
     }
 }
 
-async fn compact_archive_before_commit<S: hashtree_core::Store>(
+pub(in crate::app::nostr_index) async fn compact_archive_before_commit<S: hashtree_core::Store>(
     event_store: &NostrEventStore<read_cache::CatchupReadCache<S>>,
     root: &hashtree_core::Cid,
     compact_max_depth: usize,
