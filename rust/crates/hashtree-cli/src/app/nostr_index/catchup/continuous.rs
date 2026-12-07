@@ -621,6 +621,10 @@ impl ContinuousRuntime {
                     hydrate_report.elapsed_ms,
                     started.elapsed().as_millis()
                 );
+                // Space subsequent commits by a full commit interval after work
+                // completes so long commits don't immediately fire back-to-back
+                // kind-30064 root publications and trip relay write rate limits.
+                ticker.reset();
             }
             Ok(())
         }

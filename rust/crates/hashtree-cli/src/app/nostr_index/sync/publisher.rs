@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use tokio_tungstenite::tungstenite::Message;
 
 const LEGACY_ROOT_KIND: u16 = 30_078;
-const RELAY_OP_TIMEOUT: Duration = Duration::from_secs(12);
+const RELAY_OP_TIMEOUT: Duration = Duration::from_secs(20);
+const CONFIRM_READBACK_BACKOFF_MS: [u64; 6] = [0, 300, 600, 1_000, 1_500, 2_000];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(in crate::app::nostr_index) struct PublishedHead {
@@ -88,6 +89,54 @@ pub(super) fn build_public_root_event(
         .custom_created_at(Timestamp::from(created_at))
         .sign_with_keys(keys)
         .map_err(|err| anyhow!("sign kind-{HASHTREE_ROOT_KIND} root event: {err}"))
+}
+
+fn head_precedence_cmp(a: &Event, b: &Event) -> std::cmp::Ordering {
+    b.created_at
+        .cmp(&a.created_at)
+        .then_with(|| a.id.to_hex().cmp(&b.id.to_hex()))
+}
+
+fn head_matches_cid(event: &Event, cid: &Cid) -> bool {
+    if event.kind.as_u16() != HASHTREE_ROOT_KIND as u16 || !event.content.is_empty() {
+        return false;
+    }
+    let expected_hash = hex::encode(cid.hash);
+    let expected_key = cid.key.map(hex::encode);
+    let mut saw_label = false;
+    let mut hash_count = 0usize;
+    let mut hash_matches = false;
+    let mut key_count = 0usize;
+    let mut key_matches = expected_key.is_none();
+    for tag in event.tags.iter() {
+        let slice = tag.as_slice();
+        match slice.first().map(String::as_str) {
+            Some("l") if slice.get(1).map(String::as_str) == Some(HASHTREE_LABEL) => {
+                saw_label = true;
+            }
+            Some("hash") => {
+                hash_count += 1;
+                if slice.get(1).map(|s| s.eq_ignore_ascii_case(&expected_hash)) == Some(true) {
+                    hash_matches = true;
+                }
+            }
+            Some("key") => {
+                key_count += 1;
+                if let Some(ref exp) = expected_key {
+                    if slice.get(1).map(|s| s.eq_ignore_ascii_case(exp)) == Some(true) {
+                        key_matches = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let expected_key_count = usize::from(expected_key.is_some());
+    saw_label
+        && hash_count == 1
+        && hash_matches
+        && key_count == expected_key_count
+        && key_matches
 }
 
 fn is_valid_head_for(event: &Event, pubkey: &PublicKey, tree_name: &str) -> bool {
@@ -175,7 +224,7 @@ async fn send_and_confirm_on_relay(
     event: &Event,
     pubkey: PublicKey,
     tree_name: &str,
-) -> Result<bool> {
+) -> Result<()> {
     let expected_id = event.id.to_hex();
     let send_payload = serde_json::json!(["EVENT", event]).to_string();
 
@@ -184,7 +233,7 @@ async fn send_and_confirm_on_relay(
             .await
             .with_context(|| format!("connect publish relay {relay}"))?;
         ws.send(Message::Text(send_payload.into())).await?;
-        let mut accepted = false;
+        let mut ok_result: Option<(bool, String)> = None;
         while let Some(msg) = ws.next().await {
             let msg = msg?;
             if let Message::Text(text) = msg {
@@ -194,21 +243,35 @@ async fn send_and_confirm_on_relay(
                 if val.get(0).and_then(|v| v.as_str()) == Some("OK")
                     && val.get(1).and_then(|v| v.as_str()) == Some(expected_id.as_str())
                 {
-                    accepted = val.get(2).and_then(|v| v.as_bool()) == Some(true);
+                    let accepted = val.get(2).and_then(|v| v.as_bool()) == Some(true);
+                    let reason = val
+                        .get(3)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    ok_result = Some((accepted, reason));
                     break;
                 }
             }
         }
-        if !accepted {
-            let _ = ws.close(None).await;
-            return Ok(false);
+        match ok_result {
+            Some((true, _)) => {}
+            Some((false, reason)) => {
+                let _ = ws.close(None).await;
+                bail!("relay rejected EVENT: {reason}");
+            }
+            None => {
+                let _ = ws.close(None).await;
+                bail!("relay closed before OK");
+            }
         }
 
         // Read back the head from the same relay to confirm persistence and absence of a competing newer head.
         // Retry briefly in case a relay has slight indexing lag immediately after OK.
-        for attempt in 0..4u32 {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
+        let mut last_observed: Option<(String, u64)> = None;
+        for (attempt, delay_ms) in CONFIRM_READBACK_BACKOFF_MS.iter().copied().enumerate() {
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
             let sub_id = format!("htree-confirm-{attempt}-{}", uuid::Uuid::new_v4().simple());
             let req_payload = serde_json::json!([
@@ -252,22 +315,28 @@ async fn send_and_confirm_on_relay(
                 }
             }
             let _ = ws.send(Message::Text(close_payload.into())).await;
-            observed.sort_by(|a, b| {
-                b.created_at
-                    .cmp(&a.created_at)
-                    .then_with(|| a.id.to_hex().cmp(&b.id.to_hex()))
-            });
+            observed.sort_by(head_precedence_cmp);
             if observed.first().is_some_and(|head| head.id == event.id) {
                 let _ = ws.close(None).await;
-                return Ok::<bool, anyhow::Error>(true);
+                return Ok::<(), anyhow::Error>(());
             }
-            if observed.first().is_some_and(|head| head.created_at > event.created_at) {
-                let _ = ws.close(None).await;
-                return Ok::<bool, anyhow::Error>(false);
+            if let Some(head) = observed.first() {
+                last_observed = Some((head.id.to_hex(), head.created_at.as_secs()));
+                if head.created_at > event.created_at {
+                    let _ = ws.close(None).await;
+                    bail!(
+                        "readback observed newer head {} (created_at={})",
+                        head.id.to_hex(),
+                        head.created_at.as_secs()
+                    );
+                }
             }
         }
         let _ = ws.close(None).await;
-        Ok::<bool, anyhow::Error>(false)
+        match last_observed {
+            Some((id, ts)) => bail!("readback stayed on head {id} (created_at={ts})"),
+            None => bail!("readback returned no matching head"),
+        }
     };
 
     tokio::time::timeout(RELAY_OP_TIMEOUT, fut)
@@ -298,6 +367,8 @@ pub(in crate::app::nostr_index) async fn publish_root_pointer(
 
     let pubkey = keys.public_key();
     let mut max_observed_ts = previous.map_or(0u64, |prev| prev.created_at);
+    let mut matching_partial_heads: Vec<Event> = Vec::new();
+    let mut relay_top_heads: Vec<(String, Option<Event>)> = Vec::new();
 
     if config.check_competing_head {
         let mut head_futs = Vec::with_capacity(config.relays.len());
@@ -310,51 +381,96 @@ pub(in crate::app::nostr_index) async fn publish_root_pointer(
             });
         }
         for (relay_url, res) in futures::future::join_all(head_futs).await {
-            if let Ok(heads) = res {
-                for head in heads {
+            if let Ok(mut heads) = res {
+                heads.sort_by(head_precedence_cmp);
+                for head in &heads {
                     let head_ts = head.created_at.as_secs();
                     let head_id = head.id.to_hex();
                     if let Some(prev) = previous {
                         if head_id != prev.event_id && head_ts >= prev.created_at {
-                            bail!(
-                                "competing signed head {head_id} (created_at={head_ts}) observed on {relay_url}; refusing to overwrite"
-                            );
+                            if head_matches_cid(head, cid) {
+                                matching_partial_heads.push(head.clone());
+                            } else {
+                                bail!(
+                                    "competing signed head {head_id} (created_at={head_ts}) observed on {relay_url}; refusing to overwrite"
+                                );
+                            }
                         }
                     }
                     max_observed_ts = max_observed_ts.max(head_ts);
                 }
+                relay_top_heads.push((relay_url, heads.into_iter().next()));
             }
         }
     }
 
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let created_at = now_secs.max(max_observed_ts.saturating_add(1));
-    let event = build_public_root_event(keys, &config.tree_name, cid, created_at)?;
+    // If a prior publish attempt for this exact CID already landed on one or
+    // more relays (e.g. partial relay quorum or readback timeout before local
+    // outbox persistence), adopt that winning signed event and complete
+    // confirmation on any remaining relays instead of wedging as a competing head.
+    matching_partial_heads.sort_by(head_precedence_cmp);
+    let adopted_event = matching_partial_heads
+        .into_iter()
+        .next()
+        .filter(|ev| ev.created_at.as_secs() >= max_observed_ts);
 
-    let mut send_futs = Vec::with_capacity(config.relays.len());
-    for relay in &config.relays {
-        let relay_url = relay.clone();
-        let tree_name = config.tree_name.clone();
-        let ev_clone = event.clone();
-        send_futs.push(async move {
-            let confirmed = send_and_confirm_on_relay(&relay_url, &ev_clone, pubkey, &tree_name)
-                .await
-                .unwrap_or(false);
-            (relay_url, confirmed)
-        });
-    }
-    let mut confirmed_relays = Vec::new();
-    for (relay_url, confirmed) in futures::future::join_all(send_futs).await {
-        if confirmed {
-            confirmed_relays.push(relay_url);
+    let (event, created_at, mut confirmed_relays, relays_to_send) =
+        if let Some(existing_event) = adopted_event {
+            let existing_id = existing_event.id;
+            let mut already_confirmed = Vec::new();
+            let mut remaining = Vec::new();
+            for relay_url in &config.relays {
+                let top_matches = relay_top_heads
+                    .iter()
+                    .find(|(u, _)| u == relay_url)
+                    .and_then(|(_, top)| top.as_ref())
+                    .is_some_and(|top| top.id == existing_id);
+                if top_matches {
+                    already_confirmed.push(relay_url.clone());
+                } else {
+                    remaining.push(relay_url.clone());
+                }
+            }
+            let created_at = existing_event.created_at.as_secs();
+            (existing_event, created_at, already_confirmed, remaining)
+        } else {
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let created_at = now_secs.max(max_observed_ts.saturating_add(1));
+            let event = build_public_root_event(keys, &config.tree_name, cid, created_at)?;
+            (event, created_at, Vec::new(), config.relays.clone())
+        };
+
+    let mut failed_relays: Vec<String> = Vec::new();
+    if !relays_to_send.is_empty() {
+        let mut send_futs = Vec::with_capacity(relays_to_send.len());
+        for relay in &relays_to_send {
+            let relay_url = relay.clone();
+            let tree_name = config.tree_name.clone();
+            let ev_clone = event.clone();
+            send_futs.push(async move {
+                let res =
+                    send_and_confirm_on_relay(&relay_url, &ev_clone, pubkey, &tree_name).await;
+                (relay_url, res)
+            });
+        }
+        for (relay_url, res) in futures::future::join_all(send_futs).await {
+            match res {
+                Ok(()) => confirmed_relays.push(relay_url),
+                Err(err) => failed_relays.push(format!("{relay_url}: {err:#}")),
+            }
         }
     }
     if confirmed_relays.len() < config.min_confirmed_relays {
+        let details = if failed_relays.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", failed_relays.join("; "))
+        };
         bail!(
-            "root publication unconfirmed: {}/{} relays confirmed (required {})",
+            "root publication unconfirmed: {}/{} relays confirmed (required {}){details}",
             confirmed_relays.len(),
             config.relays.len(),
             config.min_confirmed_relays

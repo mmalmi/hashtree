@@ -856,3 +856,133 @@ async fn sync_hydrates_quoted_post_and_profile_outside_allowlist_and_respects_sk
         .unwrap()
         .is_none());
 }
+
+#[tokio::test]
+async fn publish_root_pointer_adopts_partial_and_confirmed_self_publish_matching_cid() {
+    let relay1 = TestRelay::start().await;
+    let relay2 = TestRelay::start().await;
+    let publisher = Keys::generate();
+    let tree_name = "nostr-event-index";
+
+    let key1 = hashtree_core::ObjectKey::from_bytes(&[0x12u8; 32]).unwrap();
+    let key2 = hashtree_core::ObjectKey::from_bytes(&[0x22u8; 32]).unwrap();
+    let prev_cid = hashtree_core::Cid {
+        hash: [0x11u8; 32],
+        key: Some(key1),
+    };
+    let next_cid = hashtree_core::Cid {
+        hash: [0x21u8; 32],
+        key: Some(key2),
+    };
+    let prev_ts = unix_now_secs().saturating_sub(30);
+    let prev_ev = build_public_root_event(&publisher, tree_name, &prev_cid, prev_ts).unwrap();
+    let partial_ev =
+        build_public_root_event(&publisher, tree_name, &next_cid, prev_ts + 10).unwrap();
+
+    // Case 1: relay1 received the partial self-publish for `next_cid`, while relay2 still has `prev_ev`.
+    relay1.publish_event(partial_ev.clone());
+    relay2.publish_event(prev_ev.clone());
+
+    let prev_head = super::publisher::PublishedHead {
+        event_id: prev_ev.id.to_hex(),
+        root: "nhash1prev".into(),
+        created_at: prev_ts,
+        confirmed_relays: vec![relay1.url(), relay2.url()],
+        signed_event: Some(prev_ev.clone()),
+    };
+    let cfg = super::publisher::PublishConfig {
+        tree_name: tree_name.into(),
+        relays: vec![relay1.url(), relay2.url()],
+        min_confirmed_relays: 2,
+        check_competing_head: true,
+    };
+
+    let adopted = super::publisher::publish_root_pointer(
+        &publisher,
+        &cfg,
+        &next_cid,
+        "nhash1next",
+        Some(&prev_head),
+    )
+    .await
+    .expect("partial self-publish for matching CID must be adopted and completed");
+    assert_eq!(adopted.event_id, partial_ev.id.to_hex());
+    assert_eq!(adopted.created_at, prev_ts + 10);
+    assert_eq!(adopted.confirmed_relays.len(), 2);
+
+    // Case 2: Both relays already have `partial_ev`, while local outbox still points to `prev_head`
+    // (e.g. previous confirmation readback timed out after both relays stored the event).
+    let adopted_both = super::publisher::publish_root_pointer(
+        &publisher,
+        &cfg,
+        &next_cid,
+        "nhash1next",
+        Some(&prev_head),
+    )
+    .await
+    .expect("already-quorum-confirmed self-publish must be adopted without duplicate event");
+    assert_eq!(adopted_both.event_id, partial_ev.id.to_hex());
+    assert_eq!(adopted_both.confirmed_relays.len(), 2);
+}
+
+#[tokio::test]
+async fn publish_root_pointer_refuses_mismatched_key_or_mixed_competing_head() {
+    let relay1 = TestRelay::start().await;
+    let relay2 = TestRelay::start().await;
+    let publisher = Keys::generate();
+    let tree_name = "nostr-event-index";
+
+    let key1 = hashtree_core::ObjectKey::from_bytes(&[0x12u8; 32]).unwrap();
+    let key2 = hashtree_core::ObjectKey::from_bytes(&[0x22u8; 32]).unwrap();
+    let key_wrong = hashtree_core::ObjectKey::from_bytes(&[0x99u8; 32]).unwrap();
+    let prev_cid = hashtree_core::Cid {
+        hash: [0x11u8; 32],
+        key: Some(key1),
+    };
+    let next_cid = hashtree_core::Cid {
+        hash: [0x21u8; 32],
+        key: Some(key2),
+    };
+    let wrong_key_cid = hashtree_core::Cid {
+        hash: [0x21u8; 32],
+        key: Some(key_wrong),
+    };
+    let prev_ts = unix_now_secs().saturating_sub(30);
+    let prev_ev = build_public_root_event(&publisher, tree_name, &prev_cid, prev_ts).unwrap();
+    let matching_ev =
+        build_public_root_event(&publisher, tree_name, &next_cid, prev_ts + 10).unwrap();
+    let competing_ev =
+        build_public_root_event(&publisher, tree_name, &wrong_key_cid, prev_ts + 10).unwrap();
+
+    // Relay 1 has matching CID, but relay 2 has same hash with a different encryption key.
+    relay1.publish_event(matching_ev);
+    relay2.publish_event(competing_ev);
+
+    let prev_head = super::publisher::PublishedHead {
+        event_id: prev_ev.id.to_hex(),
+        root: "nhash1prev".into(),
+        created_at: prev_ts,
+        confirmed_relays: vec![relay1.url(), relay2.url()],
+        signed_event: Some(prev_ev),
+    };
+    let cfg = super::publisher::PublishConfig {
+        tree_name: tree_name.into(),
+        relays: vec![relay1.url(), relay2.url()],
+        min_confirmed_relays: 2,
+        check_competing_head: true,
+    };
+
+    let err = super::publisher::publish_root_pointer(
+        &publisher,
+        &cfg,
+        &next_cid,
+        "nhash1next",
+        Some(&prev_head),
+    )
+    .await
+    .expect_err("mismatched key must still be rejected as a competing head");
+    assert!(
+        format!("{err:#}").contains("competing signed head"),
+        "expected competing signed head error, got: {err:#}"
+    );
+}
