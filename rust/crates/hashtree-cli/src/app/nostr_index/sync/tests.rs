@@ -1048,3 +1048,60 @@ async fn publish_root_pointer_retries_transient_connection_reset_on_relay() {
     );
     proxy_task.abort();
 }
+
+#[tokio::test]
+async fn sync_verifier_retries_transient_http_502_and_truncated_body() {
+    use hashtree_core::{sha256, Store};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let payload = b"verified-blob-payload".to_vec();
+    let hash = sha256(&payload);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    let payload_bg = payload.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let n = hits_bg.fetch_add(1, Ordering::SeqCst);
+            let body = payload_bg.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                match n {
+                    0 => {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    1 => {
+                        // Truncated body (advertises 100 bytes, closes after 5 bytes).
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort")
+                            .await;
+                    }
+                    _ => {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(&body).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let verify_store = super::verifier::HttpVerifyStore::new(&endpoint).unwrap();
+    let got = verify_store
+        .get(&hash)
+        .await
+        .expect("transient 502 and truncated body must be retried cleanly");
+    assert_eq!(got.as_deref(), Some(payload.as_slice()));
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    server.abort();
+}

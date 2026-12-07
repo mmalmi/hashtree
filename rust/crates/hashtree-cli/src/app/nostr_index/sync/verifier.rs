@@ -27,6 +27,11 @@ const DEFAULT_REQUEST_BUDGET: u64 = 16_384;
 const DEFAULT_BYTE_BUDGET: u64 = 128 * 1024 * 1024;
 const DEFAULT_MAX_BLOCK_BYTES: usize = 2 * 1024 * 1024;
 const VERIFY_READ_CONCURRENCY: usize = 32;
+const HTTP_RETRY_BACKOFF_MS: [u64; 3] = [0, 300, 1_000];
+
+fn is_retryable_http_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub(in crate::app::nostr_index) struct VerifyReport {
@@ -80,44 +85,65 @@ impl HttpVerifyInner {
                 return Ok(Some(cached.clone()));
             }
         }
-        self.check_request_budget()?;
         let hex = to_hex(&hash);
         let url = format!("{}/{}.bin", self.base_url, hex);
-        let resp = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|err| StoreError::Other(format!("GET {hex}.bin failed: {err}")))?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
+        let mut last_err = None;
+        for delay_ms in HTTP_RETRY_BACKOFF_MS {
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            self.check_request_budget()?;
+            let resp = match self.client.get(&url).send().await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    last_err = Some(StoreError::Other(format!("GET {hex}.bin failed: {err}")));
+                    continue;
+                }
+            };
+            let status = resp.status();
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if is_retryable_http_status(status) {
+                last_err = Some(StoreError::Other(format!(
+                    "GET {hex}.bin HTTP {}",
+                    status.as_u16()
+                )));
+                continue;
+            }
+            if !status.is_success() {
+                return Err(StoreError::Other(format!(
+                    "GET {hex}.bin HTTP {}",
+                    status.as_u16()
+                )));
+            }
+            let bytes = match resp.bytes().await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    last_err = Some(StoreError::Other(format!(
+                        "read GET {hex}.bin body: {err}"
+                    )));
+                    continue;
+                }
+            };
+            if bytes.len() > self.max_block_bytes {
+                return Err(StoreError::Other(
+                    "public verify single blob exceeded block byte budget".into(),
+                ));
+            }
+            self.record_bytes(bytes.len())?;
+            if sha256(&bytes) != hash {
+                return Err(StoreError::Other(format!(
+                    "public verify hash mismatch for {hex}"
+                )));
+            }
+            let owned = bytes.to_vec();
+            if let Ok(mut guard) = self.cache.lock() {
+                guard.insert(hash, owned.clone());
+            }
+            return Ok(Some(owned));
         }
-        if !resp.status().is_success() {
-            return Err(StoreError::Other(format!(
-                "GET {hex}.bin HTTP {}",
-                resp.status().as_u16()
-            )));
-        }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|err| StoreError::Other(format!("read GET {hex}.bin body: {err}")))?;
-        if bytes.len() > self.max_block_bytes {
-            return Err(StoreError::Other(
-                "public verify single blob exceeded block byte budget".into(),
-            ));
-        }
-        self.record_bytes(bytes.len())?;
-        if sha256(&bytes) != hash {
-            return Err(StoreError::Other(format!(
-                "public verify hash mismatch for {hex}"
-            )));
-        }
-        let owned = bytes.to_vec();
-        if let Ok(mut guard) = self.cache.lock() {
-            guard.insert(hash, owned.clone());
-        }
-        Ok(Some(owned))
+        Err(last_err.unwrap_or_else(|| StoreError::Other(format!("GET {hex}.bin failed"))))
     }
 
     async fn fetch_batch(&self, hashes: &[Hash]) -> Result<HashMap<Hash, Vec<u8>>, StoreError> {
@@ -166,26 +192,68 @@ impl HttpVerifyInner {
                 }
                 continue;
             }
-            self.check_request_budget()?;
-            self.batch_requests.fetch_add(1, Ordering::Relaxed);
             let req = BatchReq {
                 hashes: chunk.iter().map(to_hex).collect(),
             };
-            let resp = self
-                .client
-                .post(format!("{}/blob/batch", self.base_url))
-                .json(&req)
-                .send()
-                .await
-                .map_err(|err| StoreError::Other(format!("POST /blob/batch failed: {err}")))?;
-            let status = resp.status();
-            if matches!(
-                status.as_u16(),
-                404 | 405 | 501 | 413
-            ) {
-                if status.as_u16() != 413 {
-                    self.batch_supported.store(false, Ordering::Relaxed);
+            let mut batch_body = None;
+            let mut fallback_single = false;
+            let mut last_err = None;
+            for delay_ms in HTTP_RETRY_BACKOFF_MS {
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 }
+                self.check_request_budget()?;
+                self.batch_requests.fetch_add(1, Ordering::Relaxed);
+                let resp = match self
+                    .client
+                    .post(format!("{}/blob/batch", self.base_url))
+                    .json(&req)
+                    .send()
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        last_err = Some(StoreError::Other(format!(
+                            "POST /blob/batch failed: {err}"
+                        )));
+                        continue;
+                    }
+                };
+                let status = resp.status();
+                if matches!(status.as_u16(), 404 | 405 | 501 | 413) {
+                    if status.as_u16() != 413 {
+                        self.batch_supported.store(false, Ordering::Relaxed);
+                    }
+                    fallback_single = true;
+                    break;
+                }
+                if is_retryable_http_status(status) {
+                    last_err = Some(StoreError::Other(format!(
+                        "POST /blob/batch HTTP {}",
+                        status.as_u16()
+                    )));
+                    continue;
+                }
+                if !status.is_success() {
+                    return Err(StoreError::Other(format!(
+                        "POST /blob/batch HTTP {}",
+                        status.as_u16()
+                    )));
+                }
+                match resp.bytes().await {
+                    Ok(body) => {
+                        batch_body = Some(body);
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = Some(StoreError::Other(format!(
+                            "read /blob/batch body: {err}"
+                        )));
+                        continue;
+                    }
+                }
+            }
+            if fallback_single {
                 for &hash in chunk {
                     if let Some(bytes) = self.fetch_single(hash).await? {
                         out.insert(hash, bytes);
@@ -193,16 +261,14 @@ impl HttpVerifyInner {
                 }
                 continue;
             }
-            if !status.is_success() {
-                return Err(StoreError::Other(format!(
-                    "POST /blob/batch HTTP {}",
-                    status.as_u16()
-                )));
-            }
-            let body = resp
-                .bytes()
-                .await
-                .map_err(|err| StoreError::Other(format!("read /blob/batch body: {err}")))?;
+            let body = match batch_body {
+                Some(body) => body,
+                None => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        StoreError::Other("POST /blob/batch failed".into())
+                    }))
+                }
+            };
             self.record_bytes(body.len())?;
             let decoded = hashtree_blossom::decode_binary_batch_download(&body)
                 .map_err(|err| StoreError::Other(format!("decode /blob/batch: {err}")))?;
