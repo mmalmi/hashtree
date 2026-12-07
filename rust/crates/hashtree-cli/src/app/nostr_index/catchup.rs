@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -346,6 +347,13 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     let mut compacted_this_run = false;
     let publish_window = continuous.as_ref().and_then(|rt| rt.publish_window());
     let initial_first_author = state.next_author;
+    // Track consecutive silent/unavailable FIPS pubsub probes. When peers are
+    // present on the mesh (e.g., an HTTP-only local daemon) but do not serve
+    // Nostr pubsub replay, back off from per-author 250ms waits to 1-in-64
+    // periodic probes and immediately resume full probing on any observed event.
+    const PUBSUB_BACKOFF_THRESHOLD: usize = 16;
+    const PUBSUB_PROBE_STRIDE: usize = 64;
+    let pubsub_consecutive_misses = Arc::new(AtomicUsize::new(0));
 
     // Keep one relay batch prefetcher alive across continuous publish windows so
     // TLS connections stay warm and window N+1 prefetches while window N commits,
@@ -421,6 +429,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                 let policy = policy.clone();
                 let run_sources = run_sources.clone();
                 let pubsub_runtime = pubsub_runtime.clone();
+                let pubsub_consecutive_misses = pubsub_consecutive_misses.clone();
                 let outbox_session = outbox_session.clone();
                 let relay_batch_handle = relay_batch_handle.clone();
                 let post_relay_peer_grace = if ordinal == initial_first_author {
@@ -428,6 +437,10 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                 } else {
                     std::time::Duration::from_millis(250)
                 };
+                let should_probe_pubsub = ordinal == initial_first_author
+                    || pubsub_consecutive_misses.load(Ordering::Relaxed)
+                        < PUBSUB_BACKOFF_THRESHOLD
+                    || (ordinal - initial_first_author) % PUBSUB_PROBE_STRIDE == 0;
                 async move {
                     let started = Instant::now();
                     let events = async {
@@ -452,6 +465,9 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                             let Some(runtime) = pubsub_runtime.as_ref() else {
                                 return None;
                             };
+                            if !should_probe_pubsub {
+                                return None;
+                            }
                             if ordinal != initial_first_author
                                 && !runtime.has_available_peers().await
                             {
@@ -491,6 +507,16 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                             };
                             (fetched, peer_report)
                         };
+                        if should_probe_pubsub && pubsub_runtime.is_some() {
+                            if peer_report
+                                .as_ref()
+                                .is_some_and(|report| !report.events.is_empty())
+                            {
+                                pubsub_consecutive_misses.store(0, Ordering::Relaxed);
+                            } else {
+                                pubsub_consecutive_misses.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                         // A peer result never rescues incomplete required relay coverage.
                         let mut fetched = fetched?;
                         let supplement = Some(pubsub::merge(
