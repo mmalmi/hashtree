@@ -246,6 +246,18 @@ pub(super) fn merge(
     // payloads owned once: two author slots already retain their bounded batches.
     let existing: BTreeSet<_> = relay_events.iter().map(|event| event.id.as_str()).collect();
     peer_events.retain(|id, _| !existing.contains(id.as_str()));
+    if policy.source_mode == hashtree_nostr::catchup::CatchupSourceMode::BestEffort {
+        let added = peer_events.len();
+        relay_events.extend(peer_events.into_values());
+        let capped = hashtree_nostr::catchup::cap_author_events(
+            std::mem::take(relay_events),
+            policy.max_events_per_author,
+            policy.max_bytes_per_author,
+        );
+        receipt.added_events = added.min(capped.len());
+        *relay_events = capped;
+        return Ok(receipt);
+    }
     let mut bytes = 0usize;
     for event in relay_events.iter().chain(peer_events.values()) {
         bytes = bytes.saturating_add(serde_json::to_vec(event)?.len());

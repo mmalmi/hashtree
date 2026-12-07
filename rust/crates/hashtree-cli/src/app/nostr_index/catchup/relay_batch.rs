@@ -18,7 +18,8 @@ use std::sync::{
 
 use async_trait::async_trait;
 use hashtree_nostr::catchup::{
-    fetch_catchup_author, is_durable_public_event, CatchupAuthorResult, CatchupError,
+    author_catchup_budget_for_distance, cap_author_events, fetch_catchup_author,
+    fetch_catchup_author_capped, is_durable_public_event, CatchupAuthorResult, CatchupError,
     CatchupPolicy, CatchupRunSources, CatchupSourceCoverage, CatchupSourceMode,
     CatchupSourceStatus, Result,
 };
@@ -51,6 +52,7 @@ pub(super) trait BatchRelayClient: Send + 'static {
         author: &str,
         since: u64,
         until: u64,
+        cap_on_budget: bool,
     ) -> Result<Vec<StoredNostrEvent>>;
 }
 
@@ -74,8 +76,22 @@ impl BatchRelayClient for RelaySource {
         author: &str,
         since: u64,
         until: u64,
+        cap_on_budget: bool,
     ) -> Result<Vec<StoredNostrEvent>> {
-        fetch_catchup_author(self, policy, author, since, until).await
+        if cap_on_budget {
+            fetch_catchup_author_capped(
+                self,
+                policy,
+                author,
+                since,
+                until,
+                policy.max_events_per_author,
+                policy.max_bytes_per_author,
+            )
+            .await
+        } else {
+            fetch_catchup_author(self, policy, author, since, until).await
+        }
     }
 }
 
@@ -124,10 +140,42 @@ impl RelayBatchHandle {
 }
 
 impl RelayBatchPrefetcher {
+    #[allow(dead_code)]
     pub(super) fn start<C, F>(
         policy: Arc<CatchupPolicy>,
         run_sources: CatchupRunSources,
         authors: Arc<Vec<String>>,
+        range: Range<usize>,
+        pass_since: u64,
+        pass_until: u64,
+        batch_size: usize,
+        make_client: F,
+    ) -> Self
+    where
+        C: BatchRelayClient,
+        F: Fn() -> C + Send + Sync + 'static,
+    {
+        Self::start_with_author_distances(
+            policy,
+            run_sources,
+            authors,
+            None,
+            false,
+            range,
+            pass_since,
+            pass_until,
+            batch_size,
+            make_client,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_with_author_distances<C, F>(
+        policy: Arc<CatchupPolicy>,
+        run_sources: CatchupRunSources,
+        authors: Arc<Vec<String>>,
+        author_distances: Option<Arc<Vec<Option<u32>>>>,
+        cap_prolific_authors: bool,
         range: Range<usize>,
         pass_since: u64,
         pass_until: u64,
@@ -171,6 +219,7 @@ impl RelayBatchPrefetcher {
         // as all relays have reported for an author ordinal.
         let agg_policy = policy.clone();
         let agg_authors = authors.clone();
+        let agg_distances = author_distances.clone();
         tasks.spawn(async move {
             let num_relays = agg_policy.relays.len();
             let mut slots: HashMap<usize, Vec<Option<RelayAuthorOutcome>>> = HashMap::new();
@@ -188,8 +237,16 @@ impl RelayBatchPrefetcher {
                         .into_iter()
                         .map(|item| item.expect("filled relay slot"))
                         .collect();
-                    let merged =
-                        merge_author_outcomes(&agg_policy, &agg_authors[ordinal], outcomes);
+                    let distance = agg_distances
+                        .as_deref()
+                        .and_then(|d| d.get(ordinal).copied().flatten());
+                    let merged = merge_author_outcomes(
+                        &agg_policy,
+                        &agg_authors[ordinal],
+                        distance,
+                        cap_prolific_authors,
+                        outcomes,
+                    );
                     if let Some(tx) = senders.remove(&ordinal) {
                         let _ = tx.send(merged);
                     }
@@ -208,6 +265,7 @@ impl RelayBatchPrefetcher {
                     let policy = policy.clone();
                     let run_sources = run_sources.clone();
                     let authors = authors.clone();
+                    let author_distances = author_distances.clone();
                     let chunks = chunks.clone();
                     let next_chunk = next_chunk.clone();
                     let permits = permits.clone();
@@ -245,6 +303,8 @@ impl RelayBatchPrefetcher {
                                 &policy,
                                 &run_sources,
                                 &authors,
+                                author_distances.as_deref().map(Vec::as_slice),
+                                cap_prolific_authors,
                                 chunk,
                                 pass_since,
                                 pass_until,
@@ -297,6 +357,8 @@ async fn fetch_chunk_on_relay<C: BatchRelayClient>(
     policy: &CatchupPolicy,
     run_sources: &CatchupRunSources,
     authors: &[String],
+    author_distances: Option<&[Option<u32>]>,
+    cap_prolific_authors: bool,
     chunk: Range<usize>,
     since: u64,
     until: u64,
@@ -320,9 +382,18 @@ async fn fetch_chunk_on_relay<C: BatchRelayClient>(
             }
         }
         let sub_authors = &authors[sub.clone()];
+        let sub_distances = author_distances.map(|d| &d[sub.clone()]);
         if sub_authors.len() > 1 {
-            if let Some(batched) =
-                try_fetch_chunk_batched(client, relay, policy, sub_authors, since, until).await
+            if let Some(batched) = try_fetch_chunk_batched(
+                client,
+                relay,
+                policy,
+                sub_authors,
+                sub_distances,
+                since,
+                until,
+            )
+            .await
             {
                 results.extend(
                     sub.zip(batched)
@@ -349,8 +420,26 @@ async fn fetch_chunk_on_relay<C: BatchRelayClient>(
                     continue;
                 }
             }
+            let distance = author_distances.and_then(|d| d.get(ordinal).copied().flatten());
+            let (cap_events, cap_bytes) = if policy.source_mode == CatchupSourceMode::BestEffort {
+                author_catchup_budget_for_distance(
+                    distance,
+                    policy.max_events_per_author,
+                    policy.max_bytes_per_author,
+                )
+            } else {
+                (policy.max_events_per_author, policy.max_bytes_per_author)
+            };
+            single_policy.max_events_per_author = cap_events;
+            single_policy.max_bytes_per_author = cap_bytes;
             match client
-                .fetch_single_author(&single_policy, &authors[ordinal], since, until)
+                .fetch_single_author(
+                    &single_policy,
+                    &authors[ordinal],
+                    since,
+                    until,
+                    cap_prolific_authors && policy.source_mode == CatchupSourceMode::BestEffort,
+                )
                 .await
             {
                 Ok(events) => results.push((ordinal, RelayAuthorOutcome::Complete(events))),
@@ -379,6 +468,7 @@ async fn try_fetch_chunk_batched<C: BatchRelayClient>(
     relay: &str,
     policy: &CatchupPolicy,
     chunk_authors: &[String],
+    chunk_distances: Option<&[Option<u32>]>,
     since: u64,
     until: u64,
 ) -> Option<Vec<Vec<StoredNostrEvent>>> {
@@ -386,6 +476,21 @@ async fn try_fetch_chunk_batched<C: BatchRelayClient>(
         .iter()
         .enumerate()
         .map(|(idx, author)| (author.as_str(), idx))
+        .collect();
+    let best_effort = policy.source_mode == CatchupSourceMode::BestEffort;
+    let author_budgets: Vec<(usize, usize)> = (0..chunk_authors.len())
+        .map(|idx| {
+            let distance = chunk_distances.and_then(|d| d.get(idx).copied().flatten());
+            if best_effort {
+                author_catchup_budget_for_distance(
+                    distance,
+                    policy.max_events_per_author,
+                    policy.max_bytes_per_author,
+                )
+            } else {
+                (policy.max_events_per_author, policy.max_bytes_per_author)
+            }
+        })
         .collect();
     let mut accepted: Vec<BTreeMap<String, StoredNostrEvent>> =
         vec![BTreeMap::new(); chunk_authors.len()];
@@ -437,9 +542,8 @@ async fn try_fetch_chunk_batched<C: BatchRelayClient>(
             if !accepted[idx].contains_key(&event.id) {
                 let event_len = serde_json::to_vec(&event).ok()?.len();
                 accepted_bytes[idx] = accepted_bytes[idx].saturating_add(event_len);
-                if accepted[idx].len() >= policy.max_events_per_author
-                    || accepted_bytes[idx] > policy.max_bytes_per_author
-                {
+                let (max_events, max_bytes) = author_budgets[idx];
+                if accepted[idx].len() >= max_events || accepted_bytes[idx] > max_bytes {
                     return None;
                 }
                 accepted[idx].insert(event.id.clone(), event);
@@ -467,8 +571,21 @@ async fn try_fetch_chunk_batched<C: BatchRelayClient>(
 fn merge_author_outcomes(
     policy: &CatchupPolicy,
     author: &str,
+    distance: Option<u32>,
+    cap_prolific_authors: bool,
     outcomes: Vec<RelayAuthorOutcome>,
 ) -> Result<CatchupAuthorResult> {
+    let cap_on_budget =
+        cap_prolific_authors && policy.source_mode == CatchupSourceMode::BestEffort;
+    let (cap_events, cap_bytes) = if cap_on_budget {
+        author_catchup_budget_for_distance(
+            distance,
+            policy.max_events_per_author,
+            policy.max_bytes_per_author,
+        )
+    } else {
+        (policy.max_events_per_author, policy.max_bytes_per_author)
+    };
     let mut accepted = BTreeMap::new();
     let mut accepted_bytes = 0usize;
     let mut sources = Vec::with_capacity(policy.relays.len());
@@ -479,17 +596,18 @@ fn merge_author_outcomes(
                     if accepted.contains_key(&event.id) {
                         continue;
                     }
-                    accepted_bytes = accepted_bytes.saturating_add(
-                        serde_json::to_vec(&event)
-                            .map_err(|error| CatchupError(error.to_string()))?
-                            .len(),
-                    );
-                    if accepted.len() >= policy.max_events_per_author
-                        || accepted_bytes > policy.max_bytes_per_author
-                    {
-                        return Err(CatchupError(
-                            "combined completed sources exceed the author event/byte budget".into(),
-                        ));
+                    if !cap_on_budget {
+                        accepted_bytes = accepted_bytes.saturating_add(
+                            serde_json::to_vec(&event)
+                                .map_err(|error| CatchupError(error.to_string()))?
+                                .len(),
+                        );
+                        if accepted.len() >= cap_events || accepted_bytes > cap_bytes {
+                            return Err(CatchupError(
+                                "combined completed sources exceed the author event/byte budget"
+                                    .into(),
+                            ));
+                        }
                     }
                     accepted.insert(event.id.clone(), event);
                 }
@@ -528,10 +646,13 @@ fn merge_author_outcomes(
             serde_json::to_string(&sources).map_err(|error| CatchupError(error.to_string()))?
         )));
     }
-    Ok(CatchupAuthorResult {
-        events: accepted.into_values().collect(),
-        sources,
-    })
+    let collected: Vec<StoredNostrEvent> = accepted.into_values().collect();
+    let events = if cap_on_budget {
+        cap_author_events(collected, cap_events, cap_bytes)
+    } else {
+        collected
+    };
+    Ok(CatchupAuthorResult { events, sources })
 }
 
 #[cfg(test)]
@@ -648,8 +769,22 @@ mod tests {
             author: &str,
             since: u64,
             until: u64,
+            cap_on_budget: bool,
         ) -> Result<Vec<StoredNostrEvent>> {
-            fetch_catchup_author(self, policy, author, since, until).await
+            if cap_on_budget {
+                fetch_catchup_author_capped(
+                    self,
+                    policy,
+                    author,
+                    since,
+                    until,
+                    policy.max_events_per_author,
+                    policy.max_bytes_per_author,
+                )
+                .await
+            } else {
+                fetch_catchup_author(self, policy, author, since, until).await
+            }
         }
     }
 

@@ -7,6 +7,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use hashtree_cli::{Config, HashtreeStore};
 use hashtree_nostr::catchup::{
+    author_catchup_budget_for_distance, fetch_catchup_author_with_coverage_capped_parallel,
     fetch_catchup_author_with_coverage_parallel, CatchupPolicy, CatchupRunSources,
     CatchupSourceMode, CatchupState, DEFAULT_CATCHUP_OVERLAP_SECS,
 };
@@ -104,6 +105,11 @@ pub(crate) struct CatchupArgs {
     /// (0 disables; runtime tuning only, not resume policy).
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=64))]
     compact_max_depth: u8,
+    /// Apply distance-tiered per-author event/byte caps during best-effort
+    /// catch-up (using hop distances from `--live-authors-file`) and distance-tiered
+    /// sliding-window per-author rate limits on live relay intake (runtime tuning only).
+    #[arg(long)]
+    distance_event_caps: bool,
     /// Log content-free append phase starts and batch counts to stderr.
     /// Diagnostic only; batch completion is not an author checkpoint.
     /// At most 40 rows per event batch, plus six rows per author.
@@ -293,6 +299,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
         &state.policy.relays,
         &state.policy.kinds,
         live_since_override,
+        args.distance_event_caps,
     )
     .await?;
     let shutdown_rx = continuous::install_shutdown_signal();
@@ -413,21 +420,38 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     const PUBSUB_PROBE_STRIDE: usize = 64;
     let pubsub_consecutive_misses = Arc::new(AtomicUsize::new(0));
 
+    let author_distances: Option<Arc<Vec<Option<u32>>>> = if args.distance_event_caps {
+        continuous
+            .as_ref()
+            .and_then(|rt| rt.author_distances_for(&authors))
+            .map(Arc::new)
+    } else {
+        None
+    };
+    let cap_prolific_authors =
+        args.distance_event_caps && policy.source_mode == CatchupSourceMode::BestEffort;
+    let skip_malformed_events = policy.source_mode == CatchupSourceMode::BestEffort;
+
     // Keep one relay batch prefetcher alive across continuous publish windows so
     // TLS connections stay warm and window N+1 prefetches while window N commits,
     // verifies, and publishes.
     let relay_batch_prefetcher = if relay_fetch_batch_size > 1 && state.next_author < overall_end {
         let timeout_secs = policy.fetch_timeout_secs;
         let max_bytes = policy.max_bytes_per_author;
-        Some(relay_batch::RelayBatchPrefetcher::start(
+        Some(relay_batch::RelayBatchPrefetcher::start_with_author_distances(
             policy.clone(),
             run_sources.clone(),
             authors.clone(),
+            author_distances.clone(),
+            cap_prolific_authors,
             state.next_author..overall_end,
             pass_since,
             pass_until,
             relay_fetch_batch_size,
-            move || relay::RelaySource::new(timeout_secs, max_bytes),
+            move || {
+                relay::RelaySource::new(timeout_secs, max_bytes)
+                    .with_skip_malformed_events(skip_malformed_events)
+            },
         ))
     } else {
         None
@@ -472,7 +496,8 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                                 relay::RelaySource::new(
                                     policy.fetch_timeout_secs,
                                     policy.max_bytes_per_author,
-                                ),
+                                )
+                                .with_skip_malformed_events(skip_malformed_events),
                             )
                         })
                         .collect::<Vec<_>>()
@@ -490,6 +515,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                 let pubsub_consecutive_misses = pubsub_consecutive_misses.clone();
                 let outbox_session = outbox_session.clone();
                 let relay_batch_handle = relay_batch_handle.clone();
+                let author_distances = author_distances.clone();
                 let post_relay_peer_grace = if ordinal == initial_first_author {
                     pubsub_timeout
                 } else {
@@ -507,6 +533,26 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                         let relay_fetch = async {
                             if let Some(handle) = relay_batch_handle.as_ref() {
                                 handle.take_author(ordinal).await
+                            } else if cap_prolific_authors {
+                                let dist = author_distances
+                                    .as_deref()
+                                    .and_then(|d| d.get(ordinal).copied().flatten());
+                                let (cap_events, cap_bytes) = author_catchup_budget_for_distance(
+                                    dist,
+                                    policy.max_events_per_author,
+                                    policy.max_bytes_per_author,
+                                );
+                                fetch_catchup_author_with_coverage_capped_parallel(
+                                    &mut source,
+                                    &policy,
+                                    &run_sources,
+                                    &authors[ordinal],
+                                    pass_since,
+                                    pass_until,
+                                    cap_events,
+                                    cap_bytes,
+                                )
+                                .await
                             } else {
                                 fetch_catchup_author_with_coverage_parallel(
                                     &mut source,

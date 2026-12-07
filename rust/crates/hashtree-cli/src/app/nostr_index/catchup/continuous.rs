@@ -220,6 +220,7 @@ fn write_latest_root_atomic(index_dir: &Path, root_text: &str) -> Result<()> {
 pub(super) struct ContinuousRuntime {
     publish_every_authors: Option<usize>,
     live_intake: Option<LiveRelayIntake>,
+    live_authors: Option<AuthorAllowlist>,
     live_commit_interval_secs: u64,
     live_commit_max_events: usize,
     verify_endpoint: Option<String>,
@@ -236,6 +237,7 @@ impl ContinuousRuntime {
         fallback_relays: &[String],
         kinds: &[u16],
         live_since_override: Option<u64>,
+        enable_author_rate_limit: bool,
     ) -> Result<Option<Self>> {
         if !args.is_enabled() {
             return Ok(None);
@@ -292,23 +294,24 @@ impl ContinuousRuntime {
             .as_deref()
             .and_then(load_existing_published_head);
 
+        let loaded_live_authors = args
+            .live_authors_file
+            .as_deref()
+            .map(AuthorAllowlist::load)
+            .transpose()?;
         let live_intake = if !args.live_relays.is_empty() {
             let live_relays = normalize_ws_relays(args.live_relays.clone(), "live relay")?;
-            let authors = args
-                .live_authors_file
-                .as_deref()
-                .map(AuthorAllowlist::load)
-                .transpose()?;
             let since = args
                 .live_since
                 .or(live_since_override)
                 .unwrap_or_else(|| unix_now_secs().saturating_sub(3600));
             let intake = LiveRelayIntake::start(LiveSubscriptionConfig {
                 relays: live_relays,
-                authors,
+                authors: loaded_live_authors.clone(),
                 kinds: kinds.to_vec(),
                 since,
                 channel_capacity: args.live_commit_max_events.saturating_mul(8).max(4096),
+                enable_author_rate_limit,
             })
             .await?;
             Some(intake)
@@ -319,6 +322,7 @@ impl ContinuousRuntime {
         Ok(Some(Self {
             publish_every_authors: args.publish_every_authors,
             live_intake,
+            live_authors: loaded_live_authors,
             live_commit_interval_secs: args.live_commit_interval_secs,
             live_commit_max_events: args.live_commit_max_events,
             verify_endpoint: args.verify_endpoint.clone(),
@@ -328,6 +332,19 @@ impl ContinuousRuntime {
             outbox_current_file: args.outbox_current_file.clone(),
             last_published,
         }))
+    }
+
+    pub(super) fn author_distances_for(&self, authors: &[String]) -> Option<Vec<Option<u32>>> {
+        let allowlist = self.live_authors.as_ref()?;
+        if allowlist.distances.is_empty() {
+            return None;
+        }
+        Some(
+            authors
+                .iter()
+                .map(|pk| allowlist.distance_hex(pk))
+                .collect(),
+        )
     }
 
     pub(super) fn publish_window(&self) -> Option<usize> {

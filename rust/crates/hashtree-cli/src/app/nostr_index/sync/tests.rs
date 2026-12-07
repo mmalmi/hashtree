@@ -530,6 +530,27 @@ async fn sync_author_allowlist_and_durable_filter_enforce_policy() {
     .unwrap();
     let parsed = AuthorAllowlist::load(&authors_file).unwrap();
     assert_eq!(parsed.ordered_hex.len(), 2);
+    assert_eq!(parsed.distance_hex(&allowed_plain.public_key().to_hex()), None);
+    assert_eq!(parsed.distance_hex(&allowed_tsv.public_key().to_hex()), Some(2));
+
+    let mut limiter = super::live_buffer::LiveAuthorRateLimiter::new();
+    let root_pk = [1u8; 32];
+    let hop4_pk = [4u8; 32];
+    let base_ts = 1_800_000_000u64;
+    // Root (hop 0) is unlimited.
+    for _ in 0..100 {
+        assert!(limiter.allow(root_pk, Some(0), 1, base_ts));
+    }
+    // Hop 4 regular events cap at 25 / 24h.
+    for _ in 0..25 {
+        assert!(limiter.allow(hop4_pk, Some(4), 1, base_ts));
+    }
+    assert!(!limiter.allow(hop4_pk, Some(4), 1, base_ts + 10));
+    // Replaceable metadata (kind 0) and deletions (kind 5) use their own hourly bucket.
+    assert!(limiter.allow(hop4_pk, Some(4), 0, base_ts + 10));
+    assert!(limiter.allow(hop4_pk, Some(4), 5, base_ts + 10));
+    // After 24h window rolls past, hop 4 author can post again.
+    assert!(limiter.allow(hop4_pk, Some(4), 1, base_ts + 2 * 86_400));
 
     let now = unix_now_secs();
     let ok1 = sign_note(&allowed_plain, "ok plain", now - 20);

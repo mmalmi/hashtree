@@ -13,8 +13,9 @@ use crate::StoredNostrEvent;
 mod best_effort;
 mod public_filter;
 pub use best_effort::{
-    fetch_catchup_author_with_coverage, fetch_catchup_author_with_coverage_parallel,
-    CatchupAuthorResult, CatchupRunSources, CatchupSourceCoverage, CatchupSourceStatus,
+    fetch_catchup_author_with_coverage, fetch_catchup_author_with_coverage_capped_parallel,
+    fetch_catchup_author_with_coverage_parallel, CatchupAuthorResult, CatchupRunSources,
+    CatchupSourceCoverage, CatchupSourceStatus,
 };
 pub use public_filter::is_durable_public_event;
 
@@ -236,6 +237,91 @@ pub trait CatchupSource {
     }
 }
 
+const ESSENTIAL_METADATA_KINDS: &[u16] = &[0, 3, 10_000, 10_002];
+
+/// Distance-tiered per-author catch-up budget bounded above by the policy ceiling.
+/// When no social-graph distance is known (`None`), returns the policy bounds unchanged.
+pub fn author_catchup_budget_for_distance(
+    distance: Option<u32>,
+    max_events: usize,
+    max_bytes: usize,
+) -> (usize, usize) {
+    match distance {
+        Some(0) | None => (max_events, max_bytes),
+        Some(1) => (max_events.min(10_000), max_bytes.min(16 * 1024 * 1024)),
+        Some(2) => (max_events.min(4_000), max_bytes.min(8 * 1024 * 1024)),
+        Some(3) => (max_events.min(1_000), max_bytes.min(4 * 1024 * 1024)),
+        Some(_) => (max_events.min(400), max_bytes.min(2 * 1024 * 1024)),
+    }
+}
+
+fn core_metadata_priority(kind: u32) -> u8 {
+    match kind {
+        0 => 0,
+        3 => 1,
+        10_000 => 2,
+        10_002 => 3,
+        10_063 => 4,
+        _ => 5,
+    }
+}
+
+/// Deterministically bound one author's events to `(max_events, max_bytes)`:
+/// coalesces replaceable slots first, preserves core metadata & replaceable
+/// events (kind `0`, `3`, `10000`, `10002`, etc.) ahead of regular events,
+/// fills remaining budget newest-first, and returns events in ID order.
+pub fn cap_author_events(
+    events: Vec<StoredNostrEvent>,
+    max_events: usize,
+    max_bytes: usize,
+) -> Vec<StoredNostrEvent> {
+    if max_events == 0 || max_bytes == 0 || events.is_empty() {
+        return Vec::new();
+    }
+    let coalesced = crate::retain_unique_latest_events(events);
+    let mut replaceables = Vec::new();
+    let mut regular = Vec::new();
+    for event in coalesced {
+        if crate::is_replaceable_kind(event.kind)
+            || crate::is_parameterized_replaceable_kind(event.kind)
+        {
+            replaceables.push(event);
+        } else {
+            regular.push(event);
+        }
+    }
+    replaceables.sort_by(|left, right| {
+        core_metadata_priority(left.kind)
+            .cmp(&core_metadata_priority(right.kind))
+            .then_with(|| right.created_at.cmp(&left.created_at))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    regular.sort_by(|left, right| {
+        right
+            .created_at
+            .cmp(&left.created_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+
+    let mut kept = Vec::with_capacity(max_events.min(replaceables.len() + regular.len()));
+    let mut total_bytes = 0usize;
+    for event in replaceables.into_iter().chain(regular) {
+        if kept.len() >= max_events {
+            break;
+        }
+        let Ok(encoded_len) = serde_json::to_vec(&event).map(|bytes| bytes.len()) else {
+            continue;
+        };
+        if total_bytes.saturating_add(encoded_len) > max_bytes {
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(encoded_len);
+        kept.push(event);
+    }
+    kept.sort_by(|left, right| left.id.cmp(&right.id));
+    kept
+}
+
 /// Fetch one author's full missing interval from all required relays. No
 /// historical index scan is needed; the event writer deduplicates existing IDs.
 pub async fn fetch_catchup_author(
@@ -245,6 +331,55 @@ pub async fn fetch_catchup_author(
     since: u64,
     until: u64,
 ) -> Result<Vec<StoredNostrEvent>> {
+    fetch_catchup_author_inner(
+        source,
+        policy,
+        author,
+        since,
+        until,
+        policy.max_events_per_author,
+        policy.max_bytes_per_author,
+        false,
+    )
+    .await
+}
+
+/// Fetch one author's interval while gracefully capping prolific authors to
+/// `(max_events, max_bytes)` (newest-first, preserving core replaceable metadata)
+/// instead of returning a budget error that would quarantine healthy relays.
+pub async fn fetch_catchup_author_capped(
+    source: &mut impl CatchupSource,
+    policy: &CatchupPolicy,
+    author: &str,
+    since: u64,
+    until: u64,
+    max_events: usize,
+    max_bytes: usize,
+) -> Result<Vec<StoredNostrEvent>> {
+    fetch_catchup_author_inner(
+        source,
+        policy,
+        author,
+        since,
+        until,
+        max_events.min(policy.max_events_per_author),
+        max_bytes.min(policy.max_bytes_per_author),
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_catchup_author_inner(
+    source: &mut impl CatchupSource,
+    policy: &CatchupPolicy,
+    author: &str,
+    since: u64,
+    until: u64,
+    max_events: usize,
+    max_bytes: usize,
+    cap_on_budget: bool,
+) -> Result<Vec<StoredNostrEvent>> {
     let mut accepted = BTreeMap::new();
     let mut bytes = 0usize;
     let mut pages = 0usize;
@@ -253,8 +388,13 @@ pub async fn fetch_catchup_author(
         // it. Never subtract one from an unexamined same-second boundary.
         let mut pending = vec![(since, until)];
         let mut observed_broad_capacity = 0;
+        let mut hit_budget = false;
         while let Some((lower, upper)) = pending.pop() {
             if pages >= policy.max_pages_per_author {
+                if cap_on_budget {
+                    hit_budget = true;
+                    break;
+                }
                 return Err(CatchupError(format!(
                     "author {author}, relay {relay}: page budget exhausted; coverage incomplete"
                 )));
@@ -272,7 +412,7 @@ pub async fn fetch_catchup_author(
                     "author {author}, relay {relay}, interval {lower}..{upper}: {err}"
                 ))
             })?;
-            if events.len() > policy.page_size {
+            if events.len() > policy.page_size && !cap_on_budget {
                 return Err(CatchupError(format!(
                     "author {author}, relay {relay}: source exceeded requested page limit"
                 )));
@@ -296,6 +436,10 @@ pub async fn fetch_catchup_author(
                     // size alone is not an observed relay cap. A larger page
                     // from this same source disproves a uniform cap that low.
                     if pages >= policy.max_pages_per_author {
+                        if cap_on_budget {
+                            hit_budget = true;
+                            break;
+                        }
                         return Err(CatchupError(format!(
                             "author {author}, relay {relay}: page budget exhausted before capacity probe; coverage incomplete"
                         )));
@@ -314,14 +458,15 @@ pub async fn fetch_catchup_author(
                                 "author {author}, relay {relay}, capacity probe: {err}"
                             ))
                         })?;
-                    if capacity > policy.page_size {
+                    if capacity > policy.page_size && !cap_on_budget {
                         return Err(CatchupError(format!(
                             "author {author}, relay {relay}: capacity exceeded requested limit"
                         )));
                     }
-                    observed_broad_capacity = observed_broad_capacity.max(capacity);
+                    observed_broad_capacity =
+                        observed_broad_capacity.max(capacity.min(policy.page_size));
                 }
-                if saturated || unique >= observed_broad_capacity {
+                if (saturated || unique >= observed_broad_capacity) && !cap_on_budget {
                     // Full requested-page ties always need an unbounded count.
                     // Both probes and counts share the author's page budget,
                     // including calls served from a source's capacity cache.
@@ -367,18 +512,23 @@ pub async fn fetch_catchup_author(
                     )));
                 }
                 if !accepted.contains_key(&event.id) {
-                    bytes = bytes.saturating_add(
-                        serde_json::to_vec(&event)
-                            .map_err(|err| CatchupError(err.to_string()))?
-                            .len(),
-                    );
-                    if accepted.len() >= policy.max_events_per_author
-                        || bytes > policy.max_bytes_per_author
-                    {
+                    let event_bytes = serde_json::to_vec(&event)
+                        .map_err(|err| CatchupError(err.to_string()))?
+                        .len();
+                    let next_bytes = bytes.saturating_add(event_bytes);
+                    if accepted.len() >= max_events || next_bytes > max_bytes {
+                        if cap_on_budget {
+                            hit_budget = true;
+                            break;
+                        }
                         return Err(CatchupError(format!("author {author}, relay {relay}: event/byte budget exhausted; coverage incomplete")));
                     }
+                    bytes = next_bytes;
                     accepted.insert(event.id.clone(), event);
                 }
+            }
+            if hit_budget {
+                break;
             }
             if lower != upper {
                 if let Some(oldest) = oldest {
@@ -391,6 +541,41 @@ pub async fn fetch_catchup_author(
                 }
             }
         }
+        // When capped mode stops before reaching older history, issue one small
+        // metadata query so prolific authors never lose their profile, contacts,
+        // mutes, or NIP-65 relay list.
+        if cap_on_budget && hit_budget && policy.kinds.is_empty() {
+            let missing_kinds: Vec<u16> = ESSENTIAL_METADATA_KINDS
+                .iter()
+                .copied()
+                .filter(|kind| !accepted.values().any(|ev| ev.kind == u32::from(*kind)))
+                .collect();
+            if !missing_kinds.is_empty() {
+                let meta_query = CatchupQuery {
+                    author: author.to_owned(),
+                    kinds: missing_kinds,
+                    since,
+                    until,
+                    limit: 16,
+                };
+                if let Ok(meta_events) = source.query(relay, &meta_query).await {
+                    for event in meta_events {
+                        if event.pubkey == author
+                            && event.created_at >= since
+                            && event.created_at <= until
+                            && is_durable_public_event(&event)
+                        {
+                            accepted.entry(event.id.clone()).or_insert(event);
+                        }
+                    }
+                }
+            }
+        }
     }
-    Ok(accepted.into_values().collect())
+    let collected: Vec<StoredNostrEvent> = accepted.into_values().collect();
+    if cap_on_budget {
+        Ok(cap_author_events(collected, max_events, max_bytes))
+    } else {
+        Ok(collected)
+    }
 }

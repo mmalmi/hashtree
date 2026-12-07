@@ -368,6 +368,55 @@ async fn invalid_events_subscription_rejection_and_policy_close_never_retry() {
 }
 
 #[tokio::test]
+async fn best_effort_relay_source_skips_malformed_and_tampered_events_without_failing() {
+    let keys = Keys::generate();
+    let valid = event(&keys, 20, "good event");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let pubkey_hex = keys.public_key().to_hex();
+    let valid_clone = valid.clone();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        if let Some(Ok(Message::Text(text))) = socket.next().await {
+            let parts: Value = serde_json::from_str(&text).unwrap();
+            let sub = parts[1].as_str().unwrap().to_owned();
+            // 1. Malformed event with integer tag element (like legacy relays).
+            let malformed = json!({
+                "id": "a".repeat(64),
+                "pubkey": pubkey_hex,
+                "created_at": 19,
+                "kind": 1,
+                "tags": [["amount", 25000]],
+                "content": "bad tag type",
+                "sig": "b".repeat(128)
+            });
+            let _ = socket
+                .send(Message::Text(json!(["EVENT", sub, malformed]).to_string()))
+                .await;
+            // 2. Tampered signature event.
+            let mut tampered = serde_json::to_value(&valid_clone).unwrap();
+            tampered["content"] = json!("tampered");
+            let _ = socket
+                .send(Message::Text(json!(["EVENT", sub, tampered]).to_string()))
+                .await;
+            // 3. Valid signed event.
+            let _ = socket
+                .send(Message::Text(json!(["EVENT", sub, valid_clone]).to_string()))
+                .await;
+            let _ = socket
+                .send(Message::Text(json!(["EOSE", sub]).to_string()))
+                .await;
+        }
+    });
+
+    let mut source = RelaySource::new(2, 65536).with_skip_malformed_events(true);
+    let got = source.query(&url, &query(&keys)).await.unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].id, valid.id.to_hex());
+}
+
+#[tokio::test]
 async fn wire_budget_is_shared_across_attempts_and_budget_errors_do_not_retry() {
     let keys = Keys::generate();
     let relay = Relay::new(vec![], 1, None, Mode::Complete, false, 3000).await;

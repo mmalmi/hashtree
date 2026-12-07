@@ -424,6 +424,7 @@ async fn run_with_store(
         kinds,
         since: resume_since,
         channel_capacity: args.max_buffer_events,
+        enable_author_rate_limit: false,
     })
     .await?;
 

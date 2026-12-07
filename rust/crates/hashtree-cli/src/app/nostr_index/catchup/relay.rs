@@ -103,12 +103,26 @@ struct CompletedPage {
     subscription: String,
 }
 
+fn note_skipped_event(counter: &mut u64, relay: &str, reason: &str) {
+    *counter = counter.saturating_add(1);
+    if *counter <= 5 || *counter % 1000 == 0 {
+        tracing::warn!(
+            relay,
+            skipped = *counter,
+            reason,
+            "Skipped malformed or non-matching relay catch-up event"
+        );
+    }
+}
+
 pub(super) struct RelaySource {
     sockets: BTreeMap<String, Socket>,
     sequence: u64,
     timeout: Duration,
     max_bytes: usize,
     capacities: BTreeMap<capacity::Key, usize>,
+    skip_malformed_events: bool,
+    skipped_malformed_events: u64,
 }
 
 impl RelaySource {
@@ -119,7 +133,16 @@ impl RelaySource {
             timeout: Duration::from_secs(timeout_secs),
             max_bytes,
             capacities: BTreeMap::new(),
+            skip_malformed_events: false,
+            skipped_malformed_events: 0,
         }
+    }
+
+    /// Skip individual malformed, oversized, unverified, or out-of-filter
+    /// events instead of failing the subscription and quarantining the relay.
+    pub(super) fn with_skip_malformed_events(mut self, skip: bool) -> Self {
+        self.skip_malformed_events = skip;
+        self
     }
 
     async fn ensure_connected(&mut self, relay: &str) -> std::result::Result<(), QueryFailure> {
@@ -173,6 +196,8 @@ impl RelaySource {
         self.ensure_connected(relay).await?;
         self.sequence += 1;
         let subscription = format!("catchup-{}", self.sequence);
+        let skip_malformed = self.skip_malformed_events;
+        let skipped_counter = &mut self.skipped_malformed_events;
         let socket = self.sockets.get_mut(relay).expect("connected source");
         let mut filter = serde_json::json!({
             "since": since,
@@ -245,21 +270,49 @@ impl RelaySource {
             }
             match parts.first().and_then(|part| part.as_str()) {
                 Some("EVENT") => {
-                    let raw_event = parts
-                        .get(2)
-                        .ok_or_else(|| CatchupError("EVENT missing payload".into()))?;
+                    let Some(raw_event) = parts.get(2) else {
+                        if skip_malformed {
+                            note_skipped_event(skipped_counter, relay, "EVENT missing payload");
+                            continue;
+                        }
+                        return Err(CatchupError("EVENT missing payload".into()).into());
+                    };
                     if serde_json::to_vec(raw_event)
                         .map_err(|err| CatchupError(err.to_string()))?
                         .len()
                         > MAX_EVENT_BYTES
                     {
+                        if skip_malformed {
+                            note_skipped_event(skipped_counter, relay, "event exceeds 1 MiB");
+                            continue;
+                        }
                         return Err(CatchupError("event exceeds 1 MiB".into()).into());
                     }
-                    let event: nostr::Event = serde_json::from_value(raw_event.clone())
-                        .map_err(|err| CatchupError(format!("invalid event: {err}")))?;
-                    event
-                        .verify()
-                        .map_err(|err| CatchupError(format!("event verification: {err}")))?;
+                    let event: nostr::Event = match serde_json::from_value(raw_event.clone()) {
+                        Ok(event) => event,
+                        Err(err) => {
+                            if skip_malformed {
+                                note_skipped_event(
+                                    skipped_counter,
+                                    relay,
+                                    &format!("invalid event: {err}"),
+                                );
+                                continue;
+                            }
+                            return Err(CatchupError(format!("invalid event: {err}")).into());
+                        }
+                    };
+                    if let Err(err) = event.verify() {
+                        if skip_malformed {
+                            note_skipped_event(
+                                skipped_counter,
+                                relay,
+                                &format!("event verification: {err}"),
+                            );
+                            continue;
+                        }
+                        return Err(CatchupError(format!("event verification: {err}")).into());
+                    }
                     let author_matches = match (authors, &author_set) {
                         (None, _) => true,
                         (_, Some(set)) => set.contains(event.pubkey.to_hex().as_str()),
@@ -270,17 +323,28 @@ impl RelaySource {
                         || event.created_at.as_secs() > until
                         || (!kinds.is_empty() && !kinds.contains(&event.kind.as_u16()))
                     {
+                        if skip_malformed {
+                            note_skipped_event(
+                                skipped_counter,
+                                relay,
+                                "signed event does not match requested filter",
+                            );
+                            continue;
+                        }
                         return Err(CatchupError(
                             "signed event does not match requested filter".into(),
                         )
                         .into());
                     }
-                    events.insert(event.id, stored_event_from_nostr_sdk_event(&event));
-                    if events.len() > limit {
+                    if events.len() >= limit && !events.contains_key(&event.id) {
+                        if skip_malformed {
+                            continue;
+                        }
                         return Err(
                             CatchupError("source exceeded requested event limit".into()).into()
                         );
                     }
+                    events.insert(event.id, stored_event_from_nostr_sdk_event(&event));
                 }
                 Some("EOSE") if parts.len() == 2 => {
                     return Ok(CompletedPage {
