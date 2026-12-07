@@ -489,7 +489,8 @@ fn persist_bytes_batch(
         let dir_fd = File::open(directory)?;
         let rc = unsafe { libc::syncfs(dir_fd.as_raw_fd()) };
         if rc != 0 {
-            return Err(std::io::Error::last_os_error()).context("syncfs published catchup coverage");
+            return Err(std::io::Error::last_os_error())
+                .context("syncfs published catchup coverage");
         }
         return Ok(());
     }

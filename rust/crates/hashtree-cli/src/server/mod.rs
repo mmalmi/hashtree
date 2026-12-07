@@ -723,8 +723,7 @@ impl HashtreeServer {
             )
             .route(
                 "/api/unpin-trees",
-                post(handlers::unpin_trees)
-                    .layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+                post(handlers::unpin_trees).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
             )
             .route(
                 "/api/cache-tree-root",

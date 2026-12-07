@@ -402,7 +402,9 @@ async fn best_effort_relay_source_skips_malformed_and_tampered_events_without_fa
                 .await;
             // 3. Valid signed event.
             let _ = socket
-                .send(Message::Text(json!(["EVENT", sub, valid_clone]).to_string()))
+                .send(Message::Text(
+                    json!(["EVENT", sub, valid_clone]).to_string(),
+                ))
                 .await;
             let _ = socket
                 .send(Message::Text(json!(["EOSE", sub]).to_string()))

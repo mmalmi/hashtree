@@ -9,7 +9,9 @@ use futures::{SinkExt, StreamExt};
 use hashtree_cli::config::ensure_keys;
 use hashtree_core::Cid;
 use hashtree_nostr::{HASHTREE_LABEL, HASHTREE_ROOT_KIND};
-use nostr::{Alphabet, Event, EventBuilder, Keys, Kind, PublicKey, SingleLetterTag, Tag, TagKind, Timestamp};
+use nostr::{
+    Alphabet, Event, EventBuilder, Keys, Kind, PublicKey, SingleLetterTag, Tag, TagKind, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -133,11 +135,7 @@ fn head_matches_cid(event: &Event, cid: &Cid) -> bool {
         }
     }
     let expected_key_count = usize::from(expected_key.is_some());
-    saw_label
-        && hash_count == 1
-        && hash_matches
-        && key_count == expected_key_count
-        && key_matches
+    saw_label && hash_count == 1 && hash_matches && key_count == expected_key_count && key_matches
 }
 
 fn is_valid_head_for(event: &Event, pubkey: &PublicKey, tree_name: &str) -> bool {
@@ -164,8 +162,9 @@ fn is_valid_head_for(event: &Event, pubkey: &PublicKey, tree_name: &str) -> bool
 
 async fn connect_publish_relay(
     relay: &str,
-) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>>
-{
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+> {
     let mut last_err = None;
     for delay_ms in RELAY_TRANSPORT_RETRY_BACKOFF_MS {
         if delay_ms > 0 {
@@ -174,21 +173,15 @@ async fn connect_publish_relay(
         match tokio_tungstenite::connect_async(relay).await {
             Ok((ws, _)) => return Ok(ws),
             Err(err) => {
-                last_err = Some(
-                    anyhow::Error::new(err)
-                        .context(format!("connect publish relay {relay}")),
-                );
+                last_err =
+                    Some(anyhow::Error::new(err).context(format!("connect publish relay {relay}")));
             }
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow!("connect publish relay {relay} failed")))
 }
 
-async fn query_relay_heads(
-    relay: &str,
-    pubkey: PublicKey,
-    tree_name: &str,
-) -> Result<Vec<Event>> {
+async fn query_relay_heads(relay: &str, pubkey: PublicKey, tree_name: &str) -> Result<Vec<Event>> {
     let pubkey_hex = pubkey.to_hex();
     let sub_id = format!("htree-head-{}", uuid::Uuid::new_v4().simple());
     let req = serde_json::json!([
@@ -214,7 +207,9 @@ async fn query_relay_heads(
                     continue;
                 };
                 match val.get(0).and_then(|v| v.as_str()) {
-                    Some("EVENT") if val.get(1).and_then(|v| v.as_str()) == Some(sub_id.as_str()) => {
+                    Some("EVENT")
+                        if val.get(1).and_then(|v| v.as_str()) == Some(sub_id.as_str()) =>
+                    {
                         if let Some(ev_val) = val.get(2) {
                             if let Ok(ev) = serde_json::from_value::<Event>(ev_val.clone()) {
                                 if is_valid_head_for(&ev, &pubkey, tree_name) {
@@ -223,7 +218,9 @@ async fn query_relay_heads(
                             }
                         }
                     }
-                    Some("EOSE") if val.get(1).and_then(|v| v.as_str()) == Some(sub_id.as_str()) => {
+                    Some("EOSE")
+                        if val.get(1).and_then(|v| v.as_str()) == Some(sub_id.as_str()) =>
+                    {
                         break;
                     }
                     _ => {}
@@ -273,11 +270,7 @@ async fn send_and_confirm_once(
                 && val.get(1).and_then(|v| v.as_str()) == Some(expected_id)
             {
                 let accepted = val.get(2).and_then(|v| v.as_bool()) == Some(true);
-                let reason = val
-                    .get(3)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned();
+                let reason = val.get(3).and_then(|v| v.as_str()).unwrap_or("").to_owned();
                 ok_result = Some((accepted, reason));
                 break;
             }

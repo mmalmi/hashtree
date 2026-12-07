@@ -189,7 +189,9 @@ impl LiveAuthorRateLimiter {
         }
         let is_meta_or_delete =
             kind == 5 || is_replaceable_kind(kind) || is_parameterized_replaceable_kind(kind);
-        let entry = self.windows.get_or_insert_mut(pubkey, AuthorRateWindow::default);
+        let entry = self
+            .windows
+            .get_or_insert_mut(pubkey, AuthorRateWindow::default);
         if is_meta_or_delete {
             entry
                 .meta

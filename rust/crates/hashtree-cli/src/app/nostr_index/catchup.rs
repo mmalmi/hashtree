@@ -438,21 +438,23 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     let relay_batch_prefetcher = if relay_fetch_batch_size > 1 && state.next_author < overall_end {
         let timeout_secs = policy.fetch_timeout_secs;
         let max_bytes = policy.max_bytes_per_author;
-        Some(relay_batch::RelayBatchPrefetcher::start_with_author_distances(
-            policy.clone(),
-            run_sources.clone(),
-            authors.clone(),
-            author_distances.clone(),
-            cap_prolific_authors,
-            state.next_author..overall_end,
-            pass_since,
-            pass_until,
-            relay_fetch_batch_size,
-            move || {
-                relay::RelaySource::new(timeout_secs, max_bytes)
-                    .with_skip_malformed_events(skip_malformed_events)
-            },
-        ))
+        Some(
+            relay_batch::RelayBatchPrefetcher::start_with_author_distances(
+                policy.clone(),
+                run_sources.clone(),
+                authors.clone(),
+                author_distances.clone(),
+                cap_prolific_authors,
+                state.next_author..overall_end,
+                pass_since,
+                pass_until,
+                relay_fetch_batch_size,
+                move || {
+                    relay::RelaySource::new(timeout_secs, max_bytes)
+                        .with_skip_malformed_events(skip_malformed_events)
+                },
+            ),
+        )
     } else {
         None
     };
@@ -569,13 +571,17 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                             let Some(runtime) = pubsub_runtime.as_ref() else {
                                 return None;
                             };
+                            // Healthy running pubsub runtime skipping a redundant zero-peer or
+                            // backed-off probe still yields an empty observation rather than
+                            // marking the transport unavailable, keeping coverage receipts
+                            // deterministic across batching and restarts.
                             if !should_probe_pubsub {
-                                return None;
+                                return Some(nostr_pubsub::QueryReport { events: Vec::new() });
                             }
                             if ordinal != initial_first_author
                                 && !runtime.has_available_peers().await
                             {
-                                return None;
+                                return Some(nostr_pubsub::QueryReport { events: Vec::new() });
                             }
                             pubsub::query(
                                 runtime.client.as_ref(),
@@ -1325,11 +1331,7 @@ async fn flush_pending_author_batch<S: hashtree_core::Store>(
 
     trace.phase(progress::AuthorPhase::Sync, read_cache);
     let sync_started = Instant::now();
-    if total_received > 0
-        || live_count > 0
-        || hydrated_count > 0
-        || ids_restored > 0
-        || did_compact
+    if total_received > 0 || live_count > 0 || hydrated_count > 0 || ids_restored > 0 || did_compact
     {
         store.force_sync().context("force-sync catchup blocks")?;
     }

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.5.21 - 2026-12-08
+
+- **Single-binary `htree nostr-index sync` daemon, catch-up, and hydration (`hashtree-cli 0.5.21`, `hashtree-nostr 0.4.10`):** Add the native `htree nostr-index sync` continuous catch-up and live publishing daemon with restart resume, batched ID reconciliation, bisected relay batching, `syncfs` coverage persistence, depth-1 hydration of quoted posts, reply parents, reposts, and profiles, distance-tiered author caps with graceful best-effort capping and malformed-event skipping, adaptive FIPS pubsub probe backoff and zero-peer wait bypass, partial kind-30064 self-publish resume, and transient HTTP/relay transport retries during root publishing and public archive verification.
+- **Storage retention and pin management (`hashtree-cli 0.5.21`):** Support `ref_key` pin replacement, add `/api/unpin-tree` and bulk `/api/unpin-trees` metadata cleanup endpoints, skip raw blob reads in `collect_tree_hashes`, and raise the metadata LMDB mapsize to 64 GiB.
+- **Android `hashtree-fs`, local-first releases, and dependent workspace crates (`hashtree-fs 0.3.11`, `hashtree-client 0.2.11`, `hashtree-nostr-pubsub 0.4.10`, `git-remote-htree 0.4.14`, `hashtree-embedded 0.4.14`, `hashtree-embedded-ffi 0.3.11`):** Use `libc::__errno` on Android in `hashtree-fs`, default local release publication and install verification to Hashtree-first with optional GitHub mirroring, and update dependent workspace crates for the `0.5.21` release cohort.
+
 ## 0.5.20 - 2026-12-07
 
 - **FIPS `0.4.134` and `nostr-pubsub-fips 0.7.5` (`hashtree-fips-transport 0.5.8`, `hashtree-fips-credit-link 0.1.2`, `hashtree-paid-retrieval 0.1.7`, `hashtree-cli 0.5.20`, `hashtree-cashu-cli 0.3.5`):** Upgrade `nvpn-fips-core` to `0.4.134`, `nvpn-fips-tcp-endpoint` to `0.2.68`, and `nostr-pubsub-fips` to `0.7.5` across the Rust workspace.

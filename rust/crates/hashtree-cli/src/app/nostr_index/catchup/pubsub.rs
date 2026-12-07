@@ -123,7 +123,11 @@ impl Runtime {
                 return true;
             }
         }
-        if let Ok(adverts) = self.endpoint.native_endpoint.local_instance_advertisements() {
+        if let Ok(adverts) = self
+            .endpoint
+            .native_endpoint
+            .local_instance_advertisements()
+        {
             if adverts
                 .iter()
                 .any(|advert| advert.identity.pubkey_bytes() != self_pubkey)

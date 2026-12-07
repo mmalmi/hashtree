@@ -37,7 +37,11 @@ impl<S: Store> CatchupReadCache<S> {
         Self::with_max_entries(base, maximum_bytes, MAX_ENTRIES)
     }
 
-    pub(in crate::app::nostr_index) fn with_max_entries(base: Arc<S>, maximum_bytes: usize, max_entries: usize) -> Self {
+    pub(in crate::app::nostr_index) fn with_max_entries(
+        base: Arc<S>,
+        maximum_bytes: usize,
+        max_entries: usize,
+    ) -> Self {
         let max_entries = max_entries.max(1);
         Self {
             base,
@@ -459,7 +463,9 @@ impl<S: Store> CatchupBackingStore<S> {
     }
 
     #[cfg(feature = "lmdb")]
-    pub(in crate::app::nostr_index) fn nvme_stats(&self) -> Option<hashtree_lmdb::NvmeBlobCacheStats> {
+    pub(in crate::app::nostr_index) fn nvme_stats(
+        &self,
+    ) -> Option<hashtree_lmdb::NvmeBlobCacheStats> {
         match self {
             Self::Direct(_) => None,
             Self::NvmeCached(cache) => Some(cache.cache_stats()),

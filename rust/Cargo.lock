@@ -3471,7 +3471,7 @@ dependencies = [
 
 [[package]]
 name = "git-remote-htree"
-version = "0.4.13"
+version = "0.4.14"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3846,7 +3846,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-cli"
-version = "0.5.20"
+version = "0.5.21"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3926,7 +3926,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-client"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3996,7 +3996,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-embedded"
-version = "0.4.13"
+version = "0.4.14"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4012,7 +4012,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-embedded-ffi"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "hashtree-embedded",
 ]
@@ -4194,7 +4194,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-nostr"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "async-trait",
  "futures",
@@ -4220,7 +4220,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-nostr-pubsub"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "async-trait",
  "hashtree-core",

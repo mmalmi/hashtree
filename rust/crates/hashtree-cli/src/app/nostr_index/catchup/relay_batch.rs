@@ -575,8 +575,7 @@ fn merge_author_outcomes(
     cap_prolific_authors: bool,
     outcomes: Vec<RelayAuthorOutcome>,
 ) -> Result<CatchupAuthorResult> {
-    let cap_on_budget =
-        cap_prolific_authors && policy.source_mode == CatchupSourceMode::BestEffort;
+    let cap_on_budget = cap_prolific_authors && policy.source_mode == CatchupSourceMode::BestEffort;
     let (cap_events, cap_bytes) = if cap_on_budget {
         author_catchup_budget_for_distance(
             distance,

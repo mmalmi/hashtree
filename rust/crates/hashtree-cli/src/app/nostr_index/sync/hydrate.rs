@@ -24,8 +24,8 @@ use hashtree_core::{Cid, Store};
 use hashtree_nostr::catchup::is_durable_public_event;
 use hashtree_nostr::{
     compare_nostr_replaceable_events, is_parameterized_replaceable_kind, is_replaceable_kind,
-    stored_event_from_nostr_sdk_event, NostrEventStore, StoredNostrEvent,
-    VerifiedStoredNostrEvent, HASHTREE_ROOT_KIND,
+    stored_event_from_nostr_sdk_event, NostrEventStore, StoredNostrEvent, VerifiedStoredNostrEvent,
+    HASHTREE_ROOT_KIND,
 };
 use lru::LruCache;
 use nostr::nips::nip19::Nip19;
@@ -362,7 +362,8 @@ impl ReferenceHydrator {
         let mut found_coords: BTreeMap<AddressCoordinate, StoredNostrEvent> = BTreeMap::new();
         let mut any_relay_completed_eose = false;
 
-        if (!candidate_ids.is_empty() || !candidate_coords.is_empty()) && Instant::now() < deadline {
+        if (!candidate_ids.is_empty() || !candidate_coords.is_empty()) && Instant::now() < deadline
+        {
             let wanted_ids: HashSet<String> = candidate_ids.keys().cloned().collect();
             let wanted_coords: HashSet<AddressCoordinate> =
                 candidate_coords.keys().cloned().collect();
@@ -372,12 +373,7 @@ impl ReferenceHydrator {
                     Instant::now() + self.config.timeout.mul_f32(0.6).max(Duration::from_secs(1)),
                 );
                 let (fetched_events, eose_ok) = self
-                    .query_configured_relays(
-                        &wanted_ids,
-                        &wanted_coords,
-                        phase1_deadline,
-                        now_secs,
-                    )
+                    .query_configured_relays(&wanted_ids, &wanted_coords, phase1_deadline, now_secs)
                     .await;
                 any_relay_completed_eose |= eose_ok;
                 for ev in fetched_events {
@@ -782,10 +778,8 @@ pub(super) fn extract_referenced_targets(
 ) -> ExtractedReferences {
     let mut out = ExtractedReferences::default();
     let batch_ids: HashSet<&str> = events.iter().map(|ev| ev.id.as_str()).collect();
-    let batch_coords: HashSet<AddressCoordinate> = events
-        .iter()
-        .filter_map(event_coordinate)
-        .collect();
+    let batch_coords: HashSet<AddressCoordinate> =
+        events.iter().filter_map(event_coordinate).collect();
 
     for event in events {
         if is_non_reference_kind(event.kind) {
@@ -820,13 +814,7 @@ pub(super) fn extract_referenced_targets(
 
         // 2. Inline NIP-19 / NIP-21 `note1`, `nevent1`, `naddr1` references in content.
         if refs_added < MAX_REFS_PER_EVENT && !event.content.is_empty() {
-            extract_content_nip19_refs(
-                event,
-                &batch_ids,
-                &batch_coords,
-                &mut out,
-                &mut refs_added,
-            );
+            extract_content_nip19_refs(event, &batch_ids, &batch_coords, &mut out, &mut refs_added);
         }
 
         // 3. Repost targets (`e` / `a` tags + embedded repost JSON) for kinds 6 and 16.
@@ -876,9 +864,7 @@ pub(super) fn extract_referenced_targets(
                 if refs_added >= MAX_REFS_PER_EVENT {
                     break;
                 }
-                if recovered_id.as_deref() == Some(id.as_str())
-                    || batch_ids.contains(id.as_str())
-                {
+                if recovered_id.as_deref() == Some(id.as_str()) || batch_ids.contains(id.as_str()) {
                     continue;
                 }
                 add_id_target(&mut out.event_ids, id, hint);
@@ -1136,7 +1122,10 @@ fn push_unique_hint(hints: &mut Vec<String>, hint: String) {
         return;
     }
     let key = relay_dedup_key(&hint);
-    if !hints.iter().any(|existing| relay_dedup_key(existing) == key) {
+    if !hints
+        .iter()
+        .any(|existing| relay_dedup_key(existing) == key)
+    {
         hints.push(hint);
     }
 }
@@ -1686,8 +1675,8 @@ where
                 }
             }
             Message::Ping(payload) => {
-                let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.send(Message::Pong(payload)))
-                    .await;
+                let _ =
+                    tokio::time::timeout(CLOSE_TIMEOUT, socket.send(Message::Pong(payload))).await;
             }
             Message::Close(_) => bail!("hydrate relay sent WebSocket close"),
             _ => {}
@@ -1834,7 +1823,9 @@ mod tests {
                 let s = tag.as_slice();
                 s.first().map(String::as_str) == Some("d")
                     && s.get(1).is_some_and(|val| {
-                        d_vals.iter().any(|want| want.as_str() == Some(val.as_str()))
+                        d_vals
+                            .iter()
+                            .any(|want| want.as_str() == Some(val.as_str()))
                     })
             });
             if !matched {
@@ -1941,9 +1932,13 @@ mod tests {
         assert!(extracted.event_ids.contains_key(&reply_root.id.to_hex()));
         assert!(extracted.event_ids.contains_key(&reply_parent.id.to_hex()));
         // Deletion's `e` tag is ignored.
-        assert!(!extracted.event_ids.contains_key(&target_article.id.to_hex()));
+        assert!(!extracted
+            .event_ids
+            .contains_key(&target_article.id.to_hex()));
         // Embedded repost is recovered locally and pruned from relay fetch set.
-        assert!(extracted.embedded_events.contains_key(&reposted.id.to_hex()));
+        assert!(extracted
+            .embedded_events
+            .contains_key(&reposted.id.to_hex()));
         assert!(!extracted.event_ids.contains_key(&reposted.id.to_hex()));
 
         let expected_coord = AddressCoordinate {
@@ -1966,7 +1961,13 @@ mod tests {
         let unsolicited_author = Keys::generate();
 
         // Depth-2 post (quoted by outsider_a, NOT directly by in_graph): MUST NOT be hydrated!
-        let depth2_post = sign_event(&outsider_b, Kind::TextNote, "depth 2 post", vec![], now - 300);
+        let depth2_post = sign_event(
+            &outsider_b,
+            Kind::TextNote,
+            "depth 2 post",
+            vec![],
+            now - 300,
+        );
         // Depth-1 quoted post by outsider_a (which itself quotes depth2_post).
         let depth1_quote = sign_event(
             &outsider_a,
@@ -2044,7 +2045,10 @@ mod tests {
             .hydrate_for_batch(&store, None, std::slice::from_ref(&primary_stored))
             .await;
         let ids1: HashSet<String> = report1.events.iter().map(|e| e.id.clone()).collect();
-        assert!(ids1.contains(&depth1_quote.id.to_hex()), "missing depth-1 quote");
+        assert!(
+            ids1.contains(&depth1_quote.id.to_hex()),
+            "missing depth-1 quote"
+        );
         assert!(ids1.contains(&article.id.to_hex()), "missing naddr article");
         assert!(
             ids1.contains(&outsider_a_profile.id.to_hex()),
@@ -2088,7 +2092,13 @@ mod tests {
         let alice = Keys::generate();
         let bob = Keys::generate();
 
-        let only_on_hint = sign_event(&bob, Kind::TextNote, "only on hint relay", vec![], now - 100);
+        let only_on_hint = sign_event(
+            &bob,
+            Kind::TextNote,
+            "only on hint relay",
+            vec![],
+            now - 100,
+        );
         let primary_relay = HydrateTestRelay::start(vec![]).await;
         let hint_relay = HydrateTestRelay::start(vec![only_on_hint.clone()]).await;
 
@@ -2103,11 +2113,8 @@ mod tests {
         let store = NostrEventStore::new(Arc::new(MemoryStore::new()));
 
         // Default (allow_private_hint_relays = false): loopback hint MUST be blocked (SSRF guard).
-        let mut strict_hydrator = ReferenceHydrator::new(HydrateConfig::new(
-            vec![primary_relay.url.clone()],
-            5,
-            256,
-        ));
+        let mut strict_hydrator =
+            ReferenceHydrator::new(HydrateConfig::new(vec![primary_relay.url.clone()], 5, 256));
         let strict_report = strict_hydrator
             .hydrate_for_batch(&store, None, std::slice::from_ref(&primary_stored))
             .await;
@@ -2134,9 +2141,22 @@ mod tests {
         let alice = Keys::generate();
         let bob = Keys::generate();
 
-        let original_good = sign_event(&bob, Kind::TextNote, "clean repost target", vec![], now - 200);
-        let original_bad = sign_event(&bob, Kind::TextNote, "tampered repost target", vec![], now - 190);
-        let relay = HydrateTestRelay::start(vec![original_good.clone(), original_bad.clone()]).await;
+        let original_good = sign_event(
+            &bob,
+            Kind::TextNote,
+            "clean repost target",
+            vec![],
+            now - 200,
+        );
+        let original_bad = sign_event(
+            &bob,
+            Kind::TextNote,
+            "tampered repost target",
+            vec![],
+            now - 190,
+        );
+        let relay =
+            HydrateTestRelay::start(vec![original_good.clone(), original_bad.clone()]).await;
 
         let valid_repost = sign_event(
             &alice,
@@ -2145,8 +2165,7 @@ mod tests {
             vec![Tag::parse(["e", &original_good.id.to_hex()]).unwrap()],
             now - 10,
         );
-        let mut tampered_json: serde_json::Value =
-            serde_json::to_value(&original_bad).unwrap();
+        let mut tampered_json: serde_json::Value = serde_json::to_value(&original_bad).unwrap();
         tampered_json["content"] = serde_json::Value::String("forged content".into());
         let tampered_repost = sign_event(
             &alice,
@@ -2163,7 +2182,11 @@ mod tests {
 
         // 1. Valid embedded repost is recovered with ZERO relay connections.
         let r1 = hydrator
-            .hydrate_for_batch(&store, None, &[stored_event_from_nostr_sdk_event(&valid_repost)])
+            .hydrate_for_batch(
+                &store,
+                None,
+                &[stored_event_from_nostr_sdk_event(&valid_repost)],
+            )
             .await;
         assert_eq!(r1.embedded_recovered, 1);
         assert_eq!(r1.targets_requested, 0);

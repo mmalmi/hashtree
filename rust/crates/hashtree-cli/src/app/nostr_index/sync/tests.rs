@@ -126,8 +126,11 @@ fn event_matches_filter(event: &Event, filter: &serde_json::Value) -> bool {
         let matched = event.tags.iter().any(|tag| {
             let s = tag.as_slice();
             s.first().map(String::as_str) == Some("d")
-                && s.get(1)
-                    .is_some_and(|val| d_vals.iter().any(|want| want.as_str() == Some(val.as_str())))
+                && s.get(1).is_some_and(|val| {
+                    d_vals
+                        .iter()
+                        .any(|want| want.as_str() == Some(val.as_str()))
+                })
         });
         if !matched {
             return false;
@@ -262,7 +265,10 @@ async fn handle_blob_batch(
     body[8..12].copy_from_slice(&count.to_be_bytes());
     (
         StatusCode::OK,
-        [("content-type", "application/vnd.hashtree.blob-batch.v1+octet-stream")],
+        [(
+            "content-type",
+            "application/vnd.hashtree.blob-batch.v1+octet-stream",
+        )],
         body,
     )
         .into_response()
@@ -387,7 +393,14 @@ async fn sync_end_to_end_verifies_via_blob_batch_and_publishes_kind_30064_quorum
     let author = Keys::generate();
     let publisher = Keys::generate();
     let keys_file = dir.path().join("publisher.keys");
-    std::fs::write(&keys_file, format!("{} publisher\n", publisher.secret_key().to_bech32().unwrap())).unwrap();
+    std::fs::write(
+        &keys_file,
+        format!(
+            "{} publisher\n",
+            publisher.secret_key().to_bech32().unwrap()
+        ),
+    )
+    .unwrap();
 
     let now = unix_now_secs();
     let mut note_ids = Vec::new();
@@ -427,7 +440,11 @@ async fn sync_end_to_end_verifies_via_blob_batch_and_publishes_kind_30064_quorum
     assert_eq!(summary.events_indexed, 12);
     let root_text = summary.root.as_deref().expect("root committed");
     let verify = summary.last_verify.as_ref().expect("verify report");
-    assert!(verify.batch_requests >= 1, "expected POST /blob/batch usage, got {:?}", verify);
+    assert!(
+        verify.batch_requests >= 1,
+        "expected POST /blob/batch usage, got {:?}",
+        verify
+    );
     assert!(server.state.batch_requests.load(Ordering::Relaxed) >= 1);
 
     let published = summary.last_published.as_ref().expect("published head");
@@ -439,28 +456,54 @@ async fn sync_end_to_end_verifies_via_blob_batch_and_publishes_kind_30064_quorum
         let roots: Vec<Event> = relay
             .stored_events()
             .into_iter()
-            .filter(|ev| ev.kind.as_u16() == HASHTREE_ROOT_KIND as u16 && ev.pubkey == publisher.public_key())
+            .filter(|ev| {
+                ev.kind.as_u16() == HASHTREE_ROOT_KIND as u16 && ev.pubkey == publisher.public_key()
+            })
             .collect();
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].id.to_hex(), published.event_id);
-        assert!(roots[0].tags.iter().any(|t| t.as_slice() == ["d", "nostr-event-index"]));
-        assert!(roots[0].tags.iter().any(|t| t.as_slice() == ["l", "hashtree"]));
-        assert!(roots[0].tags.iter().any(|t| t.as_slice().first().map(String::as_str) == Some("hash")));
+        assert!(roots[0]
+            .tags
+            .iter()
+            .any(|t| t.as_slice() == ["d", "nostr-event-index"]));
+        assert!(roots[0]
+            .tags
+            .iter()
+            .any(|t| t.as_slice() == ["l", "hashtree"]));
+        assert!(roots[0]
+            .tags
+            .iter()
+            .any(|t| t.as_slice().first().map(String::as_str) == Some("hash")));
     }
 
     // Verify indexed contents directly from local store.
     let event_store = NostrEventStore::new(store.store_arc());
     let root_cid = crate::app::nostr_index::parse_root_text(root_text).unwrap();
     for id in &note_ids {
-        assert!(event_store.get_by_id(Some(&root_cid), id).await.unwrap().is_some());
+        assert!(event_store
+            .get_by_id(Some(&root_cid), id)
+            .await
+            .unwrap()
+            .is_some());
     }
-    assert!(event_store.get_by_id(Some(&root_cid), &new_profile.id.to_hex()).await.unwrap().is_some());
-    assert!(event_store.get_by_id(Some(&root_cid), &old_profile.id.to_hex()).await.unwrap().is_none());
+    assert!(event_store
+        .get_by_id(Some(&root_cid), &new_profile.id.to_hex())
+        .await
+        .unwrap()
+        .is_some());
+    assert!(event_store
+        .get_by_id(Some(&root_cid), &old_profile.id.to_hex())
+        .await
+        .unwrap()
+        .is_none());
 
     // Verify durable files written cleanly.
     let latest_txt = std::fs::read_to_string(data_dir.join("nostr-index/latest-root.txt")).unwrap();
     assert_eq!(latest_txt.trim(), root_text);
-    let saved: SyncState = serde_json::from_slice(&std::fs::read(data_dir.join("nostr-index/sync-state.json")).unwrap()).unwrap();
+    let saved: SyncState = serde_json::from_slice(
+        &std::fs::read(data_dir.join("nostr-index/sync-state.json")).unwrap(),
+    )
+    .unwrap();
     assert_eq!(saved.root.as_deref(), Some(root_text));
     assert_eq!(saved.commits, 1);
 }
@@ -507,14 +550,25 @@ async fn sync_resumes_and_streams_live_events_monotonically() {
     let s2 = s2_res.expect("pass 2 live sync");
     assert_eq!(s2.commits, 2);
     let pub2 = s2.last_published.expect("pub2");
-    assert!(pub2.created_at > pub1.created_at, "expected strictly monotonic created_at");
+    assert!(
+        pub2.created_at > pub1.created_at,
+        "expected strictly monotonic created_at"
+    );
     assert_ne!(pub2.event_id, pub1.event_id);
 
     let store = HashtreeStore::new(&data_dir).unwrap();
     let event_store = NostrEventStore::new(store.store_arc());
     let root2 = crate::app::nostr_index::parse_root_text(s2.root.as_deref().unwrap()).unwrap();
-    assert!(event_store.get_by_id(Some(&root2), &ev1.id.to_hex()).await.unwrap().is_some());
-    assert!(event_store.get_by_id(Some(&root2), &ev2_id).await.unwrap().is_some());
+    assert!(event_store
+        .get_by_id(Some(&root2), &ev1.id.to_hex())
+        .await
+        .unwrap()
+        .is_some());
+    assert!(event_store
+        .get_by_id(Some(&root2), &ev2_id)
+        .await
+        .unwrap()
+        .is_some());
 }
 
 #[tokio::test]
@@ -539,8 +593,14 @@ async fn sync_author_allowlist_and_durable_filter_enforce_policy() {
     .unwrap();
     let parsed = AuthorAllowlist::load(&authors_file).unwrap();
     assert_eq!(parsed.ordered_hex.len(), 2);
-    assert_eq!(parsed.distance_hex(&allowed_plain.public_key().to_hex()), None);
-    assert_eq!(parsed.distance_hex(&allowed_tsv.public_key().to_hex()), Some(2));
+    assert_eq!(
+        parsed.distance_hex(&allowed_plain.public_key().to_hex()),
+        None
+    );
+    assert_eq!(
+        parsed.distance_hex(&allowed_tsv.public_key().to_hex()),
+        Some(2)
+    );
 
     let mut limiter = super::live_buffer::LiveAuthorRateLimiter::new();
     let root_pk = [1u8; 32];
@@ -576,16 +636,34 @@ async fn sync_author_allowlist_and_durable_filter_enforce_policy() {
 
     let mut args = base_sync_args(vec![relay.url()]);
     args.authors_file = Some(authors_file);
-    let summary = run_inner(data_dir.clone(), args).await.expect("allowlist sync");
+    let summary = run_inner(data_dir.clone(), args)
+        .await
+        .expect("allowlist sync");
     assert_eq!(summary.events_indexed, 2);
 
     let store = HashtreeStore::new(&data_dir).unwrap();
     let event_store = NostrEventStore::new(store.store_arc());
     let root = crate::app::nostr_index::parse_root_text(summary.root.as_deref().unwrap()).unwrap();
-    assert!(event_store.get_by_id(Some(&root), &ok1.id.to_hex()).await.unwrap().is_some());
-    assert!(event_store.get_by_id(Some(&root), &ok2.id.to_hex()).await.unwrap().is_some());
-    assert!(event_store.get_by_id(Some(&root), &dropped_author.id.to_hex()).await.unwrap().is_none());
-    assert!(event_store.get_by_id(Some(&root), &dropped_ephemeral.id.to_hex()).await.unwrap().is_none());
+    assert!(event_store
+        .get_by_id(Some(&root), &ok1.id.to_hex())
+        .await
+        .unwrap()
+        .is_some());
+    assert!(event_store
+        .get_by_id(Some(&root), &ok2.id.to_hex())
+        .await
+        .unwrap()
+        .is_some());
+    assert!(event_store
+        .get_by_id(Some(&root), &dropped_author.id.to_hex())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(event_store
+        .get_by_id(Some(&root), &dropped_ephemeral.id.to_hex())
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
@@ -604,7 +682,11 @@ async fn sync_verifier_rejects_tampered_batch_and_falls_back_on_405() {
 
     let now = unix_now_secs();
     for i in 0..4u64 {
-        relay.publish_event(sign_note(&author, &format!("verify note {i}"), now - 40 + i));
+        relay.publish_event(sign_note(
+            &author,
+            &format!("verify note {i}"),
+            now - 40 + i,
+        ));
     }
 
     // 1. Tampered batch payload MUST fail verification and MUST NOT sign/publish any root.
@@ -630,11 +712,17 @@ async fn sync_verifier_rejects_tampered_batch_and_falls_back_on_405() {
         .into_iter()
         .filter(|ev| ev.kind.as_u16() == HASHTREE_ROOT_KIND as u16)
         .collect();
-    assert!(published_roots.is_empty(), "tampered verification must never publish a root");
+    assert!(
+        published_roots.is_empty(),
+        "tampered verification must never publish a root"
+    );
 
     // 2. Plain Blossom 405 on /blob/batch MUST fall back cleanly to single GET and succeed!
     server.state.tamper_batch.store(false, Ordering::Relaxed);
-    server.state.unsupported_batch_405.store(true, Ordering::Relaxed);
+    server
+        .state
+        .unsupported_batch_405
+        .store(true, Ordering::Relaxed);
     server.state.batch_requests.store(0, Ordering::Relaxed);
     server.state.get_requests.store(0, Ordering::Relaxed);
 
@@ -760,7 +848,10 @@ fn cli_parses_nostr_index_sync_command() {
         panic!("expected nostr-index sync subcommand");
     };
     assert_eq!(options.relays, vec!["wss://relay.example"]);
-    assert_eq!(options.verify_endpoint.as_deref(), Some("https://cdn.example"));
+    assert_eq!(
+        options.verify_endpoint.as_deref(),
+        Some("https://cdn.example")
+    );
     assert_eq!(options.verify_sample_events, 64);
     assert_eq!(options.tree_name.as_deref(), Some("nostr-event-index"));
     assert_eq!(options.min_confirmed_relays, 2);
@@ -781,7 +872,11 @@ async fn sync_hydrates_quoted_post_and_profile_outside_allowlist_and_respects_sk
     let outsider = Keys::generate();
     let depth2_outsider = Keys::generate();
     let authors_file = dir.path().join("authors.txt");
-    std::fs::write(&authors_file, format!("{}\n", in_graph.public_key().to_hex())).unwrap();
+    std::fs::write(
+        &authors_file,
+        format!("{}\n", in_graph.public_key().to_hex()),
+    )
+    .unwrap();
 
     let now = unix_now_secs();
     let depth2_note = sign_note(&depth2_outsider, "depth 2 note", now - 5_000);
@@ -818,8 +913,16 @@ async fn sync_hydrates_quoted_post_and_profile_outside_allowlist_and_respects_sk
     let store = HashtreeStore::new(&data_dir).unwrap();
     let event_store = NostrEventStore::new(store.store_arc());
     let root = crate::app::nostr_index::parse_root_text(summary.root.as_deref().unwrap()).unwrap();
-    assert!(event_store.get_by_id(Some(&root), &primary_note.id.to_hex()).await.unwrap().is_some());
-    assert!(event_store.get_by_id(Some(&root), &quoted_note.id.to_hex()).await.unwrap().is_some());
+    assert!(event_store
+        .get_by_id(Some(&root), &primary_note.id.to_hex())
+        .await
+        .unwrap()
+        .is_some());
+    assert!(event_store
+        .get_by_id(Some(&root), &quoted_note.id.to_hex())
+        .await
+        .unwrap()
+        .is_some());
     assert!(event_store
         .get_replaceable(Some(&root), &outsider.public_key().to_hex(), 0)
         .await
@@ -994,10 +1097,7 @@ async fn publish_root_pointer_retries_transient_connection_reset_on_relay() {
     use tokio::net::{TcpListener, TcpStream};
 
     let backing_relay = TestRelay::start().await;
-    let backing_addr = backing_relay
-        .url()
-        .trim_start_matches("ws://")
-        .to_owned();
+    let backing_addr = backing_relay.url().trim_start_matches("ws://").to_owned();
 
     // Front proxy that drops the first connection immediately (simulating ECONNRESET),
     // then proxies subsequent connections transparently to `backing_relay`.
@@ -1031,15 +1131,9 @@ async fn publish_root_pointer_retries_transient_connection_reset_on_relay() {
         check_competing_head: true,
     };
 
-    let head = super::publisher::publish_root_pointer(
-        &publisher,
-        &cfg,
-        &cid,
-        "nhash1retry",
-        None,
-    )
-    .await
-    .expect("transient connection drops must be retried cleanly");
+    let head = super::publisher::publish_root_pointer(&publisher, &cfg, &cid, "nhash1retry", None)
+        .await
+        .expect("transient connection drops must be retried cleanly");
     assert_eq!(head.confirmed_relays.len(), 1);
     assert!(
         attempts.load(Ordering::SeqCst) >= 4,

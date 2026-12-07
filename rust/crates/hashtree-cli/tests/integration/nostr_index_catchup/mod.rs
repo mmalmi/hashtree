@@ -963,12 +963,14 @@ async fn catchup_relay_fetch_batch_size_fetches_multi_author_and_falls_back_on_s
     std::fs::write(temp.path().join("authors.txt"), authors_txt).unwrap();
 
     // First 4 authors have 1 note each (fits under page_size=5 in one batched REQ).
-    // Next 4 authors have 2 notes each (8 > page_size=5 -> triggers saturation fallback!).
+    // Next 4 authors have 3 notes each (12 total, 6 per bisected 2-author half >= page_size=5 ->
+    // saturates both the 4-author chunk and its bisected 2-author halves, triggering per-author fallback).
     let mut all_events = Vec::new();
     for (idx, author) in authors.iter().enumerate() {
-        all_events.push(event(author, 20 + idx as u64 * 2, &format!("a-{idx}-0")));
+        all_events.push(event(author, 20 + idx as u64 * 3, &format!("a-{idx}-0")));
         if idx >= 4 {
-            all_events.push(event(author, 21 + idx as u64 * 2, &format!("a-{idx}-1")));
+            all_events.push(event(author, 21 + idx as u64 * 3, &format!("a-{idx}-1")));
+            all_events.push(event(author, 22 + idx as u64 * 3, &format!("a-{idx}-2")));
         }
     }
 

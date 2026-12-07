@@ -236,13 +236,7 @@ async fn fetch_catchup_author_with_coverage_parallel_inner<S: CatchupSource>(
             }
             let res = if cap_on_budget {
                 fetch_catchup_author_capped(
-                    source,
-                    &single,
-                    author,
-                    since,
-                    until,
-                    max_events,
-                    max_bytes,
+                    source, &single, author, since, until, max_events, max_bytes,
                 )
                 .await
             } else {
@@ -507,7 +501,10 @@ mod tests {
         let capped = cap_author_events(events, 4, 1024 * 1024);
         let ids: Vec<String> = capped.iter().map(|e| e.id.clone()).collect();
         assert_eq!(capped.len(), 4);
-        assert!(ids.contains(&format!("{:064x}", 2)), "latest kind 0 retained");
+        assert!(
+            ids.contains(&format!("{:064x}", 2)),
+            "latest kind 0 retained"
+        );
         assert!(ids.contains(&format!("{:064x}", 3)), "kind 3 retained");
         assert!(ids.contains(&format!("{:064x}", 7)), "newest note retained");
         assert!(

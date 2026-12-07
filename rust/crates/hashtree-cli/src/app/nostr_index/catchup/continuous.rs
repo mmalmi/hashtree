@@ -4,8 +4,8 @@
 use std::collections::{BTreeSet, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use tokio::sync::watch;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 use anyhow::{bail, Context, Result};
 use hashtree_cli::HashtreeStore;
@@ -275,7 +275,10 @@ impl ContinuousRuntime {
         if let Some(endpoint) = &args.verify_endpoint {
             let _ = HttpVerifyStore::new(endpoint)?;
         }
-        let canary_ids = load_canaries(&args.verify_canary_ids, args.verify_canaries_file.as_deref())?;
+        let canary_ids = load_canaries(
+            &args.verify_canary_ids,
+            args.verify_canaries_file.as_deref(),
+        )?;
 
         let publish_setup = if let Some(tree_name) = &args.tree_name {
             if tree_name.trim().is_empty() {
@@ -766,7 +769,12 @@ mod tests {
             .sign_with_keys(&in_graph)
             .unwrap();
         let seed_root = event_store
-            .build(None, [hashtree_nostr::stored_event_from_nostr_sdk_event(&seed_note)])
+            .build(
+                None,
+                [hashtree_nostr::stored_event_from_nostr_sdk_event(
+                    &seed_note,
+                )],
+            )
             .await
             .unwrap()
             .expect("seed root");
@@ -816,20 +824,22 @@ mod tests {
                         let filters = &arr[2..];
                         for ev in events.iter() {
                             let matched = filters.iter().any(|f| {
-                                let ids_ok = f.get("ids").and_then(|v| v.as_array()).is_none_or(
-                                    |ids| ids.iter().any(|x| x.as_str() == Some(ev.id.to_hex().as_str())),
-                                );
-                                let authors_ok = f
-                                    .get("authors")
-                                    .and_then(|v| v.as_array())
-                                    .is_none_or(|a| {
-                                        a.iter().any(|x| x.as_str() == Some(ev.pubkey.to_hex().as_str()))
+                                let ids_ok =
+                                    f.get("ids").and_then(|v| v.as_array()).is_none_or(|ids| {
+                                        ids.iter()
+                                            .any(|x| x.as_str() == Some(ev.id.to_hex().as_str()))
                                     });
-                                let kinds_ok = f
-                                    .get("kinds")
-                                    .and_then(|v| v.as_array())
-                                    .is_none_or(|k| {
-                                        k.iter().any(|x| x.as_u64() == Some(u64::from(ev.kind.as_u16())))
+                                let authors_ok =
+                                    f.get("authors").and_then(|v| v.as_array()).is_none_or(|a| {
+                                        a.iter().any(|x| {
+                                            x.as_str() == Some(ev.pubkey.to_hex().as_str())
+                                        })
+                                    });
+                                let kinds_ok =
+                                    f.get("kinds").and_then(|v| v.as_array()).is_none_or(|k| {
+                                        k.iter().any(|x| {
+                                            x.as_u64() == Some(u64::from(ev.kind.as_u16()))
+                                        })
                                     });
                                 let since_ok = f
                                     .get("since")
@@ -854,7 +864,11 @@ mod tests {
         });
 
         let authors_file = dir.path().join("live-authors.txt");
-        std::fs::write(&authors_file, format!("{}\n", in_graph.public_key().to_hex())).unwrap();
+        std::fs::write(
+            &authors_file,
+            format!("{}\n", in_graph.public_key().to_hex()),
+        )
+        .unwrap();
 
         let args = ContinuousPublishArgs {
             live_relays: vec![relay_url.clone()],

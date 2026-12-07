@@ -31,7 +31,9 @@ mod tests;
 use hydrate::{
     HydrateConfig, ReferenceHydrator, DEFAULT_HYDRATE_MAX_TARGETS, DEFAULT_HYDRATE_TIMEOUT_SECS,
 };
-use live_buffer::{unix_now_secs, AuthorAllowlist, IntakeSignal, LiveRelayIntake, LiveSubscriptionConfig};
+use live_buffer::{
+    unix_now_secs, AuthorAllowlist, IntakeSignal, LiveRelayIntake, LiveSubscriptionConfig,
+};
 use publisher::{load_publisher_keys, publish_root_pointer, PublishConfig, PublishedHead};
 use verifier::{verify_published_root, VerifyReport};
 
@@ -262,10 +264,7 @@ fn resolve_initial_state(
         bail!("no existing index root found; pass --root <nhash> or --allow-empty-start");
     }
 
-    let root_text = explicit_or_latest
-        .as_ref()
-        .map(cid_to_nhash)
-        .transpose()?;
+    let root_text = explicit_or_latest.as_ref().map(cid_to_nhash).transpose()?;
     let default_since = args.since.unwrap_or_else(|| now_secs.saturating_sub(3600));
     let state = SyncState {
         version: SYNC_STATE_VERSION,
@@ -402,7 +401,8 @@ async fn run_with_store(
         .clone()
         .unwrap_or_else(|| index_dir.join(DEFAULT_SYNC_STATE_FILE));
     let now_secs = unix_now_secs();
-    let (mut state, mut current_root) = resolve_initial_state(&data_dir, &state_file, &args, now_secs)?;
+    let (mut state, mut current_root) =
+        resolve_initial_state(&data_dir, &state_file, &args, now_secs)?;
 
     let backing_store = Arc::new(
         CatchupBackingStore::open(
@@ -437,7 +437,11 @@ async fn run_with_store(
     let resume_since = args
         .since
         .filter(|_| state.commits == 0)
-        .unwrap_or_else(|| state.last_event_created_at.saturating_sub(args.overlap_secs));
+        .unwrap_or_else(|| {
+            state
+                .last_event_created_at
+                .saturating_sub(args.overlap_secs)
+        });
 
     let mut intake = LiveRelayIntake::start(LiveSubscriptionConfig {
         relays: relays.clone(),
@@ -496,9 +500,7 @@ async fn run_with_store(
     };
 
     loop {
-        let should_stop_for_commits = args
-            .max_commits
-            .is_some_and(|max| commits_this_run >= max);
+        let should_stop_for_commits = args.max_commits.is_some_and(|max| commits_this_run >= max);
         if should_stop_for_commits {
             break;
         }
@@ -577,9 +579,7 @@ async fn run_with_store(
         }
     }
 
-    let hit_commit_limit = args
-        .max_commits
-        .is_some_and(|max| commits_this_run >= max);
+    let hit_commit_limit = args.max_commits.is_some_and(|max| commits_this_run >= max);
     if !hit_commit_limit {
         // Drain any already-queued events before shutting down intake.
         while let Ok(sig) = intake.rx.try_recv() {

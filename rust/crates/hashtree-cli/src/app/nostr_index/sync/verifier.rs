@@ -120,9 +120,7 @@ impl HttpVerifyInner {
             let bytes = match resp.bytes().await {
                 Ok(bytes) => bytes,
                 Err(err) => {
-                    last_err = Some(StoreError::Other(format!(
-                        "read GET {hex}.bin body: {err}"
-                    )));
+                    last_err = Some(StoreError::Other(format!("read GET {hex}.bin body: {err}")));
                     continue;
                 }
             };
@@ -213,9 +211,8 @@ impl HttpVerifyInner {
                 {
                     Ok(resp) => resp,
                     Err(err) => {
-                        last_err = Some(StoreError::Other(format!(
-                            "POST /blob/batch failed: {err}"
-                        )));
+                        last_err =
+                            Some(StoreError::Other(format!("POST /blob/batch failed: {err}")));
                         continue;
                     }
                 };
@@ -246,9 +243,7 @@ impl HttpVerifyInner {
                         break;
                     }
                     Err(err) => {
-                        last_err = Some(StoreError::Other(format!(
-                            "read /blob/batch body: {err}"
-                        )));
+                        last_err = Some(StoreError::Other(format!("read /blob/batch body: {err}")));
                         continue;
                     }
                 }
@@ -264,9 +259,8 @@ impl HttpVerifyInner {
             let body = match batch_body {
                 Some(body) => body,
                 None => {
-                    return Err(last_err.unwrap_or_else(|| {
-                        StoreError::Other("POST /blob/batch failed".into())
-                    }))
+                    return Err(last_err
+                        .unwrap_or_else(|| StoreError::Other("POST /blob/batch failed".into())))
                 }
             };
             self.record_bytes(body.len())?;
@@ -491,7 +485,8 @@ pub(in crate::app::nostr_index) async fn verify_published_root<S: Store>(
 
     // 2. Sample newly committed events and determine expected disposition locally.
     let sampled = select_sample_events(committed_events, candidate_root_text, sample_limit);
-    let mut expected_reads: Vec<(String, bool)> = Vec::with_capacity(sampled.len() + canary_ids.len());
+    let mut expected_reads: Vec<(String, bool)> =
+        Vec::with_capacity(sampled.len() + canary_ids.len());
     let mut seen_ids = HashSet::new();
     for event in &sampled {
         if !seen_ids.insert(event.id.clone()) {
@@ -530,8 +525,9 @@ pub(in crate::app::nostr_index) async fn verify_published_root<S: Store>(
                         if event.id != event_id {
                             bail!("public HTTP returned mismatched event id");
                         }
-                        VerifiedStoredNostrEvent::try_from(event)
-                            .map_err(|err| anyhow!("public HTTP event failed verification: {err}"))?;
+                        VerifiedStoredNostrEvent::try_from(event).map_err(|err| {
+                            anyhow!("public HTTP event failed verification: {err}")
+                        })?;
                         Ok(())
                     }
                     (true, None) => bail!("public HTTP missing committed event {event_id}"),
