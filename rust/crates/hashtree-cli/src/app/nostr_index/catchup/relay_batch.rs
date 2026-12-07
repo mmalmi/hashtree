@@ -29,7 +29,7 @@ use tokio::task::JoinSet;
 use super::relay::RelaySource;
 
 const MAX_WORKERS_PER_RELAY: usize = 12;
-const MAX_PREFETCH_CHUNKS_AHEAD: usize = 24;
+const MAX_PREFETCH_CHUNKS_AHEAD: usize = 40;
 const MAX_BATCH_PAGES: usize = 6;
 const MIN_BISECT_CHUNK_AUTHORS: usize = 4;
 

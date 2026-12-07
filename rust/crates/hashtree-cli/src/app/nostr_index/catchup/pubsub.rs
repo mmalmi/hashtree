@@ -114,6 +114,26 @@ impl Runtime {
         }
     }
 
+    /// Returns true when the FIPS endpoint currently knows of at least one
+    /// connected peer or distinct local service that could answer a pubsub query.
+    pub async fn has_available_peers(&self) -> bool {
+        let self_pubkey = self.endpoint.native_endpoint.pubkey_bytes();
+        if let Ok(peers) = self.endpoint.native_endpoint.peers().await {
+            if !peers.is_empty() {
+                return true;
+            }
+        }
+        if let Ok(adverts) = self.endpoint.native_endpoint.local_instance_advertisements() {
+            if adverts
+                .iter()
+                .any(|advert| advert.identity.pubkey_bytes() != self_pubkey)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub async fn shutdown(&self) {
         self.client.shutdown_shared().await;
         let _ = self.endpoint.native_endpoint.shutdown().await;

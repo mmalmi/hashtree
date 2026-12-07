@@ -332,7 +332,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     let relay_fetch_batch_size = usize::from(args.relay_fetch_batch_size);
     let pubsub_runtime = if state.next_author < overall_end {
         match pubsub::Runtime::start(&config, &policy.relays, pubsub_timeout).await {
-            Ok(runtime) => Some(runtime),
+            Ok(runtime) => Some(Arc::new(runtime)),
             Err(error) => {
                 tracing::warn!(%error, "P2P intake unavailable; continuing relay catch-up");
                 None
@@ -345,29 +345,39 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     let compact_max_depth = usize::from(args.compact_max_depth);
     let mut compacted_this_run = false;
     let publish_window = continuous.as_ref().and_then(|rt| rt.publish_window());
+    let initial_first_author = state.next_author;
 
+    // Keep one relay batch prefetcher alive across continuous publish windows so
+    // TLS connections stay warm and window N+1 prefetches while window N commits,
+    // verifies, and publishes.
+    let relay_batch_prefetcher = if relay_fetch_batch_size > 1 && state.next_author < overall_end {
+        let timeout_secs = policy.fetch_timeout_secs;
+        let max_bytes = policy.max_bytes_per_author;
+        Some(relay_batch::RelayBatchPrefetcher::start(
+            policy.clone(),
+            run_sources.clone(),
+            authors.clone(),
+            state.next_author..overall_end,
+            pass_since,
+            pass_until,
+            relay_fetch_batch_size,
+            move || relay::RelaySource::new(timeout_secs, max_bytes),
+        ))
+    } else {
+        None
+    };
+    let relay_batch_handle = relay_batch_prefetcher.as_ref().map(|p| p.handle());
+
+    let window_loop_result: Result<(
+        hashtree_core::Cid,
+        CatchupState,
+        Option<continuous::ContinuousRuntime>,
+    )> = async {
     while state.next_author < overall_end && !*shutdown_rx.borrow() {
         let window_start = state.next_author;
         let end = publish_window
             .map(|step| state.next_author.saturating_add(step).min(overall_end))
             .unwrap_or(overall_end);
-        let relay_batch_prefetcher = if relay_fetch_batch_size > 1 && state.next_author < end {
-            let timeout_secs = policy.fetch_timeout_secs;
-            let max_bytes = policy.max_bytes_per_author;
-            Some(relay_batch::RelayBatchPrefetcher::start(
-                policy.clone(),
-                run_sources.clone(),
-                authors.clone(),
-                state.next_author..end,
-                pass_since,
-                pass_until,
-                relay_fetch_batch_size,
-                move || relay::RelaySource::new(timeout_secs, max_bytes),
-            ))
-        } else {
-            None
-        };
-        let relay_batch_handle = relay_batch_prefetcher.as_ref().map(|p| p.handle());
         let outbox_session = if args.author_write_relays > 0 && state.next_author < end {
             outbox::OutboxSession::discover(
                 &policy.relays,
@@ -403,7 +413,6 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                 }
             })
             .collect();
-        let first_author = state.next_author;
         let pipeline_result = pipeline::run(
             sources,
             state.next_author..end,
@@ -411,10 +420,10 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                 let authors = authors.clone();
                 let policy = policy.clone();
                 let run_sources = run_sources.clone();
-                let pubsub_client = pubsub_runtime.as_ref().map(|runtime| runtime.client.clone());
+                let pubsub_runtime = pubsub_runtime.clone();
                 let outbox_session = outbox_session.clone();
                 let relay_batch_handle = relay_batch_handle.clone();
-                let post_relay_peer_grace = if ordinal == first_author {
+                let post_relay_peer_grace = if ordinal == initial_first_author {
                     pubsub_timeout
                 } else {
                     std::time::Duration::from_millis(250)
@@ -440,17 +449,20 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                             }
                         };
                         let peer_fetch = async {
-                            match pubsub_client.as_ref() {
-                                Some(client) => {
-                                    pubsub::query(
-                                        client.as_ref(),
-                                        filter.clone(),
-                                        pubsub_timeout + std::time::Duration::from_millis(100),
-                                    )
-                                    .await
-                                }
-                                None => None,
+                            let Some(runtime) = pubsub_runtime.as_ref() else {
+                                return None;
+                            };
+                            if ordinal != initial_first_author
+                                && !runtime.has_available_peers().await
+                            {
+                                return None;
                             }
+                            pubsub::query(
+                                runtime.client.as_ref(),
+                                filter.clone(),
+                                pubsub_timeout + std::time::Duration::from_millis(100),
+                            )
+                            .await
                         };
                         tokio::pin!(peer_fetch);
                         // Run P2P intake alongside relays; allow the configured pubsub
@@ -836,9 +848,6 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
             },
         )
         .await;
-        if let Some(prefetcher) = relay_batch_prefetcher {
-            prefetcher.shutdown().await;
-        }
         if let Some(outbox) = outbox_session.as_ref() {
             outbox.log_summary();
         }
@@ -903,10 +912,17 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
             break;
         }
     }
+    Ok((root, state, continuous))
+    }
+    .await;
 
+    if let Some(prefetcher) = relay_batch_prefetcher {
+        prefetcher.shutdown().await;
+    }
     if let Some(runtime) = pubsub_runtime {
         runtime.shutdown().await;
     }
+    let (mut root, mut state, mut continuous) = window_loop_result?;
 
     if state.complete() && args.max_authors_per_run.is_none() && !*shutdown_rx.borrow() {
         if let Some(rt) = continuous.as_mut() {
