@@ -735,7 +735,11 @@ impl HashtreeStore {
                 .map_err(|e| anyhow::anyhow!("Failed to get protected tree node: {}", e))?;
             if let Some(node) = node {
                 for link in &node.links {
-                    stack.push((link.to_cid(), false));
+                    if link.link_type == LinkType::Blob {
+                        hashes.insert(link.hash);
+                    } else {
+                        stack.push((link.to_cid(), false));
+                    }
                 }
             } else if is_root && require_tree_root {
                 anyhow::bail!(
@@ -2281,6 +2285,67 @@ impl HashtreeStore {
         }
         self.tree_meta.delete(&mut wtxn, root.hash.as_slice())?;
         self.pins.delete(&mut wtxn, root.hash.as_slice())?;
+        wtxn.commit()?;
+        Ok(removed_edges)
+    }
+
+    /// Unpin and clear `tree_meta` + `blob_trees` rows for a batch of tree roots
+    /// via one linear chunked scan over `blob_trees`, without deleting blobs or
+    /// walking every historical DAG from blob storage.
+    pub fn unpin_and_unindex_trees_bulk(&self, roots: &[Hash]) -> Result<usize> {
+        if roots.is_empty() {
+            return Ok(0);
+        }
+        const CHUNK_KEYS: usize = 250_000;
+        let target_roots: HashSet<Hash> = roots.iter().copied().collect();
+        let mut removed_edges = 0usize;
+        let mut resume_after: Option<[u8; 64]> = None;
+
+        loop {
+            let mut batch: Vec<[u8; 64]> = Vec::new();
+            let mut hit_limit = false;
+            {
+                let rtxn = self.env.read_txn()?;
+                let start_bound = match resume_after.as_ref() {
+                    Some(start) => std::ops::Bound::Excluded(start.as_slice()),
+                    None => std::ops::Bound::Unbounded,
+                };
+                let iter = self
+                    .blob_trees
+                    .range(&rtxn, &(start_bound, std::ops::Bound::Unbounded))?;
+                for item in iter {
+                    let (key, _) = item?;
+                    if key.len() == 64 && target_roots.contains(&key[32..64]) {
+                        let mut owned = [0u8; 64];
+                        owned.copy_from_slice(key);
+                        batch.push(owned);
+                        if batch.len() >= CHUNK_KEYS {
+                            resume_after = Some(owned);
+                            hit_limit = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                let mut wtxn = self.env.write_txn()?;
+                for key in &batch {
+                    if self.blob_trees.delete(&mut wtxn, &key[..])? {
+                        removed_edges += 1;
+                    }
+                }
+                wtxn.commit()?;
+            }
+            if !hit_limit {
+                break;
+            }
+        }
+
+        let mut wtxn = self.env.write_txn()?;
+        for root_hash in &target_roots {
+            self.tree_meta.delete(&mut wtxn, root_hash.as_slice())?;
+            self.pins.delete(&mut wtxn, root_hash.as_slice())?;
+        }
         wtxn.commit()?;
         Ok(removed_edges)
     }

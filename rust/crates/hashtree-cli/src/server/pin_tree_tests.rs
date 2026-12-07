@@ -390,6 +390,38 @@ async fn pin_tree_ref_key_replaces_superseded_pin_and_unpin_tree_clears_metadata
     assert!(!store.is_pinned(&root_2.hash)?);
     assert!(store.get_tree_meta(&root_2.hash)?.is_none());
 
+    // Bulk POST /api/unpin-trees clears multiple pinned roots in one linear scan
+    // while leaving unrelated pinned roots intact.
+    let p1 = client
+        .post(format!("http://127.0.0.1:{port}/api/pin-tree"))
+        .basic_auth("test-user", Some("test-password"))
+        .json(&json!({ "nhash": nhash_1 }))
+        .send()
+        .await?;
+    assert_eq!(p1.status(), reqwest::StatusCode::OK);
+    let p2 = client
+        .post(format!("http://127.0.0.1:{port}/api/pin-tree"))
+        .basic_auth("test-user", Some("test-password"))
+        .json(&json!({ "nhash": nhash_2 }))
+        .send()
+        .await?;
+    assert_eq!(p2.status(), reqwest::StatusCode::OK);
+    let bulk = client
+        .post(format!("http://127.0.0.1:{port}/api/unpin-trees"))
+        .basic_auth("test-user", Some("test-password"))
+        .json(&json!({ "nhashes": [nhash_1] }))
+        .send()
+        .await?;
+    assert_eq!(bulk.status(), reqwest::StatusCode::OK);
+    let bulk_body: serde_json::Value = bulk.json().await?;
+    assert_eq!(bulk_body["success"], true);
+    assert_eq!(bulk_body["trees"], 1);
+    assert_eq!(bulk_body["removed_edges"], 3);
+    assert!(!store.is_pinned(&root_1.hash)?);
+    assert!(store.get_tree_meta(&root_1.hash)?.is_none());
+    assert!(store.is_pinned(&root_2.hash)?);
+    assert!(store.get_tree_meta(&root_2.hash)?.is_some());
+
     handle.abort();
     Ok(())
 }

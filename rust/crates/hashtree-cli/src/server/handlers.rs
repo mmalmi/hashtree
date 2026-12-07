@@ -2376,6 +2376,81 @@ pub async fn unpin_tree(
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct UnpinTreesRequest {
+    nhashes: Vec<String>,
+}
+
+/// Bulk-unpin trees and clear their metadata (`pins`, `tree_meta`, `blob_trees`)
+/// in a single linear metadata scan without deleting stored blobs.
+/// Mounted only below strict configured Basic auth.
+pub async fn unpin_trees(
+    State(state): State<AppState>,
+    Json(request): Json<UnpinTreesRequest>,
+) -> Response<Body> {
+    if request.nhashes.is_empty() || request.nhashes.len() > 10_000 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"success": false, "error": "nhashes must contain 1..=10000 items"})),
+        )
+            .into_response();
+    }
+    let mut roots = Vec::with_capacity(request.nhashes.len());
+    for raw in &request.nhashes {
+        let decoded = match nhash_decode(raw) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"success": false, "error": format!("invalid nhash: {error}")})),
+                )
+                    .into_response();
+            }
+        };
+        let canonical = match nhash_encode_full(&decoded) {
+            Ok(canonical) => canonical,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"success": false, "error": format!("invalid nhash: {error}")})),
+                )
+                    .into_response();
+            }
+        };
+        if canonical != *raw {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"success": false, "error": "nhash must use canonical encoding"})),
+            )
+                .into_response();
+        }
+        roots.push(decoded.hash);
+    }
+    let count = roots.len();
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.unpin_and_unindex_trees_bulk(&roots)).await {
+        Ok(Ok(removed_edges)) => (
+            StatusCode::OK,
+            Json(json!({
+                "success": true,
+                "trees": count,
+                "removed_edges": removed_edges,
+            })),
+        )
+            .into_response(),
+        Ok(Err(error)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"success": false, "error": error.to_string()})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"success": false, "error": format!("bulk unpin worker failed: {error}")})),
+        )
+            .into_response(),
+    }
+}
+
 pub async fn unpin_cid(
     State(state): State<AppState>,
     Path(cid): Path<String>,
