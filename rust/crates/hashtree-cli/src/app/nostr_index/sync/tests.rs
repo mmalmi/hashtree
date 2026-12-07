@@ -986,3 +986,65 @@ async fn publish_root_pointer_refuses_mismatched_key_or_mixed_competing_head() {
         "expected competing signed head error, got: {err:#}"
     );
 }
+
+#[tokio::test]
+async fn publish_root_pointer_retries_transient_connection_reset_on_relay() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::copy_bidirectional;
+    use tokio::net::{TcpListener, TcpStream};
+
+    let backing_relay = TestRelay::start().await;
+    let backing_addr = backing_relay
+        .url()
+        .trim_start_matches("ws://")
+        .to_owned();
+
+    // Front proxy that drops the first connection immediately (simulating ECONNRESET),
+    // then proxies subsequent connections transparently to `backing_relay`.
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("ws://{}", proxy.local_addr().unwrap());
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_bg = Arc::clone(&attempts);
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((mut client, _)) = proxy.accept().await {
+            let n = attempts_bg.fetch_add(1, Ordering::SeqCst);
+            if n == 0 || n == 2 {
+                // Drop connection #0 (during head query) and #2 (during EVENT publish).
+                drop(client);
+                continue;
+            }
+            let addr = backing_addr.clone();
+            tokio::spawn(async move {
+                if let Ok(mut upstream) = TcpStream::connect(&addr).await {
+                    let _ = copy_bidirectional(&mut client, &mut upstream).await;
+                }
+            });
+        }
+    });
+
+    let publisher = Keys::generate();
+    let cid = hashtree_core::Cid::public([0x77u8; 32]);
+    let cfg = super::publisher::PublishConfig {
+        tree_name: "retry-tree".into(),
+        relays: vec![proxy_url],
+        min_confirmed_relays: 1,
+        check_competing_head: true,
+    };
+
+    let head = super::publisher::publish_root_pointer(
+        &publisher,
+        &cfg,
+        &cid,
+        "nhash1retry",
+        None,
+    )
+    .await
+    .expect("transient connection drops must be retried cleanly");
+    assert_eq!(head.confirmed_relays.len(), 1);
+    assert!(
+        attempts.load(Ordering::SeqCst) >= 4,
+        "expected dropped connections to trigger retries, got {} attempts",
+        attempts.load(Ordering::SeqCst)
+    );
+    proxy_task.abort();
+}

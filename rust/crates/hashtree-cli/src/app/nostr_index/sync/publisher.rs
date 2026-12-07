@@ -15,6 +15,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 const LEGACY_ROOT_KIND: u16 = 30_078;
 const RELAY_OP_TIMEOUT: Duration = Duration::from_secs(20);
+const RELAY_TRANSPORT_RETRY_BACKOFF_MS: [u64; 3] = [0, 500, 1_500];
 const CONFIRM_READBACK_BACKOFF_MS: [u64; 6] = [0, 300, 600, 1_000, 1_500, 2_000];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -161,6 +162,28 @@ fn is_valid_head_for(event: &Event, pubkey: &PublicKey, tree_name: &str) -> bool
     d_count == 1 && d_matches && event.verify().is_ok()
 }
 
+async fn connect_publish_relay(
+    relay: &str,
+) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>>
+{
+    let mut last_err = None;
+    for delay_ms in RELAY_TRANSPORT_RETRY_BACKOFF_MS {
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        match tokio_tungstenite::connect_async(relay).await {
+            Ok((ws, _)) => return Ok(ws),
+            Err(err) => {
+                last_err = Some(
+                    anyhow::Error::new(err)
+                        .context(format!("connect publish relay {relay}")),
+                );
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("connect publish relay {relay} failed")))
+}
+
 async fn query_relay_heads(
     relay: &str,
     pubkey: PublicKey,
@@ -181,9 +204,7 @@ async fn query_relay_heads(
     let close = serde_json::json!(["CLOSE", &sub_id]).to_string();
 
     let fut = async {
-        let (mut ws, _) = tokio_tungstenite::connect_async(relay)
-            .await
-            .with_context(|| format!("connect publish relay {relay}"))?;
+        let mut ws = connect_publish_relay(relay).await?;
         ws.send(Message::Text(req.into())).await?;
         let mut heads = Vec::new();
         while let Some(msg) = ws.next().await {
@@ -219,6 +240,140 @@ async fn query_relay_heads(
         .map_err(|_| anyhow!("query heads on {relay} timed out"))?
 }
 
+enum RelayConfirmError {
+    /// Non-retryable protocol/safety rejection (explicit `OK false` or newer competing head).
+    Fatal(anyhow::Error),
+    /// Transient transport/connection reset or premature close; safe to retry idempotently.
+    Transient(anyhow::Error),
+}
+
+async fn send_and_confirm_once(
+    relay: &str,
+    event: &Event,
+    expected_id: &str,
+    send_payload: &str,
+    pubkey: PublicKey,
+    tree_name: &str,
+) -> std::result::Result<(), RelayConfirmError> {
+    let (mut ws, _) = tokio_tungstenite::connect_async(relay)
+        .await
+        .with_context(|| format!("connect publish relay {relay}"))
+        .map_err(RelayConfirmError::Transient)?;
+    ws.send(Message::Text(send_payload.to_owned().into()))
+        .await
+        .map_err(|err| RelayConfirmError::Transient(err.into()))?;
+    let mut ok_result: Option<(bool, String)> = None;
+    while let Some(msg) = ws.next().await {
+        let msg = msg.map_err(|err| RelayConfirmError::Transient(err.into()))?;
+        if let Message::Text(text) = msg {
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            if val.get(0).and_then(|v| v.as_str()) == Some("OK")
+                && val.get(1).and_then(|v| v.as_str()) == Some(expected_id)
+            {
+                let accepted = val.get(2).and_then(|v| v.as_bool()) == Some(true);
+                let reason = val
+                    .get(3)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                ok_result = Some((accepted, reason));
+                break;
+            }
+        }
+    }
+    match ok_result {
+        Some((true, _)) => {}
+        Some((false, reason)) => {
+            let _ = ws.close(None).await;
+            return Err(RelayConfirmError::Fatal(anyhow!(
+                "relay rejected EVENT: {reason}"
+            )));
+        }
+        None => {
+            let _ = ws.close(None).await;
+            return Err(RelayConfirmError::Transient(anyhow!(
+                "relay closed before OK"
+            )));
+        }
+    }
+
+    // Read back the head from the same relay to confirm persistence and absence of a competing newer head.
+    // Retry briefly in case a relay has slight indexing lag immediately after OK.
+    let mut last_observed: Option<(String, u64)> = None;
+    for (attempt, delay_ms) in CONFIRM_READBACK_BACKOFF_MS.iter().copied().enumerate() {
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        let sub_id = format!("htree-confirm-{attempt}-{}", uuid::Uuid::new_v4().simple());
+        let req_payload = serde_json::json!([
+            "REQ",
+            &sub_id,
+            {
+                "authors": [pubkey.to_hex()],
+                "kinds": [HASHTREE_ROOT_KIND, LEGACY_ROOT_KIND],
+                "#d": [tree_name],
+            }
+        ])
+        .to_string();
+        let close_payload = serde_json::json!(["CLOSE", &sub_id]).to_string();
+        ws.send(Message::Text(req_payload.into()))
+            .await
+            .map_err(|err| RelayConfirmError::Transient(err.into()))?;
+        let mut observed = Vec::new();
+        while let Some(msg) = ws.next().await {
+            let msg = msg.map_err(|err| RelayConfirmError::Transient(err.into()))?;
+            if let Message::Text(text) = msg {
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                match val.get(0).and_then(|v| v.as_str()) {
+                    Some("EVENT")
+                        if val.get(1).and_then(|v| v.as_str()) == Some(sub_id.as_str()) =>
+                    {
+                        if let Some(ev_val) = val.get(2) {
+                            if let Ok(ev) = serde_json::from_value::<Event>(ev_val.clone()) {
+                                if is_valid_head_for(&ev, &pubkey, tree_name) {
+                                    observed.push(ev);
+                                }
+                            }
+                        }
+                    }
+                    Some("EOSE")
+                        if val.get(1).and_then(|v| v.as_str()) == Some(sub_id.as_str()) =>
+                    {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let _ = ws.send(Message::Text(close_payload.into())).await;
+        observed.sort_by(head_precedence_cmp);
+        if observed.first().is_some_and(|head| head.id == event.id) {
+            let _ = ws.close(None).await;
+            return Ok(());
+        }
+        if let Some(head) = observed.first() {
+            last_observed = Some((head.id.to_hex(), head.created_at.as_secs()));
+            if head.created_at > event.created_at {
+                let _ = ws.close(None).await;
+                return Err(RelayConfirmError::Fatal(anyhow!(
+                    "readback observed newer head {} (created_at={})",
+                    head.id.to_hex(),
+                    head.created_at.as_secs()
+                )));
+            }
+        }
+    }
+    let _ = ws.close(None).await;
+    Err(RelayConfirmError::Fatal(match last_observed {
+        Some((id, ts)) => anyhow!("readback stayed on head {id} (created_at={ts})"),
+        None => anyhow!("readback returned no matching head"),
+    }))
+}
+
 async fn send_and_confirm_on_relay(
     relay: &str,
     event: &Event,
@@ -229,114 +384,27 @@ async fn send_and_confirm_on_relay(
     let send_payload = serde_json::json!(["EVENT", event]).to_string();
 
     let fut = async {
-        let (mut ws, _) = tokio_tungstenite::connect_async(relay)
-            .await
-            .with_context(|| format!("connect publish relay {relay}"))?;
-        ws.send(Message::Text(send_payload.into())).await?;
-        let mut ok_result: Option<(bool, String)> = None;
-        while let Some(msg) = ws.next().await {
-            let msg = msg?;
-            if let Message::Text(text) = msg {
-                let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
-                    continue;
-                };
-                if val.get(0).and_then(|v| v.as_str()) == Some("OK")
-                    && val.get(1).and_then(|v| v.as_str()) == Some(expected_id.as_str())
-                {
-                    let accepted = val.get(2).and_then(|v| v.as_bool()) == Some(true);
-                    let reason = val
-                        .get(3)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_owned();
-                    ok_result = Some((accepted, reason));
-                    break;
-                }
-            }
-        }
-        match ok_result {
-            Some((true, _)) => {}
-            Some((false, reason)) => {
-                let _ = ws.close(None).await;
-                bail!("relay rejected EVENT: {reason}");
-            }
-            None => {
-                let _ = ws.close(None).await;
-                bail!("relay closed before OK");
-            }
-        }
-
-        // Read back the head from the same relay to confirm persistence and absence of a competing newer head.
-        // Retry briefly in case a relay has slight indexing lag immediately after OK.
-        let mut last_observed: Option<(String, u64)> = None;
-        for (attempt, delay_ms) in CONFIRM_READBACK_BACKOFF_MS.iter().copied().enumerate() {
+        let mut last_err = None;
+        for delay_ms in RELAY_TRANSPORT_RETRY_BACKOFF_MS {
             if delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
-            let sub_id = format!("htree-confirm-{attempt}-{}", uuid::Uuid::new_v4().simple());
-            let req_payload = serde_json::json!([
-                "REQ",
-                &sub_id,
-                {
-                    "authors": [pubkey.to_hex()],
-                    "kinds": [HASHTREE_ROOT_KIND, LEGACY_ROOT_KIND],
-                    "#d": [tree_name],
-                }
-            ])
-            .to_string();
-            let close_payload = serde_json::json!(["CLOSE", &sub_id]).to_string();
-            ws.send(Message::Text(req_payload.into())).await?;
-            let mut observed = Vec::new();
-            while let Some(msg) = ws.next().await {
-                let msg = msg?;
-                if let Message::Text(text) = msg {
-                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
-                        continue;
-                    };
-                    match val.get(0).and_then(|v| v.as_str()) {
-                        Some("EVENT")
-                            if val.get(1).and_then(|v| v.as_str()) == Some(sub_id.as_str()) =>
-                        {
-                            if let Some(ev_val) = val.get(2) {
-                                if let Ok(ev) = serde_json::from_value::<Event>(ev_val.clone()) {
-                                    if is_valid_head_for(&ev, &pubkey, tree_name) {
-                                        observed.push(ev);
-                                    }
-                                }
-                            }
-                        }
-                        Some("EOSE")
-                            if val.get(1).and_then(|v| v.as_str()) == Some(sub_id.as_str()) =>
-                        {
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            let _ = ws.send(Message::Text(close_payload.into())).await;
-            observed.sort_by(head_precedence_cmp);
-            if observed.first().is_some_and(|head| head.id == event.id) {
-                let _ = ws.close(None).await;
-                return Ok::<(), anyhow::Error>(());
-            }
-            if let Some(head) = observed.first() {
-                last_observed = Some((head.id.to_hex(), head.created_at.as_secs()));
-                if head.created_at > event.created_at {
-                    let _ = ws.close(None).await;
-                    bail!(
-                        "readback observed newer head {} (created_at={})",
-                        head.id.to_hex(),
-                        head.created_at.as_secs()
-                    );
-                }
+            match send_and_confirm_once(
+                relay,
+                event,
+                &expected_id,
+                &send_payload,
+                pubkey,
+                tree_name,
+            )
+            .await
+            {
+                Ok(()) => return Ok(()),
+                Err(RelayConfirmError::Fatal(err)) => return Err(err),
+                Err(RelayConfirmError::Transient(err)) => last_err = Some(err),
             }
         }
-        let _ = ws.close(None).await;
-        match last_observed {
-            Some((id, ts)) => bail!("readback stayed on head {id} (created_at={ts})"),
-            None => bail!("readback returned no matching head"),
-        }
+        Err(last_err.unwrap_or_else(|| anyhow!("confirm publish on {relay} failed")))
     };
 
     tokio::time::timeout(RELAY_OP_TIMEOUT, fut)
