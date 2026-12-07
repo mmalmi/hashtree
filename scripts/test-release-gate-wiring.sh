@@ -59,7 +59,9 @@ grep -F -- '--test-threads 4' scripts/release-gate.sh >/dev/null
 grep -F 'cargo test --locked -p hashtree-fuser --no-default-features --features abi-7-18 --lib --test integration_tests' rust/scripts/run_fuse_smoke_in_docker.sh >/dev/null
 test ! -e .github/workflows/ci.yml
 grep -F 'rev-parse "${VERSION}^{commit}"' publish_release.sh >/dev/null
+grep -F 'MIRROR_GITHUB=0' publish_release.sh >/dev/null
 reject grep -qF "tags:" .github/workflows/release.yml
+reject grep -qF "types: [published]" .github/workflows/publish-cargo.yml
 grep -F 'os: ubuntu-24.04-arm' .github/workflows/release.yml >/dev/null
 reject grep -qF 'docker/setup-qemu-action' .github/workflows/release.yml
 grep -F -- '--asset-base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"' .github/workflows/release.yml >/dev/null

@@ -120,6 +120,7 @@ for bad_receipt in missing stale; do
     [ ! -e "${LOG_DIR}/gh.log" ]
 done
 
+# Default publication publishes to Hashtree without invoking GitHub CLI at all.
 if TEST_LOG_DIR="${LOG_DIR}" PATH="${BIN_DIR}:$PATH" "${TEST_REPO}/publish_release.sh" --version v0.0.1 >"${TMP_DIR}/stdout.txt" 2>"${TMP_DIR}/stderr.txt"; then
     :
 else
@@ -129,6 +130,15 @@ fi
 
 grep -F -- 'v0.0.1' "${LOG_DIR}/release_to_htree.log" >/dev/null
 grep -F 'release gate invoked' "${LOG_DIR}/release-gate.log" >/dev/null
+[ ! -e "${LOG_DIR}/gh.log" ]
+
+# Explicit --mirror-github mirrors the same staged release files to GitHub Releases.
+if TEST_LOG_DIR="${LOG_DIR}" PATH="${BIN_DIR}:$PATH" "${TEST_REPO}/publish_release.sh" --version v0.0.1 --mirror-github >"${TMP_DIR}/stdout.txt" 2>"${TMP_DIR}/stderr.txt"; then
+    :
+else
+    cat "${TMP_DIR}/stderr.txt" >&2
+    exit 1
+fi
 
 grep -F 'auth status' "${LOG_DIR}/gh.log" >/dev/null
 grep -F 'release view v0.0.1 --repo mmalmi/hashtree' "${LOG_DIR}/gh.log" >/dev/null
@@ -143,7 +153,7 @@ for upload_failure in 0 1; do
     : >"${LOG_DIR}/gh.log"
     status=0
     TEST_RELEASE_EXISTS=1 TEST_UPLOAD_FAILURE="$upload_failure" TEST_LOG_DIR="${LOG_DIR}" \
-        PATH="${BIN_DIR}:$PATH" "${TEST_REPO}/publish_release.sh" --version v0.0.1 \
+        PATH="${BIN_DIR}:$PATH" "${TEST_REPO}/publish_release.sh" --version v0.0.1 --mirror-github \
         >"${TMP_DIR}/stdout.txt" 2>"${TMP_DIR}/stderr.txt" || status=$?
 
     notes_line="$(grep -n -F -- '--notes-file' "${LOG_DIR}/gh.log" | cut -d: -f1)"

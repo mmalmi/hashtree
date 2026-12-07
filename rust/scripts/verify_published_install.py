@@ -41,30 +41,42 @@ def main():
     parser.add_argument("--output", required=True)
     parser.add_argument("--asset-base-url", default="",
                         help="Archive directory when assets are served outside BASE_URL/assets")
+    parser.add_argument("--expected-manifest-sha256", default="",
+                        help="Pin exact release.json SHA-256 without querying GitHub Releases")
+    parser.add_argument("--verify-github-release", action="store_true",
+                        help="Also cross-check published bytes against the optional GitHub Release mirror")
     args = parser.parse_args()
     assert re.fullmatch(r"v\d+\.\d+\.\d+", args.tag), "expected a stable release tag"
     assert re.fullmatch(r"[0-9a-f]{40}", args.commit), "expected an exact source commit"
     assert args.base_url.startswith("https://"), "expected a published HTTPS URL"
     assert not args.asset_base_url or args.asset_base_url.startswith("https://")
+    assert not args.expected_manifest_sha256 or re.fullmatch(r"[0-9a-f]{64}", args.expected_manifest_sha256), \
+        "expected a 64-char hex manifest sha256"
 
-    release = json.loads(download(
-        f"https://api.github.com/repos/mmalmi/hashtree/releases/tags/{args.tag}"
-    ))
-    assert release["immutable"] and not release["draft"], "release must be immutable and public"
-    assert release["tag_name"] == args.tag
-    assets = {asset["name"]: asset for asset in release["assets"]}
+    github_assets = None
+    if args.verify_github_release:
+        release = json.loads(download(
+            f"https://api.github.com/repos/mmalmi/hashtree/releases/tags/{args.tag}"
+        ))
+        assert release["immutable"] and not release["draft"], "release must be immutable and public"
+        assert release["tag_name"] == args.tag
+        github_assets = {asset["name"]: asset for asset in release["assets"]}
 
     def verified_download(name, relative_path):
         data = download(published_asset_url(
             args.base_url, args.asset_base_url, name, relative_path))
-        asset = assets[name]
-        assert len(data) == asset["size"], f"wrong size: {name}"
-        assert asset["digest"] == f"sha256:{sha256(data)}", f"wrong digest: {name}"
+        if github_assets is not None:
+            asset = github_assets[name]
+            assert len(data) == asset["size"], f"wrong size: {name}"
+            assert asset["digest"] == f"sha256:{sha256(data)}", f"wrong digest: {name}"
         return data
 
-    # Bind the canonical download paths to the immutable GitHub manifest and
-    # archive digests, including the requested source commit and release tag.
-    manifest = json.loads(verified_download("release.json", "release.json"))
+    # Verify the published release manifest and archive digests against the
+    # requested source commit and release tag (plus optional pinned SHA-256 or GitHub mirror).
+    manifest_bytes = verified_download("release.json", "release.json")
+    if args.expected_manifest_sha256:
+        assert sha256(manifest_bytes) == args.expected_manifest_sha256, "manifest differs from expected sha256"
+    manifest = json.loads(manifest_bytes)
     assert manifest["tag"] == args.tag and manifest["commit"] == args.commit
     architecture = "aarch64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
     system = platform.system()

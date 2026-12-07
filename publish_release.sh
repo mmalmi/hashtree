@@ -5,12 +5,13 @@ usage() {
     cat <<'EOF'
 Usage: ./publish_release.sh --version <version> [options]
 
-Publish one staged release to the canonical hashtree release tree and mirror the
-same staged files to GitHub.
+Publish one staged release to the canonical hashtree release tree (and
+optionally mirror the same staged files to GitHub Releases).
 
 Wrapper options:
   --version <version>       Release tag, for example: v0.2.20
-  --skip-github             Skip the GitHub mirror
+  --mirror-github           Also mirror the staged release files to GitHub Releases
+  --skip-github             Skip the GitHub mirror (default)
   --github-repo <owner/repo>
                             Override the GitHub mirror repo (default: infer from remotes)
   -h, --help                Show this help
@@ -27,7 +28,7 @@ All other flags are forwarded to rust/scripts/release_to_htree.sh, including:
 
 Examples:
   ./publish_release.sh --version v0.2.20
-  ./publish_release.sh --version v0.2.20 --skip-github
+  ./publish_release.sh --version v0.2.20 --mirror-github
   ./publish_release.sh --version v0.2.20 --skip-homebrew-tap
 EOF
 }
@@ -38,7 +39,7 @@ RELEASE_TO_HTREE_SCRIPT="${REPO_DIR}/rust/scripts/release_to_htree.sh"
 RELEASE_GATE_SCRIPT="${REPO_DIR}/scripts/release-gate.sh"
 
 VERSION=""
-SKIP_GITHUB=0
+MIRROR_GITHUB=0
 GITHUB_REPO=""
 RELEASE_STAGE_DIR=""
 FORWARDED_ARGS=()
@@ -125,8 +126,12 @@ while [ $# -gt 0 ]; do
             FORWARDED_ARGS+=("$1" "${2:-}")
             shift 2
             ;;
+        --mirror-github)
+            MIRROR_GITHUB=1
+            shift
+            ;;
         --skip-github)
-            SKIP_GITHUB=1
+            MIRROR_GITHUB=0
             shift
             ;;
         --github-repo)
@@ -182,17 +187,17 @@ if [ -z "$RELEASE_STAGE_DIR" ]; then
     FORWARDED_ARGS+=(--release-stage-dir "$RELEASE_STAGE_DIR")
 fi
 
-if [ "$SKIP_GITHUB" -eq 0 ]; then
+if [ "$MIRROR_GITHUB" -eq 1 ]; then
     require_command gh
     if [ -z "$GITHUB_REPO" ]; then
         GITHUB_REPO="$(infer_github_repo || true)"
     fi
     if [ -z "$GITHUB_REPO" ]; then
-        echo "Could not infer a GitHub repo. Pass --github-repo <owner/repo> or use --skip-github." >&2
+        echo "Could not infer a GitHub repo. Pass --github-repo <owner/repo> or omit --mirror-github." >&2
         exit 1
     fi
     if ! gh auth status >/dev/null 2>&1; then
-        echo "GitHub CLI is not authenticated. Run 'gh auth status' or use --skip-github." >&2
+        echo "GitHub CLI is not authenticated. Run 'gh auth status' or omit --mirror-github." >&2
         exit 1
     fi
 fi
@@ -205,7 +210,7 @@ fi
 
 "$RELEASE_TO_HTREE_SCRIPT" "${FORWARDED_ARGS[@]}"
 
-if [ "$SKIP_GITHUB" -eq 1 ]; then
+if [ "$MIRROR_GITHUB" -eq 0 ]; then
     exit 0
 fi
 
