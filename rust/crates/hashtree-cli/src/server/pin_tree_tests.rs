@@ -303,3 +303,93 @@ async fn pin_tree_reuses_verified_subtrees_invalidates_on_delete_and_honors_canc
     assert!(!store.is_pinned(&root_3.hash)?);
     Ok(())
 }
+
+#[tokio::test]
+async fn pin_tree_ref_key_replaces_superseded_pin_and_unpin_tree_clears_metadata() -> Result<()> {
+    let temp = TempDir::new()?;
+    let store = Arc::new(HashtreeStore::new(temp.path())?);
+    let tree = HashTree::new(HashTreeConfig::new(store.store_arc()).public());
+    let (shared, shared_size) = tree.put(b"shared shard payload").await?;
+    let (v1_only, v1_size) = tree.put(b"catalog v1 delta").await?;
+    let (v2_only, v2_size) = tree.put(b"catalog v2 delta").await?;
+
+    let root_1 = tree
+        .put_directory(vec![
+            DirEntry::from_cid("shared", &shared)
+                .with_size(shared_size)
+                .with_link_type(LinkType::Blob),
+            DirEntry::from_cid("delta", &v1_only)
+                .with_size(v1_size)
+                .with_link_type(LinkType::Blob),
+        ])
+        .await?;
+    let root_2 = tree
+        .put_directory(vec![
+            DirEntry::from_cid("shared", &shared)
+                .with_size(shared_size)
+                .with_link_type(LinkType::Blob),
+            DirEntry::from_cid("delta", &v2_only)
+                .with_size(v2_size)
+                .with_link_type(LinkType::Blob),
+        ])
+        .await?;
+    let nhash_1 = nhash_encode_full(&NHashData {
+        hash: root_1.hash,
+        decrypt_key: root_1.key,
+    })?;
+    let nhash_2 = nhash_encode_full(&NHashData {
+        hash: root_2.hash,
+        decrypt_key: root_2.key,
+    })?;
+
+    let (port, handle) = spawn_test_server_with_auth(Arc::clone(&store)).await?;
+    let client = reqwest::Client::new();
+
+    // Pin v1 under ref_key.
+    let resp1 = client
+        .post(format!("http://127.0.0.1:{port}/api/pin-tree"))
+        .basic_auth("test-user", Some("test-password"))
+        .json(&json!({ "nhash": nhash_1, "ref_key": "post-search/pub/nostr-post-search" }))
+        .send()
+        .await?;
+    assert_eq!(resp1.status(), reqwest::StatusCode::OK);
+    assert!(store.is_pinned(&root_1.hash)?);
+    assert!(store.get_tree_meta(&root_1.hash)?.is_some());
+
+    // Pin v2 under the same ref_key: v2 becomes pinned and v1's pin + metadata are cleared
+    // without deleting v1's blobs (in-flight readers remain safe).
+    let resp2 = client
+        .post(format!("http://127.0.0.1:{port}/api/pin-tree"))
+        .basic_auth("test-user", Some("test-password"))
+        .json(&json!({ "nhash": nhash_2, "ref_key": "post-search/pub/nostr-post-search" }))
+        .send()
+        .await?;
+    assert_eq!(resp2.status(), reqwest::StatusCode::OK);
+    assert!(!store.is_pinned(&root_1.hash)?);
+    assert!(store.get_tree_meta(&root_1.hash)?.is_none());
+    assert!(store.is_pinned(&root_2.hash)?);
+    assert!(store.get_tree_meta(&root_2.hash)?.is_some());
+    assert_eq!(
+        store.get_tree_ref("post-search/pub/nostr-post-search")?,
+        Some(root_2.hash)
+    );
+    assert!(store.router().get_sync(&v1_only.hash)?.is_some());
+    assert!(store.router().get_sync(&shared.hash)?.is_some());
+
+    // Explicit POST /api/unpin-tree clears v2's pin + metadata cleanly.
+    let resp3 = client
+        .post(format!("http://127.0.0.1:{port}/api/unpin-tree"))
+        .basic_auth("test-user", Some("test-password"))
+        .json(&json!({ "nhash": nhash_2 }))
+        .send()
+        .await?;
+    assert_eq!(resp3.status(), reqwest::StatusCode::OK);
+    let body3: serde_json::Value = resp3.json().await?;
+    assert_eq!(body3["success"], true);
+    assert_eq!(body3["removed_edges"], 3);
+    assert!(!store.is_pinned(&root_2.hash)?);
+    assert!(store.get_tree_meta(&root_2.hash)?.is_none());
+
+    handle.abort();
+    Ok(())
+}

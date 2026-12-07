@@ -1407,11 +1407,31 @@ impl HashtreeStore {
         limits: TreeIndexLimits,
         cancel: Option<&AtomicBool>,
     ) -> std::result::Result<PinTreeResult, PinTreeError> {
+        self.pin_and_index_tree_for_ref_cancellable(
+            root, owner, name, priority, None, limits, cancel,
+        )
+    }
+
+    /// Same as [`pin_and_index_tree_cancellable`], optionally binding the pinned
+    /// root to `ref_key` in `tree_refs` and unindexing the previously pinned
+    /// version's metadata (`pins`, `tree_meta`, `blob_trees`) once the new root
+    /// is durably committed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pin_and_index_tree_for_ref_cancellable(
+        &self,
+        root: &Cid,
+        owner: &str,
+        name: Option<&str>,
+        priority: u8,
+        ref_key: Option<&str>,
+        limits: TreeIndexLimits,
+        cancel: Option<&AtomicBool>,
+    ) -> std::result::Result<PinTreeResult, PinTreeError> {
         let store = self.store_arc();
         let tree = HashTree::new(HashTreeConfig::new(store).public());
         let plan = sync_block_on(self.collect_tree_index(&tree, root, limits, cancel))?;
         check_pin_cancelled(cancel)?;
-        let already_pinned = self
+        let (already_pinned, previous_ref_root) = self
             .write_tree_index(
                 &root.hash,
                 &plan.tracked_hashes,
@@ -1419,10 +1439,21 @@ impl HashtreeStore {
                 owner,
                 name,
                 priority,
-                None,
+                ref_key,
                 true,
             )
             .map_err(|error| PinTreeError::Storage(error.to_string()))?;
+
+        if let Some(old_hash) = previous_ref_root.filter(|old| *old != root.hash) {
+            if let Err(error) = self.unpin_and_unindex_tree_metadata(&Cid::public(old_hash)) {
+                tracing::warn!(
+                    ref_key = ref_key.unwrap_or(""),
+                    old_root = %to_hex(&old_hash),
+                    %error,
+                    "Failed to unindex superseded pinned tree metadata"
+                );
+            }
+        }
 
         Ok(PinTreeResult {
             indexed_hashes: plan.tracked_hashes.len(),
@@ -1507,9 +1538,16 @@ impl HashtreeStore {
         priority: u8,
         ref_key: Option<&str>,
         pin: bool,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Option<Hash>)> {
         let mut wtxn = self.env.write_txn()?;
         let already_pinned = self.pins.get(&wtxn, root_hash.as_slice())?.is_some();
+        let previous_ref_root = if let Some(key) = ref_key {
+            self.tree_refs
+                .get(&wtxn, key)?
+                .and_then(|bytes| Hash::try_from(bytes).ok())
+        } else {
+            None
+        };
 
         for tracked_hash in tracked_hashes {
             let mut key = [0u8; 64];
@@ -1538,7 +1576,7 @@ impl HashtreeStore {
         }
 
         wtxn.commit()?;
-        Ok(already_pinned)
+        Ok((already_pinned, previous_ref_root))
     }
 
     fn cached_verified_subtree(
@@ -2219,6 +2257,32 @@ impl HashtreeStore {
         tracing::debug!("Unindexed tree {} ({} bytes freed)", &root_hex[..8], freed);
 
         Ok(freed)
+    }
+
+    /// Unpin a tree and remove its metadata entries (`pins`, `tree_meta`, and
+    /// `(blob_hash, root_hash)` rows in `blob_trees`) without deleting blobs
+    /// from storage. Active trees keep their own `blob_trees` references, and
+    /// unreferenced blobs remain readable for in-flight clients until normal
+    /// quota eviction reclaims them.
+    pub fn unpin_and_unindex_tree_metadata(&self, root: &Cid) -> Result<usize> {
+        let store = self.store_arc();
+        let tree = HashTree::new(HashTreeConfig::new(store).public());
+        let tracked_hashes = sync_block_on(self.collect_tree_hashes(&tree, root, false))?;
+
+        let mut wtxn = self.env.write_txn()?;
+        let mut removed_edges = 0usize;
+        for tracked_hash in &tracked_hashes {
+            let mut key = [0u8; 64];
+            key[..32].copy_from_slice(tracked_hash);
+            key[32..].copy_from_slice(&root.hash);
+            if self.blob_trees.delete(&mut wtxn, &key[..])? {
+                removed_edges += 1;
+            }
+        }
+        self.tree_meta.delete(&mut wtxn, root.hash.as_slice())?;
+        self.pins.delete(&mut wtxn, root.hash.as_slice())?;
+        wtxn.commit()?;
+        Ok(removed_edges)
     }
 
     /// Get tree metadata

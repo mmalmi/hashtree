@@ -282,15 +282,17 @@ impl HttpDaemonStore {
         ))
     }
 
-    pub async fn pin_tree(&self, nhash: &str) -> Result<PinTreeResponse> {
+    pub async fn pin_tree(&self, nhash: &str, ref_key: Option<&str>) -> Result<PinTreeResponse> {
         #[derive(Serialize)]
         struct PinReq<'a> {
             nhash: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            ref_key: Option<&'a str>,
         }
         let resp = self
             .pin_client
             .post(format!("{}/api/pin-tree", self.base_url))
-            .json(&PinReq { nhash })
+            .json(&PinReq { nhash, ref_key })
             .send()
             .await?;
         if !resp.status().is_success() {

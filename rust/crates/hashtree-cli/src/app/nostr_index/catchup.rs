@@ -246,12 +246,55 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
-    let mut state = CatchupState::prepare(saved, policy, args.until, now)?;
-    let resume_author = state.next_author;
     let index_dir = data_dir.join(INDEX_DIR);
-    let mut continuous =
-        continuous::ContinuousRuntime::start(&args.continuous, &state.policy.relays, &state.policy.kinds)
-            .await?;
+    let live_state_file = index_dir.join(continuous::LIVE_SYNC_STATE_FILE);
+    let mut resumed_live_sync = false;
+    let mut live_since_override = None;
+    let mut state = match saved {
+        Some(mut saved_state) if saved_state.complete() => {
+            let live_saved = continuous::load_live_sync_state(&index_dir, &saved_state, &policy)?;
+            if args.continuous.has_live_relays()
+                && args.until.is_none()
+                && args.max_authors_per_run.is_none()
+            {
+                // Historical pass already completed and continuous live sync is enabled:
+                // resume directly from the latest live-sync root instead of restarting
+                // a full historical pass or reverting to the backfill-completion root.
+                resumed_live_sync = true;
+                let resumed = match live_saved {
+                    Some(live) => {
+                        if live.pass_until > saved_state.pass_until {
+                            let watermark = live
+                                .pass_until
+                                .saturating_sub(300)
+                                .max(now.saturating_sub(86_400));
+                            live_since_override = Some(watermark.min(now.saturating_sub(3600)));
+                        }
+                        live
+                    }
+                    None => saved_state,
+                };
+                resumed
+            } else {
+                // Explicit new historical overlap pass: preserve any post-backfill live
+                // commits on top of the previous pass before advancing to the new pass.
+                if let Some(live) = live_saved {
+                    saved_state.root = live.root;
+                    saved_state.events_received = live.events_received;
+                }
+                CatchupState::prepare(Some(saved_state), policy, args.until, now)?
+            }
+        }
+        other => CatchupState::prepare(other, policy, args.until, now)?,
+    };
+    let resume_author = state.next_author;
+    let mut continuous = continuous::ContinuousRuntime::start(
+        &args.continuous,
+        &state.policy.relays,
+        &state.policy.kinds,
+        live_since_override,
+    )
+    .await?;
     let shutdown_rx = continuous::install_shutdown_signal();
     let config = Config::load()?;
     let store = Arc::new(HashtreeStore::with_catchup_physical_space(
@@ -305,16 +348,31 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     // The witness binds exact repaired checkpoint bytes. Keep those bytes
     // untouched until the first new coverage/checkpoint pair commits, so a
     // source failure (or crash after preparing a new pass) remains resumable.
-    if !repair_bridge_active {
+    // Likewise, never overwrite `catchup-state.json` when resuming post-backfill
+    // live sync, so its verified historical `coverage_head` stays intact.
+    if !repair_bridge_active && !resumed_live_sync {
         store.admit_checkpoint_write(&state_file, serde_json::to_vec(&state)?.len() + 1)?;
         persist_json_atomic(&state_file, &state, "Nostr catchup checkpoint")?;
     }
     // Crash-safe publication catch-up: if the previous process committed a new
-    // local checkpoint before publishing, verify and publish it before advancing.
+    // local checkpoint (historical or live) before publishing, verify and
+    // publish it before advancing.
     if let Some(rt) = continuous.as_mut() {
         if rt.has_unpublished_root(&state.root) {
-            rt.verify_and_publish(&event_store, &index_dir, &state_file, &state, &root, &[])
-                .await?;
+            let publish_state_file = if resumed_live_sync && live_state_file.exists() {
+                &live_state_file
+            } else {
+                &state_file
+            };
+            rt.verify_and_publish(
+                &event_store,
+                &index_dir,
+                publish_state_file,
+                &state,
+                &root,
+                &[],
+            )
+            .await?;
         }
     }
 

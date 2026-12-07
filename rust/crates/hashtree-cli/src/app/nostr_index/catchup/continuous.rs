@@ -10,10 +10,12 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use hashtree_cli::HashtreeStore;
 use hashtree_core::{Cid, Store};
-use hashtree_nostr::catchup::CatchupState;
+use hashtree_nostr::catchup::{CatchupPolicy, CatchupState};
 use hashtree_nostr::{NostrEventStore, StoredNostrEvent};
 use nostr::Keys;
 use sha2::{Digest, Sha256};
+
+pub(super) const LIVE_SYNC_STATE_FILE: &str = "live-sync-state.json";
 
 use super::super::sync::live_buffer::{
     unix_now_secs, AuthorAllowlist, IntakeSignal, LiveRelayIntake, LiveSubscriptionConfig,
@@ -86,6 +88,45 @@ impl ContinuousPublishArgs {
             || self.verify_endpoint.is_some()
             || self.tree_name.is_some()
     }
+
+    pub(super) fn has_live_relays(&self) -> bool {
+        !self.live_relays.is_empty()
+    }
+}
+
+/// Load and validate `live-sync-state.json` written by post-backfill live sync
+/// commits so restarts resume cleanly from the latest live root without
+/// re-crawling historical authors or losing post-backfill live commits.
+/// Fails closed if the file exists but is corrupt or incompatible with `saved`.
+pub(super) fn load_live_sync_state(
+    index_dir: &Path,
+    saved: &CatchupState,
+    policy: &CatchupPolicy,
+) -> Result<Option<CatchupState>> {
+    let path = index_dir.join(LIVE_SYNC_STATE_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("read live sync state {}", path.display()))
+        }
+    };
+    let live: CatchupState = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse live sync state {}", path.display()))?;
+    if live.version != 2
+        || !live.complete()
+        || live.next_author != policy.author_count
+        || live.coverage_head != saved.coverage_head
+        || live.policy.base_root != policy.base_root
+        || live.policy.authors_sha256 != policy.authors_sha256
+        || live.events_received < saved.events_received
+    {
+        bail!(
+            "live sync state {} is incompatible with catchup checkpoint",
+            path.display()
+        );
+    }
+    Ok(Some(live))
 }
 
 fn normalize_ws_relays(raw: Vec<String>, label: &str) -> Result<Vec<String>> {
@@ -194,6 +235,7 @@ impl ContinuousRuntime {
         args: &ContinuousPublishArgs,
         fallback_relays: &[String],
         kinds: &[u16],
+        live_since_override: Option<u64>,
     ) -> Result<Option<Self>> {
         if !args.is_enabled() {
             return Ok(None);
@@ -259,6 +301,7 @@ impl ContinuousRuntime {
                 .transpose()?;
             let since = args
                 .live_since
+                .or(live_since_override)
                 .unwrap_or_else(|| unix_now_secs().saturating_sub(3600));
             let intake = LiveRelayIntake::start(LiveSubscriptionConfig {
                 relays: live_relays,
@@ -480,9 +523,14 @@ impl ContinuousRuntime {
                 store.force_sync().context("force-sync live sync blocks")?;
                 state.root = cid_to_nhash(&next_root)?;
                 state.events_received = state.events_received.saturating_add(batch.len() as u64);
+                state.pass_until = unix_now_secs().max(state.pass_until);
                 root = next_root;
 
-                let live_state_file = index_dir.join("live-sync-state.json");
+                let live_state_file = index_dir.join(LIVE_SYNC_STATE_FILE);
+                store.admit_checkpoint_write(
+                    &live_state_file,
+                    serde_json::to_vec(&state)?.len() + 1,
+                )?;
                 persist_json_atomic(&live_state_file, &state, "Nostr live sync state")?;
                 self.verify_and_publish(
                     event_store,
@@ -539,4 +587,81 @@ pub(super) fn install_shutdown_signal() -> watch::Receiver<bool> {
         });
     }
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hashtree_nostr::catchup::CatchupSourceMode;
+    use tempfile::TempDir;
+
+    fn sample_policy() -> CatchupPolicy {
+        CatchupPolicy {
+            base_root: "nhash1base".to_owned(),
+            source_mode: CatchupSourceMode::BestEffort,
+            authors_sha256: "a".repeat(64),
+            author_count: 100,
+            initial_since: 1_000,
+            overlap_secs: 60,
+            relays: vec!["wss://relay.example".to_owned()],
+            kinds: vec![],
+            page_size: 1000,
+            max_pages_per_author: 100,
+            max_events_per_author: 1000,
+            max_bytes_per_author: 1_000_000,
+            fetch_timeout_secs: 30,
+            index_commit_batch_size: 1024,
+        }
+    }
+
+    fn completed_state(policy: &CatchupPolicy, root: &str, events: u64) -> CatchupState {
+        CatchupState {
+            version: 2,
+            policy: policy.clone(),
+            root: root.to_owned(),
+            pass_since: 1_000,
+            pass_until: 2_000,
+            next_author: policy.author_count,
+            events_received: events,
+            coverage_head: Some("b".repeat(64)),
+        }
+    }
+
+    #[test]
+    fn load_live_sync_state_resumes_valid_and_rejects_corrupt_or_mismatched() {
+        let dir = TempDir::new().unwrap();
+        let policy = sample_policy();
+        let saved = completed_state(&policy, "nhash1backfill", 500);
+
+        // Missing file -> None
+        assert!(load_live_sync_state(dir.path(), &saved, &policy)
+            .unwrap()
+            .is_none());
+
+        // Valid live state -> Some(live)
+        let mut live = completed_state(&policy, "nhash1live", 620);
+        live.pass_until = 2_500;
+        persist_json_atomic(&dir.path().join(LIVE_SYNC_STATE_FILE), &live, "live").unwrap();
+        let loaded = load_live_sync_state(dir.path(), &saved, &policy)
+            .unwrap()
+            .expect("valid live state");
+        assert_eq!(loaded.root, "nhash1live");
+        assert_eq!(loaded.events_received, 620);
+
+        // Mismatched coverage_head -> fail closed
+        let mut bad_cov = live.clone();
+        bad_cov.coverage_head = Some("c".repeat(64));
+        persist_json_atomic(&dir.path().join(LIVE_SYNC_STATE_FILE), &bad_cov, "live").unwrap();
+        assert!(load_live_sync_state(dir.path(), &saved, &policy).is_err());
+
+        // Regressed event count -> fail closed
+        let mut regressed = live.clone();
+        regressed.events_received = 499;
+        persist_json_atomic(&dir.path().join(LIVE_SYNC_STATE_FILE), &regressed, "live").unwrap();
+        assert!(load_live_sync_state(dir.path(), &saved, &policy).is_err());
+
+        // Corrupt JSON -> fail closed
+        std::fs::write(dir.path().join(LIVE_SYNC_STATE_FILE), b"{bad json").unwrap();
+        assert!(load_live_sync_state(dir.path(), &saved, &policy).is_err());
+    }
 }

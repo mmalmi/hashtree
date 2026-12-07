@@ -1354,7 +1354,10 @@ async fn publish_updated_catalog(
     let mut event_id: Option<String> = None;
     let mut confirmed_relays: Vec<String> = Vec::new();
     if !args.skip_publish {
-        let pin = remote_store.pin_tree(&catalog_root_nhash).await?;
+        let pin_ref_key = format!("post-search/{publisher_id}/{}", args.tree_name);
+        let pin = remote_store
+            .pin_tree(&catalog_root_nhash, Some(&pin_ref_key))
+            .await?;
         let content = serde_json::to_string(&json!({
             "format": POST_SEARCH_POINTER_CONTENT_FORMAT,
             "catalogRoot": catalog_root_nhash,

@@ -717,6 +717,11 @@ impl HashtreeServer {
                     .layer(DefaultBodyLimit::max(INTERNAL_JSON_BODY_LIMIT_BYTES)),
             )
             .route(
+                "/api/unpin-tree",
+                post(handlers::unpin_tree)
+                    .layer(DefaultBodyLimit::max(INTERNAL_JSON_BODY_LIMIT_BYTES)),
+            )
+            .route(
                 "/api/cache-tree-root",
                 post(handlers::cache_tree_root)
                     .layer(DefaultBodyLimit::max(INTERNAL_JSON_BODY_LIMIT_BYTES)),

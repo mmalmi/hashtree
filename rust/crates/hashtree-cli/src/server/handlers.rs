@@ -2183,6 +2183,8 @@ pub async fn pin_cid(State(state): State<AppState>, Path(cid): Path<String>) -> 
 #[derive(Debug, Deserialize)]
 pub struct PinTreeRequest {
     nhash: String,
+    #[serde(default)]
+    ref_key: Option<String>,
 }
 
 /// Validate, index, and pin a complete DAG through the daemon's sole LMDB
@@ -2218,6 +2220,20 @@ pub async fn pin_tree(
         )
             .into_response();
     }
+    let ref_key = match request.ref_key {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > 256 || trimmed != raw {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"success": false, "error": "invalid ref_key"})),
+                )
+                    .into_response();
+            }
+            Some(raw)
+        }
+        None => None,
+    };
 
     struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
     impl Drop for CancelOnDrop {
@@ -2236,11 +2252,12 @@ pub async fn pin_tree(
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
     let result = tokio::task::spawn_blocking(move || {
-        store.pin_and_index_tree_cancellable(
+        store.pin_and_index_tree_for_ref_cancellable(
             &cid,
             "pinned",
             Some(&label),
             PRIORITY_OWN,
+            ref_key.as_deref(),
             limits,
             Some(&cancel),
         )
@@ -2292,6 +2309,68 @@ pub async fn pin_tree(
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"success": false, "error": format!("pin worker failed: {error}")})),
+        )
+            .into_response(),
+    }
+}
+
+/// Unpin a tree and clear its metadata index (`pins`, `tree_meta`, `blob_trees`)
+/// through the daemon's sole LMDB writer without deleting stored blobs.
+/// Mounted only below strict configured Basic auth.
+pub async fn unpin_tree(
+    State(state): State<AppState>,
+    Json(request): Json<PinTreeRequest>,
+) -> Response<Body> {
+    let decoded = match nhash_decode(&request.nhash) {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"success": false, "error": format!("invalid nhash: {error}")})),
+            )
+                .into_response();
+        }
+    };
+    let canonical = match nhash_encode_full(&decoded) {
+        Ok(canonical) => canonical,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"success": false, "error": format!("invalid nhash: {error}")})),
+            )
+                .into_response();
+        }
+    };
+    if canonical != request.nhash {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"success": false, "error": "nhash must use canonical encoding"})),
+        )
+            .into_response();
+    }
+    let cid = Cid {
+        hash: decoded.hash,
+        key: decoded.decrypt_key,
+    };
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.unpin_and_unindex_tree_metadata(&cid)).await {
+        Ok(Ok(removed_edges)) => (
+            StatusCode::OK,
+            Json(json!({
+                "success": true,
+                "nhash": canonical,
+                "removed_edges": removed_edges,
+            })),
+        )
+            .into_response(),
+        Ok(Err(error)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"success": false, "error": error.to_string()})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"success": false, "error": format!("unpin worker failed: {error}")})),
         )
             .into_response(),
     }
