@@ -20,9 +20,9 @@ use super::{
     cid_to_nhash, parse_root_text, persist_json_atomic, CrawlStateLock, INDEX_DIR, LATEST_ROOT_FILE,
 };
 
-mod live_buffer;
-mod publisher;
-mod verifier;
+pub(in crate::app::nostr_index) mod live_buffer;
+pub(in crate::app::nostr_index) mod publisher;
+pub(in crate::app::nostr_index) mod verifier;
 
 #[cfg(test)]
 mod tests;

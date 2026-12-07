@@ -29,13 +29,13 @@ const DEFAULT_MAX_BLOCK_BYTES: usize = 2 * 1024 * 1024;
 const VERIFY_READ_CONCURRENCY: usize = 32;
 
 #[derive(Debug, Clone, Serialize)]
-pub(super) struct VerifyReport {
-    pub(super) elapsed_ms: u64,
-    pub(super) sampled_events: usize,
-    pub(super) canaries_checked: usize,
-    pub(super) http_requests: u64,
-    pub(super) batch_requests: u64,
-    pub(super) bytes_read: u64,
+pub(in crate::app::nostr_index) struct VerifyReport {
+    pub(in crate::app::nostr_index) elapsed_ms: u64,
+    pub(in crate::app::nostr_index) sampled_events: usize,
+    pub(in crate::app::nostr_index) canaries_checked: usize,
+    pub(in crate::app::nostr_index) http_requests: u64,
+    pub(in crate::app::nostr_index) batch_requests: u64,
+    pub(in crate::app::nostr_index) bytes_read: u64,
 }
 
 type PendingGet = (Hash, oneshot::Sender<Result<Option<Vec<u8>>, StoreError>>);
@@ -246,13 +246,13 @@ impl HttpVerifyInner {
     }
 }
 
-pub(super) struct HttpVerifyStore {
+pub(in crate::app::nostr_index) struct HttpVerifyStore {
     inner: Arc<HttpVerifyInner>,
     batch_tx: mpsc::UnboundedSender<PendingGet>,
 }
 
 impl HttpVerifyStore {
-    pub(super) fn new(endpoint: &str) -> Result<Self> {
+    pub(in crate::app::nostr_index) fn new(endpoint: &str) -> Result<Self> {
         let parsed = reqwest::Url::parse(endpoint).context("parse verify endpoint URL")?;
         if !matches!(parsed.scheme(), "http" | "https")
             || parsed.host_str().is_none()
@@ -401,7 +401,7 @@ pub(super) fn select_sample_events<'a>(
 ///    (retained events read back with exact ID + valid signature; superseded/deleted
 ///    events stay absent).
 /// 3. All configured `canary_ids` read back with valid signatures.
-pub(super) async fn verify_published_root<S: Store>(
+pub(in crate::app::nostr_index) async fn verify_published_root<S: Store>(
     local_event_store: &NostrEventStore<S>,
     endpoint: &str,
     candidate_root: &Cid,

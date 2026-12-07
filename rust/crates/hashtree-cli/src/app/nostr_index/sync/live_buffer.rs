@@ -24,15 +24,15 @@ const DIRECT_FILTER_AUTHOR_CHUNK: usize = 256;
 const RECENT_SEEN_IDS_CAP: usize = 65_536;
 
 #[derive(Debug, Clone)]
-pub(super) struct AuthorAllowlist {
-    pub(super) pubkeys: Arc<HashSet<[u8; 32]>>,
-    pub(super) ordered_hex: Vec<String>,
+pub(in crate::app::nostr_index) struct AuthorAllowlist {
+    pub(in crate::app::nostr_index) pubkeys: Arc<HashSet<[u8; 32]>>,
+    pub(in crate::app::nostr_index) ordered_hex: Vec<String>,
 }
 
 impl AuthorAllowlist {
     /// Parse either plain newline-delimited lowercase 64-hex pubkeys OR
     /// tab-separated `<pubkey>\t<distance>` rows.
-    pub(super) fn load(path: &Path) -> Result<Self> {
+    pub(in crate::app::nostr_index) fn load(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path)
             .with_context(|| format!("read sync authors file {}", path.display()))?;
         if bytes.len() > 64 * 1024 * 1024 {
@@ -84,28 +84,28 @@ impl AuthorAllowlist {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct LiveSubscriptionConfig {
-    pub(super) relays: Vec<String>,
-    pub(super) authors: Option<AuthorAllowlist>,
-    pub(super) kinds: Vec<u16>,
-    pub(super) since: u64,
-    pub(super) channel_capacity: usize,
+pub(in crate::app::nostr_index) struct LiveSubscriptionConfig {
+    pub(in crate::app::nostr_index) relays: Vec<String>,
+    pub(in crate::app::nostr_index) authors: Option<AuthorAllowlist>,
+    pub(in crate::app::nostr_index) kinds: Vec<u16>,
+    pub(in crate::app::nostr_index) since: u64,
+    pub(in crate::app::nostr_index) channel_capacity: usize,
 }
 
 #[derive(Debug)]
-pub(super) enum IntakeSignal {
+pub(in crate::app::nostr_index) enum IntakeSignal {
     Event(StoredNostrEvent),
     RelayEose(String),
 }
 
-pub(super) struct LiveRelayIntake {
-    pub(super) rx: mpsc::Receiver<IntakeSignal>,
+pub(in crate::app::nostr_index) struct LiveRelayIntake {
+    pub(in crate::app::nostr_index) rx: mpsc::Receiver<IntakeSignal>,
     shutdown_tx: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl LiveRelayIntake {
-    pub(super) async fn start(config: LiveSubscriptionConfig) -> Result<Self> {
+    pub(in crate::app::nostr_index) async fn start(config: LiveSubscriptionConfig) -> Result<Self> {
         let mut limits = RelayLimits::default();
         limits.events.max_size = Some(MAX_EVENT_JSON_BYTES as u32);
         let client = Client::builder()
@@ -204,7 +204,7 @@ impl LiveRelayIntake {
         })
     }
 
-    pub(super) async fn shutdown(self) {
+    pub(in crate::app::nostr_index) async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.task.await;
     }
@@ -267,7 +267,7 @@ pub(super) fn admit_live_event(
     true
 }
 
-pub(super) fn unix_now_secs() -> u64 {
+pub(in crate::app::nostr_index) fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

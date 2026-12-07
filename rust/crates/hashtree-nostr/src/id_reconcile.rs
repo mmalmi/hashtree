@@ -95,11 +95,11 @@ impl<S: Store> NostrEventStore<S> {
                 "ID reconciliation needs an author-kind-time index".into(),
             )
         })?;
-        if manifest.by_id.is_none() {
-            return Err(NostrEventStoreError::Validation(
+        let by_id_root = manifest.by_id.clone().ok_or_else(|| {
+            NostrEventStoreError::Validation(
                 "ID reconciliation needs an existing by-ID index".into(),
-            ));
-        }
+            )
+        })?;
         let prefix = format!("{author}:{}:", pad_kind(1));
         let end = format!("{author}:{};", pad_kind(1));
         let mut selected = self
@@ -108,22 +108,71 @@ impl<S: Store> NostrEventStore<S> {
             .await?
             .into_iter()
             .collect::<BTreeMap<_, _>>();
-        // The fetch policy already bounds incoming events. Keep each required
-        // point lookup bounded too; never enumerate the author's older history.
-        for chunk in incoming.chunks(256) {
-            let mut keys = BTreeSet::new();
-            for event in chunk.iter().filter(|event| event.kind == 1) {
-                if event.pubkey != author {
-                    return Err(NostrEventStoreError::Validation(
-                        "incoming note belongs to another author".into(),
-                    ));
-                }
-                validate_lower_hex(&event.id, 64, "event id")?;
-                keys.insert(author_kind_time_key(event));
+        // Batch all incoming kind-1 key lookups into one tree walk instead of
+        // paying N/256 serial wave round-trips on prolific authors.
+        let mut incoming_keys = BTreeSet::new();
+        for event in incoming.iter().filter(|event| event.kind == 1) {
+            if event.pubkey != author {
+                return Err(NostrEventStoreError::Validation(
+                    "incoming note belongs to another author".into(),
+                ));
             }
-            selected.extend(self.index.get_links_required(&author_root, keys).await?);
+            validate_lower_hex(&event.id, 64, "event id")?;
+            incoming_keys.insert(author_kind_time_key(event));
+        }
+        if !incoming_keys.is_empty() {
+            selected.extend(
+                self.index
+                    .get_links_required(&author_root, incoming_keys)
+                    .await?,
+            );
         }
         let selected = selected.into_iter().collect::<Vec<_>>();
+        if selected.is_empty() {
+            return Ok(NostrIdReconciliation {
+                root: root.clone(),
+                entries_scanned: 0,
+                ids_restored: 0,
+            });
+        }
+        // Fast path: verify all selected IDs in one batched `by_id` lookup and
+        // only fall back to sequential repair when an entry is actually missing.
+        let mut all_ids = BTreeSet::new();
+        let mut checks = Vec::with_capacity(selected.len());
+        for (key, cid) in &selected {
+            let suffix = key.strip_prefix(&prefix).ok_or_else(|| {
+                NostrEventStoreError::Validation("ID reconciliation escaped author range".into())
+            })?;
+            let (timestamp, id) = suffix.split_once(':').ok_or_else(|| {
+                NostrEventStoreError::Validation("invalid author-kind-time key".into())
+            })?;
+            validate_lower_hex(timestamp, 16, "reverse timestamp")?;
+            validate_lower_hex(id, 64, "event id")?;
+            all_ids.insert(id.to_owned());
+            checks.push((id.to_owned(), cid.clone()));
+        }
+        let existing = self.index.get_links_required(&by_id_root, all_ids).await?;
+        let mut needs_repair = false;
+        for (id, cid) in checks {
+            match existing.get(&id) {
+                Some(found) if found == &cid => {}
+                Some(_) => {
+                    return Err(NostrEventStoreError::Validation(format!(
+                        "by-ID and author projection disagree for {id}"
+                    )))
+                }
+                None => {
+                    needs_repair = true;
+                }
+            }
+        }
+        if !needs_repair {
+            return Ok(NostrIdReconciliation {
+                root: root.clone(),
+                entries_scanned: selected.len() as u64,
+                ids_restored: 0,
+            });
+        }
         let mut ids_restored = 0;
         for page in selected.chunks(256) {
             ids_restored += self

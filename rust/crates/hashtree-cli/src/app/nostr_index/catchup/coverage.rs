@@ -411,10 +411,27 @@ fn persist_bytes_batch(
         staged.push((path, temporary));
     }
 
-    // Sync all file descriptors concurrently so the filesystem coalesces
-    // journal commits across the batch instead of paying N serial log flushes.
+    // Sync all staged file data before linking them into place. On Linux, one
+    // `syncfs` barrier on the coverage directory's filesystem flushes large
+    // batches in a single journal commit instead of paying hundreds of serial
+    // `fsync` barriers on spinning disks.
     let total_syncs = staged.len() + existing_to_sync.len();
-    if total_syncs > 1 {
+    #[cfg(target_os = "linux")]
+    let synced_via_syncfs = if total_syncs > 4 {
+        use std::os::fd::AsRawFd;
+        let dir_fd = File::open(directory)?;
+        let rc = unsafe { libc::syncfs(dir_fd.as_raw_fd()) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error()).context("syncfs staged catchup coverage");
+        }
+        true
+    } else {
+        false
+    };
+    #[cfg(not(target_os = "linux"))]
+    let synced_via_syncfs = false;
+
+    if !synced_via_syncfs && total_syncs > 1 {
         let workers = total_syncs.min(16);
         let next = std::sync::atomic::AtomicUsize::new(0);
         let staged_ref = &staged;
@@ -451,7 +468,7 @@ fn persist_bytes_batch(
         for res in results {
             res?;
         }
-    } else {
+    } else if !synced_via_syncfs {
         for (_, temporary) in &staged {
             temporary.as_file().sync_all()?;
         }
@@ -465,6 +482,16 @@ fn persist_bytes_batch(
             .persist_noclobber(path)
             .map_err(|error| error.error)
             .context("publish immutable catchup coverage")?;
+    }
+    #[cfg(target_os = "linux")]
+    if synced_via_syncfs {
+        use std::os::fd::AsRawFd;
+        let dir_fd = File::open(directory)?;
+        let rc = unsafe { libc::syncfs(dir_fd.as_raw_fd()) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error()).context("syncfs published catchup coverage");
+        }
+        return Ok(());
     }
     File::open(directory)?
         .sync_all()

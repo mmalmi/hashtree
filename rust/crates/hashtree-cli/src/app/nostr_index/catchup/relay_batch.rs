@@ -28,9 +28,10 @@ use tokio::task::JoinSet;
 
 use super::relay::RelaySource;
 
-const MAX_WORKERS_PER_RELAY: usize = 8;
-const MAX_PREFETCH_CHUNKS_AHEAD: usize = 16;
+const MAX_WORKERS_PER_RELAY: usize = 12;
+const MAX_PREFETCH_CHUNKS_AHEAD: usize = 24;
 const MAX_BATCH_PAGES: usize = 6;
+const MIN_BISECT_CHUNK_AUTHORS: usize = 4;
 
 #[async_trait]
 pub(super) trait BatchRelayClient: Send + 'static {
@@ -300,43 +301,67 @@ async fn fetch_chunk_on_relay<C: BatchRelayClient>(
     since: u64,
     until: u64,
 ) -> Vec<(usize, RelayAuthorOutcome)> {
-    let chunk_authors = &authors[chunk.clone()];
-    if chunk_authors.len() > 1 {
-        if let Some(batched) =
-            try_fetch_chunk_batched(client, relay, policy, chunk_authors, since, until).await
-        {
-            return chunk
-                .zip(batched)
-                .map(|(ordinal, events)| (ordinal, RelayAuthorOutcome::Complete(events)))
-                .collect();
-        }
-    }
-
-    // Fallback to exact per-author pagination (handles saturated chunks,
-    // timestamp ties, budget-heavy authors, multi-author-incompatible relays,
-    // and exact BestEffort/Strict failure reporting).
+    // Iterative stack-based bisection: if a multi-author batch saturates because
+    // of one prolific author, bisect (`32 -> 16+16 -> 8+8 -> 4+4`) so quiet
+    // sub-chunks still finish in 2 shared RTTs and only the tiny sub-chunk with
+    // the prolific author falls back to exact single-author pagination.
+    let mut results = Vec::with_capacity(chunk.len());
+    let mut work = vec![chunk];
     let mut single_policy = policy.clone();
     single_policy.relays = vec![relay.to_owned()];
-    let mut results = Vec::with_capacity(chunk.len());
-    for ordinal in chunk {
+
+    while let Some(sub) = work.pop() {
         if policy.source_mode == CatchupSourceMode::BestEffort {
             if let Some(reason) = run_sources.reason(relay) {
-                results.push((ordinal, RelayAuthorOutcome::Skipped(reason)));
+                for ordinal in sub {
+                    results.push((ordinal, RelayAuthorOutcome::Skipped(reason.clone())));
+                }
                 continue;
             }
         }
-        match client
-            .fetch_single_author(&single_policy, &authors[ordinal], since, until)
-            .await
-        {
-            Ok(events) => results.push((ordinal, RelayAuthorOutcome::Complete(events))),
-            Err(err) => {
-                if policy.source_mode == CatchupSourceMode::Strict {
-                    results.push((ordinal, RelayAuthorOutcome::StrictError(err.to_string())));
-                } else {
-                    let truncated: String = err.to_string().chars().take(256).collect();
-                    run_sources.fail(relay, truncated.clone());
-                    results.push((ordinal, RelayAuthorOutcome::Failed(truncated)));
+        let sub_authors = &authors[sub.clone()];
+        if sub_authors.len() > 1 {
+            if let Some(batched) =
+                try_fetch_chunk_batched(client, relay, policy, sub_authors, since, until).await
+            {
+                results.extend(
+                    sub.zip(batched)
+                        .map(|(ordinal, events)| (ordinal, RelayAuthorOutcome::Complete(events))),
+                );
+                continue;
+            }
+            if sub_authors.len() >= MIN_BISECT_CHUNK_AUTHORS {
+                let mid = sub.start + sub.len() / 2;
+                // Push right half first so left half runs in author order.
+                work.push(mid..sub.end);
+                work.push(sub.start..mid);
+                continue;
+            }
+        }
+
+        // Fallback to exact per-author pagination (handles saturated small chunks,
+        // timestamp ties, budget-heavy authors, multi-author-incompatible relays,
+        // and exact BestEffort/Strict failure reporting).
+        for ordinal in sub {
+            if policy.source_mode == CatchupSourceMode::BestEffort {
+                if let Some(reason) = run_sources.reason(relay) {
+                    results.push((ordinal, RelayAuthorOutcome::Skipped(reason)));
+                    continue;
+                }
+            }
+            match client
+                .fetch_single_author(&single_policy, &authors[ordinal], since, until)
+                .await
+            {
+                Ok(events) => results.push((ordinal, RelayAuthorOutcome::Complete(events))),
+                Err(err) => {
+                    if policy.source_mode == CatchupSourceMode::Strict {
+                        results.push((ordinal, RelayAuthorOutcome::StrictError(err.to_string())));
+                    } else {
+                        let truncated: String = err.to_string().chars().take(256).collect();
+                        run_sources.fail(relay, truncated.clone());
+                        results.push((ordinal, RelayAuthorOutcome::Failed(truncated)));
+                    }
                 }
             }
         }
@@ -805,5 +830,63 @@ mod tests {
         assert_eq!(ids.len(), 4, "all 4 events recovered across fallbacks");
         assert!(saw_failed_c);
         assert!(saw_skipped_c);
+    }
+
+    #[tokio::test]
+    async fn bisection_isolates_single_saturated_author_in_large_chunk() {
+        let authors: Vec<String> = (1..=16).map(|i| format!("{i:064x}")).collect();
+        let mut events_by_relay = BTreeMap::new();
+        // Author 0 has 3 events (saturating page_size = 2); authors 1..15 have 0-1 events.
+        events_by_relay.insert(
+            "wss://bisect.example".to_owned(),
+            vec![
+                make_event(1, &authors[0], 110),
+                make_event(2, &authors[0], 120),
+                make_event(3, &authors[0], 130),
+                make_event(4, &authors[11], 150),
+            ],
+        );
+        let mock = MockRelayState {
+            events_by_relay,
+            delay_by_relay: BTreeMap::new(),
+            fail_batch_relays: BTreeMap::new(),
+            fail_all_relays: BTreeMap::new(),
+            batch_reqs: Arc::new(AtomicUsize::new(0)),
+            single_reqs: Arc::new(AtomicUsize::new(0)),
+            fast_finished_while_slow_active: Arc::new(AtomicBool::new(false)),
+            slow_active: Arc::new(AtomicBool::new(false)),
+        };
+
+        let policy = Arc::new(test_policy(vec!["wss://bisect.example"], 2));
+        let prefetcher = RelayBatchPrefetcher::start(
+            policy,
+            CatchupRunSources::default(),
+            Arc::new(authors.clone()),
+            0..16,
+            100,
+            200,
+            16,
+            {
+                let mock = mock.clone();
+                move || MockBatchClient {
+                    state: mock.clone(),
+                }
+            },
+        );
+        let handle = prefetcher.handle();
+        let mut total_events = 0usize;
+        for ordinal in 0..16 {
+            let result = handle.take_author(ordinal).await.expect("author result");
+            total_events += result.events.len();
+        }
+        prefetcher.shutdown().await;
+        assert_eq!(total_events, 4);
+        // Without bisection, all 16 authors fall back (~20 single-author page reqs).
+        // With bisection (16 -> 8+8 -> 4+4 -> 2+2), only authors 0..2 fall back (~6 reqs).
+        assert!(
+            mock.single_reqs.load(Ordering::SeqCst) <= 8,
+            "expected bisection to isolate saturated author, got single_reqs={}",
+            mock.single_reqs.load(Ordering::SeqCst)
+        );
     }
 }

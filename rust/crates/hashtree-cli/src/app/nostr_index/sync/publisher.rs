@@ -17,24 +17,26 @@ const LEGACY_ROOT_KIND: u16 = 30_078;
 const RELAY_OP_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(super) struct PublishedHead {
-    pub(super) event_id: String,
-    pub(super) root: String,
-    pub(super) created_at: u64,
-    pub(super) confirmed_relays: Vec<String>,
+pub(in crate::app::nostr_index) struct PublishedHead {
+    pub(in crate::app::nostr_index) event_id: String,
+    pub(in crate::app::nostr_index) root: String,
+    pub(in crate::app::nostr_index) created_at: u64,
+    pub(in crate::app::nostr_index) confirmed_relays: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::app::nostr_index) signed_event: Option<Event>,
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct PublishConfig {
-    pub(super) tree_name: String,
-    pub(super) relays: Vec<String>,
-    pub(super) min_confirmed_relays: usize,
-    pub(super) check_competing_head: bool,
+pub(in crate::app::nostr_index) struct PublishConfig {
+    pub(in crate::app::nostr_index) tree_name: String,
+    pub(in crate::app::nostr_index) relays: Vec<String>,
+    pub(in crate::app::nostr_index) min_confirmed_relays: usize,
+    pub(in crate::app::nostr_index) check_competing_head: bool,
 }
 
 /// Load publisher `Keys` from `--keys-file` (extracting the `nsec1...` token and
 /// zeroing the raw buffer immediately) or fall back to `htree`'s default keys.
-pub(super) fn load_publisher_keys(keys_file: Option<&Path>) -> Result<Keys> {
+pub(in crate::app::nostr_index) fn load_publisher_keys(keys_file: Option<&Path>) -> Result<Keys> {
     if let Some(path) = keys_file {
         let mut raw = std::fs::read(path)
             .with_context(|| format!("read publisher keys file {}", path.display()))?;
@@ -176,18 +178,6 @@ async fn send_and_confirm_on_relay(
 ) -> Result<bool> {
     let expected_id = event.id.to_hex();
     let send_payload = serde_json::json!(["EVENT", event]).to_string();
-    let sub_id = format!("htree-confirm-{}", uuid::Uuid::new_v4().simple());
-    let req_payload = serde_json::json!([
-        "REQ",
-        &sub_id,
-        {
-            "authors": [pubkey.to_hex()],
-            "kinds": [HASHTREE_ROOT_KIND, LEGACY_ROOT_KIND],
-            "#d": [tree_name],
-        }
-    ])
-    .to_string();
-    let close_payload = serde_json::json!(["CLOSE", &sub_id]).to_string();
 
     let fut = async {
         let (mut ws, _) = tokio_tungstenite::connect_async(relay)
@@ -215,40 +205,69 @@ async fn send_and_confirm_on_relay(
         }
 
         // Read back the head from the same relay to confirm persistence and absence of a competing newer head.
-        ws.send(Message::Text(req_payload.into())).await?;
-        let mut observed = Vec::new();
-        while let Some(msg) = ws.next().await {
-            let msg = msg?;
-            if let Message::Text(text) = msg {
-                let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
-                    continue;
-                };
-                match val.get(0).and_then(|v| v.as_str()) {
-                    Some("EVENT") if val.get(1).and_then(|v| v.as_str()) == Some(sub_id.as_str()) => {
-                        if let Some(ev_val) = val.get(2) {
-                            if let Ok(ev) = serde_json::from_value::<Event>(ev_val.clone()) {
-                                if is_valid_head_for(&ev, &pubkey, tree_name) {
-                                    observed.push(ev);
+        // Retry briefly in case a relay has slight indexing lag immediately after OK.
+        for attempt in 0..4u32 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
+            }
+            let sub_id = format!("htree-confirm-{attempt}-{}", uuid::Uuid::new_v4().simple());
+            let req_payload = serde_json::json!([
+                "REQ",
+                &sub_id,
+                {
+                    "authors": [pubkey.to_hex()],
+                    "kinds": [HASHTREE_ROOT_KIND, LEGACY_ROOT_KIND],
+                    "#d": [tree_name],
+                }
+            ])
+            .to_string();
+            let close_payload = serde_json::json!(["CLOSE", &sub_id]).to_string();
+            ws.send(Message::Text(req_payload.into())).await?;
+            let mut observed = Vec::new();
+            while let Some(msg) = ws.next().await {
+                let msg = msg?;
+                if let Message::Text(text) = msg {
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                        continue;
+                    };
+                    match val.get(0).and_then(|v| v.as_str()) {
+                        Some("EVENT")
+                            if val.get(1).and_then(|v| v.as_str()) == Some(sub_id.as_str()) =>
+                        {
+                            if let Some(ev_val) = val.get(2) {
+                                if let Ok(ev) = serde_json::from_value::<Event>(ev_val.clone()) {
+                                    if is_valid_head_for(&ev, &pubkey, tree_name) {
+                                        observed.push(ev);
+                                    }
                                 }
                             }
                         }
+                        Some("EOSE")
+                            if val.get(1).and_then(|v| v.as_str()) == Some(sub_id.as_str()) =>
+                        {
+                            break;
+                        }
+                        _ => {}
                     }
-                    Some("EOSE") if val.get(1).and_then(|v| v.as_str()) == Some(sub_id.as_str()) => {
-                        break;
-                    }
-                    _ => {}
                 }
             }
+            let _ = ws.send(Message::Text(close_payload.into())).await;
+            observed.sort_by(|a, b| {
+                b.created_at
+                    .cmp(&a.created_at)
+                    .then_with(|| a.id.to_hex().cmp(&b.id.to_hex()))
+            });
+            if observed.first().is_some_and(|head| head.id == event.id) {
+                let _ = ws.close(None).await;
+                return Ok::<bool, anyhow::Error>(true);
+            }
+            if observed.first().is_some_and(|head| head.created_at > event.created_at) {
+                let _ = ws.close(None).await;
+                return Ok::<bool, anyhow::Error>(false);
+            }
         }
-        let _ = ws.send(Message::Text(close_payload.into())).await;
         let _ = ws.close(None).await;
-
-        observed.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
-                .then_with(|| a.id.to_hex().cmp(&b.id.to_hex()))
-        });
-        Ok::<bool, anyhow::Error>(observed.first().is_some_and(|head| head.id == event.id))
+        Ok::<bool, anyhow::Error>(false)
     };
 
     tokio::time::timeout(RELAY_OP_TIMEOUT, fut)
@@ -259,7 +278,7 @@ async fn send_and_confirm_on_relay(
 /// Publish a signed kind-30064 root pointer for `cid` to configured relays,
 /// checking for competing heads first and requiring at least
 /// `config.min_confirmed_relays` independent OK + readback confirmations.
-pub(super) async fn publish_root_pointer(
+pub(in crate::app::nostr_index) async fn publish_root_pointer(
     keys: &Keys,
     config: &PublishConfig,
     cid: &Cid,
@@ -347,5 +366,6 @@ pub(super) async fn publish_root_pointer(
         root: root_text.to_owned(),
         created_at,
         confirmed_relays,
+        signed_event: Some(event),
     })
 }

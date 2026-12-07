@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use super::{cid_to_nhash, parse_root_text, persist_json_atomic, CrawlStateLock, INDEX_DIR};
 
 mod append_checkpoint;
+mod continuous;
 mod coverage;
 pub(crate) mod forward;
 mod outbox;
@@ -116,6 +117,8 @@ pub(crate) struct CatchupArgs {
     /// Physical free-space floor checked at each local write (not resume policy).
     #[arg(long, default_value_t = 10 * 1024 * 1024 * 1024u64)]
     min_free_bytes: u64,
+    #[command(flatten)]
+    continuous: continuous::ContinuousPublishArgs,
 }
 
 pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
@@ -242,8 +245,13 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
-    let state = CatchupState::prepare(saved, policy, args.until, now)?;
+    let mut state = CatchupState::prepare(saved, policy, args.until, now)?;
     let resume_author = state.next_author;
+    let index_dir = data_dir.join(INDEX_DIR);
+    let mut continuous =
+        continuous::ContinuousRuntime::start(&args.continuous, &state.policy.relays, &state.policy.kinds)
+            .await?;
+    let shutdown_rx = continuous::install_shutdown_signal();
     let config = Config::load()?;
     let store = Arc::new(HashtreeStore::with_catchup_physical_space(
         &data_dir,
@@ -288,7 +296,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
         .validate_index_root(Some(&base_root))
         .await
         .context("validate original catchup base root")?;
-    let root = parse_root_text(&state.root).context("parse catchup checkpoint root")?;
+    let mut root = parse_root_text(&state.root).context("parse catchup checkpoint root")?;
     event_store
         .validate_index_root(Some(&root))
         .await
@@ -300,7 +308,16 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
         store.admit_checkpoint_write(&state_file, serde_json::to_vec(&state)?.len() + 1)?;
         persist_json_atomic(&state_file, &state, "Nostr catchup checkpoint")?;
     }
-    let end = args
+    // Crash-safe publication catch-up: if the previous process committed a new
+    // local checkpoint before publishing, verify and publish it before advancing.
+    if let Some(rt) = continuous.as_mut() {
+        if rt.has_unpublished_root(&state.root) {
+            rt.verify_and_publish(&event_store, &index_dir, &state_file, &state, &root, &[])
+                .await?;
+        }
+    }
+
+    let overall_end = args
         .max_authors_per_run
         .map(|count| state.next_author.saturating_add(count).min(authors.len()))
         .unwrap_or(authors.len());
@@ -313,451 +330,603 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
         std::time::Duration::from_millis(config.server.fips_request_timeout_ms.max(250))
             .min(std::time::Duration::from_secs(policy.fetch_timeout_secs));
     let relay_fetch_batch_size = usize::from(args.relay_fetch_batch_size);
-    let relay_batch_prefetcher = if relay_fetch_batch_size > 1 && state.next_author < end {
-        let timeout_secs = policy.fetch_timeout_secs;
-        let max_bytes = policy.max_bytes_per_author;
-        Some(relay_batch::RelayBatchPrefetcher::start(
-            policy.clone(),
-            run_sources.clone(),
-            authors.clone(),
-            state.next_author..end,
-            pass_since,
-            pass_until,
-            relay_fetch_batch_size,
-            move || relay::RelaySource::new(timeout_secs, max_bytes),
-        ))
+    let pubsub_runtime = if state.next_author < overall_end {
+        match pubsub::Runtime::start(&config, &policy.relays, pubsub_timeout).await {
+            Ok(runtime) => Some(runtime),
+            Err(error) => {
+                tracing::warn!(%error, "P2P intake unavailable; continuing relay catch-up");
+                None
+            }
+        }
     } else {
         None
     };
-    let relay_batch_handle = relay_batch_prefetcher.as_ref().map(|p| p.handle());
-    let (pubsub_runtime, outbox_session) = if state.next_author < end {
-        let pubsub_fut = async {
-            match pubsub::Runtime::start(&config, &policy.relays, pubsub_timeout).await {
-                Ok(runtime) => Some(runtime),
-                Err(error) => {
-                    tracing::warn!(%error, "P2P intake unavailable; continuing relay catch-up");
-                    None
-                }
-            }
-        };
-        let outbox_fut = async {
-            if args.author_write_relays > 0 {
-                outbox::OutboxSession::discover(
-                    &policy.relays,
-                    &authors[state.next_author..end],
-                    outbox::OutboxConfig::new(usize::from(args.author_write_relays)),
-                )
-                .await
-            } else {
-                None
-            }
-        };
-        tokio::join!(pubsub_fut, outbox_fut)
-    } else {
-        (None, None)
-    };
-    // Use 16 parallel author fetch slots when batched per-relay prefetching is
-    // active so outbox supplementation and P2P intake overlap aggressively with
-    // commits; keep 8 slots in single-author mode to bound per-relay sockets.
-    let fetch_slots = if relay_batch_handle.is_some() { 16 } else { 8 };
-    let sources: Vec<_> = (0..fetch_slots)
-        .map(|_| {
-            if relay_batch_handle.is_some() {
-                Vec::new()
-            } else {
-                policy
-                    .relays
-                    .iter()
-                    .map(|relay| {
-                        (
-                            relay.clone(),
-                            relay::RelaySource::new(
-                                policy.fetch_timeout_secs,
-                                policy.max_bytes_per_author,
-                            ),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            }
-        })
-        .collect();
     let author_commit_batch_size = usize::from(args.author_commit_batch_size);
     let compact_max_depth = usize::from(args.compact_max_depth);
-    let first_author = state.next_author;
-    let pipeline_result = pipeline::run(
-        sources,
-        state.next_author..end,
-        |mut source, ordinal| {
-            let authors = authors.clone();
-            let policy = policy.clone();
-            let run_sources = run_sources.clone();
-            let pubsub_client = pubsub_runtime.as_ref().map(|runtime| runtime.client.clone());
-            let outbox_session = outbox_session.clone();
-            let relay_batch_handle = relay_batch_handle.clone();
-            let post_relay_peer_grace = if ordinal == first_author {
-                pubsub_timeout
-            } else {
-                std::time::Duration::from_millis(250)
-            };
-            async move {
-                let started = Instant::now();
-                let events = async {
-                    let filter = pubsub::filter(&policy, &authors[ordinal], pass_since, pass_until)?;
-                    let relay_fetch = async {
-                        if let Some(handle) = relay_batch_handle.as_ref() {
-                            handle.take_author(ordinal).await
-                        } else {
-                            fetch_catchup_author_with_coverage_parallel(
-                                &mut source,
-                                &policy,
-                                &run_sources,
-                                &authors[ordinal],
-                                pass_since,
-                                pass_until,
+    let mut compacted_this_run = false;
+    let publish_window = continuous.as_ref().and_then(|rt| rt.publish_window());
+
+    while state.next_author < overall_end && !*shutdown_rx.borrow() {
+        let window_start = state.next_author;
+        let end = publish_window
+            .map(|step| state.next_author.saturating_add(step).min(overall_end))
+            .unwrap_or(overall_end);
+        let relay_batch_prefetcher = if relay_fetch_batch_size > 1 && state.next_author < end {
+            let timeout_secs = policy.fetch_timeout_secs;
+            let max_bytes = policy.max_bytes_per_author;
+            Some(relay_batch::RelayBatchPrefetcher::start(
+                policy.clone(),
+                run_sources.clone(),
+                authors.clone(),
+                state.next_author..end,
+                pass_since,
+                pass_until,
+                relay_fetch_batch_size,
+                move || relay::RelaySource::new(timeout_secs, max_bytes),
+            ))
+        } else {
+            None
+        };
+        let relay_batch_handle = relay_batch_prefetcher.as_ref().map(|p| p.handle());
+        let outbox_session = if args.author_write_relays > 0 && state.next_author < end {
+            outbox::OutboxSession::discover(
+                &policy.relays,
+                &authors[state.next_author..end],
+                outbox::OutboxConfig::new(usize::from(args.author_write_relays)),
+            )
+            .await
+        } else {
+            None
+        };
+        // Use 16 parallel author fetch slots when batched per-relay prefetching is
+        // active so outbox supplementation and P2P intake overlap aggressively with
+        // commits; keep 8 slots in single-author mode to bound per-relay sockets.
+        let fetch_slots = if relay_batch_handle.is_some() { 16 } else { 8 };
+        let sources: Vec<_> = (0..fetch_slots)
+            .map(|_| {
+                if relay_batch_handle.is_some() {
+                    Vec::new()
+                } else {
+                    policy
+                        .relays
+                        .iter()
+                        .map(|relay| {
+                            (
+                                relay.clone(),
+                                relay::RelaySource::new(
+                                    policy.fetch_timeout_secs,
+                                    policy.max_bytes_per_author,
+                                ),
                             )
-                            .await
-                        }
-                    };
-                    let peer_fetch = async {
-                        match pubsub_client.as_ref() {
-                            Some(client) => pubsub::query(
-                                client.as_ref(),
-                                filter.clone(),
-                                pubsub_timeout + std::time::Duration::from_millis(100),
-                            ).await,
-                            None => None,
-                        }
-                    };
-                    tokio::pin!(peer_fetch);
-                    // Run P2P intake alongside relays; allow the configured pubsub
-                    // timeout for cold peer discovery on the first author, then cap
-                    // post-relay waiting so silent peers never stall bulk catch-up.
-                    let (fetched, peer_report) = {
-                        tokio::pin!(relay_fetch);
-                        let mut early_peer: Option<Option<_>> = None;
-                        let fetched = loop {
-                            tokio::select! {
-                                res = &mut relay_fetch => break res,
-                                rep = &mut peer_fetch, if early_peer.is_none() => {
-                                    early_peer = Some(rep);
-                                }
+                        })
+                        .collect::<Vec<_>>()
+                }
+            })
+            .collect();
+        let first_author = state.next_author;
+        let pipeline_result = pipeline::run(
+            sources,
+            state.next_author..end,
+            |mut source, ordinal| {
+                let authors = authors.clone();
+                let policy = policy.clone();
+                let run_sources = run_sources.clone();
+                let pubsub_client = pubsub_runtime.as_ref().map(|runtime| runtime.client.clone());
+                let outbox_session = outbox_session.clone();
+                let relay_batch_handle = relay_batch_handle.clone();
+                let post_relay_peer_grace = if ordinal == first_author {
+                    pubsub_timeout
+                } else {
+                    std::time::Duration::from_millis(250)
+                };
+                async move {
+                    let started = Instant::now();
+                    let events = async {
+                        let filter =
+                            pubsub::filter(&policy, &authors[ordinal], pass_since, pass_until)?;
+                        let relay_fetch = async {
+                            if let Some(handle) = relay_batch_handle.as_ref() {
+                                handle.take_author(ordinal).await
+                            } else {
+                                fetch_catchup_author_with_coverage_parallel(
+                                    &mut source,
+                                    &policy,
+                                    &run_sources,
+                                    &authors[ordinal],
+                                    pass_since,
+                                    pass_until,
+                                )
+                                .await
                             }
                         };
-                        let peer_report = match early_peer {
-                            Some(rep) => rep,
-                            None => tokio::time::timeout(
-                                post_relay_peer_grace,
-                                &mut peer_fetch,
+                        let peer_fetch = async {
+                            match pubsub_client.as_ref() {
+                                Some(client) => {
+                                    pubsub::query(
+                                        client.as_ref(),
+                                        filter.clone(),
+                                        pubsub_timeout + std::time::Duration::from_millis(100),
+                                    )
+                                    .await
+                                }
+                                None => None,
+                            }
+                        };
+                        tokio::pin!(peer_fetch);
+                        // Run P2P intake alongside relays; allow the configured pubsub
+                        // timeout for cold peer discovery on the first author, then cap
+                        // post-relay waiting so silent peers never stall bulk catch-up.
+                        let (fetched, peer_report) = {
+                            tokio::pin!(relay_fetch);
+                            let mut early_peer: Option<Option<_>> = None;
+                            let fetched = loop {
+                                tokio::select! {
+                                    res = &mut relay_fetch => break res,
+                                    rep = &mut peer_fetch, if early_peer.is_none() => {
+                                        early_peer = Some(rep);
+                                    }
+                                }
+                            };
+                            let peer_report = match early_peer {
+                                Some(rep) => rep,
+                                None => tokio::time::timeout(
+                                    post_relay_peer_grace,
+                                    &mut peer_fetch,
+                                )
+                                .await
+                                .ok()
+                                .flatten(),
+                            };
+                            (fetched, peer_report)
+                        };
+                        // A peer result never rescues incomplete required relay coverage.
+                        let mut fetched = fetched?;
+                        let supplement = Some(pubsub::merge(
+                            &mut fetched.events,
+                            peer_report,
+                            &filter,
+                            &policy,
+                        )?);
+                        if let Some(outbox) = outbox_session.as_ref() {
+                            outbox
+                                .supplement_author(
+                                    &authors[ordinal],
+                                    &policy,
+                                    pass_since,
+                                    pass_until,
+                                    &mut fetched.events,
+                                )
+                                .await;
+                        }
+                        Ok::<_, anyhow::Error>((fetched, supplement))
+                    }
+                    .await;
+                    let fetch_ms = started.elapsed().as_millis();
+                    (
+                        source,
+                        events.map(|(events, supplement)| (events, supplement, fetch_ms, started)),
+                    )
+                }
+            },
+            (
+                root,
+                state,
+                PendingAuthorBatch::default(),
+                compacted_this_run,
+                continuous,
+                Vec::<hashtree_nostr::StoredNostrEvent>::new(),
+            ),
+            |(
+                mut root,
+                mut state,
+                mut pending,
+                mut compacted_this_run,
+                mut continuous,
+                mut window_events,
+            ),
+             ordinal,
+             (fetched, supplement, fetch_ms, author_started)| {
+                let author = &authors[ordinal];
+                let store = &store;
+                let event_store = &event_store;
+                let read_cache = &read_cache;
+                let state_file = &state_file;
+                let coverage_directory = &coverage_directory;
+                let author_count = authors.len();
+                let trace_budget = &trace_budget;
+                let append_checkpoint = &append_checkpoint;
+                let append_checkpoint_file = &append_checkpoint_file;
+                async move {
+                    // Fetches may finish out of order, but there is exactly one
+                    // writer and its next author must match the saved frontier.
+                    let expected_ordinal = state.next_author + pending.authors.len();
+                    anyhow::ensure!(ordinal == expected_ordinal, "catchup author order changed");
+                    let received = fetched.events.len() as u64;
+                    let events = prepare_append_events(fetched.events);
+                    let batch_limit = state.policy.index_commit_batch_size;
+                    let has_resume_cursor =
+                        append_checkpoint.as_ref().is_some() && ordinal == resume_author;
+                    let force_single = author_commit_batch_size <= 1
+                        || has_resume_cursor
+                        || events.len() > batch_limit;
+
+                    if !force_single {
+                        if !pending.is_empty() && pending.events.len() + events.len() > batch_limit
+                        {
+                            let did_compact = if !compacted_this_run && compact_max_depth > 0 {
+                                let (compacted_root, compacted) = compact_archive_before_commit(
+                                    event_store,
+                                    &root,
+                                    compact_max_depth,
+                                )
+                                .await?;
+                                root = compacted_root;
+                                compacted_this_run = true;
+                                compacted
+                            } else {
+                                false
+                            };
+                            let live_events = continuous
+                                .as_mut()
+                                .map(|rt| rt.drain_live_events())
+                                .unwrap_or_default();
+                            (root, state) = flush_pending_author_batch(
+                                root,
+                                state,
+                                &mut pending,
+                                live_events,
+                                &mut window_events,
+                                store,
+                                event_store,
+                                read_cache,
+                                state_file,
+                                coverage_directory,
+                                author_count,
+                                trace_append,
+                                trace_budget,
+                                did_compact,
+                            )
+                            .await?;
+                        }
+                        pending.push(
+                            coverage::BatchAuthorCoverage {
+                                author: author.clone(),
+                                received,
+                                sources: fetched.sources,
+                                pubsub: supplement,
+                            },
+                            events,
+                            fetch_ms,
+                            author_started,
+                        );
+                        if pending.authors.len() >= author_commit_batch_size
+                            || pending.events.len() >= batch_limit
+                        {
+                            let did_compact = if !compacted_this_run && compact_max_depth > 0 {
+                                let (compacted_root, compacted) = compact_archive_before_commit(
+                                    event_store,
+                                    &root,
+                                    compact_max_depth,
+                                )
+                                .await?;
+                                root = compacted_root;
+                                compacted_this_run = true;
+                                compacted
+                            } else {
+                                false
+                            };
+                            let live_events = continuous
+                                .as_mut()
+                                .map(|rt| rt.drain_live_events())
+                                .unwrap_or_default();
+                            (root, state) = flush_pending_author_batch(
+                                root,
+                                state,
+                                &mut pending,
+                                live_events,
+                                &mut window_events,
+                                store,
+                                event_store,
+                                read_cache,
+                                state_file,
+                                coverage_directory,
+                                author_count,
+                                trace_append,
+                                trace_budget,
+                                did_compact,
+                            )
+                            .await?;
+                        }
+                        return Ok((
+                            root,
+                            state,
+                            pending,
+                            compacted_this_run,
+                            continuous,
+                            window_events,
+                        ));
+                    }
+
+                    if !pending.is_empty() {
+                        let did_compact = if !compacted_this_run && compact_max_depth > 0 {
+                            let (compacted_root, compacted) = compact_archive_before_commit(
+                                event_store,
+                                &root,
+                                compact_max_depth,
+                            )
+                            .await?;
+                            root = compacted_root;
+                            compacted_this_run = true;
+                            compacted
+                        } else {
+                            false
+                        };
+                        let live_events = continuous
+                            .as_mut()
+                            .map(|rt| rt.drain_live_events())
+                            .unwrap_or_default();
+                        (root, state) = flush_pending_author_batch(
+                            root,
+                            state,
+                            &mut pending,
+                            live_events,
+                            &mut window_events,
+                            store,
+                            event_store,
+                            read_cache,
+                            state_file,
+                            coverage_directory,
+                            author_count,
+                            trace_append,
+                            trace_budget,
+                            did_compact,
+                        )
+                        .await?;
+                    }
+
+                    let append_started = Instant::now();
+                    let trace = progress::AppendTrace::new(trace_append, ordinal, trace_budget);
+                    let resumed = append_checkpoint.as_ref().filter(|_| ordinal == resume_author);
+                    let resumed = match resumed {
+                        Some(cursor) if cursor.matches(&state, &events, received)? => {
+                            Some(cursor.clone())
+                        }
+                        Some(_) => {
+                            tracing::warn!("Catchup author input changed; replaying from durable author checkpoint");
+                            None
+                        }
+                        None => None,
+                    };
+                    let (mut cursor, ids_scanned, ids_restored) = if let Some(cursor) = resumed {
+                        eprintln!("Nostr catchup resume: completed_events={}", cursor.next_event);
+                        (cursor, 0, 0)
+                    } else {
+                        if !compacted_this_run && compact_max_depth > 0 {
+                            let (compacted_root, _) = compact_archive_before_commit(
+                                event_store,
+                                &root,
+                                compact_max_depth,
+                            )
+                            .await?;
+                            root = compacted_root;
+                            compacted_this_run = true;
+                        }
+                        trace.phase(progress::AuthorPhase::Reconcile, read_cache);
+                        let reconciliation = event_store
+                            .reconcile_author_note_ids_for_append(&root, author, &events)
+                            .await
+                            .with_context(|| {
+                                format!("reconcile retained note IDs for author {author}")
+                            })?;
+                        let cursor = append_checkpoint::AppendCheckpoint::new(
+                            &state,
+                            &events,
+                            received,
+                            cid_to_nhash(&reconciliation.root)?,
+                        )?;
+                        cursor.save(store, append_checkpoint_file)?;
+                        (
+                            cursor,
+                            reconciliation.entries_scanned,
+                            reconciliation.ids_restored,
+                        )
+                    };
+                    let mut next_root = parse_root_text(&cursor.root)?;
+                    event_store.validate_index_root(Some(&next_root)).await?;
+                    let batch_size = state.policy.index_commit_batch_size;
+                    let batches = events.len().div_ceil(batch_size);
+                    trace.phase(progress::AuthorPhase::Append, read_cache);
+                    while cursor.next_event < events.len() {
+                        let end = cursor
+                            .next_event
+                            .saturating_add(batch_size)
+                            .min(events.len());
+                        let completed = cursor.next_event / batch_size;
+                        let observer = |mut row: hashtree_nostr::NostrAppendProgress| {
+                            row.batch += completed;
+                            row.completed_batches += completed;
+                            row.batches = batches;
+                            trace.batch(row, read_cache);
+                        };
+                        let report = event_store
+                            .build_with_superseded_nodes_and_observer(
+                                Some(&next_root),
+                                events[cursor.next_event..end].to_vec(),
+                                trace_append.then_some(&observer),
                             )
                             .await
-                            .ok()
-                            .flatten(),
-                        };
-                        (fetched, peer_report)
-                    };
-                    // A peer result never rescues incomplete required relay coverage.
-                    let mut fetched = fetched?;
-                    let supplement = Some(pubsub::merge(&mut fetched.events, peer_report, &filter, &policy)?);
-                    if let Some(outbox) = outbox_session.as_ref() {
-                        outbox
-                            .supplement_author(
-                                &authors[ordinal],
-                                &policy,
-                                pass_since,
-                                pass_until,
-                                &mut fetched.events,
-                            )
-                            .await;
+                            .with_context(|| {
+                                format!(
+                                    "append catchup author {}; {}",
+                                    ordinal,
+                                    store.physical_space_status()
+                                )
+                            })?;
+                        next_root = report
+                            .root
+                            .context("catchup writer discarded its nonempty base root")?;
+                        cursor.root = cid_to_nhash(&next_root)?;
+                        cursor.next_event = end;
+                        cursor.save(store, append_checkpoint_file)?;
                     }
-                    Ok::<_, anyhow::Error>((fetched, supplement))
-                }.await;
-                let fetch_ms = started.elapsed().as_millis();
-                (
-                    source,
-                    events.map(|(events, supplement)| (events, supplement, fetch_ms, started)),
-                )
-            }
-        },
-        (root, state, PendingAuthorBatch::default(), false),
-        |(mut root, mut state, mut pending, mut compacted_this_run), ordinal, (fetched, supplement, fetch_ms, author_started)| {
-            let author = &authors[ordinal];
-            let store = &store;
-            let event_store = &event_store;
-            let read_cache = &read_cache;
-            let state_file = &state_file;
-            let coverage_directory = &coverage_directory;
-            let author_count = authors.len();
-            let trace_budget = &trace_budget;
-            let append_checkpoint = &append_checkpoint;
-            let append_checkpoint_file = &append_checkpoint_file;
-            async move {
-                // Fetches may finish out of order, but there is exactly one
-                // writer and its next author must match the saved frontier.
-                let expected_ordinal = state.next_author + pending.authors.len();
-                anyhow::ensure!(ordinal == expected_ordinal, "catchup author order changed");
-                let received = fetched.events.len() as u64;
-                let events = prepare_append_events(fetched.events);
-                let batch_limit = state.policy.index_commit_batch_size;
-                let has_resume_cursor =
-                    append_checkpoint.as_ref().is_some() && ordinal == resume_author;
-                let force_single = author_commit_batch_size <= 1
-                    || has_resume_cursor
-                    || events.len() > batch_limit;
-
-                if !force_single {
-                    if !pending.is_empty() && pending.events.len() + events.len() > batch_limit {
-                        let did_compact = if !compacted_this_run && compact_max_depth > 0 {
-                            let (compacted_root, compacted) = compact_archive_before_commit(
-                                event_store,
-                                &root,
-                                compact_max_depth,
-                            )
-                            .await?;
-                            root = compacted_root;
-                            compacted_this_run = true;
-                            compacted
-                        } else {
-                            false
-                        };
-                        (root, state) = flush_pending_author_batch(
-                            root,
-                            state,
-                            &mut pending,
-                            store,
-                            event_store,
-                            read_cache,
-                            state_file,
-                            coverage_directory,
-                            author_count,
-                            trace_append,
-                            trace_budget,
-                            did_compact,
-                        )
-                        .await?;
-                    }
-                    pending.push(
-                        coverage::BatchAuthorCoverage {
-                            author: author.clone(),
-                            received,
-                            sources: fetched.sources,
-                            pubsub: supplement,
-                        },
-                        events,
-                        fetch_ms,
-                        author_started,
-                    );
-                    if pending.authors.len() >= author_commit_batch_size
-                        || pending.events.len() >= batch_limit
-                    {
-                        let did_compact = if !compacted_this_run && compact_max_depth > 0 {
-                            let (compacted_root, compacted) = compact_archive_before_commit(
-                                event_store,
-                                &root,
-                                compact_max_depth,
-                            )
-                            .await?;
-                            root = compacted_root;
-                            compacted_this_run = true;
-                            compacted
-                        } else {
-                            false
-                        };
-                        (root, state) = flush_pending_author_batch(
-                            root,
-                            state,
-                            &mut pending,
-                            store,
-                            event_store,
-                            read_cache,
-                            state_file,
-                            coverage_directory,
-                            author_count,
-                            trace_append,
-                            trace_budget,
-                            did_compact,
-                        )
-                        .await?;
-                    }
-                    return Ok((root, state, pending, compacted_this_run));
-                }
-
-                if !pending.is_empty() {
-                    let did_compact = if !compacted_this_run && compact_max_depth > 0 {
-                        let (compacted_root, compacted) = compact_archive_before_commit(
-                            event_store,
-                            &root,
-                            compact_max_depth,
-                        )
-                        .await?;
-                        root = compacted_root;
-                        compacted_this_run = true;
-                        compacted
-                    } else {
-                        false
-                    };
-                    (root, state) = flush_pending_author_batch(
-                        root,
-                        state,
-                        &mut pending,
+                    collect_verify_sample(&mut window_events, &events);
+                    let append_ms = append_started.elapsed().as_millis();
+                    trace.phase(progress::AuthorPhase::Validate, read_cache);
+                    let validate_started = Instant::now();
+                    event_store.validate_index_root(Some(&next_root)).await?;
+                    let validate_ms = validate_started.elapsed().as_millis();
+                    trace.phase(progress::AuthorPhase::Sync, read_cache);
+                    let sync_started = Instant::now();
+                    store.force_sync().context("force-sync catchup blocks")?;
+                    let sync_ms = sync_started.elapsed().as_millis();
+                    trace.phase(progress::AuthorPhase::Checkpoint, read_cache);
+                    let checkpoint_started = Instant::now();
+                    let mut next = state.clone();
+                    next.root = cid_to_nhash(&next_root)?;
+                    next.next_author += 1;
+                    next.events_received = next.events_received.saturating_add(received);
+                    next = coverage::commit_with_pubsub(
                         store,
-                        event_store,
-                        read_cache,
-                        state_file,
                         coverage_directory,
+                        state_file,
+                        &state,
+                        next,
+                        author,
+                        fetched.sources,
+                        supplement,
+                    )?;
+                    append_checkpoint::AppendCheckpoint::retire(append_checkpoint_file)?;
+                    let state = next;
+                    trace.phase(progress::AuthorPhase::Saved, read_cache);
+                    let (read_hits, read_misses, cache_bytes, cache_entries) =
+                        read_cache.read_stats();
+                    let (write_calls, submitted_write_bytes) = read_cache.write_stats();
+                    eprintln!(
+                        "Nostr catchup checkpoint: authors={}/{} interval={}..{} events_received={} author_events={} ids_scanned={} ids_restored={} fetch_ms={} append_ms={} validate_ms={} sync_ms={} checkpoint_ms={} elapsed_ms={} read_cache_hits={} read_cache_misses={} read_cache_bytes={} read_cache_entries={} store_write_calls={} store_submitted_write_bytes={}",
+                        state.next_author,
                         author_count,
-                        trace_append,
-                        trace_budget,
-                        did_compact,
-                    )
-                    .await?;
+                        state.pass_since,
+                        state.pass_until,
+                        state.events_received,
+                        received,
+                        ids_scanned,
+                        ids_restored,
+                        fetch_ms,
+                        append_ms,
+                        validate_ms,
+                        sync_ms,
+                        checkpoint_started.elapsed().as_millis(),
+                        author_started.elapsed().as_millis(),
+                        read_hits,
+                        read_misses,
+                        cache_bytes,
+                        cache_entries,
+                        write_calls,
+                        submitted_write_bytes
+                    );
+                    Ok((
+                        next_root,
+                        state,
+                        pending,
+                        compacted_this_run,
+                        continuous,
+                        window_events,
+                    ))
                 }
-
-                let append_started = Instant::now();
-                let trace = progress::AppendTrace::new(trace_append, ordinal, trace_budget);
-                let resumed = append_checkpoint.as_ref().filter(|_| ordinal == resume_author);
-                let resumed = match resumed {
-                    Some(cursor) if cursor.matches(&state, &events, received)? => Some(cursor.clone()),
-                    Some(_) => {
-                        tracing::warn!("Catchup author input changed; replaying from durable author checkpoint");
-                        None
-                    }
-                    None => None,
-                };
-                let (mut cursor, ids_scanned, ids_restored) = if let Some(cursor) = resumed {
-                    eprintln!("Nostr catchup resume: completed_events={}", cursor.next_event);
-                    (cursor, 0, 0)
-                } else {
-                    if !compacted_this_run && compact_max_depth > 0 {
-                        let (compacted_root, _) = compact_archive_before_commit(
-                            event_store,
-                            &root,
-                            compact_max_depth,
-                        )
-                        .await?;
-                        root = compacted_root;
-                        compacted_this_run = true;
-                    }
-                    trace.phase(progress::AuthorPhase::Reconcile, read_cache);
-                    let reconciliation = event_store
-                        .reconcile_author_note_ids_for_append(&root, author, &events)
-                        .await
-                        .with_context(|| format!("reconcile retained note IDs for author {author}"))?;
-                    let cursor = append_checkpoint::AppendCheckpoint::new(
-                        &state, &events, received, cid_to_nhash(&reconciliation.root)?)?;
-                    cursor.save(store, append_checkpoint_file)?;
-                    (cursor, reconciliation.entries_scanned, reconciliation.ids_restored)
-                };
-                let mut next_root = parse_root_text(&cursor.root)?;
-                event_store.validate_index_root(Some(&next_root)).await?;
-                let batch_size = state.policy.index_commit_batch_size;
-                let batches = events.len().div_ceil(batch_size);
-                trace.phase(progress::AuthorPhase::Append, read_cache);
-                while cursor.next_event < events.len() {
-                    let end = cursor.next_event.saturating_add(batch_size).min(events.len());
-                    let completed = cursor.next_event / batch_size;
-                    let observer = |mut row: hashtree_nostr::NostrAppendProgress| {
-                        row.batch += completed;
-                        row.completed_batches += completed;
-                        row.batches = batches;
-                        trace.batch(row, read_cache);
-                    };
-                    let report = event_store.build_with_superseded_nodes_and_observer(
-                        Some(&next_root), events[cursor.next_event..end].to_vec(),
-                        trace_append.then_some(&observer),
-                    ).await.with_context(|| format!("append catchup author {}; {}", ordinal, store.physical_space_status()))?;
-                    next_root = report.root.context("catchup writer discarded its nonempty base root")?;
-                    cursor.root = cid_to_nhash(&next_root)?;
-                    cursor.next_event = end;
-                    cursor.save(store, append_checkpoint_file)?;
-                }
-                let append_ms = append_started.elapsed().as_millis();
-                trace.phase(progress::AuthorPhase::Validate, read_cache);
-                let validate_started = Instant::now();
-                event_store.validate_index_root(Some(&next_root)).await?;
-                let validate_ms = validate_started.elapsed().as_millis();
-                trace.phase(progress::AuthorPhase::Sync, read_cache);
-                let sync_started = Instant::now();
-                store.force_sync().context("force-sync catchup blocks")?;
-                let sync_ms = sync_started.elapsed().as_millis();
-                trace.phase(progress::AuthorPhase::Checkpoint, read_cache);
-                let checkpoint_started = Instant::now();
-                let mut next = state.clone();
-                next.root = cid_to_nhash(&next_root)?;
-                next.next_author += 1;
-                next.events_received = next.events_received.saturating_add(received);
-                next = coverage::commit_with_pubsub(
-                    store, coverage_directory, state_file, &state, next,
-                    author, fetched.sources, supplement,
-                )?;
-                append_checkpoint::AppendCheckpoint::retire(append_checkpoint_file)?;
-                let state = next;
-                trace.phase(progress::AuthorPhase::Saved, read_cache);
-                // Do not delete superseded nodes: published roots and rollback readers
-                // may still depend on them. Publication owns eventual root-aware GC.
-                let (read_hits, read_misses, cache_bytes, cache_entries) = read_cache.read_stats();
-                let (write_calls, submitted_write_bytes) = read_cache.write_stats();
-                eprintln!(
-                    "Nostr catchup checkpoint: authors={}/{} interval={}..{} events_received={} author_events={} ids_scanned={} ids_restored={} fetch_ms={} append_ms={} validate_ms={} sync_ms={} checkpoint_ms={} elapsed_ms={} read_cache_hits={} read_cache_misses={} read_cache_bytes={} read_cache_entries={} store_write_calls={} store_submitted_write_bytes={}",
-                    state.next_author,
-                    author_count,
-                    state.pass_since,
-                    state.pass_until,
-                    state.events_received,
-                    received,
-                    ids_scanned,
-                    ids_restored,
-                    fetch_ms,
-                    append_ms,
-                    validate_ms,
-                    sync_ms,
-                    checkpoint_started.elapsed().as_millis(),
-                    author_started.elapsed().as_millis(),
-                    read_hits,
-                    read_misses,
-                    cache_bytes,
-                    cache_entries,
-                    write_calls,
-                    submitted_write_bytes
-                );
-                Ok((next_root, state, pending, compacted_this_run))
+            },
+        )
+        .await;
+        if let Some(prefetcher) = relay_batch_prefetcher {
+            prefetcher.shutdown().await;
+        }
+        if let Some(outbox) = outbox_session.as_ref() {
+            outbox.log_summary();
+        }
+        let (
+            next_root,
+            next_state,
+            mut pending,
+            next_compacted,
+            next_continuous,
+            mut window_events,
+        ) = pipeline_result?;
+        root = next_root;
+        state = next_state;
+        compacted_this_run = next_compacted;
+        continuous = next_continuous;
+        if !pending.is_empty() {
+            let did_compact = if !compacted_this_run && compact_max_depth > 0 {
+                let (compacted_root, compacted) =
+                    compact_archive_before_commit(&event_store, &root, compact_max_depth).await?;
+                root = compacted_root;
+                compacted_this_run = true;
+                compacted
+            } else {
+                false
+            };
+            let live_events = continuous
+                .as_mut()
+                .map(|rt| rt.drain_live_events())
+                .unwrap_or_default();
+            (root, state) = flush_pending_author_batch(
+                root,
+                state,
+                &mut pending,
+                live_events,
+                &mut window_events,
+                &store,
+                &event_store,
+                &read_cache,
+                &state_file,
+                &coverage_directory,
+                authors.len(),
+                trace_append,
+                &trace_budget,
+                did_compact,
+            )
+            .await?;
+        }
+        if let Some(rt) = continuous.as_mut() {
+            if state.next_author > window_start || rt.has_unpublished_root(&state.root) {
+                rt.verify_and_publish(
+                    &event_store,
+                    &index_dir,
+                    &state_file,
+                    &state,
+                    &root,
+                    &window_events,
+                )
+                .await?;
             }
-        },
-    )
-    .await;
-    if let Some(prefetcher) = relay_batch_prefetcher {
-        prefetcher.shutdown().await;
+        }
+        if publish_window.is_none() {
+            break;
+        }
     }
+
     if let Some(runtime) = pubsub_runtime {
         runtime.shutdown().await;
     }
-    if let Some(outbox) = outbox_session.as_ref() {
-        outbox.log_summary();
+
+    if state.complete() && args.max_authors_per_run.is_none() && !*shutdown_rx.borrow() {
+        if let Some(rt) = continuous.as_mut() {
+            if rt.has_live_intake() {
+                (root, state) = rt
+                    .run_live_loop(
+                        &store,
+                        &event_store,
+                        &index_dir,
+                        &state_file,
+                        root,
+                        state,
+                        shutdown_rx.clone(),
+                    )
+                    .await?;
+            }
+        }
     }
-    let (mut root, mut state, mut pending, compacted_this_run) = pipeline_result?;
-    if !pending.is_empty() {
-        let did_compact = if !compacted_this_run && compact_max_depth > 0 {
-            let (compacted_root, compacted) =
-                compact_archive_before_commit(&event_store, &root, compact_max_depth).await?;
-            root = compacted_root;
-            compacted
-        } else {
-            false
-        };
-        (root, state) = flush_pending_author_batch(
-            root,
-            state,
-            &mut pending,
-            &store,
-            &event_store,
-            &read_cache,
-            &state_file,
-            &coverage_directory,
-            authors.len(),
-            trace_append,
-            &trace_budget,
-            did_compact,
-        )
-        .await?;
+    if let Some(rt) = continuous {
+        rt.shutdown().await;
     }
     let _ = root;
     #[cfg(feature = "lmdb")]
@@ -884,11 +1053,37 @@ pub(in crate::app::nostr_index) async fn compact_archive_before_commit<S: hashtr
     Ok((report.root, report.compacted_any))
 }
 
+const MAX_WINDOW_VERIFY_SAMPLE: usize = 4_096;
+
+fn collect_verify_sample(
+    dst: &mut Vec<hashtree_nostr::StoredNostrEvent>,
+    src: &[hashtree_nostr::StoredNostrEvent],
+) {
+    if src.is_empty() || dst.len() >= MAX_WINDOW_VERIFY_SAMPLE {
+        return;
+    }
+    let remaining = MAX_WINDOW_VERIFY_SAMPLE - dst.len();
+    if src.len() <= remaining {
+        dst.extend(src.iter().cloned());
+    } else {
+        dst.push(src[0].clone());
+        let step = (src.len() / remaining).max(1);
+        for ev in src.iter().skip(1).step_by(step).take(remaining - 2) {
+            dst.push(ev.clone());
+        }
+        if let Some(last) = src.last() {
+            dst.push(last.clone());
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn flush_pending_author_batch<S: hashtree_core::Store>(
     root: hashtree_core::Cid,
     state: CatchupState,
     pending: &mut PendingAuthorBatch,
+    live_events: Vec<hashtree_nostr::StoredNostrEvent>,
+    window_events: &mut Vec<hashtree_nostr::StoredNostrEvent>,
     store: &HashtreeStore,
     event_store: &NostrEventStore<read_cache::CatchupReadCache<S>>,
     read_cache: &Arc<read_cache::CatchupReadCache<S>>,
@@ -901,7 +1096,9 @@ async fn flush_pending_author_batch<S: hashtree_core::Store>(
 ) -> Result<(hashtree_core::Cid, CatchupState)> {
     let authors = std::mem::take(&mut pending.authors);
     let author_events = std::mem::take(&mut pending.author_events);
-    let raw_events = std::mem::take(&mut pending.events);
+    let mut raw_events = std::mem::take(&mut pending.events);
+    let live_count = live_events.len();
+    raw_events.extend(live_events);
     let fetch_ms = std::mem::take(&mut pending.fetch_ms);
     let batch_started = pending.started.take().unwrap_or_else(Instant::now);
 
@@ -909,6 +1106,7 @@ async fn flush_pending_author_batch<S: hashtree_core::Store>(
     let total_received: u64 = authors.iter().map(|author| author.received).sum();
     let last_ordinal = state.next_author + batch_authors - 1;
     let events = prepare_append_events(raw_events);
+    collect_verify_sample(window_events, &events);
 
     let trace = progress::AppendTrace::new(trace_append, last_ordinal, trace_budget);
     trace.phase(progress::AuthorPhase::Reconcile, read_cache);
@@ -961,7 +1159,7 @@ async fn flush_pending_author_batch<S: hashtree_core::Store>(
 
     trace.phase(progress::AuthorPhase::Sync, read_cache);
     let sync_started = Instant::now();
-    if total_received > 0 || ids_restored > 0 || did_compact {
+    if total_received > 0 || live_count > 0 || ids_restored > 0 || did_compact {
         store.force_sync().context("force-sync catchup blocks")?;
     }
     let sync_ms = sync_started.elapsed().as_millis();
@@ -981,13 +1179,14 @@ async fn flush_pending_author_batch<S: hashtree_core::Store>(
     let (read_hits, read_misses, cache_bytes, cache_entries) = read_cache.read_stats();
     let (write_calls, submitted_write_bytes) = read_cache.write_stats();
     eprintln!(
-        "Nostr catchup checkpoint: authors={}/{} interval={}..{} events_received={} author_events={} batch_authors={} ids_scanned={} ids_restored={} fetch_ms={} append_ms={} validate_ms={} sync_ms={} checkpoint_ms={} elapsed_ms={} read_cache_hits={} read_cache_misses={} read_cache_bytes={} read_cache_entries={} store_write_calls={} store_submitted_write_bytes={}",
+        "Nostr catchup checkpoint: authors={}/{} interval={}..{} events_received={} author_events={} live_events={} batch_authors={} ids_scanned={} ids_restored={} fetch_ms={} append_ms={} validate_ms={} sync_ms={} checkpoint_ms={} elapsed_ms={} read_cache_hits={} read_cache_misses={} read_cache_bytes={} read_cache_entries={} store_write_calls={} store_submitted_write_bytes={}",
         next_state.next_author,
         author_count,
         next_state.pass_since,
         next_state.pass_until,
         next_state.events_received,
         total_received,
+        live_count,
         batch_authors,
         ids_scanned,
         ids_restored,
@@ -1192,5 +1391,58 @@ mod tests {
                 .unwrap();
         assert!(!did_compact_again);
         assert_eq!(second, compacted);
+    }
+
+    #[test]
+    fn catchup_cli_parses_continuous_native_publish_and_live_flags() {
+        let cli = crate::app::args::Cli::try_parse_from([
+            "htree",
+            "nostr-index",
+            "catch-up",
+            "--root",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "--authors-file",
+            "/tmp/authors.txt",
+            "--since",
+            "1700000000",
+            "--relay",
+            "wss://r1.example",
+            "--publish-every-authors",
+            "1024",
+            "--live-relay",
+            "wss://live.example",
+            "--verify-endpoint",
+            "https://cdn.example",
+            "--verify-sample-events",
+            "64",
+            "--tree-name",
+            "nostr-event-index",
+            "--publish-relay",
+            "wss://p1.example",
+            "--publish-relay",
+            "wss://p2.example",
+            "--min-confirmed-relays",
+            "2",
+            "--outbox-current-file",
+            "/tmp/current.json",
+        ])
+        .expect("parse continuous catch-up args");
+        let crate::app::args::Commands::NostrIndex { command } = cli.command else {
+            panic!("expected nostr-index");
+        };
+        let crate::app::args::NostrIndexCommands::CatchUp { options } = *command.0 else {
+            panic!("expected catch-up");
+        };
+        assert_eq!(options.continuous.publish_every_authors, Some(1024));
+        assert_eq!(options.continuous.live_relays, vec!["wss://live.example"]);
+        assert_eq!(
+            options.continuous.verify_endpoint.as_deref(),
+            Some("https://cdn.example")
+        );
+        assert_eq!(
+            options.continuous.tree_name.as_deref(),
+            Some("nostr-event-index")
+        );
+        assert_eq!(options.continuous.min_confirmed_relays, 2);
     }
 }
