@@ -2592,3 +2592,59 @@ fn build_skips_committed_non_replaceable_reads_and_repairs_missing_blobs() {
 fn cid_to_pair(cid: &Cid) -> (String, Option<String>) {
     (hex::encode(cid.hash), cid.key.map(hex::encode))
 }
+
+#[test]
+fn batched_existence_checks_match_by_id_replaceable_and_parameterized_indexes() {
+    block_on(async {
+        let store = NostrEventStore::new(Arc::new(MemoryStore::new()));
+        let pubkey = "a".repeat(64);
+        let missing_pk = "b".repeat(64);
+        let note = canonical_store_event(&pubkey, 100, 1, vec![], "hello");
+        let profile = canonical_store_event(&pubkey, 101, 0, vec![], r#"{"name":"alice"}"#);
+        let article = canonical_store_event(
+            &pubkey,
+            102,
+            30_023,
+            vec![vec!["d".into(), "slug-1".into()]],
+            "long form",
+        );
+        let root = store
+            .build(None, [note.clone(), profile.clone(), article.clone()])
+            .await
+            .unwrap()
+            .expect("root");
+
+        let missing_id = "c".repeat(64);
+        let found_ids = store
+            .existing_ids(Some(&root), [note.id.clone(), missing_id.clone()])
+            .await
+            .unwrap();
+        assert!(found_ids.contains(&note.id));
+        assert!(!found_ids.contains(&missing_id));
+        assert!(store
+            .existing_ids(None, [note.id.clone()])
+            .await
+            .unwrap()
+            .is_empty());
+
+        let found_rep = store
+            .existing_replaceable(Some(&root), [(pubkey.clone(), 0), (missing_pk.clone(), 0)])
+            .await
+            .unwrap();
+        assert!(found_rep.contains(&(pubkey.clone(), 0)));
+        assert!(!found_rep.contains(&(missing_pk.clone(), 0)));
+
+        let found_param = store
+            .existing_parameterized_replaceable(
+                Some(&root),
+                [
+                    (pubkey.clone(), 30_023, "slug-1".into()),
+                    (pubkey.clone(), 30_023, "missing-slug".into()),
+                ],
+            )
+            .await
+            .unwrap();
+        assert!(found_param.contains(&(pubkey.clone(), 30_023, "slug-1".into())));
+        assert!(!found_param.contains(&(pubkey.clone(), 30_023, "missing-slug".into())));
+    });
+}

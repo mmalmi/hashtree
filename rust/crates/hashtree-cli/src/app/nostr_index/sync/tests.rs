@@ -99,6 +99,12 @@ impl Drop for TestRelay {
 }
 
 fn event_matches_filter(event: &Event, filter: &serde_json::Value) -> bool {
+    if let Some(ids) = filter.get("ids").and_then(|v| v.as_array()) {
+        let id = event.id.to_hex();
+        if !ids.iter().any(|want| want.as_str() == Some(id.as_str())) {
+            return false;
+        }
+    }
     if let Some(authors) = filter.get("authors").and_then(|v| v.as_array()) {
         let pk = event.pubkey.to_hex();
         if !authors.iter().any(|a| a.as_str() == Some(pk.as_str())) {
@@ -351,6 +357,9 @@ fn base_sync_args(relays: Vec<String>) -> SyncArgs {
         min_confirmed_relays: 1,
         keys_file: None,
         skip_competing_head_check: false,
+        skip_quote_hydration: false,
+        hydrate_timeout_secs: 5,
+        hydrate_max_targets: 256,
         once: true,
         once_timeout_secs: 5,
         max_commits: None,
@@ -756,4 +765,94 @@ fn cli_parses_nostr_index_sync_command() {
     assert_eq!(options.tree_name.as_deref(), Some("nostr-event-index"));
     assert_eq!(options.min_confirmed_relays, 2);
     assert!(options.once);
+    assert!(!options.skip_quote_hydration);
+    assert_eq!(options.hydrate_timeout_secs, 5);
+    assert_eq!(options.hydrate_max_targets, 256);
+}
+
+#[tokio::test]
+async fn sync_hydrates_quoted_post_and_profile_outside_allowlist_and_respects_skip_flag() {
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let relay = TestRelay::start().await;
+
+    let in_graph = Keys::generate();
+    let outsider = Keys::generate();
+    let depth2_outsider = Keys::generate();
+    let authors_file = dir.path().join("authors.txt");
+    std::fs::write(&authors_file, format!("{}\n", in_graph.public_key().to_hex())).unwrap();
+
+    let now = unix_now_secs();
+    let depth2_note = sign_note(&depth2_outsider, "depth 2 note", now - 5_000);
+    let quoted_note = EventBuilder::new(Kind::TextNote, "old quoted note from outside graph")
+        .tags([nostr::Tag::parse(["q", &depth2_note.id.to_hex()]).unwrap()])
+        .custom_created_at(Timestamp::from(now - 4_000))
+        .sign_with_keys(&outsider)
+        .unwrap();
+    let outsider_profile = EventBuilder::new(Kind::Metadata, r#"{"name":"quoted-author"}"#)
+        .custom_created_at(Timestamp::from(now - 4_500))
+        .sign_with_keys(&outsider)
+        .unwrap();
+    let primary_note = EventBuilder::new(Kind::TextNote, "look at this quote")
+        .tags([nostr::Tag::parse(["q", &quoted_note.id.to_hex()]).unwrap()])
+        .custom_created_at(Timestamp::from(now - 10))
+        .sign_with_keys(&in_graph)
+        .unwrap();
+
+    for ev in [&depth2_note, &quoted_note, &outsider_profile, &primary_note] {
+        relay.publish_event(ev.clone());
+    }
+
+    // Default: quote hydration enabled.
+    let mut args = base_sync_args(vec![relay.url()]);
+    args.authors_file = Some(authors_file.clone());
+    args.since = Some(now - 60);
+    let summary = run_inner(data_dir.clone(), args)
+        .await
+        .expect("sync with quote hydration");
+    assert_eq!(summary.events_hydrated, 2);
+    assert_eq!(summary.events_indexed, 3);
+    assert_eq!(summary.last_event_created_at, now - 10);
+
+    let store = HashtreeStore::new(&data_dir).unwrap();
+    let event_store = NostrEventStore::new(store.store_arc());
+    let root = crate::app::nostr_index::parse_root_text(summary.root.as_deref().unwrap()).unwrap();
+    assert!(event_store.get_by_id(Some(&root), &primary_note.id.to_hex()).await.unwrap().is_some());
+    assert!(event_store.get_by_id(Some(&root), &quoted_note.id.to_hex()).await.unwrap().is_some());
+    assert!(event_store
+        .get_replaceable(Some(&root), &outsider.public_key().to_hex(), 0)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(
+        event_store
+            .get_by_id(Some(&root), &depth2_note.id.to_hex())
+            .await
+            .unwrap()
+            .is_none(),
+        "depth-2 quote must not be hydrated"
+    );
+
+    // With --skip-quote-hydration: only the allowlisted primary note is indexed.
+    let data_dir_skip = dir.path().join("data-skip");
+    std::fs::create_dir_all(&data_dir_skip).unwrap();
+    let mut skip_args = base_sync_args(vec![relay.url()]);
+    skip_args.authors_file = Some(authors_file);
+    skip_args.since = Some(now - 60);
+    skip_args.skip_quote_hydration = true;
+    let skip_summary = run_inner(data_dir_skip.clone(), skip_args)
+        .await
+        .expect("sync with skip_quote_hydration");
+    assert_eq!(skip_summary.events_hydrated, 0);
+    assert_eq!(skip_summary.events_indexed, 1);
+    let store_skip = HashtreeStore::new(&data_dir_skip).unwrap();
+    let es_skip = NostrEventStore::new(store_skip.store_arc());
+    let root_skip =
+        crate::app::nostr_index::parse_root_text(skip_summary.root.as_deref().unwrap()).unwrap();
+    assert!(es_skip
+        .get_by_id(Some(&root_skip), &quoted_note.id.to_hex())
+        .await
+        .unwrap()
+        .is_none());
 }

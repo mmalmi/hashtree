@@ -20,6 +20,7 @@ use super::{
     cid_to_nhash, parse_root_text, persist_json_atomic, CrawlStateLock, INDEX_DIR, LATEST_ROOT_FILE,
 };
 
+pub(in crate::app::nostr_index) mod hydrate;
 pub(in crate::app::nostr_index) mod live_buffer;
 pub(in crate::app::nostr_index) mod publisher;
 pub(in crate::app::nostr_index) mod verifier;
@@ -27,6 +28,9 @@ pub(in crate::app::nostr_index) mod verifier;
 #[cfg(test)]
 mod tests;
 
+use hydrate::{
+    HydrateConfig, ReferenceHydrator, DEFAULT_HYDRATE_MAX_TARGETS, DEFAULT_HYDRATE_TIMEOUT_SECS,
+};
 use live_buffer::{unix_now_secs, AuthorAllowlist, IntakeSignal, LiveRelayIntake, LiveSubscriptionConfig};
 use publisher::{load_publisher_keys, publish_root_pointer, PublishConfig, PublishedHead};
 use verifier::{verify_published_root, VerifyReport};
@@ -118,6 +122,16 @@ pub(crate) struct SyncArgs {
     /// Skip competing-head check on publish relays (default false = enforce competing-head safety).
     #[arg(long)]
     pub(crate) skip_competing_head_check: bool,
+    /// Disable best-effort depth-1 hydration of quoted posts, reply parents,
+    /// repost targets, and missing kind-0 profiles of hydrated authors.
+    #[arg(long)]
+    pub(crate) skip_quote_hydration: bool,
+    /// Hard time budget (seconds) per commit batch for reference hydration.
+    #[arg(long, default_value_t = DEFAULT_HYDRATE_TIMEOUT_SECS, value_parser = clap::value_parser!(u64).range(1..=60))]
+    pub(crate) hydrate_timeout_secs: u64,
+    /// Maximum missing referenced targets fetched per commit batch.
+    #[arg(long, default_value_t = DEFAULT_HYDRATE_MAX_TARGETS)]
+    pub(crate) hydrate_max_targets: usize,
     /// Perform one bounded pass (wait for relay EOSE or `--once-timeout-secs`), commit/verify/publish, and exit.
     #[arg(long)]
     pub(crate) once: bool,
@@ -135,6 +149,8 @@ struct SyncState {
     root: Option<String>,
     last_event_created_at: u64,
     events_indexed: u64,
+    #[serde(default)]
+    events_hydrated: u64,
     commits: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_published: Option<PublishedHead>,
@@ -146,6 +162,7 @@ struct SyncRunSummary {
     root: Option<String>,
     commits: u64,
     events_indexed: u64,
+    events_hydrated: u64,
     last_event_created_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_verify: Option<VerifyReport>,
@@ -255,6 +272,7 @@ fn resolve_initial_state(
         root: root_text,
         last_event_created_at: default_since,
         events_indexed: 0,
+        events_hydrated: 0,
         commits: 0,
         last_published: None,
     };
@@ -310,6 +328,9 @@ async fn run_with_store(
     }
     if !(1..=4_096).contains(&args.verify_sample_events) {
         bail!("--verify-sample-events must be in 1..=4096");
+    }
+    if !(1..=4_096).contains(&args.hydrate_max_targets) {
+        bail!("--hydrate-max-targets must be in 1..=4096");
     }
     if !(1..=16).contains(&args.min_confirmed_relays) {
         bail!("--min-confirmed-relays must be in 1..=16");
@@ -428,6 +449,14 @@ async fn run_with_store(
     })
     .await?;
 
+    let mut hydrator = (!args.skip_quote_hydration).then(|| {
+        ReferenceHydrator::new(HydrateConfig::new(
+            relays.clone(),
+            args.hydrate_timeout_secs,
+            args.hydrate_max_targets,
+        ))
+    });
+
     let mut buffered: Vec<StoredNostrEvent> = Vec::new();
     let mut buffered_ids: HashSet<String> = HashSet::new();
     let mut eose_relays: HashSet<String> = HashSet::new();
@@ -513,7 +542,7 @@ async fn run_with_store(
                 if !buffered.is_empty() {
                     let batch = std::mem::take(&mut buffered);
                     buffered_ids.clear();
-                    if flush_batch(&flush_ctx, batch, &mut current_root, &mut state, &mut last_verify).await? {
+                    if flush_batch(&flush_ctx, batch, hydrator.as_mut(), &mut current_root, &mut state, &mut last_verify).await? {
                         commits_this_run += 1;
                     }
                 }
@@ -527,7 +556,7 @@ async fn run_with_store(
                         if buffered.len() >= args.commit_max_events {
                             let batch = std::mem::take(&mut buffered);
                             buffered_ids.clear();
-                            if flush_batch(&flush_ctx, batch, &mut current_root, &mut state, &mut last_verify).await? {
+                            if flush_batch(&flush_ctx, batch, hydrator.as_mut(), &mut current_root, &mut state, &mut last_verify).await? {
                                 commits_this_run += 1;
                             }
                             if args.once {
@@ -566,7 +595,18 @@ async fn run_with_store(
     if !hit_commit_limit && !buffered.is_empty() {
         let batch = std::mem::take(&mut buffered);
         buffered_ids.clear();
-        let _ = flush_batch(&flush_ctx, batch, &mut current_root, &mut state, &mut last_verify).await?;
+        let _ = flush_batch(
+            &flush_ctx,
+            batch,
+            hydrator.as_mut(),
+            &mut current_root,
+            &mut state,
+            &mut last_verify,
+        )
+        .await?;
+    }
+    if let Some(hydrator) = hydrator {
+        hydrator.shutdown().await;
     }
 
     #[cfg(feature = "lmdb")]
@@ -587,6 +627,7 @@ async fn run_with_store(
         root: state.root,
         commits: state.commits,
         events_indexed: state.events_indexed,
+        events_hydrated: state.events_hydrated,
         last_event_created_at: state.last_event_created_at,
         last_verify,
         last_published: state.last_published,
@@ -608,7 +649,8 @@ struct FlushContext<'a, S: hashtree_core::Store> {
 
 async fn flush_batch<S: hashtree_core::Store>(
     ctx: &FlushContext<'_, S>,
-    batch: Vec<StoredNostrEvent>,
+    mut batch: Vec<StoredNostrEvent>,
+    hydrator: Option<&mut ReferenceHydrator>,
     current_root: &mut Option<Cid>,
     state: &mut SyncState,
     last_verify: &mut Option<VerifyReport>,
@@ -617,12 +659,27 @@ async fn flush_batch<S: hashtree_core::Store>(
         return Ok(false);
     }
     let started = Instant::now();
-    let batch_len = batch.len();
+    // Advance the subscription cursor strictly from primary admitted events so
+    // older or out-of-window hydrated targets never skew `since` on restart.
     let max_created_at = batch
         .iter()
         .map(|ev| ev.created_at)
         .max()
         .unwrap_or(state.last_event_created_at);
+
+    let hydrate_report = match hydrator {
+        Some(hydrator) => {
+            hydrator
+                .hydrate_for_batch(ctx.event_store, current_root.as_ref(), &batch)
+                .await
+        }
+        None => hydrate::HydrateReport::default(),
+    };
+    let hydrated_len = hydrate_report.events.len();
+    if hydrated_len > 0 {
+        batch.extend(hydrate_report.events);
+    }
+    let batch_len = batch.len();
 
     if ctx.compact_max_depth > 0 {
         if let Some(root) = current_root.as_ref() {
@@ -685,6 +742,7 @@ async fn flush_batch<S: hashtree_core::Store>(
     state.root = Some(next_root_text.clone());
     state.last_event_created_at = state.last_event_created_at.max(max_created_at);
     state.events_indexed = state.events_indexed.saturating_add(batch_len as u64);
+    state.events_hydrated = state.events_hydrated.saturating_add(hydrated_len as u64);
     state.commits = state.commits.saturating_add(1);
     state.last_published = published;
     *last_verify = verify_report;
@@ -694,9 +752,12 @@ async fn flush_batch<S: hashtree_core::Store>(
 
     let (hits, misses, cache_bytes, cache_entries) = ctx.read_cache.read_stats();
     eprintln!(
-        "Nostr sync commit: commits={} batch_events={} total_events={} elapsed_ms={} read_cache_hits={} read_cache_misses={} read_cache_bytes={} read_cache_entries={} verified={} published={}",
+        "Nostr sync commit: commits={} batch_events={} hydrated_events={} hydrated_profiles={} hydrate_ms={} total_events={} elapsed_ms={} read_cache_hits={} read_cache_misses={} read_cache_bytes={} read_cache_entries={} verified={} published={}",
         state.commits,
         batch_len,
+        hydrated_len,
+        hydrate_report.profiles_fetched,
+        hydrate_report.elapsed_ms,
         state.events_indexed,
         started.elapsed().as_millis(),
         hits,

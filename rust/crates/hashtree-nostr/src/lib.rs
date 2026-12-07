@@ -2517,6 +2517,105 @@ impl<S: Store> NostrEventStore<S> {
         Ok(verified)
     }
 
+    /// Check which event IDs exist in `by-id` without reading or decoding event blobs.
+    pub async fn existing_ids<I>(
+        &self,
+        root: Option<&Cid>,
+        event_ids: I,
+    ) -> Result<BTreeSet<String>, NostrEventStoreError>
+    where
+        I: IntoIterator<Item = String>,
+    {
+        let Some(root) = root else {
+            return Ok(BTreeSet::new());
+        };
+        let mut ids = Vec::new();
+        for id in event_ids {
+            ids.push(validate_lower_hex(&id, 64, "event id")?);
+        }
+        if ids.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let manifest = self.get_manifest(Some(root)).await?;
+        let Some(by_id) = manifest.by_id.as_ref() else {
+            return Ok(BTreeSet::new());
+        };
+        let links = self.index.get_links(Some(by_id), ids).await?;
+        Ok(links.into_keys().collect())
+    }
+
+    /// Check which `(pubkey, kind)` regular replaceable slots exist in `replaceable`
+    /// without reading or decoding event blobs.
+    pub async fn existing_replaceable<I>(
+        &self,
+        root: Option<&Cid>,
+        slots: I,
+    ) -> Result<BTreeSet<(String, u32)>, NostrEventStoreError>
+    where
+        I: IntoIterator<Item = (String, u32)>,
+    {
+        let Some(root) = root else {
+            return Ok(BTreeSet::new());
+        };
+        let mut key_to_slot = BTreeMap::new();
+        for (pubkey, kind) in slots {
+            let normalized = validate_lower_hex(&pubkey, 64, "pubkey")?;
+            let key = replaceable_key(&normalized, kind);
+            key_to_slot.insert(key, (normalized, kind));
+        }
+        if key_to_slot.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let manifest = self.get_manifest(Some(root)).await?;
+        let Some(replaceable) = manifest.replaceable.as_ref() else {
+            return Ok(BTreeSet::new());
+        };
+        let links = self
+            .index
+            .get_links(Some(replaceable), key_to_slot.keys().cloned())
+            .await?;
+        Ok(links
+            .into_keys()
+            .filter_map(|key| key_to_slot.remove(&key))
+            .collect())
+    }
+
+    /// Check which `(pubkey, kind, d_tag)` parameterized replaceable coordinates exist in
+    /// `parameterized-replaceable` without reading or decoding event blobs.
+    pub async fn existing_parameterized_replaceable<I>(
+        &self,
+        root: Option<&Cid>,
+        coords: I,
+    ) -> Result<BTreeSet<(String, u32, String)>, NostrEventStoreError>
+    where
+        I: IntoIterator<Item = (String, u32, String)>,
+    {
+        let Some(root) = root else {
+            return Ok(BTreeSet::new());
+        };
+        let mut key_to_coord = BTreeMap::new();
+        for (pubkey, kind, d_tag) in coords {
+            let normalized = validate_lower_hex(&pubkey, 64, "pubkey")?;
+            let key = parameterized_replaceable_key(&normalized, kind, &d_tag);
+            key_to_coord.insert(key, (normalized, kind, d_tag));
+        }
+        if key_to_coord.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let manifest = self.get_manifest(Some(root)).await?;
+        let Some(param) = manifest.parameterized_replaceable.as_ref() else {
+            return Ok(BTreeSet::new());
+        };
+        let links = self
+            .index
+            .get_links(Some(param), key_to_coord.keys().cloned())
+            .await?;
+        Ok(links
+            .into_keys()
+            .filter_map(|key| key_to_coord.remove(&key))
+            .collect())
+    }
+
     pub async fn list_by_author(
         &self,
         root: Option<&Cid>,

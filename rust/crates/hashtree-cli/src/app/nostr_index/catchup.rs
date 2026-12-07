@@ -708,15 +708,11 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                             } else {
                                 false
                             };
-                            let live_events = continuous
-                                .as_mut()
-                                .map(|rt| rt.drain_live_events())
-                                .unwrap_or_default();
                             (root, state) = flush_pending_author_batch(
                                 root,
                                 state,
                                 &mut pending,
-                                live_events,
+                                continuous.as_mut(),
                                 &mut window_events,
                                 store,
                                 event_store,
@@ -757,15 +753,11 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                             } else {
                                 false
                             };
-                            let live_events = continuous
-                                .as_mut()
-                                .map(|rt| rt.drain_live_events())
-                                .unwrap_or_default();
                             (root, state) = flush_pending_author_batch(
                                 root,
                                 state,
                                 &mut pending,
-                                live_events,
+                                continuous.as_mut(),
                                 &mut window_events,
                                 store,
                                 event_store,
@@ -803,15 +795,11 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                         } else {
                             false
                         };
-                        let live_events = continuous
-                            .as_mut()
-                            .map(|rt| rt.drain_live_events())
-                            .unwrap_or_default();
                         (root, state) = flush_pending_author_batch(
                             root,
                             state,
                             &mut pending,
-                            live_events,
+                            continuous.as_mut(),
                             &mut window_events,
                             store,
                             event_store,
@@ -912,6 +900,28 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                         cursor.save(store, append_checkpoint_file)?;
                     }
                     collect_verify_sample(&mut window_events, &events);
+                    if let Some(rt) = continuous.as_mut() {
+                        let hydrate_report = rt
+                            .hydrate_references(event_store, Some(&next_root), &events)
+                            .await;
+                        if !hydrate_report.events.is_empty() {
+                            let hydrated = prepare_append_events(hydrate_report.events);
+                            collect_verify_sample(&mut window_events, &hydrated);
+                            let report = event_store
+                                .build_with_superseded_nodes(Some(&next_root), hydrated)
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "append hydrated references for catchup author {}; {}",
+                                        ordinal,
+                                        store.physical_space_status()
+                                    )
+                                })?;
+                            next_root = report
+                                .root
+                                .context("catchup hydration writer discarded nonempty root")?;
+                        }
+                    }
                     let append_ms = append_started.elapsed().as_millis();
                     trace.phase(progress::AuthorPhase::Validate, read_cache);
                     let validate_started = Instant::now();
@@ -1003,15 +1013,11 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
             } else {
                 false
             };
-            let live_events = continuous
-                .as_mut()
-                .map(|rt| rt.drain_live_events())
-                .unwrap_or_default();
             (root, state) = flush_pending_author_batch(
                 root,
                 state,
                 &mut pending,
-                live_events,
+                continuous.as_mut(),
                 &mut window_events,
                 &store,
                 &event_store,
@@ -1228,7 +1234,7 @@ async fn flush_pending_author_batch<S: hashtree_core::Store>(
     root: hashtree_core::Cid,
     state: CatchupState,
     pending: &mut PendingAuthorBatch,
-    live_events: Vec<hashtree_nostr::StoredNostrEvent>,
+    continuous: Option<&mut continuous::ContinuousRuntime>,
     window_events: &mut Vec<hashtree_nostr::StoredNostrEvent>,
     store: &HashtreeStore,
     event_store: &NostrEventStore<read_cache::CatchupReadCache<S>>,
@@ -1243,8 +1249,22 @@ async fn flush_pending_author_batch<S: hashtree_core::Store>(
     let authors = std::mem::take(&mut pending.authors);
     let author_events = std::mem::take(&mut pending.author_events);
     let mut raw_events = std::mem::take(&mut pending.events);
-    let live_count = live_events.len();
-    raw_events.extend(live_events);
+    let (live_count, hydrated_count) = match continuous {
+        Some(rt) => {
+            let live_events = rt.drain_live_events();
+            let live_len = live_events.len();
+            raw_events.extend(live_events);
+            let hydrate_report = rt
+                .hydrate_references(event_store, Some(&root), &raw_events)
+                .await;
+            let hydrated_len = hydrate_report.events.len();
+            if hydrated_len > 0 {
+                raw_events.extend(hydrate_report.events);
+            }
+            (live_len, hydrated_len)
+        }
+        None => (0, 0),
+    };
     let fetch_ms = std::mem::take(&mut pending.fetch_ms);
     let batch_started = pending.started.take().unwrap_or_else(Instant::now);
 
@@ -1305,7 +1325,12 @@ async fn flush_pending_author_batch<S: hashtree_core::Store>(
 
     trace.phase(progress::AuthorPhase::Sync, read_cache);
     let sync_started = Instant::now();
-    if total_received > 0 || live_count > 0 || ids_restored > 0 || did_compact {
+    if total_received > 0
+        || live_count > 0
+        || hydrated_count > 0
+        || ids_restored > 0
+        || did_compact
+    {
         store.force_sync().context("force-sync catchup blocks")?;
     }
     let sync_ms = sync_started.elapsed().as_millis();
@@ -1325,7 +1350,7 @@ async fn flush_pending_author_batch<S: hashtree_core::Store>(
     let (read_hits, read_misses, cache_bytes, cache_entries) = read_cache.read_stats();
     let (write_calls, submitted_write_bytes) = read_cache.write_stats();
     eprintln!(
-        "Nostr catchup checkpoint: authors={}/{} interval={}..{} events_received={} author_events={} live_events={} batch_authors={} ids_scanned={} ids_restored={} fetch_ms={} append_ms={} validate_ms={} sync_ms={} checkpoint_ms={} elapsed_ms={} read_cache_hits={} read_cache_misses={} read_cache_bytes={} read_cache_entries={} store_write_calls={} store_submitted_write_bytes={}",
+        "Nostr catchup checkpoint: authors={}/{} interval={}..{} events_received={} author_events={} live_events={} hydrated_events={} batch_authors={} ids_scanned={} ids_restored={} fetch_ms={} append_ms={} validate_ms={} sync_ms={} checkpoint_ms={} elapsed_ms={} read_cache_hits={} read_cache_misses={} read_cache_bytes={} read_cache_entries={} store_write_calls={} store_submitted_write_bytes={}",
         next_state.next_author,
         author_count,
         next_state.pass_since,
@@ -1333,6 +1358,7 @@ async fn flush_pending_author_batch<S: hashtree_core::Store>(
         next_state.events_received,
         total_received,
         live_count,
+        hydrated_count,
         batch_authors,
         ids_scanned,
         ids_restored,
@@ -1590,5 +1616,8 @@ mod tests {
             Some("nostr-event-index")
         );
         assert_eq!(options.continuous.min_confirmed_relays, 2);
+        assert!(!options.continuous.skip_quote_hydration);
+        assert_eq!(options.continuous.hydrate_timeout_secs, 5);
+        assert_eq!(options.continuous.hydrate_max_targets, 256);
     }
 }

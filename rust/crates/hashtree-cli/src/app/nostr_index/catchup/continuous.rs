@@ -17,6 +17,10 @@ use sha2::{Digest, Sha256};
 
 pub(super) const LIVE_SYNC_STATE_FILE: &str = "live-sync-state.json";
 
+use super::super::sync::hydrate::{
+    HydrateConfig, HydrateReport, ReferenceHydrator, DEFAULT_HYDRATE_MAX_TARGETS,
+    DEFAULT_HYDRATE_TIMEOUT_SECS,
+};
 use super::super::sync::live_buffer::{
     unix_now_secs, AuthorAllowlist, IntakeSignal, LiveRelayIntake, LiveSubscriptionConfig,
 };
@@ -75,6 +79,16 @@ pub(crate) struct ContinuousPublishArgs {
     /// Skip competing-head check on publish relays (default false = enforce competing-head safety).
     #[arg(long)]
     pub(crate) skip_competing_head_check: bool,
+    /// Disable best-effort depth-1 hydration of quoted posts, reply parents,
+    /// repost targets, and missing kind-0 profiles of hydrated authors.
+    #[arg(long)]
+    pub(crate) skip_quote_hydration: bool,
+    /// Hard time budget (seconds) per commit batch for reference hydration.
+    #[arg(long, default_value_t = DEFAULT_HYDRATE_TIMEOUT_SECS, value_parser = clap::value_parser!(u64).range(1..=60))]
+    pub(crate) hydrate_timeout_secs: u64,
+    /// Maximum missing referenced targets fetched per commit batch.
+    #[arg(long, default_value_t = DEFAULT_HYDRATE_MAX_TARGETS)]
+    pub(crate) hydrate_max_targets: usize,
     /// Optional path to atomically maintain a compatible publication JSON pointer
     /// (e.g. `outbox/current.json`) for downstream readers and restart continuity.
     #[arg(long)]
@@ -221,6 +235,7 @@ pub(super) struct ContinuousRuntime {
     publish_every_authors: Option<usize>,
     live_intake: Option<LiveRelayIntake>,
     live_authors: Option<AuthorAllowlist>,
+    hydrator: Option<ReferenceHydrator>,
     live_commit_interval_secs: u64,
     live_commit_max_events: usize,
     verify_endpoint: Option<String>,
@@ -250,6 +265,9 @@ impl ContinuousRuntime {
         }
         if !(1..=4_096).contains(&args.verify_sample_events) {
             bail!("--verify-sample-events must be in 1..=4096");
+        }
+        if args.hydrate_max_targets > 4_096 {
+            bail!("--hydrate-max-targets must be in 1..=4096");
         }
         if !(1..=16).contains(&args.min_confirmed_relays) {
             bail!("--min-confirmed-relays must be in 1..=16");
@@ -319,10 +337,22 @@ impl ContinuousRuntime {
             None
         };
 
+        let hydrator = (!args.skip_quote_hydration).then(|| {
+            let mut hydrate_relays = Vec::new();
+            hydrate_relays.extend(args.live_relays.iter().cloned());
+            hydrate_relays.extend(fallback_relays.iter().cloned());
+            ReferenceHydrator::new(HydrateConfig::new(
+                hydrate_relays,
+                args.hydrate_timeout_secs,
+                args.hydrate_max_targets,
+            ))
+        });
+
         Ok(Some(Self {
             publish_every_authors: args.publish_every_authors,
             live_intake,
             live_authors: loaded_live_authors,
+            hydrator,
             live_commit_interval_secs: args.live_commit_interval_secs,
             live_commit_max_events: args.live_commit_max_events,
             verify_endpoint: args.verify_endpoint.clone(),
@@ -381,6 +411,20 @@ impl ContinuousRuntime {
             }
         }
         events
+    }
+
+    pub(super) async fn hydrate_references<S: Store>(
+        &mut self,
+        event_store: &NostrEventStore<S>,
+        current_root: Option<&Cid>,
+        primary_batch: &[StoredNostrEvent],
+    ) -> HydrateReport {
+        let Some(hydrator) = self.hydrator.as_mut() else {
+            return HydrateReport::default();
+        };
+        hydrator
+            .hydrate_for_batch(event_store, current_root, primary_batch)
+            .await
     }
 
     pub(super) async fn verify_and_publish<S: Store>(
@@ -526,9 +570,16 @@ impl ContinuousRuntime {
                 if buffered.is_empty() {
                     continue;
                 }
-                let batch = std::mem::take(&mut buffered);
+                let mut batch = std::mem::take(&mut buffered);
                 buffered_ids.clear();
                 let started = Instant::now();
+                let hydrate_report = self
+                    .hydrate_references(event_store, Some(&root), &batch)
+                    .await;
+                let hydrated_len = hydrate_report.events.len();
+                if hydrated_len > 0 {
+                    batch.extend(hydrate_report.events);
+                }
                 let report = event_store
                     .build_with_superseded_nodes(Some(&root), batch.clone())
                     .await
@@ -563,8 +614,11 @@ impl ContinuousRuntime {
                 )
                 .await?;
                 eprintln!(
-                    "Nostr live sync commit: events={} elapsed_ms={}",
+                    "Nostr live sync commit: events={} hydrated_events={} hydrated_profiles={} hydrate_ms={} elapsed_ms={}",
                     batch.len(),
+                    hydrated_len,
+                    hydrate_report.profiles_fetched,
+                    hydrate_report.elapsed_ms,
                     started.elapsed().as_millis()
                 );
             }
@@ -580,6 +634,9 @@ impl ContinuousRuntime {
     pub(super) async fn shutdown(self) {
         if let Some(intake) = self.live_intake {
             intake.shutdown().await;
+        }
+        if let Some(hydrator) = self.hydrator {
+            hydrator.shutdown().await;
         }
     }
 }
@@ -680,5 +737,185 @@ mod tests {
         // Corrupt JSON -> fail closed
         std::fs::write(dir.path().join(LIVE_SYNC_STATE_FILE), b"{bad json").unwrap();
         assert!(load_live_sync_state(dir.path(), &saved, &policy).is_err());
+    }
+
+    #[tokio::test]
+    async fn continuous_live_loop_hydrates_quoted_post_and_author_profile() {
+        use futures::{SinkExt, StreamExt};
+        use nostr::{EventBuilder, Kind, Tag, Timestamp};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        let index_dir = data_dir.join("nostr-index");
+        std::fs::create_dir_all(&index_dir).unwrap();
+
+        let store = HashtreeStore::new(&data_dir).unwrap();
+        let event_store = NostrEventStore::new(store.store_arc());
+
+        let now = unix_now_secs();
+        let in_graph = Keys::generate();
+        let outsider = Keys::generate();
+
+        let seed_note = EventBuilder::new(Kind::TextNote, "seed archive event")
+            .custom_created_at(Timestamp::from(now - 10_000))
+            .sign_with_keys(&in_graph)
+            .unwrap();
+        let seed_root = event_store
+            .build(None, [hashtree_nostr::stored_event_from_nostr_sdk_event(&seed_note)])
+            .await
+            .unwrap()
+            .expect("seed root");
+
+        let quoted = EventBuilder::new(Kind::TextNote, "quoted outsider post")
+            .custom_created_at(Timestamp::from(now - 5_000))
+            .sign_with_keys(&outsider)
+            .unwrap();
+        let outsider_profile = EventBuilder::new(Kind::Metadata, r#"{"name":"outsider"}"#)
+            .custom_created_at(Timestamp::from(now - 5_100))
+            .sign_with_keys(&outsider)
+            .unwrap();
+        let live_quoting = EventBuilder::new(Kind::TextNote, "live quote")
+            .tags([Tag::parse(["q", &quoted.id.to_hex()]).unwrap()])
+            .custom_created_at(Timestamp::from(now - 5))
+            .sign_with_keys(&in_graph)
+            .unwrap();
+
+        let relay_events = std::sync::Arc::new(vec![
+            quoted.clone(),
+            outsider_profile.clone(),
+            live_quoting.clone(),
+        ]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_url = format!("ws://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let relay_events_task = std::sync::Arc::clone(&relay_events);
+        let relay_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let events = std::sync::Arc::clone(&relay_events_task);
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(msg)) = ws.next().await {
+                        let Message::Text(text) = msg else {
+                            continue;
+                        };
+                        let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&text) else {
+                            continue;
+                        };
+                        if arr.first().and_then(|v| v.as_str()) != Some("REQ") {
+                            continue;
+                        }
+                        let Some(sub_id) = arr.get(1).and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let filters = &arr[2..];
+                        for ev in events.iter() {
+                            let matched = filters.iter().any(|f| {
+                                let ids_ok = f.get("ids").and_then(|v| v.as_array()).is_none_or(
+                                    |ids| ids.iter().any(|x| x.as_str() == Some(ev.id.to_hex().as_str())),
+                                );
+                                let authors_ok = f
+                                    .get("authors")
+                                    .and_then(|v| v.as_array())
+                                    .is_none_or(|a| {
+                                        a.iter().any(|x| x.as_str() == Some(ev.pubkey.to_hex().as_str()))
+                                    });
+                                let kinds_ok = f
+                                    .get("kinds")
+                                    .and_then(|v| v.as_array())
+                                    .is_none_or(|k| {
+                                        k.iter().any(|x| x.as_u64() == Some(u64::from(ev.kind.as_u16())))
+                                    });
+                                let since_ok = f
+                                    .get("since")
+                                    .and_then(|v| v.as_u64())
+                                    .is_none_or(|s| ev.created_at.as_secs() >= s);
+                                ids_ok && authors_ok && kinds_ok && since_ok
+                            });
+                            if matched {
+                                let msg = serde_json::json!(["EVENT", sub_id, ev]).to_string();
+                                if ws.send(Message::Text(msg.into())).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        let eose = serde_json::json!(["EOSE", sub_id]).to_string();
+                        if ws.send(Message::Text(eose.into())).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let authors_file = dir.path().join("live-authors.txt");
+        std::fs::write(&authors_file, format!("{}\n", in_graph.public_key().to_hex())).unwrap();
+
+        let args = ContinuousPublishArgs {
+            live_relays: vec![relay_url.clone()],
+            live_authors_file: Some(authors_file),
+            live_since: Some(now - 60),
+            live_commit_interval_secs: 1,
+            live_commit_max_events: 1,
+            verify_sample_events: 16,
+            min_confirmed_relays: 1,
+            hydrate_timeout_secs: 5,
+            hydrate_max_targets: 64,
+            ..Default::default()
+        };
+        let mut rt = ContinuousRuntime::start(&args, &[relay_url], &[], None, false)
+            .await
+            .expect("start continuous runtime")
+            .expect("enabled runtime");
+
+        let policy = sample_policy();
+        let state = completed_state(&policy, &cid_to_nhash(&seed_root).unwrap(), 1);
+        let state_file = index_dir.join("catchup-state.json");
+        let live_state_file = index_dir.join(LIVE_SYNC_STATE_FILE);
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let stopper = async {
+            for _ in 0..200 {
+                if live_state_file.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let _ = shutdown_tx.send(true);
+        };
+
+        let (loop_res, _) = tokio::join!(
+            rt.run_live_loop(
+                &store,
+                &event_store,
+                &index_dir,
+                &state_file,
+                seed_root,
+                state,
+                shutdown_rx,
+            ),
+            stopper
+        );
+        let (final_root, final_state) = loop_res.expect("live loop succeeds");
+        rt.shutdown().await;
+        relay_task.abort();
+
+        assert!(final_state.events_received >= 4);
+        assert!(event_store
+            .get_by_id(Some(&final_root), &live_quoting.id.to_hex())
+            .await
+            .unwrap()
+            .is_some());
+        assert!(event_store
+            .get_by_id(Some(&final_root), &quoted.id.to_hex())
+            .await
+            .unwrap()
+            .is_some());
+        assert!(event_store
+            .get_replaceable(Some(&final_root), &outsider.public_key().to_hex(), 0)
+            .await
+            .unwrap()
+            .is_some());
     }
 }
