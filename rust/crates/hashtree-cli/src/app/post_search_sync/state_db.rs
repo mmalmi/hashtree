@@ -455,6 +455,56 @@ impl StateDb {
         Ok(())
     }
 
+    pub fn list_tracked_authors(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT pubkey FROM author_counts UNION SELECT pubkey FROM author_other_counts UNION SELECT pubkey FROM author_backfill",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row.get::<_, String>(0)?);
+        }
+        Ok(out)
+    }
+
+    pub fn commit_prune(
+        &mut self,
+        dropped_event_ids: &[String],
+        dropped_authors: &[String],
+        run_state: &LeveledRunState,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut del_seen = tx.prepare_cached("DELETE FROM seen_events WHERE id = ?1")?;
+            for id in dropped_event_ids {
+                del_seen.execute([id])?;
+            }
+            let mut del_author =
+                tx.prepare_cached("DELETE FROM author_counts WHERE pubkey = ?1")?;
+            let mut del_other =
+                tx.prepare_cached("DELETE FROM author_other_counts WHERE pubkey = ?1")?;
+            let mut del_backfill =
+                tx.prepare_cached("DELETE FROM author_backfill WHERE pubkey = ?1")?;
+            for pk in dropped_authors {
+                del_author.execute([pk])?;
+                del_other.execute([pk])?;
+                del_backfill.execute([pk])?;
+            }
+            let state_json = serde_json::to_string(run_state)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES ('leveled_runs', ?1)",
+                [state_json],
+            )?;
+        }
+        tx.commit()?;
+        for id in dropped_event_ids {
+            if let Ok(h) = from_hex(id) {
+                self.seen_set.remove(&h);
+            }
+        }
+        Ok(())
+    }
+
     pub fn batch_meta_range(
         &self,
         oldest: u64,

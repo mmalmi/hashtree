@@ -342,6 +342,24 @@ pub struct NostrProjectionRepairReport {
     pub parameterized_replaceable_entries: usize,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NostrPruneAuthorsReport {
+    pub root: Option<Cid>,
+    pub authors_requested: usize,
+    pub authors_with_events: usize,
+    pub events_removed: u64,
+    pub pruned_event_ids: Vec<String>,
+    pub by_id_removed: u64,
+    pub by_author_time_removed: u64,
+    pub by_author_kind_time_removed: u64,
+    pub by_kind_time_removed: u64,
+    pub by_kind_time_author_removed: u64,
+    pub by_time_removed: u64,
+    pub by_tag_removed: u64,
+    pub replaceable_removed: u64,
+    pub parameterized_replaceable_removed: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MissingNostrEventLink {
     pub key: String,
@@ -2396,6 +2414,265 @@ impl<S: Store> NostrEventStore<S> {
             replaceable_entries,
             parameterized_replaceable_entries,
         })
+    }
+
+    /// Enumerate all distinct author pubkeys present in `by-author-time` (or
+    /// `by-author-kind-time` as fallback) using B-tree prefix jumps (`O(|authors| log N)`).
+    pub async fn list_indexed_authors(
+        &self,
+        root: &Cid,
+    ) -> Result<Vec<String>, NostrEventStoreError> {
+        let manifest = self.get_manifest(Some(root)).await?;
+        let Some(author_index) = manifest
+            .by_author_time
+            .as_ref()
+            .or(manifest.by_author_kind_time.as_ref())
+        else {
+            return Ok(Vec::new());
+        };
+        let mut authors = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let page = self
+                .index
+                .range_links_limited_after(author_index, after.as_deref(), None, 1)
+                .await?;
+            let Some((key, _)) = page.into_iter().next() else {
+                break;
+            };
+            let pubkey = key.split(':').next().unwrap_or(&key).to_owned();
+            // `:` is 0x3a and `;` is 0x3b, so `"{pubkey};"` is strictly greater
+            // than every `"{pubkey}:*"` entry and strictly less than any subsequent
+            // fixed-length 64-hex pubkey.
+            after = Some(format!("{pubkey};"));
+            authors.push(pubkey);
+        }
+        Ok(authors)
+    }
+
+    /// Remove all indexed entries authored by `excluded_authors` across all 9
+    /// projections (`by-id`, `by-author-time`, `by-author-kind-time`, `by-kind-time`,
+    /// `by-kind-time-author`, `by-time`, `by-tag`, `replaceable`, and
+    /// `parameterized-replaceable`), producing a clean new manifest root without
+    /// deleting blobs referenced by the previous published root.
+    pub async fn prune_authors(
+        &self,
+        root: &Cid,
+        excluded_authors: &[String],
+        batch_size: usize,
+    ) -> Result<NostrPruneAuthorsReport, NostrEventStoreError> {
+        let mut canonical_authors = BTreeSet::new();
+        for author in excluded_authors {
+            let lower = author.trim().to_ascii_lowercase();
+            if lower.is_empty() {
+                continue;
+            }
+            validate_lower_hex(&lower, 64, "excluded author pubkey")?;
+            canonical_authors.insert(lower);
+        }
+        let authors_requested = canonical_authors.len();
+        if authors_requested == 0 {
+            return Ok(NostrPruneAuthorsReport {
+                root: Some(root.clone()),
+                authors_requested: 0,
+                ..NostrPruneAuthorsReport::default()
+            });
+        }
+
+        let mut manifest = self.get_manifest(Some(root)).await?;
+        let batch_limit = batch_size.max(1);
+        let mut report = NostrPruneAuthorsReport {
+            root: Some(root.clone()),
+            authors_requested,
+            ..NostrPruneAuthorsReport::default()
+        };
+
+        let mut by_id: BTreeMap<String, Option<Cid>> = BTreeMap::new();
+        let mut by_author_time: BTreeMap<String, Option<Cid>> = BTreeMap::new();
+        let mut by_author_kind_time: BTreeMap<String, Option<Cid>> = BTreeMap::new();
+        let mut by_kind_time: BTreeMap<String, Option<Cid>> = BTreeMap::new();
+        let mut by_kind_time_author: BTreeMap<String, Option<Cid>> = BTreeMap::new();
+        let mut by_time: BTreeMap<String, Option<Cid>> = BTreeMap::new();
+        let mut by_tag: BTreeMap<String, Option<Cid>> = BTreeMap::new();
+        let mut replaceable: BTreeMap<String, Option<Cid>> = BTreeMap::new();
+        let mut parameterized_replaceable: BTreeMap<String, Option<Cid>> = BTreeMap::new();
+        let mut seen_event_ids: HashSet<String> = HashSet::new();
+        let mut pending_events = 0usize;
+
+        macro_rules! flush_pending {
+            () => {{
+                macro_rules! apply_del {
+                    ($field:ident, $changes:ident, $counter:ident) => {{
+                        if !$changes.is_empty() && manifest.$field.is_some() {
+                            let count = $changes.len() as u64;
+                            let pending = std::mem::take(&mut $changes);
+                            let update = self
+                                .index
+                                .update_links_with_superseded(manifest.$field.as_ref(), pending)
+                                .await?;
+                            manifest.$field = update.root;
+                            report.$counter = report.$counter.saturating_add(count);
+                        } else {
+                            $changes.clear();
+                        }
+                    }};
+                }
+                apply_del!(by_id, by_id, by_id_removed);
+                apply_del!(by_author_time, by_author_time, by_author_time_removed);
+                apply_del!(
+                    by_author_kind_time,
+                    by_author_kind_time,
+                    by_author_kind_time_removed
+                );
+                apply_del!(by_kind_time, by_kind_time, by_kind_time_removed);
+                apply_del!(
+                    by_kind_time_author,
+                    by_kind_time_author,
+                    by_kind_time_author_removed
+                );
+                apply_del!(by_time, by_time, by_time_removed);
+                apply_del!(by_tag, by_tag, by_tag_removed);
+                apply_del!(replaceable, replaceable, replaceable_removed);
+                apply_del!(
+                    parameterized_replaceable,
+                    parameterized_replaceable,
+                    parameterized_replaceable_removed
+                );
+            }};
+        }
+
+        for pubkey in &canonical_authors {
+            let prefix = format!("{pubkey}:");
+            let mut author_had_entries = false;
+            let mut cids_to_load: Vec<(String, Cid)> = Vec::new();
+            let mut seen_cids: HashSet<[u8; 32]> = HashSet::new();
+
+            if let Some(root_cid) = manifest.by_author_time.as_ref() {
+                for (key, cid) in self.index.prefix_links(root_cid, &prefix).await? {
+                    author_had_entries = true;
+                    by_author_time.insert(key.clone(), None);
+                    if seen_cids.insert(cid.hash) {
+                        cids_to_load.push((key, cid));
+                    }
+                }
+            }
+            if let Some(root_cid) = manifest.by_author_kind_time.as_ref() {
+                for (key, cid) in self.index.prefix_links(root_cid, &prefix).await? {
+                    author_had_entries = true;
+                    by_author_kind_time.insert(key.clone(), None);
+                    if seen_cids.insert(cid.hash) {
+                        cids_to_load.push((key, cid));
+                    }
+                }
+            }
+            if let Some(root_cid) = manifest.replaceable.as_ref() {
+                for (key, cid) in self.index.prefix_links(root_cid, &prefix).await? {
+                    author_had_entries = true;
+                    replaceable.insert(key.clone(), None);
+                    if seen_cids.insert(cid.hash) {
+                        cids_to_load.push((key, cid));
+                    }
+                }
+            }
+            if let Some(root_cid) = manifest.parameterized_replaceable.as_ref() {
+                for (key, cid) in self.index.prefix_links(root_cid, &prefix).await? {
+                    author_had_entries = true;
+                    parameterized_replaceable.insert(key.clone(), None);
+                    if seen_cids.insert(cid.hash) {
+                        cids_to_load.push((key, cid));
+                    }
+                }
+            }
+
+            if !author_had_entries {
+                continue;
+            }
+            report.authors_with_events += 1;
+
+            for chunk in cids_to_load.chunks(1_024) {
+                let loaded = self
+                    .try_load_event_blobs(chunk.iter().map(|(_, cid)| cid.clone()))
+                    .await?;
+                for ((raw_key, cid), maybe_event) in chunk.iter().zip(loaded.into_iter()) {
+                    if let Some(event) = maybe_event {
+                        if seen_event_ids.insert(event.id.clone()) {
+                            report.pruned_event_ids.push(event.id.clone());
+                            report.events_removed = report.events_removed.saturating_add(1);
+                            pending_events += 1;
+                        }
+                        for entry in nostr_event_index_entries(&event, cid) {
+                            match entry.index {
+                                NostrEventIndex::ById => {
+                                    by_id.insert(entry.key, None);
+                                }
+                                NostrEventIndex::ByAuthorTime => {
+                                    by_author_time.insert(entry.key, None);
+                                }
+                                NostrEventIndex::ByAuthorKindTime => {
+                                    by_author_kind_time.insert(entry.key, None);
+                                }
+                                NostrEventIndex::ByKindTime => {
+                                    by_kind_time.insert(entry.key, None);
+                                }
+                                NostrEventIndex::ByKindTimeAuthor => {
+                                    by_kind_time_author.insert(entry.key, None);
+                                }
+                                NostrEventIndex::ByTime => {
+                                    by_time.insert(entry.key, None);
+                                }
+                                NostrEventIndex::ByTag => {
+                                    by_tag.insert(entry.key, None);
+                                }
+                                NostrEventIndex::Replaceable => {
+                                    replaceable.insert(entry.key, None);
+                                }
+                                NostrEventIndex::ParameterizedReplaceable => {
+                                    parameterized_replaceable.insert(entry.key, None);
+                                }
+                            }
+                        }
+                    } else if let Some(last_part) = raw_key.rsplit(':').next() {
+                        if last_part.len() == 64
+                            && last_part
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        {
+                            // Missing event blob fallback: still clear `by-id` so the ID is unindexed.
+                            if seen_event_ids.insert(last_part.to_owned()) {
+                                report.pruned_event_ids.push(last_part.to_owned());
+                                report.events_removed = report.events_removed.saturating_add(1);
+                                pending_events += 1;
+                            }
+                            by_id.insert(last_part.to_owned(), None);
+                        }
+                    }
+                }
+                if pending_events >= batch_limit {
+                    flush_pending!();
+                    pending_events = 0;
+                    trim_index_commit_allocations();
+                }
+            }
+        }
+
+        flush_pending!();
+
+        let total_index_removals = report.by_id_removed
+            + report.by_author_time_removed
+            + report.by_author_kind_time_removed
+            + report.by_kind_time_removed
+            + report.by_kind_time_author_removed
+            + report.by_time_removed
+            + report.by_tag_removed
+            + report.replaceable_removed
+            + report.parameterized_replaceable_removed;
+
+        if total_index_removals == 0 {
+            return Ok(report);
+        }
+
+        report.root = self.write_manifest(&manifest).await?;
+        Ok(report)
     }
 
     /// Publish a temporary manifest without the derived chronological index.

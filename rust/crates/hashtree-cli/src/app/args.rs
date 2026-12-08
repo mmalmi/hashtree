@@ -1596,6 +1596,11 @@ pub(crate) enum SocialGraphCommands {
         #[command(flatten)]
         options: Box<super::post_search_sync::PostSearchSyncArgs>,
     },
+    /// Remove excluded authors from local routed post-search runs, update state.sqlite, and republish
+    PrunePostSearch {
+        #[command(flatten)]
+        options: Box<super::post_search_sync::PostSearchPruneArgs>,
+    },
 }
 
 #[derive(clap::Args)]
@@ -1716,6 +1721,11 @@ pub(crate) enum NostrIndexCommands {
     RepairId {
         #[command(flatten)]
         options: super::nostr_index::repair_id::RepairIdArgs,
+    },
+    /// Remove excluded authors across all 9 Nostr event index projections locally without recrawling
+    PruneAuthors {
+        #[command(flatten)]
+        options: super::nostr_index::prune_authors::PruneAuthorsArgs,
     },
     /// Resume the missing time interval into an exact existing archive root
     CatchUp {

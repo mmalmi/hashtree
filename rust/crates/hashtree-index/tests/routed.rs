@@ -234,3 +234,105 @@ fn backfill_routed_run_timestamps_matches_direct_timestamped_build() {
         assert!(second.is_none());
     });
 }
+
+#[test]
+fn prune_routed_run_matches_fresh_build_byte_for_byte() {
+    futures::executor::block_on(async {
+        let store = Arc::new(MemoryStore::new());
+        let make_doc = |id: &str, text: &str, author: &str, ts: u64| SearchDocument {
+            id: id.to_owned(),
+            fields: BTreeMap::from([("text".to_owned(), vec![text.to_owned()])]),
+            created_at: Some(ts),
+            value: Some(
+                serde_json::json!({ "event": { "id": id, "pubkey": author, "created_at": ts } })
+                    .to_string(),
+            ),
+        };
+
+        let all_docs = vec![
+            make_doc("doc-01", "bitcoin nostr lightning", "good-a", 1_700_000_100),
+            make_doc("doc-02", "spam exclusiveword nostr", "bad-1", 1_700_000_200),
+            make_doc("doc-03", "hashtree nostr search", "good-b", 1_700_000_300),
+            make_doc("doc-04", "csam trash exclusive2", "bad-2", 1_700_000_400),
+        ];
+        let good_docs = vec![all_docs[0].clone(), all_docs[2].clone()];
+
+        let opts = RoutedBaseRunBuildOptions {
+            document_target_page_bytes: 256,
+            posting_target_page_bytes: 256,
+            term_target_page_bytes: 256,
+            ..Default::default()
+        };
+        let full = build_routed_base_run(Arc::clone(&store), all_docs, &opts)
+            .await
+            .unwrap();
+        let expected = build_routed_base_run(Arc::clone(&store), good_docs, &opts)
+            .await
+            .unwrap();
+
+        let compact_opts = RoutedCompactionOptions {
+            document_target_page_bytes: 256,
+            posting_target_page_bytes: 256,
+            term_target_page_bytes: 256,
+            ..Default::default()
+        };
+
+        let is_bad = |_id: &str, doc: &hashtree_index::routed::StoredDocument| {
+            doc.value
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                .and_then(|v| v.pointer("/event/pubkey")?.as_str().map(str::to_owned))
+                .map(|pk| pk.starts_with("bad-"))
+                .unwrap_or(false)
+        };
+
+        match hashtree_index::routed::prune_routed_run(
+            Arc::clone(&store),
+            full.root,
+            &compact_opts,
+            is_bad,
+        )
+        .await
+        .unwrap()
+        {
+            hashtree_index::routed::RoutedRunPruneOutcome::Pruned { build, dropped_ids } => {
+                assert_eq!(dropped_ids, vec!["doc-02".to_owned(), "doc-04".to_owned()]);
+                assert_eq!(build.root, expected.root);
+                assert_eq!(build.manifest, expected.manifest);
+            }
+            other => panic!("expected Pruned, got {other:?}"),
+        }
+
+        // Pruning again when nothing matches returns Unchanged with the exact root.
+        match hashtree_index::routed::prune_routed_run(
+            Arc::clone(&store),
+            expected.root,
+            &compact_opts,
+            is_bad,
+        )
+        .await
+        .unwrap()
+        {
+            hashtree_index::routed::RoutedRunPruneOutcome::Unchanged { root } => {
+                assert_eq!(root, expected.root);
+            }
+            other => panic!("expected Unchanged, got {other:?}"),
+        }
+
+        // Pruning all remaining documents returns Empty.
+        match hashtree_index::routed::prune_routed_run(
+            Arc::clone(&store),
+            expected.root,
+            &compact_opts,
+            |_, _| true,
+        )
+        .await
+        .unwrap()
+        {
+            hashtree_index::routed::RoutedRunPruneOutcome::Empty { dropped_ids } => {
+                assert_eq!(dropped_ids, vec!["doc-01".to_owned(), "doc-03".to_owned()]);
+            }
+            other => panic!("expected Empty, got {other:?}"),
+        }
+    });
+}

@@ -19,8 +19,9 @@ use anyhow::{anyhow, Context, Result};
 use hashtree_core::{nhash_decode, nhash_encode, sha256, to_hex, Cid, Hash};
 use hashtree_index::routed::{
     append_batch_run, backfill_routed_run_timestamps, build_routed_base_run, compact_routed_runs,
-    complete_compaction, create_leveled_run_state, plan_publication, LeveledRunState,
-    RoutedBaseRunBuildOptions, RoutedCompactionOptions, SearchDocument, StoredDocument,
+    complete_compaction, create_leveled_run_state, open_routed_run, plan_publication,
+    prune_routed_run, LeveledRunState, RoutedBaseRunBuildOptions, RoutedCompactionOptions,
+    RoutedRunPruneOutcome, SearchDocument, StoredDocument,
 };
 use hashtree_nostr::search::{
     author_cap_for_distance, can_admit_author_event, create_enriched_post_search_document,
@@ -117,6 +118,44 @@ pub(crate) struct PostSearchSyncArgs {
     /// Build and upload without pinning or publishing Nostr pointer
     #[arg(long, default_value_t = false)]
     pub(crate) skip_publish: bool,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub(crate) struct PostSearchPruneArgs {
+    /// Working directory storing state.sqlite, blocks/, and status.json
+    #[arg(long)]
+    pub(crate) work_dir: PathBuf,
+    /// Loopback Hashtree daemon URL
+    #[arg(long, default_value = "http://127.0.0.1:8080")]
+    pub(crate) daemon_url: String,
+    /// Path to daemon Basic auth cookie file (user:pass)
+    #[arg(long)]
+    pub(crate) daemon_auth_file: PathBuf,
+    /// Path to archive checkpoint JSON containing candidate.state.root or root
+    #[arg(long)]
+    pub(crate) checkpoint_file: PathBuf,
+    /// Path to publisher Nostr secret key file (nsec or 64-hex)
+    #[arg(long)]
+    pub(crate) identity_key_file: PathBuf,
+    /// Published Hashtree tree name
+    #[arg(long, default_value = "nostr-post-search")]
+    pub(crate) tree_name: String,
+    /// Optional file of pubkeys to remove (64-hex or `<pubkey>\t<distance>` TSV)
+    #[arg(long)]
+    pub(crate) exclude_authors_file: Option<PathBuf>,
+    /// Optional file of pubkeys to KEEP (64-hex or `<pubkey>\t<distance>` TSV);
+    /// any document authored by a pubkey outside this set is pruned.
+    #[arg(long)]
+    pub(crate) keep_authors_file: Option<PathBuf>,
+    /// Comma-separated Nostr relay URLs for pointer publication
+    #[arg(long)]
+    pub(crate) relays: Option<String>,
+    /// Build and upload without pinning or publishing Nostr pointer
+    #[arg(long, default_value_t = false)]
+    pub(crate) skip_publish: bool,
+    /// Scan runs and report how many documents would be pruned without modifying state or publishing
+    #[arg(long, default_value_t = false)]
+    pub(crate) dry_run: bool,
 }
 
 fn unix_now_secs() -> u64 {
@@ -1190,6 +1229,313 @@ async fn flush_pending_batch(
             "totalCatalogDocs": total_catalog_docs,
         })
     );
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct StoredEventAuthorEnvelope<'a> {
+    #[serde(borrow)]
+    event: StoredEventAuthorOnly<'a>,
+}
+
+#[derive(serde::Deserialize)]
+struct StoredEventAuthorOnly<'a> {
+    pubkey: &'a str,
+}
+
+fn extract_stored_event_pubkey(doc: &StoredDocument) -> Option<String> {
+    let raw = doc.value.as_deref()?;
+    serde_json::from_str::<StoredEventAuthorEnvelope<'_>>(raw)
+        .ok()
+        .map(|env| env.event.pubkey.to_ascii_lowercase())
+}
+
+fn load_pubkey_filter_set(path: &Path) -> Result<HashSet<String>> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("read pubkey filter file {}", path.display()))?;
+    let mut set = HashSet::new();
+    for (line_no, raw_line) in text.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let token = trimmed
+            .split(|c: char| c.is_whitespace() || c == '\t' || c == ',')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(anyhow!(
+                "{}:{}: expected 64-char hex pubkey, got {:?}",
+                path.display(),
+                line_no + 1,
+                token
+            ));
+        }
+        set.insert(token);
+    }
+    Ok(set)
+}
+
+pub(crate) async fn run_post_search_prune(args: PostSearchPruneArgs) -> Result<()> {
+    if args.exclude_authors_file.is_none() && args.keep_authors_file.is_none() {
+        return Err(anyhow!(
+            "specify at least one of --exclude-authors-file or --keep-authors-file"
+        ));
+    }
+
+    let exclude_set = match args.exclude_authors_file.as_deref() {
+        Some(path) => load_pubkey_filter_set(path)?,
+        None => HashSet::new(),
+    };
+    let keep_set = match args.keep_authors_file.as_deref() {
+        Some(path) => Some(load_pubkey_filter_set(path)?),
+        None => None,
+    };
+
+    let started = Instant::now();
+    let blocks_dir = args.work_dir.join("blocks");
+    let local_store = Arc::new(ShardedFsStore::new(blocks_dir)?);
+    let db_path = args.work_dir.join("state.sqlite");
+    let _lock = ExclusiveWorkLock::acquire(&db_path)?;
+    let mut db = StateDb::open(&db_path)?;
+
+    let mut run_state: LeveledRunState = db
+        .get_meta_json("leveled_runs")?
+        .ok_or_else(|| anyhow!("no leveled_runs state found in {}", db_path.display()))?;
+
+    let is_excluded = |pk: &str| -> bool {
+        if exclude_set.contains(pk) {
+            return true;
+        }
+        if let Some(keep) = keep_set.as_ref() {
+            return !keep.contains(pk);
+        }
+        false
+    };
+
+    if args.dry_run {
+        let mut scanned_docs = 0u64;
+        let mut matched_docs = 0u64;
+        let mut matched_authors: HashSet<String> = HashSet::new();
+        for run in &run_state.runs {
+            let run_hash = nhash_decode(&run.root)?.hash;
+            let opened = open_routed_run(Arc::clone(&local_store), run_hash)
+                .await
+                .map_err(|e| anyhow!("open_routed_run failed for {}: {e}", run.id))?;
+            let page_hashes = opened
+                .documents
+                .collect_page_hashes()
+                .await
+                .map_err(|e| anyhow!("collect document pages for {}: {e}", run.id))?;
+            for page_hash in page_hashes {
+                let page = opened
+                    .documents
+                    .read_page(&page_hash)
+                    .await
+                    .map_err(|e| anyhow!("read document page for {}: {e}", run.id))?;
+                for (_, raw) in page.entries {
+                    scanned_docs += 1;
+                    let doc: StoredDocument = serde_json::from_str(&raw)?;
+                    if let Some(pk) = extract_stored_event_pubkey(&doc) {
+                        if is_excluded(&pk) {
+                            matched_docs += 1;
+                            matched_authors.insert(pk);
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "{}",
+            json!({
+                "event": "post-search-prune-dry-run",
+                "activeRuns": run_state.runs.len(),
+                "scannedDocuments": scanned_docs,
+                "documentsToPrune": matched_docs,
+                "authorsToPrune": matched_authors.len(),
+                "elapsedSec": started.elapsed().as_secs(),
+            })
+        );
+        return Ok(());
+    }
+
+    let opts = RoutedCompactionOptions {
+        max_output_reachable_node_count: Some(POST_SEARCH_ROUTED_CATALOG_PIN_PLANNING_LIMIT),
+        document_target_page_bytes: DOC_TARGET_PAGE_BYTES,
+        posting_target_page_bytes: POSTING_TARGET_PAGE_BYTES,
+        term_target_page_bytes: TERM_TARGET_PAGE_BYTES,
+    };
+
+    let mut new_runs = Vec::with_capacity(run_state.runs.len());
+    let mut dropped_doc_ids: Vec<String> = Vec::new();
+    let mut dropped_authors_set: HashSet<String> = HashSet::new();
+    let mut pruned_any_run = false;
+
+    for mut run in run_state.runs.drain(..) {
+        let run_started = Instant::now();
+        let run_hash = nhash_decode(&run.root)?.hash;
+        let run_id = run.id.clone();
+        let before_docs = run.document_count;
+        let outcome = prune_routed_run(Arc::clone(&local_store), run_hash, &opts, |_id, doc| {
+            let Some(pk) = extract_stored_event_pubkey(doc) else {
+                return false;
+            };
+            if is_excluded(&pk) {
+                dropped_authors_set.insert(pk);
+                true
+            } else {
+                false
+            }
+        })
+        .await
+        .map_err(|e| anyhow!("prune_routed_run failed for {run_id}: {e}"))?;
+
+        match outcome {
+            RoutedRunPruneOutcome::Unchanged { .. } => {
+                new_runs.push(run);
+            }
+            RoutedRunPruneOutcome::Empty { dropped_ids } => {
+                pruned_any_run = true;
+                println!(
+                    "{}",
+                    json!({
+                        "event": "post-search-run-pruned",
+                        "runId": run_id,
+                        "beforeDocuments": before_docs,
+                        "afterDocuments": 0,
+                        "droppedDocuments": dropped_ids.len(),
+                        "elapsedSec": run_started.elapsed().as_secs(),
+                    })
+                );
+                dropped_doc_ids.extend(dropped_ids);
+            }
+            RoutedRunPruneOutcome::Pruned { build, dropped_ids } => {
+                pruned_any_run = true;
+                let new_root = nhash_encode(&build.root)?;
+                let after_docs = build.manifest.document_count;
+                run.root = new_root.clone();
+                run.document_count = after_docs;
+                run.compacted_from_roots = None;
+                println!(
+                    "{}",
+                    json!({
+                        "event": "post-search-run-pruned",
+                        "runId": run_id,
+                        "beforeDocuments": before_docs,
+                        "afterDocuments": after_docs,
+                        "droppedDocuments": dropped_ids.len(),
+                        "newRoot": new_root,
+                        "elapsedSec": run_started.elapsed().as_secs(),
+                    })
+                );
+                dropped_doc_ids.extend(dropped_ids);
+                new_runs.push(run);
+            }
+        }
+    }
+
+    run_state.runs = new_runs;
+
+    // Also drop any stale SQLite author rows (counts/backfill) for excluded authors.
+    for pk in db.list_tracked_authors()? {
+        if is_excluded(&pk) {
+            dropped_authors_set.insert(pk);
+        }
+    }
+    for pk in &exclude_set {
+        dropped_authors_set.insert(pk.clone());
+    }
+    let dropped_authors: Vec<String> = dropped_authors_set.into_iter().collect();
+
+    if !pruned_any_run && dropped_authors.is_empty() {
+        println!(
+            "{}",
+            json!({
+                "event": "post-search-prune-complete",
+                "changed": false,
+                "droppedDocuments": 0,
+                "droppedAuthors": 0,
+                "activeRuns": run_state.runs.len(),
+                "totalDocuments": run_state.runs.iter().map(|r| r.document_count).sum::<u64>(),
+                "elapsedSec": started.elapsed().as_secs(),
+            })
+        );
+        return Ok(());
+    }
+
+    db.commit_prune(&dropped_doc_ids, &dropped_authors, &run_state)?;
+
+    if !run_state.runs.is_empty() {
+        let auth_raw = fs::read_to_string(&args.daemon_auth_file).with_context(|| {
+            format!("read daemon auth file {}", args.daemon_auth_file.display())
+        })?;
+        let creds = DaemonCredentials::parse(&auth_raw)?;
+        let remote_store = Arc::new(HttpDaemonStore::new(
+            args.daemon_url.clone(),
+            &creds,
+            65_536,
+        )?);
+        let publisher_keys = parse_publisher_keys(&args.identity_key_file)?;
+        let publisher_id = publisher_keys.public_key().to_hex();
+        let relays = parse_relays(args.relays.as_deref());
+        let snapshot_root_str = read_snapshot_root(&args.checkpoint_file)?;
+        let decoded_src = nhash_decode(&snapshot_root_str)?;
+        let public_source_event_root = nhash_encode(&decoded_src.hash)?;
+
+        let publish_args = PostSearchSyncArgs {
+            work_dir: args.work_dir.clone(),
+            daemon_url: args.daemon_url.clone(),
+            daemon_auth_file: args.daemon_auth_file.clone(),
+            checkpoint_file: args.checkpoint_file.clone(),
+            identity_key_file: args.identity_key_file.clone(),
+            tree_name: args.tree_name.clone(),
+            profiles_file: None,
+            graph_authors_file: None,
+            relays: args.relays.clone(),
+            batch_size: run_state.batch_size as usize,
+            max_backfill: 0,
+            max_runtime_secs: 0,
+            read_concurrency: 1,
+            upload_concurrency: 1,
+            publish_every_docs: 1,
+            publish_interval_secs: 1,
+            idle_sleep_secs: 1,
+            continuous: false,
+            skip_publish: args.skip_publish,
+        };
+        publish_updated_catalog(
+            &publish_args,
+            &mut db,
+            &local_store,
+            &remote_store,
+            &run_state,
+            &publisher_keys,
+            &publisher_id,
+            &relays,
+            &snapshot_root_str,
+            &public_source_event_root,
+            0,
+            0,
+            dropped_doc_ids.len(),
+            true,
+        )
+        .await?;
+    }
+
+    println!(
+        "{}",
+        json!({
+            "event": "post-search-prune-complete",
+            "changed": true,
+            "droppedDocuments": dropped_doc_ids.len(),
+            "droppedAuthors": dropped_authors.len(),
+            "activeRuns": run_state.runs.len(),
+            "totalDocuments": run_state.runs.iter().map(|r| r.document_count).sum::<u64>(),
+            "elapsedSec": started.elapsed().as_secs(),
+        })
+    );
+
     Ok(())
 }
 

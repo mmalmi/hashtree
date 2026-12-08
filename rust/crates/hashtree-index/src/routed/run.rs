@@ -1066,6 +1066,128 @@ where
     Ok(Some(built))
 }
 
+#[derive(Debug, Clone)]
+pub enum RoutedRunPruneOutcome {
+    /// No documents matched `should_drop`; the existing run root is unchanged.
+    Unchanged { root: Hash },
+    /// Every document in the run matched `should_drop`; the caller should drop this run.
+    Empty { dropped_ids: Vec<String> },
+    /// A new canonical run was built with all matching documents and their postings removed.
+    Pruned {
+        build: Box<RoutedRunBuild>,
+        dropped_ids: Vec<String>,
+    },
+}
+
+/// Stream a single routed run and remove every document for which `should_drop(id, doc)`
+/// returns `true`, stripping those document IDs from postings and recomputing field lengths,
+/// term stats, and document counts without re-tokenizing retained documents.
+pub async fn prune_routed_run<S, F>(
+    store: Arc<S>,
+    run_root: Hash,
+    options: &RoutedCompactionOptions,
+    mut should_drop: F,
+) -> Result<RoutedRunPruneOutcome>
+where
+    S: Store,
+    F: FnMut(&str, &StoredDocument) -> bool,
+{
+    let run = open_routed_run(Arc::clone(&store), run_root).await?;
+
+    let mut writer = RoutedRunWriter::new(
+        Arc::clone(&store),
+        options.document_target_page_bytes,
+        options.posting_target_page_bytes,
+        options.term_target_page_bytes,
+    )?;
+
+    let field_names: Vec<String> = run.manifest.fields.iter().map(|f| f.name.clone()).collect();
+    let mut field_totals: BTreeMap<String, u64> =
+        field_names.iter().map(|n| (n.clone(), 0)).collect();
+    let mut field_populated: BTreeMap<String, u64> =
+        field_names.iter().map(|n| (n.clone(), 0)).collect();
+
+    let mut dropped_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut dropped_ids: Vec<String> = Vec::new();
+    let mut kept_count = 0u64;
+
+    // 1. Stream documents in UTF-16 key order, dropping matching documents.
+    let mut docs_cursor = BranchEntryCursor::open(run.documents).await?;
+    while let Some((id, raw)) = docs_cursor.current.take() {
+        docs_cursor.advance().await?;
+        let doc: StoredDocument = serde_json::from_str(&raw)?;
+        if should_drop(&id, &doc) {
+            dropped_set.insert(id.clone());
+            dropped_ids.push(id);
+            continue;
+        }
+        kept_count += 1;
+        for (name, &len) in &doc.lengths {
+            if let Some(t) = field_totals.get_mut(name) {
+                *t += len;
+            }
+            if len > 0 {
+                if let Some(p) = field_populated.get_mut(name) {
+                    *p += 1;
+                }
+            }
+        }
+        writer.append_document(id, &doc).await?;
+    }
+
+    if dropped_ids.is_empty() {
+        return Ok(RoutedRunPruneOutcome::Unchanged { root: run_root });
+    }
+    if kept_count == 0 {
+        return Ok(RoutedRunPruneOutcome::Empty { dropped_ids });
+    }
+
+    // 2. Stream terms + postings, filtering out dropped document IDs and removing
+    //    terms whose posting lists become empty.
+    let mut terms_cursor = match run.terms {
+        Some(r) => Some(BranchEntryCursor::open(r).await?),
+        None => None,
+    };
+    let mut postings_cursor = PostingCursor::open(run.postings).await?;
+    while let Some((term, _)) = terms_cursor.as_mut().and_then(|c| c.current.take()) {
+        terms_cursor.as_mut().unwrap().advance().await?;
+        let mut postings = postings_cursor.drain_term(&term).await?;
+        postings.retain(|p| !dropped_set.contains(&p.id));
+        if postings.is_empty() {
+            continue;
+        }
+        let stats = write_term_postings(&mut writer, &term, postings.into_iter()).await?;
+        writer.append_term(term, &stats).await?;
+    }
+
+    let pruned_fields = run
+        .manifest
+        .fields
+        .iter()
+        .map(|f| FieldManifest {
+            name: f.name.clone(),
+            boost: f.boost,
+            length_normalization: f.length_normalization,
+            total_length: *field_totals.get(&f.name).unwrap_or(&0),
+            populated_document_count: *field_populated.get(&f.name).unwrap_or(&0),
+        })
+        .collect();
+
+    let build = writer
+        .finish(
+            run.manifest.k1,
+            run.manifest.max_tokens_per_field,
+            pruned_fields,
+            options.max_output_reachable_node_count,
+        )
+        .await?;
+
+    Ok(RoutedRunPruneOutcome::Pruned {
+        build: Box::new(build),
+        dropped_ids,
+    })
+}
+
 fn merge_posting_lists(left: Vec<Posting>, right: Vec<Posting>) -> Result<Vec<Posting>> {
     if right.is_empty() {
         return Ok(left);

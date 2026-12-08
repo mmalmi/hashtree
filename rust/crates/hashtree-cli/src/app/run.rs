@@ -351,6 +351,7 @@ pub(crate) fn should_spawn_background_update(cli: &Cli) -> bool {
                 NostrIndexCommands::RepairBulkProjectionProfiles { .. }
                     | NostrIndexCommands::RepairBulkProjectionEventBlobs { .. }
                     | NostrIndexCommands::RepairId { .. }
+                    | NostrIndexCommands::PruneAuthors { .. }
                     | NostrIndexCommands::AppendForward { .. }
                     | NostrIndexCommands::Sync { .. }
             )
@@ -1300,6 +1301,9 @@ fn run_command(
             NostrIndexCommands::RepairId { options } => {
                 super::nostr_index::repair_id::run(data_dir, options).await?;
             }
+            NostrIndexCommands::PruneAuthors { options } => {
+                super::nostr_index::prune_authors::run(data_dir, options).await?;
+            }
             NostrIndexCommands::CatchUp { options } => {
                 super::nostr_index::catchup::run(data_dir, options).await?;
             }
@@ -1927,6 +1931,9 @@ fn run_command(
             }
             SocialGraphCommands::SyncPostSearch { options } => {
                 super::post_search_sync::run_post_search_sync(*options).await?;
+            }
+            SocialGraphCommands::PrunePostSearch { options } => {
+                super::post_search_sync::run_post_search_prune(*options).await?;
             }
             SocialGraphCommands::Index { options } => {
                 let SocialGraphIndexArgs {

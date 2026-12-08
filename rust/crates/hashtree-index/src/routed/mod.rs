@@ -34,12 +34,12 @@ pub use page_router::{
 };
 pub use run::{
     backfill_routed_run_timestamps, build_routed_base_run, compact_routed_runs, open_routed_run,
-    FieldConfig, FieldManifest, Posting, PostingField, RoutedBaseRunBuildOptions,
+    prune_routed_run, FieldConfig, FieldManifest, Posting, PostingField, RoutedBaseRunBuildOptions,
     RoutedBranchManifest, RoutedCompactionOptions, RoutedRunBuild, RoutedRunManifest,
-    RoutedRunReader, RoutedRunWriter, SearchDocument, StoredDocument, TermFieldSet, TermStats,
-    POSTING_PART_WIDTH, ROUTED_NORMALIZATION, ROUTED_RUN_FORMAT, ROUTED_RUN_MAX_MANIFEST_BYTES,
-    RUN_DEFAULT_MAX_DOCUMENTS, RUN_MAX_DOCUMENTS, RUN_MAX_FIELDS, RUN_MAX_RAW_DOCUMENT_BYTES,
-    RUN_MAX_TOKENS_PER_FIELD, RUN_MAX_TOKEN_OCCURRENCES,
+    RoutedRunPruneOutcome, RoutedRunReader, RoutedRunWriter, SearchDocument, StoredDocument,
+    TermFieldSet, TermStats, POSTING_PART_WIDTH, ROUTED_NORMALIZATION, ROUTED_RUN_FORMAT,
+    ROUTED_RUN_MAX_MANIFEST_BYTES, RUN_DEFAULT_MAX_DOCUMENTS, RUN_MAX_DOCUMENTS, RUN_MAX_FIELDS,
+    RUN_MAX_RAW_DOCUMENT_BYTES, RUN_MAX_TOKENS_PER_FIELD, RUN_MAX_TOKEN_OCCURRENCES,
 };
 pub use tokenizer::{tokenize_field, TokenOccurrence, TokenizedField, MAX_TERM_BYTES};
 

@@ -31,6 +31,7 @@ use hashtree_cli::{Config, HashtreeStore};
 
 mod bulk_projection;
 pub(crate) mod catchup;
+pub(crate) mod prune_authors;
 pub(crate) mod repair_id;
 pub(crate) mod sync;
 pub(crate) use bulk_projection::{

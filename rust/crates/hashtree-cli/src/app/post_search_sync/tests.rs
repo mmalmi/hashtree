@@ -343,6 +343,51 @@ async fn end_to_end_sync_publishes_pins_and_resumes_cleanly() -> Result<()> {
     assert_eq!(opened3.runs.len(), 1);
     assert_eq!(opened3.runs[0].document_count, 6);
 
+    // Run 4: prune bob out of the catalog using --keep-authors-file (alice only),
+    // verifying dry-run leaves state untouched and real prune updates runs, SQLite,
+    // daemon pin, and Nostr pointer cleanly without recrawling.
+    let keep_file = temp.path().join("keep-alice-only.tsv");
+    fs::write(&keep_file, format!("{}\t0\n", alice.public_key().to_hex()))?;
+    let prune_args = super::PostSearchPruneArgs {
+        work_dir: work_dir.clone(),
+        daemon_url: format!("http://127.0.0.1:{port}"),
+        daemon_auth_file: temp.path().join("auth.cookie"),
+        checkpoint_file: checkpoint_file.clone(),
+        identity_key_file: temp.path().join("keys"),
+        tree_name: "nostr-post-search".to_owned(),
+        exclude_authors_file: None,
+        keep_authors_file: Some(keep_file),
+        relays: Some(String::new()),
+        skip_publish: false,
+        dry_run: true,
+    };
+    super::run_post_search_prune(prune_args.clone()).await?;
+    assert_eq!(provider.count(), 2);
+
+    let mut live_prune_args = prune_args;
+    live_prune_args.dry_run = false;
+    super::run_post_search_prune(live_prune_args.clone()).await?;
+    assert_eq!(provider.count(), 3);
+
+    let status4: serde_json::Value =
+        serde_json::from_slice(&fs::read(work_dir.join("status.json"))?)?;
+    assert_eq!(status4["totalDocuments"], 3);
+    assert_eq!(status4["activeRuns"], 1);
+    let cat4_root = nhash_decode(status4["catalogRoot"].as_str().unwrap())?.hash;
+    let opened4 = open_routed_catalog(store.store_arc().as_ref(), &cat4_root).await?;
+    assert_eq!(opened4.runs.len(), 1);
+    assert_eq!(opened4.runs[0].document_count, 3);
+
+    // SQLite author_counts cleared for bob while alice remains intact.
+    let db_after = super::state_db::StateDb::open(&work_dir.join("state.sqlite"))?;
+    assert_eq!(db_after.author_counts(&bob.public_key().to_hex())?, (0, 0));
+    assert!(db_after.author_counts(&alice.public_key().to_hex())?.0 == 3);
+    drop(db_after);
+
+    // Repeating prune with the same keep file is a clean no-op (no duplicate publish).
+    super::run_post_search_prune(live_prune_args).await?;
+    assert_eq!(provider.count(), 3);
+
     server_handle.abort();
     Ok(())
 }
