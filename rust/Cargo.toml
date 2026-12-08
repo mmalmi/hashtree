@@ -86,7 +86,7 @@ clap = { version = "4.5", features = ["derive", "env"] }
 bytes = "1.0"
 toml = "0.8"
 lru = "0.16"
-nostr-social-graph = "=0.2.5"
+nostr-social-graph = "=0.2.6"
 nostr-social-graph-heed = { package = "hashtree-nostr-social-graph-heed", version = "=0.2.1-hashtree.4", path = "vendor/nostr-social-graph-heed" }
 
 [profile.release]
