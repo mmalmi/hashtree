@@ -102,7 +102,7 @@ impl HttpDaemonStore {
             .build()?;
         let pin_client = reqwest::Client::builder()
             .default_headers(default_headers)
-            .timeout(Duration::from_secs(600))
+            .timeout(Duration::from_secs(3600))
             .build()?;
         let cap = NonZeroUsize::new(cache_blocks.max(64)).unwrap();
         Ok(Self {

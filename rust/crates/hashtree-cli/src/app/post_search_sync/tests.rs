@@ -356,7 +356,7 @@ async fn end_to_end_sync_publishes_pins_and_resumes_cleanly() -> Result<()> {
         identity_key_file: temp.path().join("keys"),
         tree_name: "nostr-post-search".to_owned(),
         exclude_authors_file: None,
-        keep_authors_file: Some(keep_file),
+        keep_authors_file: Some(keep_file.clone()),
         relays: Some(String::new()),
         skip_publish: false,
         dry_run: true,
@@ -387,6 +387,57 @@ async fn end_to_end_sync_publishes_pins_and_resumes_cleanly() -> Result<()> {
     // Repeating prune with the same keep file is a clean no-op (no duplicate publish).
     super::run_post_search_prune(live_prune_args).await?;
     assert_eq!(provider.count(), 3);
+
+    // Run 5: verify forward `by-time` pass enforces `--graph-authors-file` strictly:
+    // a new event from bob (excluded from keep-alice-only.tsv) must not be admitted.
+    let e7 = sign_stored(
+        &bob,
+        1,
+        1_790_000_300,
+        "bob post after exclusion should not enter search",
+        vec![],
+    );
+    let root3 = nostr_store
+        .build(Some(&root2), vec![e7])
+        .await?
+        .expect("archive root 3");
+    let root3_nhash = match root3.key {
+        Some(key) => nhash_encode_full(&NHashData {
+            hash: root3.hash,
+            decrypt_key: Some(key),
+        })?,
+        None => nhash_encode(&root3.hash)?,
+    };
+    fs::write(
+        &checkpoint_file,
+        serde_json::to_vec(&json!({ "candidate": { "state": { "root": root3_nhash } } }))?,
+    )?;
+    let restricted_args = PostSearchSyncArgs {
+        work_dir: work_dir.clone(),
+        daemon_url: format!("http://127.0.0.1:{port}"),
+        daemon_auth_file: temp.path().join("auth.cookie"),
+        checkpoint_file: checkpoint_file.clone(),
+        identity_key_file: temp.path().join("keys"),
+        tree_name: "nostr-post-search".to_owned(),
+        profiles_file: Some(temp.path().join("profiles.json")),
+        graph_authors_file: Some(keep_file.clone()),
+        relays: Some(String::new()),
+        batch_size: 2,
+        max_backfill: 100,
+        max_runtime_secs: 60,
+        read_concurrency: 8,
+        upload_concurrency: 1,
+        publish_every_docs: 10,
+        publish_interval_secs: 1800,
+        idle_sleep_secs: 1,
+        continuous: false,
+        skip_publish: false,
+    };
+    run_post_search_sync(restricted_args).await?;
+    assert_eq!(provider.count(), 3);
+    let db_after_r5 = super::state_db::StateDb::open(&work_dir.join("state.sqlite"))?;
+    assert_eq!(db_after_r5.author_counts(&bob.public_key().to_hex())?, (0, 0));
+    drop(db_after_r5);
 
     server_handle.abort();
     Ok(())

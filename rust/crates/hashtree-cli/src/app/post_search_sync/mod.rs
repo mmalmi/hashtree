@@ -1020,6 +1020,9 @@ async fn admit_verified_event(
 ) -> Result<bool> {
     let id = ev.id.to_lowercase();
     let pk = ev.pubkey.to_lowercase();
+    if !graph_distances.is_empty() && !graph_distances.contains_key(&pk) {
+        return Ok(false);
+    }
     if pending_seen_ids.contains(&id) || db.is_seen(&id)? {
         return Ok(false);
     }
