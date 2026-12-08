@@ -4,6 +4,17 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 mode="full"
 lane="all"
+TEMP_PATHS=()
+
+cleanup_temp_paths() {
+  local path
+  for path in "${TEMP_PATHS[@]:-}"; do
+    if [[ -n "$path" && -e "$path" ]]; then
+      rm -rf "$path"
+    fi
+  done
+}
+trap cleanup_temp_paths EXIT
 
 usage() {
   cat <<'EOF'
@@ -290,6 +301,7 @@ run_all_gates() {
   local log_dir static_pid typescript_pid peripheral_pid rust_status static_status
   local typescript_status peripheral_status fips_status
   log_dir="$(mktemp -d "${TMPDIR:-/tmp}/hashtree-release-gate.XXXXXX")"
+  TEMP_PATHS+=("$log_dir")
 
   run_static_gate >"$log_dir/static.log" 2>&1 &
   static_pid=$!
