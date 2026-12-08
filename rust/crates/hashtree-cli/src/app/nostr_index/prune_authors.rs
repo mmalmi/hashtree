@@ -168,6 +168,23 @@ fn resolve_input_root(args: &PruneAuthorsArgs, index_dir: &Path) -> Result<Strin
     bail!("--root is required when no live-sync-state.json, outbox current, or catchup-state.json exists");
 }
 
+fn verify_dir_writable(path: &Path, label: &str) -> Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("create parent directory for {label}: {}", dir.display()))?;
+    let probe = dir.join(format!(".prune-write-probe.{}", std::process::id()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .with_context(|| format!("verify {label} directory writable: {}", dir.display()))?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
 fn write_latest_root_atomic(index_dir: &Path, root_text: &str) -> Result<()> {
     let target = index_dir.join(LATEST_ROOT_FILE);
     let tmp = index_dir.join(format!("{LATEST_ROOT_FILE}.tmp.{}", std::process::id()));
@@ -278,6 +295,30 @@ pub(crate) async fn run(data_dir: PathBuf, args: PruneAuthorsArgs) -> Result<()>
         return Ok(());
     }
 
+    // Fail fast BEFORE pruning if publisher keys or any output path is unreadable/unwritable.
+    let publisher_keys = if args.tree_name.is_some() {
+        ensure!(
+            !args.publish_relays.is_empty(),
+            "--tree-name requires at least one --publish-relay"
+        );
+        Some(load_publisher_keys(args.keys_file.as_deref())?)
+    } else {
+        None
+    };
+    if let Some(ids_path) = args.pruned_ids_out.as_deref() {
+        verify_dir_writable(ids_path, "--pruned-ids-out")?;
+    }
+    if let Some(live_state_path) = args.update_live_sync_state.as_deref() {
+        let bytes = std::fs::read(live_state_path)
+            .with_context(|| format!("read {}", live_state_path.display()))?;
+        let _: CatchupState = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse {}", live_state_path.display()))?;
+        verify_dir_writable(live_state_path, "--update-live-sync-state")?;
+    }
+    if let Some(outbox_path) = args.outbox_current_file.as_deref() {
+        verify_dir_writable(outbox_path, "--outbox-current-file")?;
+    }
+
     let report = event_store
         .prune_authors(&root_before, &excluded_vec, args.batch_size.max(1))
         .await
@@ -289,6 +330,14 @@ pub(crate) async fn run(data_dir: PathBuf, args: PruneAuthorsArgs) -> Result<()>
         .ok_or_else(|| anyhow!("pruning removed all events from the index; refusing empty root"))?;
     let root_text_after = cid_to_nhash(&new_root)?;
     let changed = new_root != root_before;
+    eprintln!(
+        "Prune computed in {:.2}s: changed={} afterRoot={} authors_with_events={} events_removed={}",
+        started.elapsed().as_secs_f64(),
+        changed,
+        root_text_after,
+        report.authors_with_events,
+        report.events_removed,
+    );
 
     if let Some(ids_path) = args.pruned_ids_out.as_deref() {
         if let Some(parent) = ids_path.parent() {
@@ -321,11 +370,9 @@ pub(crate) async fn run(data_dir: PathBuf, args: PruneAuthorsArgs) -> Result<()>
     let mut confirmed_relays: Vec<String> = Vec::new();
     if changed {
         if let Some(tree_name) = args.tree_name.as_deref() {
-            ensure!(
-                !args.publish_relays.is_empty(),
-                "--tree-name requires at least one --publish-relay"
-            );
-            let keys = load_publisher_keys(args.keys_file.as_deref())?;
+            let keys = publisher_keys
+                .as_ref()
+                .ok_or_else(|| anyhow!("missing preloaded publisher keys"))?;
             let pub_cfg = PublishConfig {
                 tree_name: tree_name.to_owned(),
                 relays: args.publish_relays.clone(),
@@ -337,7 +384,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: PruneAuthorsArgs) -> Result<()>
                 .as_deref()
                 .and_then(load_existing_published_head);
             let head = publish_root_pointer(
-                &keys,
+                keys,
                 &pub_cfg,
                 &new_root,
                 &root_text_after,
