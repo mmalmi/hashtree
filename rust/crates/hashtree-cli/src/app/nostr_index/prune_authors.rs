@@ -19,6 +19,7 @@ use hashtree_nostr::{NostrEventStore, NostrEventStoreOptions};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use super::catchup::read_cache::{CatchupBackingStore, CatchupReadCache};
 use super::sync::publisher::{
     load_publisher_keys, publish_root_pointer, PublishConfig, PublishedHead,
 };
@@ -71,6 +72,18 @@ pub(crate) struct PruneAuthorsArgs {
     /// Compute exact prune scope without writing a new manifest, updating state, or publishing.
     #[arg(long, default_value_t = false)]
     pub(crate) dry_run: bool,
+    /// Optional NVMe tree-blob cache directory (reuses catch-up NVMe cache when set).
+    #[arg(long, env = "HTREE_NVME_BLOB_CACHE_DIR")]
+    pub(crate) nvme_blob_cache_dir: Option<PathBuf>,
+    /// Maximum size of the NVMe tree-blob cache in GiB.
+    #[arg(long, env = "HTREE_NVME_BLOB_CACHE_GIB", default_value_t = 96, value_parser = clap::value_parser!(u16).range(1..=2048))]
+    pub(crate) nvme_blob_cache_gib: u16,
+    /// In-memory positive read cache size in MiB.
+    #[arg(long, default_value_t = 2048)]
+    pub(crate) read_cache_mib: u16,
+    /// Index write buffer size in MiB.
+    #[arg(long, default_value_t = 512)]
+    pub(crate) index_write_buffer_mib: u16,
 }
 
 fn load_pubkey_set(path: &Path) -> Result<BTreeSet<String>> {
@@ -195,13 +208,29 @@ pub(crate) async fn run(data_dir: PathBuf, args: PruneAuthorsArgs) -> Result<()>
         )
         .with_context(|| format!("open storage at {}", data_dir.display()))?,
     );
+    let backing_store = Arc::new(
+        CatchupBackingStore::open(
+            store.store_arc(),
+            args.nvme_blob_cache_dir.as_deref(),
+            args.nvme_blob_cache_gib,
+        )
+        .context("open prune NVMe blob cache")?,
+    );
+    let read_cache = Arc::new(CatchupReadCache::new(
+        Arc::clone(&backing_store),
+        usize::from(args.read_cache_mib) * 1024 * 1024,
+    ));
+    let local_only = config.storage.s3.is_none();
     let event_store = NostrEventStore::with_options(
-        store.store_arc(),
+        read_cache.clone(),
         NostrEventStoreOptions {
             index_commit_batch_size: Some(args.batch_size.max(1)),
+            btree_update_concurrency: Some(if local_only { 64 } else { 4 }),
             ..Default::default()
         },
-    );
+    )
+    .with_index_read_concurrency(if local_only { 64 } else { 1 })
+    .with_index_write_buffer_bytes(usize::from(args.index_write_buffer_mib) * 1024 * 1024);
     event_store.validate_index_root(Some(&root_before)).await?;
 
     let started = Instant::now();
@@ -220,12 +249,17 @@ pub(crate) async fn run(data_dir: PathBuf, args: PruneAuthorsArgs) -> Result<()>
                 outside_keep += 1;
             }
         }
+        let (cache_hits, cache_misses, cache_bytes, cache_entries) = read_cache.read_stats();
         eprintln!(
-            "Enumerated indexed authors in {:.2}s: keep_list={} outside_keep={} total_excluded={}",
+            "Enumerated indexed authors in {:.2}s: keep_list={} outside_keep={} total_excluded={} cache_hits={} cache_misses={} cache_mib={} cache_entries={}",
             scan_started.elapsed().as_secs_f64(),
             keep.len(),
             outside_keep,
             excluded.len(),
+            cache_hits,
+            cache_misses,
+            cache_bytes / (1024 * 1024),
+            cache_entries,
         );
     }
 

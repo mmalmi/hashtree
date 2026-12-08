@@ -2427,26 +2427,65 @@ impl<S: Store> NostrEventStore<S> {
             .by_author_time
             .as_ref()
             .or(manifest.by_author_kind_time.as_ref())
+            .cloned()
         else {
             return Ok(Vec::new());
         };
-        let mut authors = Vec::new();
-        let mut after: Option<String> = None;
-        loop {
-            let page = self
-                .index
-                .range_links_limited_after(author_index, after.as_deref(), None, 1)
-                .await?;
-            let Some((key, _)) = page.into_iter().next() else {
-                break;
-            };
-            let pubkey = key.split(':').next().unwrap_or(&key).to_owned();
-            // `:` is 0x3a and `;` is 0x3b, so `"{pubkey};"` is strictly greater
-            // than every `"{pubkey}:*"` entry and strictly less than any subsequent
-            // fixed-length 64-hex pubkey.
-            after = Some(format!("{pubkey};"));
-            authors.push(pubkey);
+        let concurrency = self.index_read_concurrency.max(1);
+        let buckets: Vec<Vec<String>> = stream::iter(0u8..=255u8)
+            .map(|prefix_byte| {
+                let author_index = author_index.clone();
+                async move {
+                    let start = format!("{prefix_byte:02x}");
+                    let end = format!("{prefix_byte:02x}g");
+                    let mut local = Vec::new();
+                    let mut after: Option<String> = None;
+                    loop {
+                        let page = match after.as_deref() {
+                            None => {
+                                self.index
+                                    .range_links_limited(
+                                        &author_index,
+                                        Some(start.as_str()),
+                                        Some(end.as_str()),
+                                        1,
+                                    )
+                                    .await?
+                            }
+                            Some(cursor) => {
+                                self.index
+                                    .range_links_limited_after(
+                                        &author_index,
+                                        Some(cursor),
+                                        Some(end.as_str()),
+                                        1,
+                                    )
+                                    .await?
+                            }
+                        };
+                        let Some((key, _)) = page.into_iter().next() else {
+                            break;
+                        };
+                        let pubkey = key.split(':').next().unwrap_or(&key).to_owned();
+                        // `:` is 0x3a and `;` is 0x3b, so `"{pubkey};"` is strictly greater
+                        // than every `"{pubkey}:*"` entry and strictly less than any subsequent
+                        // fixed-length 64-hex pubkey.
+                        after = Some(format!("{pubkey};"));
+                        local.push(pubkey);
+                    }
+                    Ok::<Vec<String>, NostrEventStoreError>(local)
+                }
+            })
+            .buffer_unordered(concurrency)
+            .try_collect()
+            .await?;
+
+        let mut authors = Vec::with_capacity(buckets.iter().map(Vec::len).sum());
+        for bucket in buckets {
+            authors.extend(bucket);
         }
+        authors.sort();
+        authors.dedup();
         Ok(authors)
     }
 
@@ -2541,59 +2580,115 @@ impl<S: Store> NostrEventStore<S> {
             }};
         }
 
-        for pubkey in &canonical_authors {
-            let prefix = format!("{pubkey}:");
-            let mut author_had_entries = false;
-            let mut cids_to_load: Vec<(String, Cid)> = Vec::new();
-            let mut seen_cids: HashSet<[u8; 32]> = HashSet::new();
+        let authors_vec: Vec<String> = canonical_authors.into_iter().collect();
+        let read_concurrency = self.index_read_concurrency.max(1);
 
-            if let Some(root_cid) = manifest.by_author_time.as_ref() {
-                for (key, cid) in self.index.prefix_links(root_cid, &prefix).await? {
-                    author_had_entries = true;
-                    by_author_time.insert(key.clone(), None);
-                    if seen_cids.insert(cid.hash) {
-                        cids_to_load.push((key, cid));
+        for author_chunk in authors_vec.chunks(256) {
+            let bat_root = manifest.by_author_time.clone();
+            let bakt_root = manifest.by_author_kind_time.clone();
+            let rep_root = manifest.replaceable.clone();
+            let prep_root = manifest.parameterized_replaceable.clone();
+
+            let scanned = stream::iter(author_chunk.iter().cloned())
+                .map(|pubkey| {
+                    let bat_root = bat_root.clone();
+                    let bakt_root = bakt_root.clone();
+                    let rep_root = rep_root.clone();
+                    let prep_root = prep_root.clone();
+                    async move {
+                        let prefix = format!("{pubkey}:");
+                        let mut author_had_entries = false;
+                        let mut bat_keys = Vec::new();
+                        let mut bakt_keys = Vec::new();
+                        let mut rep_keys = Vec::new();
+                        let mut prep_keys = Vec::new();
+                        let mut cids_to_load: Vec<(String, Cid)> = Vec::new();
+                        let mut seen_cids: HashSet<[u8; 32]> = HashSet::new();
+
+                        if let Some(root_cid) = bat_root.as_ref() {
+                            for (key, cid) in self.index.prefix_links(root_cid, &prefix).await? {
+                                author_had_entries = true;
+                                bat_keys.push(key.clone());
+                                if seen_cids.insert(cid.hash) {
+                                    cids_to_load.push((key, cid));
+                                }
+                            }
+                        }
+                        if let Some(root_cid) = bakt_root.as_ref() {
+                            for (key, cid) in self.index.prefix_links(root_cid, &prefix).await? {
+                                author_had_entries = true;
+                                bakt_keys.push(key.clone());
+                                if seen_cids.insert(cid.hash) {
+                                    cids_to_load.push((key, cid));
+                                }
+                            }
+                        }
+                        if let Some(root_cid) = rep_root.as_ref() {
+                            for (key, cid) in self.index.prefix_links(root_cid, &prefix).await? {
+                                author_had_entries = true;
+                                rep_keys.push(key.clone());
+                                if seen_cids.insert(cid.hash) {
+                                    cids_to_load.push((key, cid));
+                                }
+                            }
+                        }
+                        if let Some(root_cid) = prep_root.as_ref() {
+                            for (key, cid) in self.index.prefix_links(root_cid, &prefix).await? {
+                                author_had_entries = true;
+                                prep_keys.push(key.clone());
+                                if seen_cids.insert(cid.hash) {
+                                    cids_to_load.push((key, cid));
+                                }
+                            }
+                        }
+                        Ok::<_, NostrEventStoreError>((
+                            author_had_entries,
+                            bat_keys,
+                            bakt_keys,
+                            rep_keys,
+                            prep_keys,
+                            cids_to_load,
+                        ))
                     }
+                })
+                .buffer_unordered(read_concurrency)
+                .try_collect::<Vec<_>>()
+                .await?;
+
+            let mut chunk_cids_to_load: Vec<(String, Cid)> = Vec::new();
+            let mut seen_chunk_cids: HashSet<[u8; 32]> = HashSet::new();
+
+            for (author_had_entries, bat_keys, bakt_keys, rep_keys, prep_keys, cids_to_load) in
+                scanned
+            {
+                if !author_had_entries {
+                    continue;
                 }
-            }
-            if let Some(root_cid) = manifest.by_author_kind_time.as_ref() {
-                for (key, cid) in self.index.prefix_links(root_cid, &prefix).await? {
-                    author_had_entries = true;
-                    by_author_kind_time.insert(key.clone(), None);
-                    if seen_cids.insert(cid.hash) {
-                        cids_to_load.push((key, cid));
-                    }
+                report.authors_with_events += 1;
+                for key in bat_keys {
+                    by_author_time.insert(key, None);
                 }
-            }
-            if let Some(root_cid) = manifest.replaceable.as_ref() {
-                for (key, cid) in self.index.prefix_links(root_cid, &prefix).await? {
-                    author_had_entries = true;
-                    replaceable.insert(key.clone(), None);
-                    if seen_cids.insert(cid.hash) {
-                        cids_to_load.push((key, cid));
-                    }
+                for key in bakt_keys {
+                    by_author_kind_time.insert(key, None);
                 }
-            }
-            if let Some(root_cid) = manifest.parameterized_replaceable.as_ref() {
-                for (key, cid) in self.index.prefix_links(root_cid, &prefix).await? {
-                    author_had_entries = true;
-                    parameterized_replaceable.insert(key.clone(), None);
-                    if seen_cids.insert(cid.hash) {
-                        cids_to_load.push((key, cid));
+                for key in rep_keys {
+                    replaceable.insert(key, None);
+                }
+                for key in prep_keys {
+                    parameterized_replaceable.insert(key, None);
+                }
+                for (key, cid) in cids_to_load {
+                    if seen_chunk_cids.insert(cid.hash) {
+                        chunk_cids_to_load.push((key, cid));
                     }
                 }
             }
 
-            if !author_had_entries {
-                continue;
-            }
-            report.authors_with_events += 1;
-
-            for chunk in cids_to_load.chunks(1_024) {
+            for chunk in chunk_cids_to_load.chunks(1_024) {
                 let loaded = self
                     .try_load_event_blobs(chunk.iter().map(|(_, cid)| cid.clone()))
                     .await?;
-                for ((raw_key, cid), maybe_event) in chunk.iter().zip(loaded.into_iter()) {
+                for ((raw_key, cid), maybe_event) in chunk.iter().zip(loaded) {
                     if let Some(event) = maybe_event {
                         if seen_event_ids.insert(event.id.clone()) {
                             report.pruned_event_ids.push(event.id.clone());
