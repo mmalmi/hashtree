@@ -380,11 +380,11 @@
         },
         {
           "name": "xz-libs",
-          "version": "5.8.4-r0",
-          "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64/xz-libs-5.8.4-r0.apk",
-          "sha256": "8a64b55223f29e24f934ccbc8167d535b913bf923dab5e14de7946a7c36091a7",
-          "size": 117354,
-          "filename": "xz-libs-5.8.4-r0.apk"
+          "version": "5.8.5-r0",
+          "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64/xz-libs-5.8.5-r0.apk",
+          "sha256": "7ada1c654d85dda5a9569defad0d243cf560a127e0211fd6e50a3c95f40e76d6",
+          "size": 118703,
+          "filename": "xz-libs-5.8.5-r0.apk"
         }
       ]
     },
@@ -753,11 +753,11 @@
         },
         {
           "name": "xz-libs",
-          "version": "5.8.4-r0",
-          "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/xz-libs-5.8.4-r0.apk",
-          "sha256": "37e169b7b400304fa7027cab79f9c1c7a280e83acf6c95463384b8abb7ebb254",
-          "size": 118297,
-          "filename": "xz-libs-5.8.4-r0.apk"
+          "version": "5.8.5-r0",
+          "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/xz-libs-5.8.5-r0.apk",
+          "sha256": "5d71e61b1c413f0395126e77ff78a4fac36751def17f6feb6aba6ac6f76d8d51",
+          "size": 120181,
+          "filename": "xz-libs-5.8.5-r0.apk"
         }
       ]
     }

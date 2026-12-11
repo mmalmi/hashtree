@@ -3847,7 +3847,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-cli"
-version = "0.5.22"
+version = "0.5.23"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3997,7 +3997,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-embedded"
-version = "0.4.15"
+version = "0.4.16"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4013,7 +4013,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-embedded-ffi"
-version = "0.3.12"
+version = "0.3.13"
 dependencies = [
  "hashtree-embedded",
 ]
