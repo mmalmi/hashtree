@@ -62,6 +62,13 @@ pub enum HeedSocialGraphError {
 
 pub type Result<T> = std::result::Result<T, HeedSocialGraphError>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowDistanceSnapshot {
+    pub root: String,
+    pub has_follows: bool,
+    pub distances: HashMap<String, u32>,
+}
+
 pub struct HeedSocialGraph {
     env: Env,
     metadata: Database<Str, Bytes>,
@@ -200,6 +207,102 @@ impl HeedSocialGraph {
         store.migrate_identities(&mut wtxn)?;
         wtxn.commit()?;
         Ok(store)
+    }
+
+    /// Read follow distances for a batch of pubkeys without mutating or creating
+    /// an on-disk LMDB environment. Returns `Ok(None)` when no `data.mdb` exists.
+    pub fn read_follow_distances_read_only<P: AsRef<Path>, S: AsRef<str>>(
+        path: P,
+        pubkeys: &[S],
+    ) -> Result<Option<FollowDistanceSnapshot>> {
+        let dir = path.as_ref();
+        if !dir.join("data.mdb").is_file() {
+            return Ok(None);
+        }
+
+        let mut options = EnvOpenOptions::new();
+        options.max_dbs(MAX_DBS);
+        unsafe {
+            options.flags(EnvFlags::READ_ONLY | EnvFlags::NO_READ_AHEAD);
+        }
+        let env = unsafe { options.open(dir)? };
+
+        let result = (|| -> Result<Option<FollowDistanceSnapshot>> {
+            let rtxn = env.read_txn()?;
+            let Some(metadata) = env.open_database::<Str, Bytes>(&rtxn, Some(METADATA_DB))? else {
+                return Ok(None);
+            };
+            if metadata
+                .get(&rtxn, migration::IDENTITY_SCHEMA_KEY)?
+                .is_some_and(|version| version != [1])
+            {
+                return Err(HeedSocialGraphError::UnsupportedIdentitySchema);
+            }
+
+            if let Some(snapshot_bytes) = metadata.get(&rtxn, SNAPSHOT_KEY)? {
+                let root = read_root_from_rtxn(&metadata, &rtxn)?.to_string();
+                let graph = SocialGraph::from_binary(&root, snapshot_bytes)?;
+                let has_follows = !graph.get_users_by_follow_distance(1).is_empty();
+                let mut distances = HashMap::new();
+                for pk in pubkeys {
+                    let canonical = canonical_node_id(pk.as_ref());
+                    let distance = graph.get_follow_distance(canonical.as_ref());
+                    if distance != UNKNOWN_FOLLOW_DISTANCE {
+                        distances.insert(canonical.into_owned(), distance);
+                    }
+                }
+                return Ok(Some(FollowDistanceSnapshot {
+                    root,
+                    has_follows,
+                    distances,
+                }));
+            }
+
+            let (
+                Some(str_to_unique_id),
+                Some(follow_distance_by_user),
+                Some(users_by_follow_distance),
+            ) = (
+                env.open_database::<Str, U32<BigEndian>>(&rtxn, Some(STR_TO_UNIQUE_ID_DB))?,
+                env.open_database::<U32<BigEndian>, U32<BigEndian>>(
+                    &rtxn,
+                    Some(FOLLOW_DISTANCE_BY_USER_DB),
+                )?,
+                env.open_database::<U32<BigEndian>, SerdeBincode<Vec<u32>>>(
+                    &rtxn,
+                    Some(USERS_BY_FOLLOW_DISTANCE_DB),
+                )?,
+            )
+            else {
+                return Ok(None);
+            };
+
+            let root = read_root_from_rtxn(&metadata, &rtxn)?.to_string();
+            let has_follows = users_by_follow_distance
+                .get(&rtxn, &1u32)?
+                .is_some_and(|ids| !ids.is_empty());
+
+            let mut distances = HashMap::new();
+            for pk in pubkeys {
+                let canonical = canonical_node_id(pk.as_ref());
+                if let Some(user_id) = str_to_unique_id.get(&rtxn, canonical.as_ref())? {
+                    if let Some(distance) = follow_distance_by_user.get(&rtxn, &user_id)? {
+                        if distance != UNKNOWN_FOLLOW_DISTANCE {
+                            distances.insert(canonical.into_owned(), distance);
+                        }
+                    }
+                }
+            }
+
+            Ok(Some(FollowDistanceSnapshot {
+                root,
+                has_follows,
+                distances,
+            }))
+        })();
+
+        env.prepare_for_closing().wait();
+        result
     }
 
     pub fn get_list_revision(&self, user: &str, kind: u32) -> Result<Option<ListRevision>> {
@@ -1371,6 +1474,88 @@ mod tests {
             store.metadata.get(&first, ROOT_KEY).unwrap(),
             store.metadata.get(&second, ROOT_KEY).unwrap()
         );
+    }
+
+    #[test]
+    fn read_follow_distances_read_only_handles_missing_empty_and_populated_dbs() {
+        let missing_dir = tempfile::tempdir().unwrap();
+        let non_existent = missing_dir.path().join("does-not-exist");
+        let missing =
+            HeedSocialGraph::read_follow_distances_read_only(&non_existent, &[ROOT]).unwrap();
+        assert!(missing.is_none());
+        assert!(
+            !non_existent.exists(),
+            "read-only lookup must not create directories"
+        );
+
+        let db_dir = tempfile::tempdir().unwrap();
+        let friend = "1111111111111111111111111111111111111111111111111111111111111111";
+        let hop2 = "2222222222222222222222222222222222222222222222222222222222222222";
+        let stranger = "3333333333333333333333333333333333333333333333333333333333333333";
+
+        {
+            let store = HeedSocialGraph::open(db_dir.path(), ROOT).unwrap();
+            let env = store.env.clone();
+            drop(store);
+            env.prepare_for_closing().wait();
+        }
+        let empty =
+            HeedSocialGraph::read_follow_distances_read_only(db_dir.path(), &[ROOT, friend])
+                .unwrap()
+                .expect("existing empty graph should open read-only");
+        assert_eq!(empty.root, ROOT);
+        assert!(!empty.has_follows);
+        assert_eq!(empty.distances.get(ROOT), Some(&0));
+        assert_eq!(empty.distances.get(friend), None);
+
+        {
+            let mut store = HeedSocialGraph::open(db_dir.path(), ROOT).unwrap();
+            store
+                .handle_event(
+                    &NostrEvent {
+                        created_at: 100,
+                        content: String::new(),
+                        tags: vec![vec!["p".to_string(), friend.to_string()]],
+                        kind: 3,
+                        pubkey: ROOT.to_string(),
+                        id: "a".repeat(64),
+                        sig: "0".repeat(128),
+                    },
+                    true,
+                    1.0,
+                )
+                .unwrap();
+            store
+                .handle_event(
+                    &NostrEvent {
+                        created_at: 101,
+                        content: String::new(),
+                        tags: vec![vec!["p".to_string(), hop2.to_string()]],
+                        kind: 3,
+                        pubkey: friend.to_string(),
+                        id: "b".repeat(64),
+                        sig: "0".repeat(128),
+                    },
+                    true,
+                    1.0,
+                )
+                .unwrap();
+            let env = store.env.clone();
+            drop(store);
+            env.prepare_for_closing().wait();
+        }
+
+        let populated = HeedSocialGraph::read_follow_distances_read_only(
+            db_dir.path(),
+            &[ROOT, friend, hop2, stranger],
+        )
+        .unwrap()
+        .expect("populated graph should open read-only");
+        assert!(populated.has_follows);
+        assert_eq!(populated.distances.get(ROOT), Some(&0));
+        assert_eq!(populated.distances.get(friend), Some(&1));
+        assert_eq!(populated.distances.get(hop2), Some(&2));
+        assert_eq!(populated.distances.get(stranger), None);
     }
 }
 

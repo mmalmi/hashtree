@@ -5,10 +5,14 @@ use git_remote_htree::nostr_client::resolve_identity;
 #[cfg(test)]
 use git_remote_htree::nostr_client::PullRequestStateFilter;
 use nostr_sdk::prelude::*;
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
 use super::args::PrListState;
+use super::collab_filter::{
+    format_hidden_footer, partition_collab_items, CollabSocialFilterOptions, SocialTrustContext,
+};
 use super::issue::{format_pr_list_json, pubkey_hex_to_npub, resolve_nip34_relays};
 use git_remote_htree::nostr_client::nip34;
 
@@ -231,9 +235,11 @@ pub(crate) async fn create_pr(
 
 /// List pull requests for a repository.
 pub(crate) async fn list_prs(
+    data_dir: &Path,
     repo: Option<&str>,
     state: PrListState,
     explicit_relays: &[String],
+    social_filter: CollabSocialFilterOptions,
     json: bool,
 ) -> Result<()> {
     let repo_target = resolve_list_repo_target_input(repo)?;
@@ -243,16 +249,36 @@ pub(crate) async fn list_prs(
     let relays = resolve_nip34_relays(explicit_relays, &[]);
     let prs = nip34::fetch_prs(&relays, &target_pubkey, &repo_name, state_filter).await?;
 
+    let author_pubkeys: Vec<String> = prs.iter().map(|pr| pr.author_pubkey.clone()).collect();
+    let trust = SocialTrustContext::from_data_dir(data_dir, &author_pubkeys);
+    let partition = partition_collab_items(
+        prs,
+        |pr| pr.author_pubkey.as_str(),
+        &[target_pubkey.as_str()],
+        &trust,
+        social_filter,
+        json,
+        false,
+    );
+
     let target_display = pubkey_hex_to_npub(&target_pubkey);
     if json {
         println!(
             "{}",
-            format_pr_list_json(&target_display, &repo_name, state_filter, prs)?
+            format_pr_list_json(
+                &target_display,
+                &target_pubkey,
+                &repo_name,
+                state_filter,
+                partition,
+                &trust,
+                social_filter,
+            )?
         );
         return Ok(());
     }
 
-    if prs.is_empty() {
+    if partition.visible.is_empty() && partition.hidden_count == 0 {
         println!("No pull requests found.");
         return Ok(());
     }
@@ -264,17 +290,33 @@ pub(crate) async fn list_prs(
         state_filter.as_str()
     );
 
-    for pr in prs {
-        let subject = pr.subject.as_deref().unwrap_or("(no subject)");
-        let event_short = pr.event_id.get(..12).unwrap_or(&pr.event_id);
-        let branch = pr.branch.as_deref().unwrap_or("?");
-        let target_branch = pr.target_branch.as_deref().unwrap_or("master");
-        let commit = pr.commit_tip.as_deref().unwrap_or("?");
-        let commit_short = commit.get(..12).unwrap_or(commit);
+    if partition.visible.is_empty() {
+        println!("  (none from your social graph)");
+    } else {
+        for pr in partition.visible {
+            let subject = pr.subject.as_deref().unwrap_or("(no subject)");
+            let event_short = pr.event_id.get(..12).unwrap_or(&pr.event_id);
+            let author_npub = pubkey_hex_to_npub(&pr.author_pubkey);
+            let author_display = trust.format_author(&pr.author_pubkey, &author_npub);
+            let branch = pr.branch.as_deref().unwrap_or("?");
+            let target_branch = pr.target_branch.as_deref().unwrap_or("master");
+            let commit = pr.commit_tip.as_deref().unwrap_or("?");
+            let commit_short = commit.get(..12).unwrap_or(commit);
 
-        println!("[{}] {} ({})", pr.state.as_str(), subject, event_short);
-        println!("  Branch: {} -> {}", branch, target_branch);
-        println!("  Commit: {}", commit_short);
+            println!("[{}] {} ({})", pr.state.as_str(), subject, event_short);
+            println!("  Author: {}", author_display);
+            println!("  Branch: {} -> {}", branch, target_branch);
+            println!("  Commit: {}", commit_short);
+        }
+    }
+
+    if let Some(footer) = format_hidden_footer(
+        partition.hidden_count,
+        partition.hidden_reason,
+        "pull request",
+        "pull requests",
+    ) {
+        println!("{}", footer);
     }
 
     Ok(())

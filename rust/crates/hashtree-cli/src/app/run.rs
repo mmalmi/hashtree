@@ -2824,17 +2824,37 @@ fn run_command(
                 repo,
                 state,
                 relays,
+                max_distance,
+                all,
                 json,
             } => {
-                super::pr::list_prs(repo.as_deref(), state, &relays, json).await?;
+                super::pr::list_prs(
+                    &data_dir,
+                    repo.as_deref(),
+                    state,
+                    &relays,
+                    super::collab_filter::CollabSocialFilterOptions { max_distance, all },
+                    json,
+                )
+                .await?;
             }
             PrCommands::View {
                 id,
                 repo,
                 relays,
+                max_distance,
+                all,
                 json,
             } => {
-                super::issue::view_pr(&id, repo.as_deref(), &relays, json).await?;
+                super::issue::view_pr(
+                    &data_dir,
+                    &id,
+                    repo.as_deref(),
+                    &relays,
+                    super::collab_filter::CollabSocialFilterOptions { max_distance, all },
+                    json,
+                )
+                .await?;
             }
             PrCommands::Comment {
                 id,
@@ -2852,18 +2872,38 @@ fn run_command(
                 state,
                 label,
                 relays,
+                max_distance,
+                all,
                 json,
             } => {
-                super::issue::list_issues(repo.as_deref(), state, label.as_deref(), &relays, json)
-                    .await?;
+                super::issue::list_issues(
+                    &data_dir,
+                    repo.as_deref(),
+                    state,
+                    label.as_deref(),
+                    &relays,
+                    super::collab_filter::CollabSocialFilterOptions { max_distance, all },
+                    json,
+                )
+                .await?;
             }
             IssueCommands::View {
                 id,
                 repo,
                 relays,
+                max_distance,
+                all,
                 json,
             } => {
-                super::issue::view_issue(&id, repo.as_deref(), &relays, json).await?;
+                super::issue::view_issue(
+                    &data_dir,
+                    &id,
+                    repo.as_deref(),
+                    &relays,
+                    super::collab_filter::CollabSocialFilterOptions { max_distance, all },
+                    json,
+                )
+                .await?;
             }
             IssueCommands::Create {
                 repo,

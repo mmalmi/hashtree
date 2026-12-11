@@ -3,6 +3,7 @@ pub(crate) mod args;
 pub(crate) mod blossom;
 pub(crate) mod cache_warm;
 pub(crate) mod cashu_delegate;
+pub(crate) mod collab_filter;
 pub(crate) mod content;
 pub(crate) mod daemonize;
 mod deferred_subcommand;

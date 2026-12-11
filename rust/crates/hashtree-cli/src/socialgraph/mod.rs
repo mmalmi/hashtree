@@ -50,7 +50,7 @@ use nostr_social_graph::{
     BinaryBudget, GraphStats, NostrEvent as GraphEvent, SocialGraph,
     SocialGraphBackend as NostrSocialGraphBackend,
 };
-use nostr_social_graph_heed::HeedSocialGraph;
+use nostr_social_graph_heed::{FollowDistanceSnapshot, HeedSocialGraph};
 use sha2::{Digest, Sha256};
 
 use crate::managed_env::ManagedEnv;
@@ -1712,6 +1712,17 @@ pub fn get_follow_distance(
     pk_bytes: &[u8; 32],
 ) -> Option<u32> {
     backend.follow_distance(pk_bytes).ok().flatten()
+}
+
+/// Read follow distances from an existing local social graph LMDB without
+/// acquiring write locks or creating files on disk.
+pub fn read_follow_distances_read_only(
+    data_dir: &Path,
+    pubkeys_hex: &[String],
+) -> Result<Option<FollowDistanceSnapshot>> {
+    let db_dir = data_dir.join("socialgraph");
+    HeedSocialGraph::read_follow_distances_read_only(&db_dir, pubkeys_hex)
+        .context("read local social graph follow distances")
 }
 
 pub fn get_follows(

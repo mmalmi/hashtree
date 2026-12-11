@@ -2948,6 +2948,8 @@ fn test_cli_parses_issue_and_pr_commands() {
                     state,
                     label,
                     relays,
+                    max_distance,
+                    all,
                     json,
                 },
         } => {
@@ -2955,6 +2957,8 @@ fn test_cli_parses_issue_and_pr_commands() {
             assert_eq!(state, IssueListState::All);
             assert_eq!(label.as_deref(), Some("bug"));
             assert_eq!(relays, vec!["wss://temp.iris.to"]);
+            assert_eq!(max_distance, None);
+            assert!(!all);
             assert!(json);
         }
         _ => panic!("expected issue list"),
@@ -2967,12 +2971,16 @@ fn test_cli_parses_issue_and_pr_commands() {
                     id,
                     repo,
                     relays,
+                    max_distance,
+                    all,
                     json,
                 },
         } => {
             assert_eq!(id, "3da81b56ad8b");
             assert_eq!(repo, None);
             assert!(relays.is_empty());
+            assert_eq!(max_distance, None);
+            assert!(!all);
             assert!(json);
         }
         _ => panic!("expected issue view"),
@@ -3107,6 +3115,35 @@ fn test_cli_parses_issue_and_pr_commands() {
         }
         _ => panic!("expected pr comment"),
     }
+
+    match Cli::parse_from(["htree", "pr", "list", "--max-distance", "2"]).command {
+        Commands::Pr {
+            command: PrCommands::List {
+                max_distance, all, ..
+            },
+        } => {
+            assert_eq!(max_distance, Some(2));
+            assert!(!all);
+        }
+        _ => panic!("expected pr list --max-distance"),
+    }
+
+    match Cli::parse_from(["htree", "issue", "view", "3da81b56ad8b", "--all"]).command {
+        Commands::Issue {
+            command: IssueCommands::View {
+                max_distance, all, ..
+            },
+        } => {
+            assert_eq!(max_distance, None);
+            assert!(all);
+        }
+        _ => panic!("expected issue view --all"),
+    }
+
+    assert!(Cli::try_parse_from(["htree", "pr", "list", "--max-distance", "2", "--all"]).is_err());
+    assert!(
+        Cli::try_parse_from(["htree", "issue", "list", "--max-distance", "1", "--all"]).is_err()
+    );
 }
 
 #[test]

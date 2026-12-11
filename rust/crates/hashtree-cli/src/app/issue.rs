@@ -13,8 +13,13 @@ use git_remote_htree::nostr_client::{
 use nostr_sdk::prelude::*;
 use serde::Serialize;
 use std::collections::HashSet;
+use std::path::Path;
 
 use super::args::IssueListState;
+use super::collab_filter::{
+    format_hidden_footer, partition_collab_items, CollabPartition, CollabSocialFilterOptions,
+    HiddenReason, SocialTrustContext,
+};
 use super::pr::{parse_repo_target, resolve_list_repo_target_input};
 
 pub(super) fn pubkey_hex_to_npub(hex: &str) -> String {
@@ -109,6 +114,8 @@ struct JsonIssueSummary {
     nevent: String,
     author_pubkey: String,
     author_npub: String,
+    follow_distance: Option<u32>,
+    in_social_graph: bool,
     state: IssueState,
     subject: Option<String>,
     labels: Vec<String>,
@@ -120,7 +127,9 @@ struct JsonIssueSummary {
 struct JsonIssueList {
     repo: String,
     state: &'static str,
+    social_graph_available: bool,
     count: usize,
+    hidden_count: usize,
     issues: Vec<JsonIssueSummary>,
 }
 
@@ -129,6 +138,8 @@ struct JsonComment {
     event_id: String,
     author_pubkey: String,
     author_npub: String,
+    follow_distance: Option<u32>,
+    in_social_graph: bool,
     kind: u16,
     content: String,
     reply_to: String,
@@ -141,6 +152,9 @@ struct JsonIssueDetail {
     nevent: String,
     author_pubkey: String,
     author_npub: String,
+    follow_distance: Option<u32>,
+    in_social_graph: bool,
+    social_graph_available: bool,
     state: IssueState,
     subject: Option<String>,
     content: String,
@@ -148,6 +162,7 @@ struct JsonIssueDetail {
     repo_address: Option<String>,
     created_at: u64,
     url: Option<String>,
+    hidden_comment_count: usize,
     comments: Vec<JsonComment>,
 }
 
@@ -157,6 +172,9 @@ struct JsonPrDetail {
     nevent: String,
     author_pubkey: String,
     author_npub: String,
+    follow_distance: Option<u32>,
+    in_social_graph: bool,
+    social_graph_available: bool,
     state: git_remote_htree::nostr_client::PullRequestState,
     subject: Option<String>,
     content: String,
@@ -168,38 +186,69 @@ struct JsonPrDetail {
     repo_address: Option<String>,
     created_at: u64,
     url: Option<String>,
+    hidden_comment_count: usize,
     comments: Vec<JsonComment>,
 }
 
-fn map_comments(comments: Vec<ThreadComment>) -> Vec<JsonComment> {
+fn map_comments(
+    comments: Vec<ThreadComment>,
+    trust: &SocialTrustContext,
+    always_trusted: &[&str],
+    max_distance: u32,
+) -> Vec<JsonComment> {
     comments
         .into_iter()
-        .map(|c| JsonComment {
-            author_npub: pubkey_hex_to_npub(&c.author_pubkey),
-            event_id: c.event_id,
-            author_pubkey: c.author_pubkey,
-            kind: c.kind,
-            content: c.content,
-            reply_to: c.reply_to,
-            created_at: c.created_at,
+        .map(|c| {
+            let follow_distance = trust.follow_distance(&c.author_pubkey);
+            let in_social_graph =
+                trust.is_in_social_graph(&c.author_pubkey, always_trusted, max_distance);
+            JsonComment {
+                author_npub: pubkey_hex_to_npub(&c.author_pubkey),
+                event_id: c.event_id,
+                author_pubkey: c.author_pubkey,
+                follow_distance,
+                in_social_graph,
+                kind: c.kind,
+                content: c.content,
+                reply_to: c.reply_to,
+                created_at: c.created_at,
+            }
         })
         .collect()
 }
 
-fn print_comments(comments: &[ThreadComment]) {
-    if comments.is_empty() {
+fn print_comments(
+    comments: &[ThreadComment],
+    hidden_count: usize,
+    hidden_reason: Option<HiddenReason>,
+    trust: &SocialTrustContext,
+) {
+    if comments.is_empty() && hidden_count == 0 {
         println!("\nComments: (none)");
         return;
     }
-    println!("\nComments ({}):", comments.len());
+    if hidden_count > 0 {
+        println!(
+            "\nComments ({} shown, {} hidden):",
+            comments.len(),
+            hidden_count
+        );
+    } else {
+        println!("\nComments ({}):", comments.len());
+    }
     for comment in comments {
+        let author_npub = pubkey_hex_to_npub(&comment.author_pubkey);
+        let author_display = trust.format_author(&comment.author_pubkey, &author_npub);
         println!(
             "\n--- {} · {} ({}) ---",
-            pubkey_hex_to_npub(&comment.author_pubkey),
+            author_display,
             format_timestamp(comment.created_at),
             comment.event_id.get(..12).unwrap_or(&comment.event_id),
         );
         println!("{}", comment.content);
+    }
+    if let Some(footer) = format_hidden_footer(hidden_count, hidden_reason, "comment", "comments") {
+        println!("\n{}", footer);
     }
 }
 
@@ -286,10 +335,12 @@ pub(super) async fn resolve_pr_event_id(
 
 /// List issues for a repository.
 pub(crate) async fn list_issues(
+    data_dir: &Path,
     repo: Option<&str>,
     state: IssueListState,
     label: Option<&str>,
     explicit_relays: &[String],
+    social_filter: CollabSocialFilterOptions,
     json: bool,
 ) -> Result<()> {
     let repo_target = resolve_list_repo_target_input(repo)?;
@@ -298,11 +349,24 @@ pub(crate) async fn list_issues(
     let relays = resolve_nip34_relays(explicit_relays, &[]);
 
     let issues = fetch_issues(&relays, &target_pubkey, &repo_name, state_filter, label).await?;
+    let author_pubkeys: Vec<String> = issues.iter().map(|i| i.author_pubkey.clone()).collect();
+    let trust = SocialTrustContext::from_data_dir(data_dir, &author_pubkeys);
+    let partition = partition_collab_items(
+        issues,
+        |issue| issue.author_pubkey.as_str(),
+        &[target_pubkey.as_str()],
+        &trust,
+        social_filter,
+        json,
+        false,
+    );
     let target_npub = pubkey_hex_to_npub(&target_pubkey);
     let repo_display = format!("{target_npub}/{repo_name}");
+    let max_distance = trust.effective_max_distance(social_filter);
 
     if json {
-        let items: Vec<JsonIssueSummary> = issues
+        let items: Vec<JsonIssueSummary> = partition
+            .visible
             .into_iter()
             .map(|issue: IssueListItem| {
                 let nevent = encode_nevent(&issue.event_id, &[]);
@@ -312,11 +376,19 @@ pub(crate) async fn list_issues(
                     "issues",
                     &nevent,
                 ));
+                let follow_distance = trust.follow_distance(&issue.author_pubkey);
+                let in_social_graph = trust.is_in_social_graph(
+                    &issue.author_pubkey,
+                    &[target_pubkey.as_str()],
+                    max_distance,
+                );
                 JsonIssueSummary {
                     author_npub: pubkey_hex_to_npub(&issue.author_pubkey),
                     event_id: issue.event_id,
                     nevent,
                     author_pubkey: issue.author_pubkey,
+                    follow_distance,
+                    in_social_graph,
                     state: issue.state,
                     subject: issue.subject,
                     labels: issue.labels,
@@ -328,14 +400,16 @@ pub(crate) async fn list_issues(
         let output = JsonIssueList {
             repo: repo_display,
             state: state_filter.as_str(),
+            social_graph_available: trust.populated,
             count: items.len(),
+            hidden_count: partition.hidden_count,
             issues: items,
         };
         println!("{}", serde_json::to_string_pretty(&output)?);
         return Ok(());
     }
 
-    if issues.is_empty() {
+    if partition.visible.is_empty() && partition.hidden_count == 0 {
         println!("No issues found.");
         return Ok(());
     }
@@ -345,27 +419,38 @@ pub(crate) async fn list_issues(
         repo_display,
         state_filter.as_str()
     );
-    for issue in issues {
-        let subject = issue.subject.as_deref().unwrap_or("(no subject)");
-        let short = issue.event_id.get(..12).unwrap_or(&issue.event_id);
-        let date = format_timestamp(issue.created_at);
-        let labels = if issue.labels.is_empty() {
-            String::new()
-        } else {
-            format!(" [{}]", issue.labels.join(", "))
-        };
-        println!(
-            "[{}] {} ({}){}",
-            issue.state.as_str(),
-            subject,
-            short,
-            labels
-        );
-        println!(
-            "  Author: {} · {}",
-            pubkey_hex_to_npub(&issue.author_pubkey),
-            date
-        );
+    if partition.visible.is_empty() {
+        println!("  (none from your social graph)");
+    } else {
+        for issue in partition.visible {
+            let subject = issue.subject.as_deref().unwrap_or("(no subject)");
+            let short = issue.event_id.get(..12).unwrap_or(&issue.event_id);
+            let date = format_timestamp(issue.created_at);
+            let author_npub = pubkey_hex_to_npub(&issue.author_pubkey);
+            let author_display = trust.format_author(&issue.author_pubkey, &author_npub);
+            let labels = if issue.labels.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", issue.labels.join(", "))
+            };
+            println!(
+                "[{}] {} ({}){}",
+                issue.state.as_str(),
+                subject,
+                short,
+                labels
+            );
+            println!("  Author: {} · {}", author_display, date);
+        }
+    }
+
+    if let Some(footer) = format_hidden_footer(
+        partition.hidden_count,
+        partition.hidden_reason,
+        "issue",
+        "issues",
+    ) {
+        println!("{}", footer);
     }
 
     Ok(())
@@ -373,9 +458,11 @@ pub(crate) async fn list_issues(
 
 /// View a single issue and its comment thread.
 pub(crate) async fn view_issue(
+    data_dir: &Path,
     id: &str,
     repo: Option<&str>,
     explicit_relays: &[String],
+    social_filter: CollabSocialFilterOptions,
     json: bool,
 ) -> Result<()> {
     let (event_id, relays, owner_pubkey) =
@@ -385,19 +472,68 @@ pub(crate) async fn view_issue(
         anyhow::bail!("Issue '{}' not found on configured relays", id);
     };
 
-    render_issue_detail(detail, json)
+    let mut pubkeys = Vec::with_capacity(1 + detail.comments.len());
+    pubkeys.push(detail.issue.author_pubkey.clone());
+    for comment in &detail.comments {
+        pubkeys.push(comment.author_pubkey.clone());
+    }
+    let trust = SocialTrustContext::from_data_dir(data_dir, &pubkeys);
+    render_issue_detail(detail, owner_pubkey.as_deref(), &trust, social_filter, json)
 }
 
-fn render_issue_detail(detail: IssueDetail, json: bool) -> Result<()> {
+fn render_issue_detail(
+    detail: IssueDetail,
+    owner_pubkey_hint: Option<&str>,
+    trust: &SocialTrustContext,
+    social_filter: CollabSocialFilterOptions,
+    json: bool,
+) -> Result<()> {
     let nevent = encode_nevent(&detail.issue.event_id, &[]);
     let url = build_url_from_repo_address(detail.issue.repo_address.as_deref(), "issues", &nevent);
+    let repo_owner = detail
+        .issue
+        .repo_address
+        .as_deref()
+        .and_then(parse_repo_address)
+        .map(|(owner, _)| owner)
+        .or_else(|| owner_pubkey_hint.map(str::to_string));
+
+    let max_distance = trust.effective_max_distance(social_filter);
+    let mut item_trusted: Vec<&str> = Vec::with_capacity(1);
+    if let Some(ref owner) = repo_owner {
+        item_trusted.push(owner.as_str());
+    }
+    let mut comment_trusted = item_trusted.clone();
+    comment_trusted.push(detail.issue.author_pubkey.as_str());
+
+    let comment_partition = partition_collab_items(
+        detail.comments,
+        |c| c.author_pubkey.as_str(),
+        &comment_trusted,
+        trust,
+        social_filter,
+        json,
+        true,
+    );
 
     if json {
+        let follow_distance = trust.follow_distance(&detail.issue.author_pubkey);
+        let in_social_graph =
+            trust.is_in_social_graph(&detail.issue.author_pubkey, &item_trusted, max_distance);
+        let comments = map_comments(
+            comment_partition.visible,
+            trust,
+            &comment_trusted,
+            max_distance,
+        );
         let payload = JsonIssueDetail {
             author_npub: pubkey_hex_to_npub(&detail.issue.author_pubkey),
             event_id: detail.issue.event_id,
             nevent,
             author_pubkey: detail.issue.author_pubkey,
+            follow_distance,
+            in_social_graph,
+            social_graph_available: trust.populated,
             state: detail.issue.state,
             subject: detail.issue.subject,
             content: detail.issue.content,
@@ -405,18 +541,18 @@ fn render_issue_detail(detail: IssueDetail, json: bool) -> Result<()> {
             repo_address: detail.issue.repo_address,
             created_at: detail.issue.created_at,
             url,
-            comments: map_comments(detail.comments),
+            hidden_comment_count: comment_partition.hidden_count,
+            comments,
         };
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
 
     let subject = detail.issue.subject.as_deref().unwrap_or("(no subject)");
+    let author_npub = pubkey_hex_to_npub(&detail.issue.author_pubkey);
+    let author_display = trust.format_author(&detail.issue.author_pubkey, &author_npub);
     println!("[{}] {}", detail.issue.state.as_str(), subject);
-    println!(
-        "  Author: {}",
-        pubkey_hex_to_npub(&detail.issue.author_pubkey)
-    );
+    println!("  Author: {}", author_display);
     println!("  Date:   {}", format_timestamp(detail.issue.created_at));
     println!("  Event:  {}", nevent);
     if !detail.issue.labels.is_empty() {
@@ -428,7 +564,12 @@ fn render_issue_detail(detail: IssueDetail, json: bool) -> Result<()> {
     if !detail.issue.content.is_empty() {
         println!("\n{}", detail.issue.content);
     }
-    print_comments(&detail.comments);
+    print_comments(
+        &comment_partition.visible,
+        comment_partition.hidden_count,
+        comment_partition.hidden_reason,
+        trust,
+    );
     Ok(())
 }
 
@@ -599,28 +740,78 @@ pub(crate) async fn set_issue_state(
 
 /// View a single pull request and its comment thread.
 pub(crate) async fn view_pr(
+    data_dir: &Path,
     id: &str,
     repo: Option<&str>,
     explicit_relays: &[String],
+    social_filter: CollabSocialFilterOptions,
     json: bool,
 ) -> Result<()> {
     let (event_id, relays, owner_pubkey) = resolve_pr_event_id(id, repo, explicit_relays).await?;
     let Some(detail) = fetch_pr_detail(&relays, &event_id, owner_pubkey.as_deref()).await? else {
         anyhow::bail!("Pull request '{}' not found on configured relays", id);
     };
-    render_pr_detail(detail, json)
+    let mut pubkeys = Vec::with_capacity(1 + detail.comments.len());
+    pubkeys.push(detail.pr.author_pubkey.clone());
+    for comment in &detail.comments {
+        pubkeys.push(comment.author_pubkey.clone());
+    }
+    let trust = SocialTrustContext::from_data_dir(data_dir, &pubkeys);
+    render_pr_detail(detail, owner_pubkey.as_deref(), &trust, social_filter, json)
 }
 
-fn render_pr_detail(detail: PullRequestDetail, json: bool) -> Result<()> {
+fn render_pr_detail(
+    detail: PullRequestDetail,
+    owner_pubkey_hint: Option<&str>,
+    trust: &SocialTrustContext,
+    social_filter: CollabSocialFilterOptions,
+    json: bool,
+) -> Result<()> {
     let nevent = encode_nevent(&detail.pr.event_id, &[]);
     let url = build_url_from_repo_address(detail.repo_address.as_deref(), "pulls", &nevent);
+    let repo_owner = detail
+        .repo_address
+        .as_deref()
+        .and_then(parse_repo_address)
+        .map(|(owner, _)| owner)
+        .or_else(|| owner_pubkey_hint.map(str::to_string));
+
+    let max_distance = trust.effective_max_distance(social_filter);
+    let mut item_trusted: Vec<&str> = Vec::with_capacity(1);
+    if let Some(ref owner) = repo_owner {
+        item_trusted.push(owner.as_str());
+    }
+    let mut comment_trusted = item_trusted.clone();
+    comment_trusted.push(detail.pr.author_pubkey.as_str());
+
+    let comment_partition = partition_collab_items(
+        detail.comments,
+        |c| c.author_pubkey.as_str(),
+        &comment_trusted,
+        trust,
+        social_filter,
+        json,
+        true,
+    );
 
     if json {
+        let follow_distance = trust.follow_distance(&detail.pr.author_pubkey);
+        let in_social_graph =
+            trust.is_in_social_graph(&detail.pr.author_pubkey, &item_trusted, max_distance);
+        let comments = map_comments(
+            comment_partition.visible,
+            trust,
+            &comment_trusted,
+            max_distance,
+        );
         let payload = JsonPrDetail {
             author_npub: pubkey_hex_to_npub(&detail.pr.author_pubkey),
             event_id: detail.pr.event_id,
             nevent,
             author_pubkey: detail.pr.author_pubkey,
+            follow_distance,
+            in_social_graph,
+            social_graph_available: trust.populated,
             state: detail.pr.state,
             subject: detail.pr.subject,
             content: detail.content,
@@ -632,20 +823,23 @@ fn render_pr_detail(detail: PullRequestDetail, json: bool) -> Result<()> {
             repo_address: detail.repo_address,
             created_at: detail.pr.created_at,
             url,
-            comments: map_comments(detail.comments),
+            hidden_comment_count: comment_partition.hidden_count,
+            comments,
         };
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
 
     let subject = detail.pr.subject.as_deref().unwrap_or("(no subject)");
+    let author_npub = pubkey_hex_to_npub(&detail.pr.author_pubkey);
+    let author_display = trust.format_author(&detail.pr.author_pubkey, &author_npub);
     let branch = detail.pr.branch.as_deref().unwrap_or("?");
     let target_branch = detail.pr.target_branch.as_deref().unwrap_or("master");
     let commit = detail.pr.commit_tip.as_deref().unwrap_or("?");
     let commit_short = commit.get(..12).unwrap_or(commit);
 
     println!("[{}] {}", detail.pr.state.as_str(), subject);
-    println!("  Author: {}", pubkey_hex_to_npub(&detail.pr.author_pubkey));
+    println!("  Author: {}", author_display);
     println!("  Date:   {}", format_timestamp(detail.pr.created_at));
     println!("  Branch: {} -> {}", branch, target_branch);
     println!("  Commit: {}", commit_short);
@@ -662,7 +856,12 @@ fn render_pr_detail(detail: PullRequestDetail, json: bool) -> Result<()> {
     if !detail.content.is_empty() {
         println!("\n{}", detail.content);
     }
-    print_comments(&detail.comments);
+    print_comments(
+        &comment_partition.visible,
+        comment_partition.hidden_count,
+        comment_partition.hidden_reason,
+        trust,
+    );
     Ok(())
 }
 
@@ -720,9 +919,12 @@ pub(crate) async fn comment_pr(
 /// Helper used by `htree pr list --json` / `--relay`.
 pub(super) fn format_pr_list_json(
     target_npub: &str,
+    target_pubkey: &str,
     repo_name: &str,
     state: PullRequestStateFilter,
-    prs: Vec<PullRequestListItem>,
+    partition: CollabPartition<PullRequestListItem>,
+    trust: &SocialTrustContext,
+    social_filter: CollabSocialFilterOptions,
 ) -> Result<String> {
     #[derive(Serialize)]
     struct JsonPrSummary {
@@ -730,6 +932,8 @@ pub(super) fn format_pr_list_json(
         nevent: String,
         author_pubkey: String,
         author_npub: String,
+        follow_distance: Option<u32>,
+        in_social_graph: bool,
         state: git_remote_htree::nostr_client::PullRequestState,
         subject: Option<String>,
         branch: Option<String>,
@@ -742,20 +946,29 @@ pub(super) fn format_pr_list_json(
     struct JsonPrList {
         repo: String,
         state: &'static str,
+        social_graph_available: bool,
         count: usize,
+        hidden_count: usize,
         pull_requests: Vec<JsonPrSummary>,
     }
 
-    let items: Vec<JsonPrSummary> = prs
+    let max_distance = trust.effective_max_distance(social_filter);
+    let items: Vec<JsonPrSummary> = partition
+        .visible
         .into_iter()
         .map(|pr| {
             let nevent = encode_nevent(&pr.event_id, &[]);
             let url = build_git_iris_url(target_npub, repo_name, "pulls", &nevent);
+            let follow_distance = trust.follow_distance(&pr.author_pubkey);
+            let in_social_graph =
+                trust.is_in_social_graph(&pr.author_pubkey, &[target_pubkey], max_distance);
             JsonPrSummary {
                 author_npub: pubkey_hex_to_npub(&pr.author_pubkey),
                 event_id: pr.event_id,
                 nevent,
                 author_pubkey: pr.author_pubkey,
+                follow_distance,
+                in_social_graph,
                 state: pr.state,
                 subject: pr.subject,
                 branch: pr.branch,
@@ -769,7 +982,9 @@ pub(super) fn format_pr_list_json(
     let payload = JsonPrList {
         repo: format!("{target_npub}/{repo_name}"),
         state: state.as_str(),
+        social_graph_available: trust.populated,
         count: items.len(),
+        hidden_count: partition.hidden_count,
         pull_requests: items,
     };
     Ok(serde_json::to_string_pretty(&payload)?)
@@ -807,5 +1022,100 @@ mod tests {
             build_git_iris_url("npub1abc", "hashtree", "pulls", "nevent1xyz"),
             "https://git.iris.to/#/npub1abc/hashtree?tab=pulls&id=nevent1xyz"
         );
+    }
+
+    #[test]
+    fn format_pr_list_json_annotates_follow_distance_and_hidden_count() {
+        use git_remote_htree::nostr_client::PullRequestState;
+        use std::collections::HashMap;
+
+        let owner = "a".repeat(64);
+        let friend = "b".repeat(64);
+        let stranger = "c".repeat(64);
+        let trust =
+            SocialTrustContext::for_test(true, 3, None, HashMap::from([(friend.clone(), 1)]));
+        let prs = vec![
+            PullRequestListItem {
+                event_id: "1".repeat(64),
+                author_pubkey: stranger.clone(),
+                subject: Some("Stranger PR".to_string()),
+                branch: Some("spam".to_string()),
+                target_branch: Some("master".to_string()),
+                commit_tip: Some("d".repeat(40)),
+                state: PullRequestState::Open,
+                created_at: 200,
+            },
+            PullRequestListItem {
+                event_id: "2".repeat(64),
+                author_pubkey: friend.clone(),
+                subject: Some("Friend PR".to_string()),
+                branch: Some("feat".to_string()),
+                target_branch: Some("master".to_string()),
+                commit_tip: Some("e".repeat(40)),
+                state: PullRequestState::Open,
+                created_at: 100,
+            },
+        ];
+
+        // Default JSON mode keeps both PRs, ranks connected first, and annotates distances.
+        let opts = CollabSocialFilterOptions::default();
+        let part = partition_collab_items(
+            prs.clone(),
+            |pr| pr.author_pubkey.as_str(),
+            &[owner.as_str()],
+            &trust,
+            opts,
+            true,
+            false,
+        );
+        let rendered = format_pr_list_json(
+            &pubkey_hex_to_npub(&owner),
+            &owner,
+            "hashtree",
+            PullRequestStateFilter::Open,
+            part,
+            &trust,
+            opts,
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(parsed["social_graph_available"], true);
+        assert_eq!(parsed["count"], 2);
+        assert_eq!(parsed["hidden_count"], 0);
+        assert_eq!(parsed["pull_requests"][0]["author_pubkey"], friend);
+        assert_eq!(parsed["pull_requests"][0]["follow_distance"], 1);
+        assert_eq!(parsed["pull_requests"][0]["in_social_graph"], true);
+        assert_eq!(parsed["pull_requests"][1]["author_pubkey"], stranger);
+        assert!(parsed["pull_requests"][1]["follow_distance"].is_null());
+        assert_eq!(parsed["pull_requests"][1]["in_social_graph"], false);
+
+        // Explicit `--max-distance 1` filters JSON and reports `hidden_count = 1`.
+        let strict_opts = CollabSocialFilterOptions {
+            max_distance: Some(1),
+            all: false,
+        };
+        let strict_part = partition_collab_items(
+            prs,
+            |pr| pr.author_pubkey.as_str(),
+            &[owner.as_str()],
+            &trust,
+            strict_opts,
+            true,
+            false,
+        );
+        let strict_rendered = format_pr_list_json(
+            &pubkey_hex_to_npub(&owner),
+            &owner,
+            "hashtree",
+            PullRequestStateFilter::Open,
+            strict_part,
+            &trust,
+            strict_opts,
+        )
+        .unwrap();
+        let strict_parsed: serde_json::Value = serde_json::from_str(&strict_rendered).unwrap();
+        assert_eq!(strict_parsed["count"], 1);
+        assert_eq!(strict_parsed["hidden_count"], 1);
+        assert_eq!(strict_parsed["pull_requests"][0]["author_pubkey"], friend);
     }
 }

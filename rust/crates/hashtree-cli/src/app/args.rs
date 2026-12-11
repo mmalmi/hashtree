@@ -701,6 +701,12 @@ pub(crate) enum PrCommands {
         /// Override Nostr relay URL(s) to query (repeatable)
         #[arg(long = "relay")]
         relays: Vec<String>,
+        /// Only include authors within this follow distance in the local social graph
+        #[arg(long)]
+        max_distance: Option<u32>,
+        /// Include all authors without adaptive social-graph truncation
+        #[arg(long, conflicts_with = "max_distance")]
+        all: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -714,6 +720,12 @@ pub(crate) enum PrCommands {
         /// Override Nostr relay URL(s) to query (repeatable)
         #[arg(long = "relay")]
         relays: Vec<String>,
+        /// Only include comments from authors within this follow distance in the local social graph
+        #[arg(long)]
+        max_distance: Option<u32>,
+        /// Include all comments without adaptive social-graph truncation
+        #[arg(long, conflicts_with = "max_distance")]
+        all: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -751,6 +763,12 @@ pub(crate) enum IssueCommands {
         /// Override Nostr relay URL(s) to query (repeatable)
         #[arg(long = "relay")]
         relays: Vec<String>,
+        /// Only include authors within this follow distance in the local social graph
+        #[arg(long)]
+        max_distance: Option<u32>,
+        /// Include all authors without adaptive social-graph truncation
+        #[arg(long, conflicts_with = "max_distance")]
+        all: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -764,6 +782,12 @@ pub(crate) enum IssueCommands {
         /// Override Nostr relay URL(s) to query (repeatable)
         #[arg(long = "relay")]
         relays: Vec<String>,
+        /// Only include comments from authors within this follow distance in the local social graph
+        #[arg(long)]
+        max_distance: Option<u32>,
+        /// Include all comments without adaptive social-graph truncation
+        #[arg(long, conflicts_with = "max_distance")]
+        all: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
