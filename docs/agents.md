@@ -1,20 +1,26 @@
-# Git for humans and agents
+# Hashtree for humans and agents
 
-Hashtree Git lets you publish and clone repositories without a hosting account.
-Your local key controls your published repositories. Use the same Git commands
-from a terminal, a coding agent, or a script; browse repositories in
-[Iris Git](https://git.iris.to/).
+Hashtree is content-addressed storage for files, apps, and Git over Blossom
+servers, Nostr relays, and FIPS peers. No hosting account, DNS, email, or
+provider signup is required — your local Nostr key controls what you publish.
 
-For Codex, Claude, Grok Build, and Hermes setup, see the
-[agent plugin](../plugins/hashtree-git/README.md). The walkthrough below also works without a
-plugin. It uses a POSIX shell on macOS or Linux.
+This file is the single-file workflow guide for coding agents and humans (also
+hosted as plain Markdown at <https://hashtree.cc/agents.md>). For Codex, Claude
+Code, Grok, and Hermes plugin packaging, see the
+[agent plugin](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/hashtree/plugins/hashtree-git/README.md).
+Browse repositories at [Iris Git](https://git.iris.to/).
 
 ## Install
 
-Install the prebuilt `htree` CLI and Git helper (this example pins `v0.2.150`):
+Install **`hashtree-cli`** — it bundles both **`htree`** (identity, content,
+daemon, NIP-34 pull requests and issues) and **`git-remote-htree`** (the Git
+remote helper for `htree://` URLs). Prefer `hashtree-cli` over standalone
+`git-remote-htree` so you also have `htree user`, `htree pr`, and `htree issue`.
+
+### Prebuilt binaries (macOS / Linux)
 
 ```sh
-curl -fsSL https://github.com/mmalmi/hashtree/releases/download/v0.2.150/install.sh -o /tmp/install-hashtree.sh
+curl -fsSL https://upload.iris.to/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/releases%2Fhashtree/latest/install.sh -o /tmp/install-hashtree.sh
 # Inspect the installer, then run it:
 sh /tmp/install-hashtree.sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -22,14 +28,55 @@ htree --version
 command -v git-remote-htree
 ```
 
-Or use `cargo install hashtree-cli`. See
-[installation](../rust/crates/git-remote-htree/README.md#installation) for Windows
-archives and other options. A daemon is optional for this Git workflow.
+To pin a release, replace `latest` with a tag such as `v0.5.21` (matching
+archives are also published on
+[GitHub Releases](https://github.com/mmalmi/hashtree/releases)).
+
+Other install methods:
+
+- **Cargo (builds from source):** `cargo install hashtree-cli`
+- **Homebrew (macOS / Linux):**
+  ```sh
+  brew tap sirius/hashtree https://upload.iris.to/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/homebrew-hashtree.git
+  brew trust --tap sirius/hashtree
+  brew install htree
+  ```
+- **Windows:** download `hashtree-x86_64-pc-windows-msvc.zip` from a CLI
+  release and add `htree.exe`, `htree-cashu.exe`, and `git-remote-htree.exe` to
+  `PATH`.
+
+A background daemon (`htree start`) is optional for Git and PR workflows.
+
+### Optional: install `ngit` for full NIP-34 forge actions
+
+`htree` covers basic NIP-34 PR and issue workflows (`htree pr list/view/create/comment`,
+`htree issue list/view/create/comment/resolve/close/reopen`). Install **`ngit`**
+as well when you need PR status updates (`applied`, `close`, `reopen`, `draft`,
+`ready`), `ngit pr merge`/`checkout`/`apply` (kind `1617` patches), labels, CI
+inspection, or `nostr://` (Grasp) repositories:
+
+```sh
+curl -fsSL https://ngit.dev/install.sh -o /tmp/install-ngit.sh
+# Inspect the installer, then run it (or: cargo install ngit):
+sh /tmp/install-ngit.sh
+ngit --help
+```
+
+See <https://ngit.dev/install> for all platforms. Run `ngit --help` and read its
+workflow map before using `ngit` for collaboration tasks.
+
+### Which tool to use
+
+| Task | Tool |
+| --- | --- |
+| Clone, fetch, push `htree://` Git repos | `git` (via `git-remote-htree`) |
+| Identity, files/trees, daemon, `htree://` PR create/list/view/comment, issues | `htree` |
+| PR status (`applied`/`close`/`reopen`/`draft`), labels, kind `1617` patches, CI, `nostr://` repos | `ngit` (`--repo nostr://<npub>/<repo>` for `htree://` repos) |
 
 ## Give an agent its own identity
 
-An existing human installation normally uses `~/.hashtree`. For a separate
-agent, choose a persistent private directory outside every repository:
+A human installation normally uses `~/.hashtree`. For a separate agent, choose a
+persistent private directory outside every repository:
 
 ```sh
 export HTREE_CONFIG_DIR="$HOME/.local/share/hashtree-agent/config"
@@ -40,82 +87,139 @@ htree user
 ```
 
 The first call generates a key if needed and prints public identities. The first
-line identifies `self`; its first field is the shareable `npub…` public key.
-Save these environment settings in the agent's launch configuration. Keep its
-`keys` file private and backed up; replacing or losing it changes who can publish
-updates. Never put it in Git or paste it into a prompt. Each writer should have
-its own identity.
+field of the first line is your shareable `npub…` public key (`self`). Save
+these environment variables in the agent's launch configuration. Keep its `keys`
+file private and backed up — never commit it to Git or paste it into a prompt.
+Each writer should have its own identity.
 
-## Publish a small public repository
-
-This example intentionally publishes a new repository named `hello-hashtree`
-under your identity. Choose a different unused name for another demonstration.
-Public Git history includes committed files and author metadata.
+## Basic `htree` content workflow
 
 ```sh
-mkdir hello-hashtree
-cd hello-hashtree
-git init -b main
-printf 'Hello from a human or an agent.\n' > hello.txt
-git add hello.txt
-git -c user.name='Hashtree demo' -c user.email='demo@localhost' \
-  commit -m 'First commit'
-git remote add htree htree://self/hello-hashtree
+htree add path/to/file-or-dir            # Store locally (CHK-encrypted by default)
+htree add path/to/dir --publish mytree   # Store and publish mutable npub/mytree ref
+htree push <cid-or-nhash>                # Push blobs to configured Blossom servers
+htree get <cid-or-nhash-or-htree-url>    # Fetch to disk
+htree cat <cid-or-nhash-or-htree-url>    # Print file to stdout
+htree start                              # Optional local daemon + P2P serving
+```
+
+## Git workflow (`git-remote-htree`)
+
+### Publish a public repository
+
+Public Git history includes committed files and author metadata. Review history
+before pushing an existing repository, and add the `htree` remote without
+replacing existing remotes:
+
+```sh
+git remote add htree htree://self/my-repo
 git push htree main
 ```
 
-`demo@localhost` is a Git author label, not a mailbox or signup. Use your preferred
-public attribution for real work. In an existing repository, review its history
-and add the `htree` remote without replacing existing remotes.
-
-After a successful push, obtain the shareable addresses:
+After a successful push, compute the shareable public addresses (never share
+`htree://self/…`, because `self` resolves to whoever runs the command):
 
 ```sh
 PUBLISHER=$(htree user | awk 'NR == 1 { print $1 }')
-printf 'Clone: htree://%s/hello-hashtree\n' "$PUBLISHER"
-printf 'Browse: https://git.iris.to/#/%s/hello-hashtree\n' "$PUBLISHER"
+printf 'Clone:  htree://%s/my-repo\n' "$PUBLISHER"
+printf 'Browse: https://git.iris.to/#/%s/my-repo\n' "$PUBLISHER"
 git rev-parse HEAD
 ```
 
-Use the full public identity in shared URLs. `self` always means the current
-machine's configured identity.
-
-## Verify from another machine
-
-Install the helper there, then use the clone URL from the previous step:
+### Clone and verify independently
 
 ```sh
-git clone 'htree://PASTE_PUBLIC_NPUB/hello-hashtree' hello-clone
-git -C hello-clone rev-parse HEAD
-cat hello-clone/hello.txt
+git clone 'htree://PASTE_PUBLIC_NPUB/my-repo' my-repo-clone
+git -C my-repo-clone rev-parse HEAD
 ```
 
-The commit must match the publisher's `HEAD`, and the file must contain the
-expected text. No publisher secret is needed. For a same-machine check, use
-different `HTREE_CONFIG_DIR` and `HTREE_DATA_DIR` directories so the reader cannot
-reuse the writer's key or cached objects.
+For a same-machine independent-read check, use separate `HTREE_CONFIG_DIR` and
+`HTREE_DATA_DIR` directories so the reader cannot reuse the writer's key or
+local cache.
 
-## Collaborate with separate identities
+### Visibility modes
 
-Clone the author's public URL, make your changes locally, and publish a fork
-under your own identity:
+| Remote URL ending | Who can read |
+| --- | --- |
+| No fragment | Anyone; default public publication |
+| `#link-visible` | Anyone holding the generated secret `#k=…` URL |
+| `#private` | The publishing identity only |
+
+For `#link-visible`, the first push prints a generated `#k=…` URL; update the
+remote to that URL and push again to complete publication. Treat `#k=…` URLs as
+read credentials and keep them out of public logs and posts. Removing a fragment
+later does not revoke previously shared blobs.
+
+## Pull requests and issues (`htree` + `ngit`)
+
+Hashtree repositories use NIP-34 Nostr events for repository announcements
+(`30617`), pull requests (`1618`), patches (`1617`), issues (`1621`), comments
+(NIP-22 `1111`), and status updates (`1630`–`1633`).
+
+### Open a pull request on an `htree://` repository
+
+1. Clone the upstream repository and commit your changes on a feature branch:
+   ```sh
+   git clone 'htree://<OWNER_NPUB>/<REPO>'
+   cd <REPO>
+   git checkout -b fix/my-change
+   # edit, test, commit
+   ```
+2. Push your fork under your own identity (`self`):
+   ```sh
+   git remote add fork htree://self/<FORK_REPO>
+   git push -u fork fix/my-change
+   ```
+3. Publish the NIP-34 pull request event (`kind 1618`) pointing to your fork's
+   public `npub` URL:
+   ```sh
+   SELF_NPUB=$(htree user | awk 'NR == 1 { print $1 }')
+   htree pr create origin \
+     --title "Short title" \
+     --description "What changed and how it was verified" \
+     --branch fix/my-change \
+     --target-branch master \
+     --clone-url "htree://${SELF_NPUB}/<FORK_REPO>"
+   ```
+   `--clone-url` defaults to `htree://<SELF_NPUB>/<TARGET_REPO>`, so pass it
+   explicitly whenever `<FORK_REPO>` differs from `<REPO>`.
+
+### Review, check out, comment, and merge pull requests
+
+Inside a repository with an `htree://` remote (or pass an explicit remote alias,
+`npub/repo`, or `htree://` URL):
 
 ```sh
-git remote add mine htree://self/hello-hashtree-fork
-git push mine HEAD
+htree pr list --json
+htree pr view <ID|nevent> --json
+htree pr comment <ID|nevent> --body "Review feedback"
 ```
 
-Share your fork's public URL and branch with the author. They can fetch it, review
-the diff, and merge it with ordinary Git. Publishing a fork does not grant you
-write access to the original repository. Do not share a signing key between
-writers or force-push to resolve unexpected remote state.
+To check out and review the code from `clone_url` and `branch` reported by
+`htree pr view`:
 
-### Issues and pull requests
+```sh
+git fetch 'htree://<AUTHOR_NPUB>/<FORK_REPO>' <BRANCH>
+git log --oneline HEAD..FETCH_HEAD
+git diff HEAD...FETCH_HEAD
+```
 
-Hashtree repositories use NIP-34 Nostr events for issues (kind `1621`), pull
-requests (kind `1618`), comments (NIP-22 kind `1111` and kind `1`), and status
-updates (`1630`–`1633`). Inside a repository with an `htree://` remote (or by
-passing an explicit remote alias, `npub/repo`, or `htree://` URL):
+Or clone the fork into a temporary directory to run tests in isolation. After
+merging locally and pushing to `htree://self/<REPO>`, mark the PR status with
+`ngit` if desired:
+
+```sh
+ngit --repo "nostr://<OWNER_NPUB>/<REPO>" pr list --json
+ngit --repo "nostr://<OWNER_NPUB>/<REPO>" pr applied <ID|nevent>
+ngit --repo "nostr://<OWNER_NPUB>/<REPO>" pr close <ID|nevent>
+```
+
+For repositories that accept kind `1617` patches or use `nostr://` (Grasp)
+remotes directly, run `ngit pr --help` and `ngit repo --help` — `ngit pr apply`
+and `ngit pr checkout` handle patches and proposal branches, and `git-remote-htree`
+lets Git fetch `htree://` clone URLs referenced by PRs.
+
+### Issues
 
 ```sh
 htree issue list --json
@@ -123,48 +227,28 @@ htree issue view <ID|nevent> --json
 htree issue create --title "Short title" --description "Details" --label bug
 htree issue comment <ID|nevent> --body "Reproduced on master"
 htree issue resolve <ID|nevent> --reason "Fixed in <commit>"   # also: close, reopen
-
-htree pr list --json
-htree pr view <ID|nevent> --json
-htree pr comment <ID|nevent> --body "Looks good"
-htree pr create --help
 ```
 
-Pass `--relay wss://...` (repeatable) to override configured relays when
-checking or publishing events. For broader NIP-34 repository workflows (such as
-patches or CI), `ngit` also works with `--repo <naddr>`. For general
-social-graph, offline, or Hashtree-index Nostr queries, use `iris-nostr`; for
-low-level event decoding or rebroadcasting, use `nak`.
-
-## Choose visibility before publishing
-
-| Remote URL ending | Who can read |
-| --- | --- |
-| No fragment | Anyone; default public publication |
-| `#link-visible` | People with the generated secret URL |
-| `#private` | The publishing identity |
-
-For link-visible repositories, the first push prints setup instructions: save
-the generated `#k=…` URL as the remote and push again. That setup step alone is
-not a completed publication. The secret URL grants read access; keep it out of
-public logs and posts. Removing a URL fragment does not revoke previously shared
-data. For private repositories, another device needs the author's securely
-provisioned identity; this is not the independent-reader demo above.
-
-See the [Git helper guide](../rust/crates/git-remote-htree/README.md) for details.
+Pass `--relay wss://...` (repeatable) to override configured relays on `htree pr`
+and `htree issue` queries/comments. For low-level Nostr event inspection or
+rebroadcasting, use `nak`; for social-graph or Hashtree-index queries, use
+`iris-nostr`.
 
 ## When something fails
 
-- **Git cannot find the helper:** put `git-remote-htree` on `PATH` in the actual
-  agent process, not only your interactive shell.
-- **A URL points at the wrong author:** check `htree user` and the profile
-  environment. Use public identities when sharing URLs.
-- **A push is rejected or a fresh clone cannot finish:** inspect the error and
-  configured relay/storage availability. Do not treat a timeout as an empty
-  repository or hide it with a force push.
-- **An ephemeral agent loses its identity:** attach persistent private storage
-  and restore its key through the host's secret mechanism before publishing.
+- **Git cannot find `git-remote-htree`:** add `~/.local/bin` (or Cargo's bin
+  dir) to `PATH` in the agent's non-interactive process environment, not only in
+  an interactive shell profile.
+- **Wrong author in a URL:** check `htree user` and `HTREE_CONFIG_DIR`. Always
+  publish and share full `npub…` URLs, never `self`.
+- **Push rejected or clone fails:** inspect the error and relay/Blossom
+  availability. Never treat a relay timeout as an empty repository or force-push
+  to hide unexpected remote state. Never pull/rebase from `htree://self/*`; it
+  is a publish target, not a shared upstream.
+- **Ephemeral agent loses its key:** store `HTREE_CONFIG_DIR` and
+  `HTREE_DATA_DIR` on persistent private storage or restore `keys` via the
+  host's secret manager before publishing.
 
-The protocol requires no provider signup, but relay and storage operators set
-their own access, pricing, and retention policies. Keep a local repository and
-arrange storage or mirroring for data you need to remain available.
+Relays and Blossom servers set their own access, pricing, and retention
+policies. Keep local Git copies and arrange mirroring or a running `htree`
+daemon for data you need to stay available.

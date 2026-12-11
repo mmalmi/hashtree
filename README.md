@@ -8,12 +8,42 @@ servers or peers, and published under immutable hashes or mutable Nostr names.
 
 Shared protocol specification: [GitHub](https://github.com/mmalmi/hashtree-spec) · [git.iris.to](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/hashtree-spec)
 
-## Git without a hosting account
+## Quick start (humans and agents)
 
-Publish, clone, and share repositories with ordinary Git commands. Humans and
-agents generate their own keys; no email, phone number, or provider signup is
-required. Start with the [first push and independent clone](docs/agents.md), or
-install the [agent plugin](plugins/hashtree-git/README.md).
+Publish, clone, and collaborate on files and Git repositories without a hosting
+account. Humans and agents generate their own Nostr keys; no email, phone
+number, or provider signup is required.
+
+Install **`hashtree-cli`** — it includes both **`htree`** (identity, content,
+daemon, NIP-34 pull requests and issues) and **`git-remote-htree`** (the Git
+remote helper for `htree://` URLs):
+
+```sh
+curl -fsSL https://upload.iris.to/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/releases%2Fhashtree/latest/install.sh | sh
+# or: cargo install hashtree-cli
+```
+
+Basic workflow:
+
+```sh
+htree user                                          # Create/show local npub identity
+git clone htree://<npub>/<repo>                     # Clone any public htree repo
+git remote add htree htree://self/<repo>            # Publish under your own key
+git push htree master
+
+htree pr list --json                                # List NIP-34 pull requests
+htree pr view <id|nevent> --json                    # Inspect PR clone URL, branch, comments
+htree pr create origin --title "..." --branch ...   # Open a NIP-34 PR from your pushed fork
+htree issue list --json                             # Browse/manage NIP-34 issues
+```
+
+For full NIP-34 forge actions beyond `htree pr` (marking PRs `applied`/`closed`,
+kind `1617` patches, labels, CI, or `nostr://` Grasp repos), install
+[`ngit`](https://ngit.dev/install) and run `ngit --help` (target an `htree://`
+repo with `--repo nostr://<npub>/<repo>`).
+
+- **One-file / one-URL agent guide:** [docs/agents.md](docs/agents.md) · <https://hashtree.cc/agents.md>
+- **Portable agent plugin (Codex, Claude Code, Grok, Hermes):** [plugins/hashtree-git/README.md](plugins/hashtree-git/README.md)
 
 ## TypeScript / JavaScript
 

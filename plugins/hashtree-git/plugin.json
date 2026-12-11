@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "hashtree-git",
   "description": "Publish, clone, and collaborate on Git repositories through Hashtree using local keys and ordinary Git commands. No hosting account, email verification, or phone number is required.",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "author": {
     "name": "Sirius Business Ltd",
     "url": "https://git.iris.to/"

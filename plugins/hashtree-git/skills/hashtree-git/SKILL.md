@@ -10,9 +10,13 @@ optional daemon. A daemon is not required for basic Git operations.
 
 ## Prepare
 
-1. Check `htree --version` and `command -v git-remote-htree`. Install released
-   binaries using the project's [installation guide](https://github.com/mmalmi/hashtree/blob/master/rust/crates/git-remote-htree/README.md#installation),
-   or `cargo install hashtree-cli` if a Rust build is appropriate.
+1. Check `htree --version` and `command -v git-remote-htree`. Install
+   **`hashtree-cli`** (which bundles both `htree` and `git-remote-htree` so you
+   also get `htree user`, `htree pr`, and `htree issue`) using the
+   [workflow guide](https://hashtree.cc/agents.md), or `cargo install hashtree-cli`
+   if a Rust build is appropriate. Install [`ngit`](https://ngit.dev/install)
+   as well if you need PR status updates (`applied`/`close`/`reopen`), labels,
+   kind `1617` patches, CI, or `nostr://` (Grasp) repositories.
 2. Use the identity the user intends. `htree user` generates a key if absent and
    shows public identities, with the default first. For an agent's independent
    profile, set `HTREE_CONFIG_DIR` and `HTREE_DATA_DIR` to persistent private
@@ -65,14 +69,18 @@ read does not prove an independent reader can fetch the repository.
 - **Private:** `#private` permits the author's identity to decrypt. Do not
   convert to public or link-visible just to make another reader's clone work.
 
-For collaboration, clone the author's public URL, publish a fork to your own
-`htree://self/FORK_NAME`, and share the public fork URL and branch for review.
-Use `htree issue` (`list`, `view`, `create`, `comment`, `close`, `resolve`,
-`reopen`) and `htree pr` (`list`, `view`, `comment`, `create`) with `--json` or
-`--relay` to browse and manage NIP-34 issues and pull requests. Forking
-does not grant writes to the original. Do not share signing keys between agents
-or force-push over unexpected remote refs. Fetch by the author's public identity;
-do not use a `self` publish remote as an upstream to pull/rebase from.
+For collaboration, clone the author's public URL, push a feature branch to your
+own fork (`htree://self/FORK_NAME`), and open a NIP-34 PR with `htree pr create`
+(pass `--clone-url htree://YOUR_NPUB/FORK_NAME` whenever the fork name differs
+from the target repo). Use `htree issue` (`list`, `view`, `create`, `comment`,
+`close`, `resolve`, `reopen`) and `htree pr` (`list`, `view`, `comment`,
+`create`) with `--json` or `--relay` to browse and manage NIP-34 issues and pull
+requests; use `ngit --repo nostr://OWNER_NPUB/REPO` (run `ngit --help` first)
+for PR status updates (`applied`, `close`, `reopen`, `draft`), labels, or kind
+`1617` patches. Forking does not grant writes to the original. Do not share
+signing keys between agents or force-push over unexpected remote refs. Fetch by
+the author's public identity; do not use a `self` publish remote as an upstream
+to pull/rebase from.
 
 ## Completion and failures
 
@@ -82,5 +90,6 @@ Preserve failed work for retry. A relay timeout is not proof a repository is
 absent. Storage operators control availability and retention, so promise no
 unlimited storage or permanent hosting.
 
-For the complete first-use walkthrough, see
-[Git for humans and agents](https://github.com/mmalmi/hashtree/blob/master/docs/agents.md).
+For the complete single-file walkthrough, see
+[Hashtree for humans and agents](https://hashtree.cc/agents.md)
+([source](https://github.com/mmalmi/hashtree/blob/master/docs/agents.md)).
