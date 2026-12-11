@@ -4,7 +4,8 @@ use super::add::{
     build_sites_iris_to_url_for_published_ref, detect_site_entry_for_path, render_add_output,
     PublishedAddSummary,
 };
-use super::args::CacheCommands;
+use super::args::{BlossomCommands, CacheCommands};
+use super::blossom::select_publish_server_inputs;
 use super::daemonize::{
     build_daemon_args, format_daemon_status, parse_pid, read_pid_file, write_pid_file,
 };
@@ -2160,6 +2161,7 @@ fn test_cli_help_groups_commands_by_purpose() {
     assert!(help.contains("Daemon Commands:"));
     assert!(help.contains("reload       Reload daemon config by restarting with saved launch args"));
     assert!(help.contains("Content Commands:"));
+    assert!(help.contains("blossom      Inspect or publish BUD-03 (kind 10063) Blossom server lists"));
     assert!(help.contains("Storage Commands:"));
     assert!(help.contains("mounts       List active hashtree mounts"));
     assert!(help.contains("Publishing & Git Commands:"));
@@ -3271,4 +3273,84 @@ fn test_format_daemon_status_includes_buckets_and_leases() {
     assert!(rendered.contains("Buckets: 2 (1 grants)"));
     assert!(rendered.contains("Store primary:"));
     assert!(rendered.contains("Storage leases: enabled (provider node-1, 1 plans)"));
+}
+
+#[test]
+fn test_cli_parses_blossom_list_and_publish_commands() {
+    let cli = Cli::parse_from([
+        "htree",
+        "blossom",
+        "list",
+        "npub1example",
+        "--relays",
+        "wss://relay.example.com",
+        "--timeout-secs",
+        "8",
+    ]);
+    match cli.command {
+        Commands::Blossom {
+            command:
+                BlossomCommands::List {
+                    author,
+                    relays,
+                    timeout_secs,
+                },
+        } => {
+            assert_eq!(author.as_deref(), Some("npub1example"));
+            assert_eq!(relays.as_deref(), Some("wss://relay.example.com"));
+            assert_eq!(timeout_secs, 8);
+        }
+        _ => panic!("expected blossom list command"),
+    }
+
+    let cli = Cli::parse_from([
+        "htree",
+        "blossom",
+        "publish",
+        "https://img.sprovoost.nl",
+        "https://cdn.iris.to",
+        "--replace",
+        "--dry-run",
+    ]);
+    match cli.command {
+        Commands::Blossom {
+            command:
+                BlossomCommands::Publish {
+                    servers,
+                    replace,
+                    dry_run,
+                    relays,
+                    timeout_secs,
+                },
+        } => {
+            assert_eq!(
+                servers,
+                vec![
+                    "https://img.sprovoost.nl".to_string(),
+                    "https://cdn.iris.to".to_string()
+                ]
+            );
+            assert!(replace);
+            assert!(dry_run);
+            assert_eq!(relays, None);
+            assert_eq!(timeout_secs, 3);
+        }
+        _ => panic!("expected blossom publish command"),
+    }
+}
+
+#[test]
+fn test_select_publish_server_inputs_prefers_explicit_otherwise_write_servers() {
+    let mut config = hashtree_cli::Config::default();
+    config.blossom.write_servers = vec!["https://img.sprovoost.nl".to_string()];
+    config.blossom.read_servers = vec!["https://blossom.primal.net".to_string()];
+
+    assert_eq!(
+        select_publish_server_inputs(&[], &config),
+        vec!["https://img.sprovoost.nl".to_string()]
+    );
+    assert_eq!(
+        select_publish_server_inputs(&["https://custom.example.com".to_string()], &config),
+        vec!["https://custom.example.com".to_string()]
+    );
 }

@@ -17,9 +17,11 @@ mod blossom_servers;
 mod open;
 
 pub use blossom_servers::{
-    blossom_server_list_filter, merge_read_blossom_servers,
+    blossom_server_list_event_builder, blossom_server_list_filter,
+    merge_blossom_server_list_for_publish, merge_read_blossom_servers,
     parse_author_blossom_server_list_event, sanitize_author_blossom_server_url,
-    select_latest_author_blossom_servers, BLOSSOM_SERVER_LIST_KIND, MAX_AUTHOR_BLOSSOM_SERVERS,
+    select_latest_author_blossom_servers, PublishedBlossomServerList, BLOSSOM_SERVER_LIST_KIND,
+    MAX_AUTHOR_BLOSSOM_SERVERS,
 };
 
 use hashtree_core::{decrypt, mask_object_key, LinkKeyBytes, LinkSecretError, ObjectKey};
@@ -2289,6 +2291,116 @@ mod tests {
             vec!["https://img.sprovoost.nl", "http://127.0.0.1:8080"]
         );
 
+        resolver.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn publish_blossom_servers_merges_existing_supports_replace_and_rejects_empty() {
+        let author = Keys::generate();
+        let future_created_at = Timestamp::from(Timestamp::now().as_secs() + 120);
+        let existing_servers = [
+            "https://s1.example.com/",
+            "https://s2.example.com/",
+            "https://s3.example.com/",
+            "https://s4.example.com/",
+            "https://s5.example.com/",
+            "https://s6.example.com/",
+            "https://s7.example.com/",
+            "http://127.0.0.1:8080/",
+        ];
+        let existing_event = EventBuilder::new(Kind::Custom(BLOSSOM_SERVER_LIST_KIND), "")
+            .tags(existing_servers.iter().map(|url| {
+                Tag::custom(TagKind::Custom("server".into()), [*url])
+            }))
+            .custom_created_at(future_created_at)
+            .sign_with_keys(&author)
+            .unwrap();
+
+        let relay = TestRelay::with_events(vec![existing_event]);
+        let resolver = NostrRootResolver::new(NostrResolverConfig {
+            relays: vec![relay.url()],
+            resolve_timeout: Duration::from_secs(2),
+            secret_key: Some(author.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Merge-safe publish preserves all 7 existing public HTTPS servers (> read cap of 6),
+        // drops loopback/private URLs, appends new sanitized server, and advances created_at.
+        let published = resolver
+            .publish_blossom_servers(
+                &[
+                    "https://img.sprovoost.nl/".to_string(),
+                    "https://s2.example.com".to_string(),
+                    "https://192.168.1.10".to_string(),
+                ],
+                false,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert!(published.published);
+        assert_eq!(published.merged_existing_count, 7);
+        assert_eq!(
+            published.servers,
+            vec![
+                "https://s1.example.com",
+                "https://s2.example.com",
+                "https://s3.example.com",
+                "https://s4.example.com",
+                "https://s5.example.com",
+                "https://s6.example.com",
+                "https://s7.example.com",
+                "https://img.sprovoost.nl",
+            ]
+        );
+
+        let latest_stored_created_at = relay
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.get("kind").and_then(Value::as_u64) == Some(BLOSSOM_SERVER_LIST_KIND as u64))
+            .filter_map(|e| e.get("created_at").and_then(Value::as_u64))
+            .max()
+            .unwrap();
+        assert_eq!(latest_stored_created_at, future_created_at.as_secs() + 1);
+
+        // Replace mode overwrites the list intentionally.
+        let replaced = resolver
+            .publish_blossom_servers(
+                &["https://img.sprovoost.nl/".to_string()],
+                true,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert!(replaced.published);
+        assert_eq!(replaced.merged_existing_count, 0);
+        assert_eq!(replaced.servers, vec!["https://img.sprovoost.nl"]);
+
+        // Empty publish without replace must fail rather than wipe an empty list.
+        let empty_relay = TestRelay::with_events(vec![]);
+        let empty_resolver = NostrRootResolver::new(NostrResolverConfig {
+            relays: vec![empty_relay.url()],
+            resolve_timeout: Duration::from_millis(200),
+            secret_key: Some(author.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let err = empty_resolver
+            .publish_blossom_servers(
+                &["http://127.0.0.1:8080".to_string()],
+                false,
+                Duration::from_millis(200),
+            )
+            .await
+            .expect_err("non-replace publish with no valid servers should fail");
+        assert!(matches!(err, ResolverError::InvalidKey(_)));
+
+        empty_resolver.stop().await.unwrap();
         resolver.stop().await.unwrap();
     }
 }

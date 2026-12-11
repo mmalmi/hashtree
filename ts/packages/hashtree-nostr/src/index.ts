@@ -136,10 +136,15 @@ export {
   isNewerReplaceableEvent,
   parseAuthorBlossomServerListEvent,
   mergeBlossomServersWithAuthorReadServers,
+  mergeBlossomServersForPublish,
+  buildBlossomServerListEventTemplate,
   type BlossomServerConfigLike,
   type BlossomServerListEventLike,
   type SanitizeAuthorBlossomUrlOptions,
   type ParseAuthorBlossomEventOptions,
+  type MergeBlossomServersForPublishOptions,
+  type BuildBlossomServerListEventOptions,
+  type BlossomServerListEventTemplate,
 } from './blossomServers.js';
 
 // Routed full-text Nostr event search catalog, projection, overlay, and query engine

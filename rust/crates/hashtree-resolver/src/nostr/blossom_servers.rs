@@ -119,14 +119,11 @@ pub fn blossom_server_list_filter(author: PublicKey) -> Filter {
         .limit(10)
 }
 
-/// Parse sanitized Blossom read server URLs from a BUD-03 kind 10063 event.
-///
-/// Returns `None` if the event is not a matching kind 10063 event (or pubkey mismatch);
-/// returns `Some(vec![])` if valid with no usable servers.
-pub fn parse_author_blossom_server_list_event(
+fn parse_author_blossom_server_list_event_with_limit(
     event: &Event,
     expected_pubkey: Option<&PublicKey>,
     allow_loopback_http: bool,
+    max_servers: Option<usize>,
 ) -> Option<Vec<String>> {
     if event.kind != Kind::Custom(BLOSSOM_SERVER_LIST_KIND) {
         return None;
@@ -147,7 +144,7 @@ pub fn parse_author_blossom_server_list_event(
         if let Some(url) = sanitize_author_blossom_server_url(&slice[1], allow_loopback_http) {
             if seen.insert(url.clone()) {
                 servers.push(url);
-                if servers.len() >= MAX_AUTHOR_BLOSSOM_SERVERS {
+                if max_servers.is_some_and(|limit| servers.len() >= limit) {
                     break;
                 }
             }
@@ -155,6 +152,23 @@ pub fn parse_author_blossom_server_list_event(
     }
 
     Some(servers)
+}
+
+/// Parse sanitized Blossom read server URLs from a BUD-03 kind 10063 event.
+///
+/// Returns `None` if the event is not a matching kind 10063 event (or pubkey mismatch);
+/// returns `Some(vec![])` if valid with no usable servers.
+pub fn parse_author_blossom_server_list_event(
+    event: &Event,
+    expected_pubkey: Option<&PublicKey>,
+    allow_loopback_http: bool,
+) -> Option<Vec<String>> {
+    parse_author_blossom_server_list_event_with_limit(
+        event,
+        expected_pubkey,
+        allow_loopback_http,
+        Some(MAX_AUTHOR_BLOSSOM_SERVERS),
+    )
 }
 
 /// Select the newest verified NIP-01 replaceable BUD-03 event for `expected_pubkey`
@@ -233,28 +247,88 @@ fn parse_author_pubkey(author_or_key: &str) -> Result<PublicKey, ResolverError> 
         .map_err(|e| ResolverError::InvalidKey(format!("Invalid author pubkey: {e}")))
 }
 
-impl NostrRootResolver {
-    /// Resolve an author's BUD-03 kind 10063 read-only Blossom servers from connected relays.
-    /// Accepts an `npub`, hex pubkey, or `npub/tree` resolver key.
-    pub async fn resolve_author_blossom_servers(
-        &self,
-        author: &str,
-        timeout: Duration,
-    ) -> Result<Vec<String>, ResolverError> {
-        self.resolve_author_blossom_servers_with_options(author, timeout, false)
-            .await
+/// Result of publishing a BUD-03 kind 10063 Blossom server list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedBlossomServerList {
+    pub event_id: EventId,
+    pub servers: Vec<String>,
+    pub published: bool,
+    pub merged_existing_count: usize,
+}
+
+/// Merge Blossom servers for publishing a BUD-03 kind 10063 replaceable event.
+///
+/// Every URL is sanitized (public `https://` only unless `allow_loopback_http` is set).
+/// When `replace` is false (default), existing valid servers are preserved first and new
+/// servers are appended without duplicates so servers configured in other Nostr apps are
+/// never clobbered.
+pub fn merge_blossom_server_list_for_publish(
+    existing: &[String],
+    additions: &[String],
+    replace: bool,
+    allow_loopback_http: bool,
+) -> Vec<String> {
+    let mut merged = Vec::new();
+    let mut seen = HashSet::new();
+
+    if !replace {
+        for raw in existing {
+            if let Some(url) = sanitize_author_blossom_server_url(raw, allow_loopback_http) {
+                if seen.insert(url.clone()) {
+                    merged.push(url);
+                }
+            }
+        }
     }
 
-    /// Resolve an author's BUD-03 kind 10063 read-only Blossom servers with explicit loopback control.
-    pub async fn resolve_author_blossom_servers_with_options(
+    for raw in additions {
+        if let Some(url) = sanitize_author_blossom_server_url(raw, allow_loopback_http) {
+            if seen.insert(url.clone()) {
+                merged.push(url);
+            }
+        }
+    }
+
+    merged
+}
+
+/// Build a BUD-03 kind 10063 EventBuilder with normalized `server` tags and a strictly
+/// monotonic timestamp relative to any known prior replaceable event.
+pub fn blossom_server_list_event_builder(
+    servers: &[String],
+    latest_existing_created_at: Option<Timestamp>,
+) -> EventBuilder {
+    let mut tags = Vec::with_capacity(servers.len() + 1);
+    tags.push(Tag::custom(
+        TagKind::Custom("alt".into()),
+        ["File servers used by the user"],
+    ));
+    for server in servers {
+        tags.push(Tag::custom(
+            TagKind::Custom("server".into()),
+            [server.as_str()],
+        ));
+    }
+
+    EventBuilder::new(Kind::Custom(BLOSSOM_SERVER_LIST_KIND), "")
+        .tags(tags)
+        .custom_created_at(next_replaceable_created_at(
+            Timestamp::now(),
+            latest_existing_created_at,
+        ))
+}
+
+impl NostrRootResolver {
+    async fn observe_author_blossom_list_with_options(
         &self,
         author: &str,
         timeout: Duration,
         allow_loopback_http: bool,
-    ) -> Result<Vec<String>, ResolverError> {
+        max_servers: Option<usize>,
+    ) -> Result<(Vec<String>, Option<Timestamp>), ResolverError> {
         let pubkey = parse_author_pubkey(author)?;
         if self.config.relays.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
 
         let filter = blossom_server_list_filter(pubkey);
@@ -269,14 +343,10 @@ impl NostrRootResolver {
         let hard_deadline = started + timeout;
         let mut settle_deadline: Option<tokio::time::Instant> = None;
 
-        let sub_result = self
-            .client
+        self.client
             .subscribe_with_id(id.clone(), filter, None)
             .await
-            .map_err(|error| ResolverError::Network(error.to_string()));
-        if let Err(err) = sub_result {
-            return Err(err);
-        }
+            .map_err(|error| ResolverError::Network(error.to_string()))?;
 
         loop {
             let effective_deadline = settle_deadline
@@ -316,10 +386,11 @@ impl NostrRootResolver {
                     let Ok(verified) = VerifiedEvent::try_from(raw_event) else {
                         continue;
                     };
-                    if let Some(urls) = parse_author_blossom_server_list_event(
+                    if let Some(urls) = parse_author_blossom_server_list_event_with_limit(
                         verified.as_event(),
                         Some(&pubkey),
                         allow_loopback_http,
+                        max_servers,
                     ) {
                         latest = Some((verified, urls));
                         if eose_relays.len() >= expected_relays {
@@ -346,7 +417,121 @@ impl NostrRootResolver {
         }
 
         self.client.unsubscribe(&id).await;
-        Ok(latest.map(|(_, urls)| urls).unwrap_or_default())
+        Ok(match latest {
+            Some((verified, urls)) => (urls, Some(verified.created_at())),
+            None => (Vec::new(), None),
+        })
+    }
+
+    /// Resolve an author's BUD-03 kind 10063 read-only Blossom servers from connected relays.
+    /// Accepts an `npub`, hex pubkey, or `npub/tree` resolver key.
+    pub async fn resolve_author_blossom_servers(
+        &self,
+        author: &str,
+        timeout: Duration,
+    ) -> Result<Vec<String>, ResolverError> {
+        self.resolve_author_blossom_servers_with_options(author, timeout, false)
+            .await
+    }
+
+    /// Resolve an author's BUD-03 kind 10063 read-only Blossom servers with explicit loopback control.
+    pub async fn resolve_author_blossom_servers_with_options(
+        &self,
+        author: &str,
+        timeout: Duration,
+        allow_loopback_http: bool,
+    ) -> Result<Vec<String>, ResolverError> {
+        let (urls, _) = self
+            .observe_author_blossom_list_with_options(
+                author,
+                timeout,
+                allow_loopback_http,
+                Some(MAX_AUTHOR_BLOSSOM_SERVERS),
+            )
+            .await?;
+        Ok(urls)
+    }
+
+    /// Observe all sanitized BUD-03 kind 10063 Blossom servers for an author without applying
+    /// the untrusted read fan-out cap (useful for CLI listing and merge-safe publish previews).
+    pub async fn observe_author_blossom_servers_uncapped(
+        &self,
+        author: &str,
+        timeout: Duration,
+    ) -> Result<Vec<String>, ResolverError> {
+        let (urls, _) = self
+            .observe_author_blossom_list_with_options(author, timeout, false, None)
+            .await?;
+        Ok(urls)
+    }
+
+    /// Publish a BUD-03 kind 10063 Blossom server list for the configured signing key.
+    ///
+    /// By default (`replace = false`), existing published servers are fetched first and
+    /// preserved so servers configured in other Nostr clients are not overwritten.
+    pub async fn publish_blossom_servers(
+        &self,
+        servers: &[String],
+        replace: bool,
+        observe_existing_timeout: Duration,
+    ) -> Result<PublishedBlossomServerList, ResolverError> {
+        self.publish_blossom_servers_with_options(servers, replace, observe_existing_timeout, false)
+            .await
+    }
+
+    /// Publish a BUD-03 kind 10063 Blossom server list with explicit loopback control (for tests).
+    pub async fn publish_blossom_servers_with_options(
+        &self,
+        servers: &[String],
+        replace: bool,
+        observe_existing_timeout: Duration,
+        allow_loopback_http: bool,
+    ) -> Result<PublishedBlossomServerList, ResolverError> {
+        let keys = self
+            .config
+            .secret_key
+            .as_ref()
+            .ok_or(ResolverError::NotAuthorized)?;
+        let pubkey_hex = keys.public_key().to_hex();
+
+        let (existing_urls, latest_created_at) = self
+            .observe_author_blossom_list_with_options(
+                &pubkey_hex,
+                observe_existing_timeout,
+                allow_loopback_http,
+                None,
+            )
+            .await?;
+
+        let merged = merge_blossom_server_list_for_publish(
+            &existing_urls,
+            servers,
+            replace,
+            allow_loopback_http,
+        );
+        if merged.is_empty() && !replace {
+            return Err(ResolverError::InvalidKey(
+                "No public HTTPS Blossom servers to publish".into(),
+            ));
+        }
+
+        let event = blossom_server_list_event_builder(&merged, latest_created_at)
+            .sign_with_keys(keys)
+            .map_err(|e| ResolverError::Other(format!("Failed to sign kind 10063 event: {e}")))?;
+        let event_id = event.id;
+
+        let output = self
+            .client
+            .send_event(&event)
+            .await
+            .map_err(|e| ResolverError::Network(format!("Failed to publish kind 10063: {e}")))?;
+
+        Ok(PublishedBlossomServerList {
+            event_id,
+            servers: merged,
+            published: !output.success.is_empty(),
+            merged_existing_count: if replace { 0 } else { existing_urls.len() },
+        })
     }
 }
 
@@ -513,6 +698,28 @@ mod tests {
                 "https://blossom.primal.net",
                 "https://img.sprovoost.nl",
             ]
+        );
+    }
+
+    #[test]
+    fn merge_for_publish_preserves_existing_filters_private_and_supports_replace() {
+        let existing = vec![
+            "https://blossom.primal.net/".to_string(),
+            "http://127.0.0.1:8080".to_string(),
+        ];
+        let additions = vec![
+            "https://img.sprovoost.nl/".to_string(),
+            "https://blossom.primal.net".to_string(),
+            "https://192.168.1.5".to_string(),
+        ];
+
+        assert_eq!(
+            merge_blossom_server_list_for_publish(&existing, &additions, false, false),
+            vec!["https://blossom.primal.net", "https://img.sprovoost.nl"]
+        );
+        assert_eq!(
+            merge_blossom_server_list_for_publish(&existing, &additions, true, false),
+            vec!["https://img.sprovoost.nl", "https://blossom.primal.net"]
         );
     }
 }

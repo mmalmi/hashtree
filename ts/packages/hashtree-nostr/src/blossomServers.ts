@@ -241,3 +241,82 @@ export function mergeBlossomServersWithAuthorReadServers<T extends BlossomServer
 
   return merged;
 }
+
+export interface MergeBlossomServersForPublishOptions extends SanitizeAuthorBlossomUrlOptions {
+  /** Replace existing servers instead of preserving them. Defaults to false (merge-safe). */
+  replace?: boolean;
+}
+
+export interface BuildBlossomServerListEventOptions extends SanitizeAuthorBlossomUrlOptions {
+  createdAt?: number;
+  latestExistingCreatedAt?: number;
+}
+
+export interface BlossomServerListEventTemplate {
+  kind: typeof BLOSSOM_SERVER_LIST_KIND;
+  created_at: number;
+  tags: string[][];
+  content: string;
+}
+
+/**
+ * Merge Blossom server URLs for publishing a BUD-03 kind 10063 replaceable event.
+ * Sanitizes every URL (public HTTPS only by default) and preserves existing servers unless `replace: true`.
+ */
+export function mergeBlossomServersForPublish(
+  existingUrls: readonly string[],
+  additions: readonly string[],
+  options: MergeBlossomServersForPublishOptions = {},
+): string[] {
+  const merged: string[] = [];
+  const seen = new Set<string>();
+
+  if (!options.replace) {
+    for (const raw of existingUrls) {
+      const sanitized = sanitizeAuthorBlossomServerUrl(raw, options);
+      if (sanitized && !seen.has(sanitized)) {
+        seen.add(sanitized);
+        merged.push(sanitized);
+      }
+    }
+  }
+
+  for (const raw of additions) {
+    const sanitized = sanitizeAuthorBlossomServerUrl(raw, options);
+    if (sanitized && !seen.has(sanitized)) {
+      seen.add(sanitized);
+      merged.push(sanitized);
+    }
+  }
+
+  return merged;
+}
+
+/**
+ * Build an unsigned BUD-03 kind 10063 event template with sanitized `server` tags
+ * and a strictly monotonic timestamp relative to any known existing event.
+ */
+export function buildBlossomServerListEventTemplate(
+  servers: readonly string[],
+  options: BuildBlossomServerListEventOptions = {},
+): BlossomServerListEventTemplate {
+  const sanitized = mergeBlossomServersForPublish([], servers, {
+    replace: true,
+    allowLoopbackHttp: options.allowLoopbackHttp,
+  });
+  const now = options.createdAt ?? Math.floor(Date.now() / 1000);
+  const latestExisting = options.latestExistingCreatedAt;
+  const created_at = latestExisting !== undefined && latestExisting >= now
+    ? latestExisting + 1
+    : now;
+
+  return {
+    kind: BLOSSOM_SERVER_LIST_KIND,
+    created_at,
+    tags: [
+      ['alt', 'File servers used by the user'],
+      ...sanitized.map(url => ['server', url]),
+    ],
+    content: '',
+  };
+}

@@ -23,11 +23,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::add::{run_add, AddOptions};
 use super::args::{
-    CacheCommands, Cli, Commands, GrantCommands, IssueCommands, LeaseCommands, MirrorCommands,
-    NostrIndexCommands, PoolCommands, PoolMigrationControllerArgs, PrCommands, PwaCommands,
-    ReleaseCommands, SocialGraphCommands, SocialGraphIndexArgs, StorageCommands,
+    BlossomCommands, CacheCommands, Cli, Commands, GrantCommands, IssueCommands, LeaseCommands,
+    MirrorCommands, NostrIndexCommands, PoolCommands, PoolMigrationControllerArgs, PrCommands,
+    PwaCommands, ReleaseCommands, SocialGraphCommands, SocialGraphIndexArgs, StorageCommands,
 };
-use super::blossom::push_to_blossom;
+use super::blossom::{list_blossom_servers, publish_blossom_servers, push_to_blossom};
 use super::cashu_delegate::run_cashu_helper;
 use super::daemonize::{format_daemon_status, reload_daemon, spawn_daemon, stop_daemon};
 use super::deferred_subcommand::DeferredSubcommand;
@@ -2044,6 +2044,34 @@ fn run_command(
                 None => None,
             };
             push_to_blossom(&data_dir, &cid, server, force, shallow, previous.as_deref()).await?;
+        }),
+        Commands::Blossom { command } => command_future!({
+            match command {
+                BlossomCommands::List {
+                    author,
+                    relays,
+                    timeout_secs,
+                } => {
+                    list_blossom_servers(author.as_deref(), relays.as_deref(), timeout_secs)
+                        .await?;
+                }
+                BlossomCommands::Publish {
+                    servers,
+                    replace,
+                    dry_run,
+                    relays,
+                    timeout_secs,
+                } => {
+                    publish_blossom_servers(
+                        &servers,
+                        replace,
+                        dry_run,
+                        relays.as_deref(),
+                        timeout_secs,
+                    )
+                    .await?;
+                }
+            }
         }),
         Commands::Storage { command } => command_future!({
             // The migration launcher is an inert rendezvous until its

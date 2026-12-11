@@ -27,6 +27,7 @@ Content Commands:
   search       Find public trees in your social graph
   cat          Output file content to stdout (like cat)
   push         Push content to file servers (Blossom)
+  blossom      Inspect or publish BUD-03 (kind 10063) Blossom server lists
   info         Get information about a CID
 
 Storage Commands:
@@ -88,6 +89,7 @@ Content Commands:
   search       Find public trees in your social graph
   cat          Output file content to stdout (like cat)
   push         Push content to file servers (Blossom)
+  blossom      Inspect or publish BUD-03 (kind 10063) Blossom server lists
   info         Get information about a CID
 
 Storage Commands:
@@ -349,6 +351,12 @@ pub(crate) enum Commands {
         /// Upload changed DAG blocks relative to a root already retained by this server
         #[arg(long, conflicts_with = "shallow")]
         previous_root: Option<String>,
+    },
+
+    /// Inspect or publish BUD-03 (kind 10063) Blossom server lists
+    Blossom {
+        #[command(subcommand)]
+        command: BlossomCommands,
     },
 
     /// Get information about a CID
@@ -2108,6 +2116,38 @@ pub(crate) enum NostrIndexCommands {
         /// Apply the repair; without this flag the command only validates inputs
         #[arg(long)]
         apply: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum BlossomCommands {
+    /// Show published BUD-03 (kind 10063) Blossom servers for yourself or an author
+    List {
+        /// Target author (npub, hex pubkey, alias, or "self"; defaults to self)
+        author: Option<String>,
+        /// Override Nostr relays (comma-separated)
+        #[arg(long)]
+        relays: Option<String>,
+        /// Relay lookup timeout in seconds
+        #[arg(long, default_value_t = 5)]
+        timeout_secs: u64,
+    },
+    /// Publish a BUD-03 (kind 10063) Blossom server list to Nostr (merges existing by default)
+    Publish {
+        /// Public HTTPS Blossom server URLs to publish (defaults to configured write servers)
+        servers: Vec<String>,
+        /// Replace the existing published kind 10063 server list instead of merging into it
+        #[arg(long)]
+        replace: bool,
+        /// Show the resulting server list without signing or publishing to relays
+        #[arg(long)]
+        dry_run: bool,
+        /// Override Nostr relays (comma-separated)
+        #[arg(long)]
+        relays: Option<String>,
+        /// Timeout in seconds when reading existing kind 10063 before merging
+        #[arg(long, default_value_t = 3)]
+        timeout_secs: u64,
     },
 }
 

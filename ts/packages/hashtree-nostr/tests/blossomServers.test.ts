@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   BLOSSOM_SERVER_LIST_KIND,
+  buildBlossomServerListEventTemplate,
   isNewerReplaceableEvent,
+  mergeBlossomServersForPublish,
   mergeBlossomServersWithAuthorReadServers,
   parseAuthorBlossomServerListEvent,
   sanitizeAuthorBlossomServerUrl,
@@ -118,5 +120,55 @@ describe('BUD-03 author Blossom server list helpers', () => {
       { url: 'https://disabled.example.com', read: false, write: false },
       { url: 'https://img.sprovoost.nl', read: true, write: false },
     ]);
+  });
+
+  it('merges Blossom servers for publish without clobbering existing valid servers', () => {
+    const existing = [
+      'https://blossom.primal.net/',
+      'http://127.0.0.1:8080',
+      'https://cdn.iris.to',
+    ];
+    const additions = [
+      'https://img.sprovoost.nl/',
+      'https://blossom.primal.net',
+      'https://192.168.1.5',
+    ];
+
+    expect(mergeBlossomServersForPublish(existing, additions)).toEqual([
+      'https://blossom.primal.net',
+      'https://cdn.iris.to',
+      'https://img.sprovoost.nl',
+    ]);
+
+    expect(mergeBlossomServersForPublish(existing, additions, { replace: true })).toEqual([
+      'https://img.sprovoost.nl',
+      'https://blossom.primal.net',
+    ]);
+  });
+
+  it('builds kind 10063 event template with sanitized server tags and monotonic created_at', () => {
+    const template = buildBlossomServerListEventTemplate(
+      [
+        'https://img.sprovoost.nl/',
+        'http://127.0.0.1:8080',
+        'https://img.sprovoost.nl',
+        'https://cdn.iris.to/',
+      ],
+      {
+        createdAt: 1000,
+        latestExistingCreatedAt: 1050,
+      },
+    );
+
+    expect(template).toEqual({
+      kind: BLOSSOM_SERVER_LIST_KIND,
+      created_at: 1051,
+      tags: [
+        ['alt', 'File servers used by the user'],
+        ['server', 'https://img.sprovoost.nl'],
+        ['server', 'https://cdn.iris.to'],
+      ],
+      content: '',
+    });
   });
 });
