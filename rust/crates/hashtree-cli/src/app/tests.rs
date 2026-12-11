@@ -2161,7 +2161,9 @@ fn test_cli_help_groups_commands_by_purpose() {
     assert!(help.contains("Daemon Commands:"));
     assert!(help.contains("reload       Reload daemon config by restarting with saved launch args"));
     assert!(help.contains("Content Commands:"));
-    assert!(help.contains("blossom      Inspect or publish BUD-03 (kind 10063) Blossom server lists"));
+    assert!(
+        help.contains("blossom      Inspect or publish BUD-03 (kind 10063) Blossom server lists")
+    );
     assert!(help.contains("Storage Commands:"));
     assert!(help.contains("mounts       List active hashtree mounts"));
     assert!(help.contains("Publishing & Git Commands:"));

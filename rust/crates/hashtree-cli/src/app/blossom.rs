@@ -79,7 +79,10 @@ pub(crate) async fn list_blossom_servers(
         return Ok(());
     }
 
-    println!("Published Blossom servers (kind 10063) for {}:", author_display);
+    println!(
+        "Published Blossom servers (kind 10063) for {}:",
+        author_display
+    );
     for server in servers {
         println!("  {}", server);
     }
@@ -125,14 +128,16 @@ pub(crate) async fn publish_blossom_servers(
                 Ok(urls) => urls,
                 Err(err) => {
                     let _ = resolver.stop().await;
-                    return Err(err)
-                        .context("Failed to read existing BUD-03 (kind 10063) Blossom server list");
+                    return Err(err).context(
+                        "Failed to read existing BUD-03 (kind 10063) Blossom server list",
+                    );
                 }
             }
         };
         let _ = resolver.stop().await;
 
-        let merged = merge_blossom_server_list_for_publish(&existing, &candidate_servers, replace, false);
+        let merged =
+            merge_blossom_server_list_for_publish(&existing, &candidate_servers, replace, false);
         if merged.is_empty() && !replace {
             bail!("No public HTTPS Blossom servers to publish");
         }

@@ -87,11 +87,17 @@ impl DelayedRelay {
                                     match value[0].as_str() {
                                         Some("REQ") => {
                                             let id = value[1].as_str().unwrap().to_string();
+                                            let is_root_req = value
+                                                .get(2)
+                                                .and_then(|f| f.get("#d"))
+                                                .is_some();
                                             observed.lock().unwrap().requests.push(value);
                                             socket.send(Message::Text(json!(["EOSE", id]).to_string()))
                                                 .await.unwrap();
-                                            delayed = Some((id, tokio::time::Instant::now()
-                                                + Duration::from_millis(250)));
+                                            if is_root_req {
+                                                delayed = Some((id, tokio::time::Instant::now()
+                                                    + Duration::from_millis(250)));
+                                            }
                                         }
                                         Some("CLOSE") => {
                                             observed.lock().unwrap().closes.push(
@@ -126,18 +132,40 @@ impl DelayedRelay {
             std::thread::sleep(Duration::from_millis(10));
         }
         let observed = self.observations.lock().unwrap();
-        assert_eq!(observed.requests.len(), 1, "one retained subscription");
+        let author_hex = author.public_key().to_hex();
         assert_eq!(
-            observed.requests[0][2]["authors"],
-            json!([author.public_key().to_hex()])
+            observed.requests.len(),
+            2,
+            "one root subscription and one BUD-03 kind 10063 subscription: {:?}",
+            observed.requests
         );
-        assert_eq!(observed.requests[0][2]["#d"], json!(["tap.git"]));
+        let root_reqs: Vec<&Value> = observed
+            .requests
+            .iter()
+            .filter(|req| req.get(2).and_then(|f| f.get("#d")) == Some(&json!(["tap.git"])))
+            .collect();
+        let blossom_reqs: Vec<&Value> = observed
+            .requests
+            .iter()
+            .filter(|req| req.get(2).and_then(|f| f.get("kinds")) == Some(&json!([10063])))
+            .collect();
+        assert_eq!(root_reqs.len(), 1, "one root subscription");
+        assert_eq!(root_reqs[0][2]["authors"], json!([author_hex]));
+        assert_eq!(blossom_reqs.len(), 1, "one BUD-03 kind 10063 subscription");
+        assert_eq!(blossom_reqs[0][2]["authors"], json!([author_hex]));
+        let known_ids: std::collections::HashSet<&str> = observed
+            .requests
+            .iter()
+            .map(|req| req[1].as_str().unwrap())
+            .collect();
         // The SDK queues CLOSE, but stopping Get's owned client may close the
         // socket first. Either ends the server subscription; require actual
         // connection termination below and reject any unrelated CLOSE.
         assert!(
-            observed.closes.is_empty()
-                || observed.closes == vec![observed.requests[0][1].as_str().unwrap()],
+            observed
+                .closes
+                .iter()
+                .all(|id| known_ids.contains(id.as_str())),
             "unexpected subscription closure: {:?}",
             observed.closes
         );

@@ -147,22 +147,23 @@ impl Client {
             secret_key: None,
         })
         .await?;
-        let (result, author_servers) = if self.config.discover_author_servers && !self.config.local_only {
-            let (root_res, blossom_res) = tokio::join!(
-                resolver.resolve_open(key, self.config.resolve_window),
-                resolver.resolve_author_blossom_servers_with_options(
-                    key,
-                    self.config.resolve_window,
-                    self.allow_loopback_author_servers,
-                ),
-            );
-            (root_res, blossom_res.unwrap_or_default())
-        } else {
-            (
-                resolver.resolve_open(key, self.config.resolve_window).await,
-                Vec::new(),
-            )
-        };
+        let (result, author_servers) =
+            if self.config.discover_author_servers && !self.config.local_only {
+                let (root_res, blossom_res) = tokio::join!(
+                    resolver.resolve_open(key, self.config.resolve_window),
+                    resolver.resolve_author_blossom_servers_with_options(
+                        key,
+                        self.config.resolve_window,
+                        self.allow_loopback_author_servers,
+                    ),
+                );
+                (root_res, blossom_res.unwrap_or_default())
+            } else {
+                (
+                    resolver.resolve_open(key, self.config.resolve_window).await,
+                    Vec::new(),
+                )
+            };
         resolver.stop().await?;
         Ok((result?, author_servers))
     }

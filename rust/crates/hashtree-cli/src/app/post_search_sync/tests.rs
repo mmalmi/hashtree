@@ -436,7 +436,10 @@ async fn end_to_end_sync_publishes_pins_and_resumes_cleanly() -> Result<()> {
     run_post_search_sync(restricted_args).await?;
     assert_eq!(provider.count(), 3);
     let db_after_r5 = super::state_db::StateDb::open(&work_dir.join("state.sqlite"))?;
-    assert_eq!(db_after_r5.author_counts(&bob.public_key().to_hex())?, (0, 0));
+    assert_eq!(
+        db_after_r5.author_counts(&bob.public_key().to_hex())?,
+        (0, 0)
+    );
     drop(db_after_r5);
 
     server_handle.abort();

@@ -427,20 +427,17 @@ async fn resolve_root_discovers_author_bud03_read_servers_and_respects_opt_out()
     config.blossom.write_servers = vec!["https://upload.iris.to".to_string()];
     config.server.bind_address = "127.0.0.1:1".to_string();
 
-    let client = NostrClient::new(
-        &author.public_key().to_hex(),
-        None,
-        None,
-        false,
-        &config,
-    )
-    .unwrap();
+    let client =
+        NostrClient::new(&author.public_key().to_hex(), None, None, false, &config).unwrap();
     let resolved = client
         .resolve_root_async_with_timeout("bitcoin", 1, false)
         .await
         .unwrap();
     assert_eq!(resolved.root_hash.as_deref(), Some(root_hash.as_str()));
-    assert_eq!(resolved.author_blossom_servers, vec!["https://img.sprovoost.nl"]);
+    assert_eq!(
+        resolved.author_blossom_servers,
+        vec!["https://img.sprovoost.nl"]
+    );
     assert_eq!(client.blossom.write_servers(), &["https://upload.iris.to"]);
 
     let mut disabled_config = config.clone();

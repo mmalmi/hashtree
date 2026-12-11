@@ -183,8 +183,7 @@ where
 {
     let mut latest: Option<(&Event, Vec<String>)> = None;
     for event in events {
-        if event.kind != Kind::Custom(BLOSSOM_SERVER_LIST_KIND)
-            || &event.pubkey != expected_pubkey
+        if event.kind != Kind::Custom(BLOSSOM_SERVER_LIST_KIND) || &event.pubkey != expected_pubkey
         {
             continue;
         }
@@ -196,9 +195,11 @@ where
         if event.verify().is_err() {
             continue;
         }
-        if let Some(urls) =
-            parse_author_blossom_server_list_event(event, Some(expected_pubkey), allow_loopback_http)
-        {
+        if let Some(urls) = parse_author_blossom_server_list_event(
+            event,
+            Some(expected_pubkey),
+            allow_loopback_http,
+        ) {
             latest = Some((event, urls));
         }
     }
@@ -239,7 +240,11 @@ pub fn merge_read_blossom_servers(
 }
 
 fn parse_author_pubkey(author_or_key: &str) -> Result<PublicKey, ResolverError> {
-    let author = author_or_key.split('/').next().unwrap_or(author_or_key).trim();
+    let author = author_or_key
+        .split('/')
+        .next()
+        .unwrap_or(author_or_key)
+        .trim();
     if author.is_empty() {
         return Err(ResolverError::InvalidKey("Empty author pubkey".into()));
     }
@@ -520,11 +525,10 @@ impl NostrRootResolver {
             .map_err(|e| ResolverError::Other(format!("Failed to sign kind 10063 event: {e}")))?;
         let event_id = event.id;
 
-        let output = self
-            .client
-            .send_event(&event)
-            .await
-            .map_err(|e| ResolverError::Network(format!("Failed to publish kind 10063: {e}")))?;
+        let output =
+            self.client.send_event(&event).await.map_err(|e| {
+                ResolverError::Network(format!("Failed to publish kind 10063: {e}"))
+            })?;
 
         Ok(PublishedBlossomServerList {
             event_id,
@@ -639,15 +643,39 @@ mod tests {
 
         let newer = EventBuilder::new(Kind::Custom(BLOSSOM_SERVER_LIST_KIND), "")
             .tags([
-                Tag::custom(TagKind::Custom("server".into()), ["https://img.sprovoost.nl/"]),
-                Tag::custom(TagKind::Custom("server".into()), ["https://img.sprovoost.nl"]),
+                Tag::custom(
+                    TagKind::Custom("server".into()),
+                    ["https://img.sprovoost.nl/"],
+                ),
+                Tag::custom(
+                    TagKind::Custom("server".into()),
+                    ["https://img.sprovoost.nl"],
+                ),
                 Tag::custom(TagKind::Custom("server".into()), ["http://127.0.0.1:8080"]),
-                Tag::custom(TagKind::Custom("server".into()), ["https://one.example.com/"]),
-                Tag::custom(TagKind::Custom("server".into()), ["https://two.example.com/"]),
-                Tag::custom(TagKind::Custom("server".into()), ["https://three.example.com/"]),
-                Tag::custom(TagKind::Custom("server".into()), ["https://four.example.com/"]),
-                Tag::custom(TagKind::Custom("server".into()), ["https://five.example.com/"]),
-                Tag::custom(TagKind::Custom("server".into()), ["https://six.example.com/"]),
+                Tag::custom(
+                    TagKind::Custom("server".into()),
+                    ["https://one.example.com/"],
+                ),
+                Tag::custom(
+                    TagKind::Custom("server".into()),
+                    ["https://two.example.com/"],
+                ),
+                Tag::custom(
+                    TagKind::Custom("server".into()),
+                    ["https://three.example.com/"],
+                ),
+                Tag::custom(
+                    TagKind::Custom("server".into()),
+                    ["https://four.example.com/"],
+                ),
+                Tag::custom(
+                    TagKind::Custom("server".into()),
+                    ["https://five.example.com/"],
+                ),
+                Tag::custom(
+                    TagKind::Custom("server".into()),
+                    ["https://six.example.com/"],
+                ),
             ])
             .custom_created_at(Timestamp::from(200))
             .sign_with_keys(&author)

@@ -186,7 +186,11 @@ fn test_pushing_other_branches_keeps_head() {
     );
     assert_head(dir, &env, url, "master", "single lightweight tag");
 
-    git(dir, &env, &["tag", "-a", "v-annot", "-m", "annotated tag", "zzz"]);
+    git(
+        dir,
+        &env,
+        &["tag", "-a", "v-annot", "-m", "annotated tag", "zzz"],
+    );
     git(
         dir,
         &server.writer_env(&relay.url()).env(),

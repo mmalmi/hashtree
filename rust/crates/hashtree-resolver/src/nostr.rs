@@ -2250,7 +2250,10 @@ mod tests {
             .unwrap();
         let newer = EventBuilder::new(Kind::Custom(BLOSSOM_SERVER_LIST_KIND), "")
             .tags([
-                Tag::custom(TagKind::Custom("server".into()), ["https://img.sprovoost.nl/"]),
+                Tag::custom(
+                    TagKind::Custom("server".into()),
+                    ["https://img.sprovoost.nl/"],
+                ),
                 Tag::custom(TagKind::Custom("server".into()), ["http://127.0.0.1:8080/"]),
                 Tag::custom(TagKind::Custom("server".into()), ["https://192.168.1.2/"]),
             ])
@@ -2309,9 +2312,11 @@ mod tests {
             "http://127.0.0.1:8080/",
         ];
         let existing_event = EventBuilder::new(Kind::Custom(BLOSSOM_SERVER_LIST_KIND), "")
-            .tags(existing_servers.iter().map(|url| {
-                Tag::custom(TagKind::Custom("server".into()), [*url])
-            }))
+            .tags(
+                existing_servers
+                    .iter()
+                    .map(|url| Tag::custom(TagKind::Custom("server".into()), [*url])),
+            )
             .custom_created_at(future_created_at)
             .sign_with_keys(&author)
             .unwrap();
@@ -2361,7 +2366,9 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .filter(|e| e.get("kind").and_then(Value::as_u64) == Some(BLOSSOM_SERVER_LIST_KIND as u64))
+            .filter(|e| {
+                e.get("kind").and_then(Value::as_u64) == Some(BLOSSOM_SERVER_LIST_KIND as u64)
+            })
             .filter_map(|e| e.get("created_at").and_then(Value::as_u64))
             .max()
             .unwrap();

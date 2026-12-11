@@ -409,16 +409,19 @@ async fn ready_root_races_slow_local_refresh_and_respects_local_only() -> anyhow
 }
 
 #[tokio::test]
-async fn reads_tree_hosted_only_on_author_bud03_server_and_respects_opt_out() -> anyhow::Result<()> {
+async fn reads_tree_hosted_only_on_author_bud03_server_and_respects_opt_out() -> anyhow::Result<()>
+{
     let author = Keys::generate();
     let other_author = Keys::generate();
     let author_store = Arc::new(MemoryStore::new());
     let tree = HashTree::new(HashTreeConfig::new(author_store.clone()));
     let (file_cid, _) = tree.put(b"served from author bud03 server").await?;
     let root = tree
-        .put_directory(vec![
-            hashtree_core::DirEntry::from_cid("hello.txt", &file_cid).with_size(31),
-        ])
+        .put_directory(vec![hashtree_core::DirEntry::from_cid(
+            "hello.txt",
+            &file_cid,
+        )
+        .with_size(31)])
         .await?;
 
     let other_root = HashTree::new(HashTreeConfig::new(Arc::new(MemoryStore::new())))
