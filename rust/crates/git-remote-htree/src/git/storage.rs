@@ -8,6 +8,7 @@
 //!       info/refs -> dumb-HTTP ref advertisement
 //!       objects/XX/YYYY... -> zlib-compressed loose object (standard git layout)
 //!       objects/info/packs -> standard Git pack list
+//!       objects/info/commit-graphs/ -> optional standard Git split commit-graph chain
 //!
 //! The root hash (SHA-256) is the content-addressed identifier for the entire repo state.
 
@@ -363,6 +364,7 @@ pub struct GitStorage {
     refs: std::sync::RwLock<HashMap<String, String>>,
     pack_files: std::sync::RwLock<BTreeMap<String, Vec<u8>>>,
     packed_object_ids: std::sync::RwLock<HashSet<String>>,
+    commit_graph_files: std::sync::RwLock<Option<BTreeMap<String, Vec<u8>>>>,
     /// Cached root CID (hash + encryption key)
     root_cid: std::sync::RwLock<Option<Cid>>,
 }
@@ -420,6 +422,7 @@ impl GitStorage {
             refs: std::sync::RwLock::new(HashMap::new()),
             pack_files: std::sync::RwLock::new(BTreeMap::new()),
             packed_object_ids: std::sync::RwLock::new(HashSet::new()),
+            commit_graph_files: std::sync::RwLock::new(None),
             root_cid: std::sync::RwLock::new(None),
         })
     }
@@ -711,6 +714,20 @@ impl GitStorage {
             .write()
             .map_err(|e| Error::StorageError(format!("lock: {}", e)))?;
         packed_object_ids.extend(covered_objects);
+
+        if let Ok(mut root) = self.root_cid.write() {
+            *root = None;
+        }
+
+        Ok(())
+    }
+
+    pub fn set_commit_graph_files(&self, files: Option<BTreeMap<String, Vec<u8>>>) -> Result<()> {
+        let mut commit_graph_files = self
+            .commit_graph_files
+            .write()
+            .map_err(|e| Error::StorageError(format!("lock: {}", e)))?;
+        *commit_graph_files = files.filter(|entries| !entries.is_empty());
 
         if let Ok(mut root) = self.root_cid.write() {
             *root = None;
@@ -1128,6 +1145,90 @@ impl GitStorage {
         self.tree_root_has_git_pack_checkpoint(&self.tree, root_cid)
     }
 
+    pub fn read_tree_commit_graph_files<S: Store>(
+        &self,
+        tree: &HashTree<S>,
+        root_cid: &Cid,
+    ) -> Result<BTreeMap<String, Vec<u8>>> {
+        self.runtime.block_on(async {
+            let Some(graphs_dir_cid) = tree
+                .resolve_path(root_cid, ".git/objects/info/commit-graphs")
+                .await
+                .map_err(|e| {
+                    Error::StorageError(format!("resolve .git/objects/info/commit-graphs: {}", e))
+                })?
+            else {
+                return Ok(BTreeMap::new());
+            };
+
+            let entries = tree.list_directory(&graphs_dir_cid).await.map_err(|e| {
+                Error::StorageError(format!("list .git/objects/info/commit-graphs: {}", e))
+            })?;
+            let by_name: HashMap<String, hashtree_core::TreeEntry> = entries
+                .into_iter()
+                .map(|entry| (entry.name.clone(), entry))
+                .collect();
+
+            let Some(chain_entry) = by_name.get("commit-graph-chain") else {
+                return Ok(BTreeMap::new());
+            };
+            if chain_entry.link_type == LinkType::Dir {
+                return Ok(BTreeMap::new());
+            }
+            let chain_cid = Cid {
+                hash: chain_entry.hash,
+                key: chain_entry.key,
+            };
+            let Some(chain_bytes) = tree
+                .get(&chain_cid, None)
+                .await
+                .map_err(|e| Error::StorageError(format!("read commit-graph-chain: {}", e)))?
+            else {
+                return Ok(BTreeMap::new());
+            };
+
+            let hashes: Vec<String> = String::from_utf8_lossy(&chain_bytes)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect();
+            if hashes.is_empty()
+                || hashes
+                    .iter()
+                    .any(|h| h.len() != 40 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Ok(BTreeMap::new());
+            }
+
+            let mut files = BTreeMap::new();
+            files.insert("commit-graph-chain".to_string(), chain_bytes);
+            for hash in hashes {
+                let name = format!("graph-{hash}.graph");
+                let Some(entry) = by_name.get(&name) else {
+                    return Ok(BTreeMap::new());
+                };
+                if entry.link_type == LinkType::Dir {
+                    return Ok(BTreeMap::new());
+                }
+                let layer_cid = Cid {
+                    hash: entry.hash,
+                    key: entry.key,
+                };
+                let Some(layer_bytes) = tree
+                    .get(&layer_cid, None)
+                    .await
+                    .map_err(|e| Error::StorageError(format!("read {}: {}", name, e)))?
+                else {
+                    return Ok(BTreeMap::new());
+                };
+                files.insert(name, layer_bytes);
+            }
+
+            Ok(files)
+        })
+    }
+
     pub fn validate_root_contains_direct_refs(&self, root_cid: &Cid) -> Result<()> {
         let direct_refs: Vec<String> = {
             let refs = self
@@ -1296,6 +1397,10 @@ impl GitStorage {
             .packed_object_ids
             .read()
             .map_err(|e| Error::StorageError(format!("lock: {}", e)))?;
+        let commit_graph_files = self
+            .commit_graph_files
+            .read()
+            .map_err(|e| Error::StorageError(format!("lock: {}", e)))?;
 
         let base_objects_cid = if let (Some(base_tree), Some(base_root)) = (base_tree, base_root) {
             self.runtime
@@ -1343,6 +1448,7 @@ impl GitStorage {
                         objects_clone,
                         &pack_files,
                         &packed_object_ids,
+                        commit_graph_files.as_ref(),
                         base_tree,
                         base_objects_cid.as_ref(),
                         progress,
@@ -1861,11 +1967,13 @@ impl GitStorage {
 
     /// Build the objects directory using HashTree, reusing unchanged prefix directories
     /// from an older root when available.
+    #[allow(clippy::too_many_arguments)]
     async fn build_objects_dir_with_base<S: Store>(
         &self,
         objects: &HashMap<String, Vec<u8>>,
         pack_files: &BTreeMap<String, Vec<u8>>,
         packed_object_ids: &HashSet<String>,
+        commit_graph_files: Option<&BTreeMap<String, Vec<u8>>>,
         base_tree: Option<&HashTree<S>>,
         base_objects_cid: Option<&Cid>,
         progress: Option<&RepoTreeBuildProgress>,
@@ -1874,6 +1982,7 @@ impl GitStorage {
             progress.start_phase(RepoTreeBuildPhase::Objects, Some(objects.len()));
         }
 
+        let commit_graph_files = commit_graph_files.filter(|files| !files.is_empty());
         let packs_replace_loose_objects =
             !packed_object_ids.is_empty() && (!pack_files.is_empty() || base_objects_cid.is_some());
         let packed_prefixes: HashSet<&str> = if packs_replace_loose_objects {
@@ -1898,6 +2007,9 @@ impl GitStorage {
         let mut top_entries: BTreeMap<String, DirEntry> = BTreeMap::new();
         let mut merged_prefixes = std::collections::HashSet::new();
         let mut inherited_pack_entries: BTreeMap<String, DirEntry> = BTreeMap::new();
+        let mut inherited_info_entries: BTreeMap<String, DirEntry> = BTreeMap::new();
+        let mut inherited_commit_graph_entries: BTreeMap<String, DirEntry> = BTreeMap::new();
+        let update_info_dir = !pack_files.is_empty() || commit_graph_files.is_some();
 
         if let (Some(base_tree), Some(base_objects_cid)) = (base_tree, base_objects_cid) {
             for entry in base_tree
@@ -1905,11 +2017,11 @@ impl GitStorage {
                 .await
                 .map_err(|e| Error::StorageError(format!("list base objects dir: {}", e)))?
             {
-                if entry.name == "info" || entry.name == "pack" {
+                if entry.name == "pack" {
                     if pack_files.is_empty() {
                         top_entries
                             .insert(entry.name.clone(), Self::tree_entry_to_dir_entry(&entry));
-                    } else if entry.name == "pack" && entry.link_type == LinkType::Dir {
+                    } else if entry.link_type == LinkType::Dir {
                         let pack_cid = Cid {
                             hash: entry.hash,
                             key: entry.key,
@@ -1922,6 +2034,51 @@ impl GitStorage {
                             inherited_pack_entries.insert(
                                 pack_entry.name.clone(),
                                 Self::tree_entry_to_dir_entry(&pack_entry),
+                            );
+                        }
+                    }
+                    continue;
+                }
+
+                if entry.name == "info" {
+                    if !update_info_dir {
+                        top_entries
+                            .insert(entry.name.clone(), Self::tree_entry_to_dir_entry(&entry));
+                    } else if entry.link_type == LinkType::Dir {
+                        let info_cid = Cid {
+                            hash: entry.hash,
+                            key: entry.key,
+                        };
+                        for info_entry in
+                            base_tree.list_directory(&info_cid).await.map_err(|e| {
+                                Error::StorageError(format!("list base objects/info dir: {}", e))
+                            })?
+                        {
+                            if commit_graph_files.is_some()
+                                && info_entry.name == "commit-graphs"
+                                && info_entry.link_type == LinkType::Dir
+                            {
+                                let cg_cid = Cid {
+                                    hash: info_entry.hash,
+                                    key: info_entry.key,
+                                };
+                                for cg_entry in
+                                    base_tree.list_directory(&cg_cid).await.map_err(|e| {
+                                        Error::StorageError(format!(
+                                            "list base objects/info/commit-graphs dir: {}",
+                                            e
+                                        ))
+                                    })?
+                                {
+                                    inherited_commit_graph_entries.insert(
+                                        cg_entry.name.clone(),
+                                        Self::tree_entry_to_dir_entry(&cg_entry),
+                                    );
+                                }
+                            }
+                            inherited_info_entries.insert(
+                                info_entry.name.clone(),
+                                Self::tree_entry_to_dir_entry(&info_entry),
                             );
                         }
                     }
@@ -2065,11 +2222,59 @@ impl GitStorage {
                 .put(packs_content.as_bytes())
                 .await
                 .map_err(|e| Error::StorageError(format!("put objects/info/packs: {}", e)))?;
+            inherited_info_entries.insert(
+                "packs".to_string(),
+                DirEntry::from_cid("packs", &packs_cid).with_size(packs_size),
+            );
+        }
+
+        if let Some(graph_files) = commit_graph_files {
+            let mut graph_entries: BTreeMap<String, DirEntry> = BTreeMap::new();
+            for (name, data) in graph_files {
+                // `graph-<sha1>.graph` files are content-addressed by their trailing SHA-1;
+                // reuse unchanged base layer CIDs directly to preserve hashtree deduplication.
+                if name.starts_with("graph-") && name.ends_with(".graph") {
+                    if let Some(existing) = inherited_commit_graph_entries.get(name) {
+                        if existing.size == data.len() as u64 {
+                            graph_entries.insert(name.clone(), existing.clone());
+                            continue;
+                        }
+                    }
+                }
+                let (cid, size) = self.tree.put(data).await.map_err(|e| {
+                    Error::StorageError(format!("put objects/info/commit-graphs/{}: {}", name, e))
+                })?;
+                self.flush_tree_writes_if_needed().await?;
+                graph_entries.insert(name.clone(), DirEntry::from_cid(name, &cid).with_size(size));
+            }
+            let graphs_dir_cid = self
+                .tree
+                .put_directory(graph_entries.into_values().collect())
+                .await
+                .map_err(|e| {
+                    Error::StorageError(format!("put objects/info/commit-graphs: {}", e))
+                })?;
+            inherited_info_entries.remove("commit-graph");
+            inherited_info_entries.insert(
+                "commit-graphs".to_string(),
+                DirEntry::from_cid("commit-graphs", &graphs_dir_cid).with_link_type(LinkType::Dir),
+            );
+        }
+
+        if update_info_dir {
+            if !inherited_info_entries.contains_key("packs") {
+                let (packs_cid, packs_size) =
+                    self.tree.put(b"").await.map_err(|e| {
+                        Error::StorageError(format!("put objects/info/packs: {}", e))
+                    })?;
+                inherited_info_entries.insert(
+                    "packs".to_string(),
+                    DirEntry::from_cid("packs", &packs_cid).with_size(packs_size),
+                );
+            }
             let info_cid = self
                 .tree
-                .put_directory(vec![
-                    DirEntry::from_cid("packs", &packs_cid).with_size(packs_size)
-                ])
+                .put_directory(inherited_info_entries.into_values().collect())
                 .await
                 .map_err(|e| Error::StorageError(format!("put objects/info: {}", e)))?;
             top_entries.insert(
@@ -2702,6 +2907,10 @@ impl GitStorage {
             .refs
             .write()
             .map_err(|e| Error::StorageError(format!("lock: {}", e)))?;
+        let mut commit_graph = self
+            .commit_graph_files
+            .write()
+            .map_err(|e| Error::StorageError(format!("lock: {}", e)))?;
         let mut root = self
             .root_cid
             .write()
@@ -2709,6 +2918,7 @@ impl GitStorage {
 
         objects.clear();
         refs.clear();
+        *commit_graph = None;
         *root = None;
         Ok(())
     }
@@ -3761,5 +3971,136 @@ mod tests {
             let oid = ObjectId::hash_object(*kind, data);
             assert_eq!(batch_storage.read_object(&oid).unwrap().content, *data);
         }
+    }
+
+    #[test]
+    fn test_build_tree_writes_and_dedups_split_commit_graphs_alongside_packs() {
+        let (storage, _temp) = create_test_storage();
+        let readme_oid = storage
+            .write_raw_object(ObjectType::Blob, b"hello\n")
+            .unwrap();
+        let tree_oid = write_root_tree(&storage, &[("README.md", readme_oid)]);
+        let commit_oid = write_commit_for_tree(&storage, tree_oid, "initial");
+        storage
+            .write_ref("refs/heads/main", &Ref::Direct(commit_oid))
+            .unwrap();
+        storage
+            .write_ref("HEAD", &Ref::Symbolic("refs/heads/main".to_string()))
+            .unwrap();
+
+        let pack1_name = "pack-1111111111111111111111111111111111111111.pack".to_string();
+        let idx1_name = "pack-1111111111111111111111111111111111111111.idx".to_string();
+        let mut pack_files = BTreeMap::new();
+        pack_files.insert(pack1_name.clone(), b"pack1".to_vec());
+        pack_files.insert(idx1_name, b"idx1".to_vec());
+        storage.set_pack_files(pack_files).unwrap();
+
+        let hash1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let layer1_name = format!("graph-{hash1}.graph");
+        let layer1_bytes = b"CGPH-layer-1-bytes".to_vec();
+        let mut cg1 = BTreeMap::new();
+        cg1.insert("commit-graph-chain".to_string(), format!("{hash1}\n").into_bytes());
+        cg1.insert(layer1_name.clone(), layer1_bytes.clone());
+        storage.set_commit_graph_files(Some(cg1.clone())).unwrap();
+
+        let root1 = storage.build_tree().unwrap();
+        assert_eq!(
+            storage
+                .read_tree_commit_graph_files(&storage.tree, &root1)
+                .unwrap(),
+            cg1
+        );
+        let layer1_cid_v1 = storage
+            .runtime
+            .block_on(
+                storage
+                    .tree
+                    .resolve_path(&root1, &format!(".git/objects/info/commit-graphs/{layer1_name}")),
+            )
+            .unwrap()
+            .expect("layer1 exists in root1");
+
+        // Incremental build updating only commit-graphs must preserve packs and reuse layer1 CID.
+        storage
+            .set_pack_checkpoint_files(BTreeMap::new(), HashSet::new())
+            .unwrap();
+        let hash2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let layer2_name = format!("graph-{hash2}.graph");
+        let mut cg2 = BTreeMap::new();
+        cg2.insert(
+            "commit-graph-chain".to_string(),
+            format!("{hash1}\n{hash2}\n").into_bytes(),
+        );
+        cg2.insert(layer1_name.clone(), layer1_bytes);
+        cg2.insert(layer2_name.clone(), b"CGPH-layer-2-bytes".to_vec());
+        storage.set_commit_graph_files(Some(cg2.clone())).unwrap();
+
+        let root2 = storage
+            .build_tree_with_base_objects(Some(&storage.tree), Some(&root1), Some(&tree_oid.to_hex()))
+            .unwrap();
+        assert_eq!(
+            storage
+                .read_tree_commit_graph_files(&storage.tree, &root2)
+                .unwrap(),
+            cg2
+        );
+        let layer1_cid_v2 = storage
+            .runtime
+            .block_on(
+                storage
+                    .tree
+                    .resolve_path(&root2, &format!(".git/objects/info/commit-graphs/{layer1_name}")),
+            )
+            .unwrap()
+            .expect("layer1 exists in root2");
+        assert_eq!(
+            layer1_cid_v1, layer1_cid_v2,
+            "unchanged base commit-graph layer must reuse its exact DirEntry CID"
+        );
+        let packs_cid_v2 = storage
+            .runtime
+            .block_on(storage.tree.resolve_path(&root2, ".git/objects/info/packs"))
+            .unwrap()
+            .expect("packs preserved when only commit-graphs update");
+        let packs_v2 = storage
+            .runtime
+            .block_on(storage.tree.get(&packs_cid_v2, None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(String::from_utf8(packs_v2).unwrap(), format!("P {pack1_name}\n"));
+
+        // Incremental build updating only packs (commit_graph_files = None) must preserve commit-graphs.
+        let pack2_name = "pack-2222222222222222222222222222222222222222.pack".to_string();
+        let idx2_name = "pack-2222222222222222222222222222222222222222.idx".to_string();
+        let mut pack_files2 = BTreeMap::new();
+        pack_files2.insert(pack2_name.clone(), b"pack2".to_vec());
+        pack_files2.insert(idx2_name, b"idx2".to_vec());
+        storage.set_pack_files(pack_files2).unwrap();
+        storage.set_commit_graph_files(None).unwrap();
+
+        let root3 = storage
+            .build_tree_with_base_objects(Some(&storage.tree), Some(&root2), Some(&tree_oid.to_hex()))
+            .unwrap();
+        assert_eq!(
+            storage
+                .read_tree_commit_graph_files(&storage.tree, &root3)
+                .unwrap(),
+            cg2,
+            "commit-graphs must remain preserved when packs update without a commit-graph write"
+        );
+        let packs_cid_v3 = storage
+            .runtime
+            .block_on(storage.tree.resolve_path(&root3, ".git/objects/info/packs"))
+            .unwrap()
+            .expect("packs updated in root3");
+        let packs_v3 = storage
+            .runtime
+            .block_on(storage.tree.get(&packs_cid_v3, None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(packs_v3).unwrap(),
+            format!("P {pack1_name}\nP {pack2_name}\n")
+        );
     }
 }

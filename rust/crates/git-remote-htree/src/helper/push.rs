@@ -34,6 +34,8 @@ pub(super) const GIT_PACK_CHECKPOINT_MIN_OBJECTS_ENV: &str =
 const DEFAULT_GIT_PACK_CHECKPOINT_UNDERFULL_MIN_OBJECTS: usize = 256;
 pub(super) const GIT_PACK_CHECKPOINT_UNDERFULL_MIN_OBJECTS_ENV: &str =
     "HTREE_GIT_PACK_CHECKPOINT_UNDERFULL_MIN_OBJECTS";
+const DEFAULT_GIT_COMMIT_GRAPH_MIN_COMMITS: usize = 16;
+pub(super) const GIT_COMMIT_GRAPH_MIN_COMMITS_ENV: &str = "HTREE_GIT_COMMIT_GRAPH_MIN_COMMITS";
 
 pub(super) fn push_error_status(dst: &str, error: &impl std::fmt::Display) -> String {
     eprintln!("  Push to {dst} failed: {error}");
@@ -243,6 +245,13 @@ fn git_pack_checkpoint_underfull_min_objects() -> usize {
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(DEFAULT_GIT_PACK_CHECKPOINT_UNDERFULL_MIN_OBJECTS)
+}
+
+fn git_commit_graph_min_commits() -> usize {
+    std::env::var(GIT_COMMIT_GRAPH_MIN_COMMITS_ENV)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_GIT_COMMIT_GRAPH_MIN_COMMITS)
 }
 
 pub(super) async fn collect_complete_hashes<S: Store>(
@@ -959,6 +968,43 @@ impl RemoteHelper {
                     err
                 );
                 false
+            }
+        }
+    }
+
+    fn cached_remote_root_commit_graph_files(&self) -> BTreeMap<String, Vec<u8>> {
+        let Some(root_hash) = self.nostr.get_cached_root_hash(&self.repo_name).cloned() else {
+            return BTreeMap::new();
+        };
+        let encryption_key = self
+            .nostr
+            .get_cached_encryption_key(&self.repo_name)
+            .copied();
+        let Ok((cached_tree, _)) = self.build_cached_fetch_tree() else {
+            return BTreeMap::new();
+        };
+        let Ok(root_bytes) = hex::decode(&root_hash) else {
+            return BTreeMap::new();
+        };
+        let Ok(root_arr) = <[u8; 32]>::try_from(root_bytes) else {
+            return BTreeMap::new();
+        };
+        let cached_root_cid = hashtree_core::Cid {
+            hash: root_arr,
+            key: encryption_key,
+        };
+
+        match self
+            .storage
+            .read_tree_commit_graph_files(&cached_tree, &cached_root_cid)
+        {
+            Ok(files) => files,
+            Err(err) => {
+                warn!(
+                    "Could not read cached remote commit-graph; rebuilding base layer: {}",
+                    err
+                );
+                BTreeMap::new()
             }
         }
     }
@@ -1848,6 +1894,12 @@ impl RemoteHelper {
 
             eprintln!("  Writing to local store...");
             Self::write_objects_to_local_store(&self.storage, objects_with_content)?;
+            if let Err(err) = self.prepare_git_commit_graph(
+                &[sha, worktree_sha.as_str()],
+                delta_base.is_some() && !force_push,
+            ) {
+                warn!("Git commit-graph skipped: {}", err);
+            }
             self.ensure_push_signing_key()?;
 
             if let Some(base) = delta_base.as_deref() {
@@ -2046,6 +2098,14 @@ impl RemoteHelper {
         let objects_with_content = self.read_git_objects_batch(&objects_to_import)?;
         eprintln!("  Writing to local store...");
         Self::write_objects_to_local_store(&self.storage, objects_with_content)?;
+        let extra_graph_tips: Vec<&str> = include_shas
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(head_sha))
+            .collect();
+        if let Err(err) = self.prepare_git_commit_graph(&extra_graph_tips, can_merge_cached) {
+            warn!("Git commit-graph skipped: {}", err);
+        }
         self.ensure_push_signing_key()?;
 
         let mut root_cid = if can_merge_cached {
@@ -2880,6 +2940,366 @@ impl RemoteHelper {
             idx_name,
             std::fs::read(&idx_path).with_context(|| format!("read {}", idx_path.display()))?,
         );
+        Ok(files)
+    }
+
+    pub(super) fn prepare_git_commit_graph(
+        &self,
+        extra_tips: &[&str],
+        reuse_cached_base: bool,
+    ) -> Result<bool> {
+        self.storage.set_commit_graph_files(None)?;
+        let min_commits = git_commit_graph_min_commits();
+        if min_commits == 0 {
+            return Ok(false);
+        }
+
+        let mut candidates: Vec<String> = self
+            .storage
+            .list_refs()?
+            .into_values()
+            .filter(|value| !value.starts_with("ref: "))
+            .collect();
+        for &tip in extra_tips {
+            candidates.push(tip.to_string());
+        }
+        let commit_tips = Self::peel_local_commit_tips(&candidates)?;
+        if commit_tips.is_empty() {
+            return Ok(false);
+        }
+
+        let base_files = if reuse_cached_base && !self.config.blossom.force_upload {
+            self.cached_remote_root_commit_graph_files()
+        } else {
+            BTreeMap::new()
+        };
+
+        if base_files.is_empty() && !Self::reachable_commits_at_least(&commit_tips, min_commits)? {
+            return Ok(false);
+        }
+
+        let graph_files = Self::generate_git_commit_graph(&commit_tips, &base_files)?;
+        if graph_files.is_empty() {
+            return Ok(false);
+        }
+        self.storage.set_commit_graph_files(Some(graph_files))?;
+        Ok(true)
+    }
+
+    pub(super) fn peel_local_commit_tips(candidates: &[String]) -> Result<Vec<String>> {
+        let mut unique: Vec<&str> = candidates
+            .iter()
+            .map(String::as_str)
+            .filter(|sha| Self::is_hex_object_id(sha))
+            .collect();
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut child = Command::new("git")
+            .args(["cat-file", "--batch-check=%(objectname) %(objecttype)"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("spawn git cat-file to peel commit tips")?;
+
+        {
+            let mut stdin = child
+                .stdin
+                .take()
+                .context("open git cat-file stdin for commit-graph")?;
+            for sha in &unique {
+                writeln!(stdin, "{sha}^{{commit}}")?;
+            }
+        }
+
+        let output = child
+            .wait_with_output()
+            .context("wait for git cat-file while peeling commit tips")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            bail!(
+                "git cat-file failed while peeling commit tips{}",
+                if stderr.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {stderr}")
+                }
+            );
+        }
+
+        let mut commits: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                let oid = parts.next()?;
+                let kind = parts.next()?;
+                if kind == "commit" && Self::is_hex_object_id(oid) {
+                    Some(oid.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        commits.sort_unstable();
+        commits.dedup();
+        Ok(commits)
+    }
+
+    pub(super) fn reachable_commits_at_least(
+        commit_tips: &[String],
+        min_commits: usize,
+    ) -> Result<bool> {
+        if min_commits <= 1 {
+            return Ok(!commit_tips.is_empty());
+        }
+        let max_count_arg = format!("--max-count={min_commits}");
+        let mut child = Command::new("git")
+            .args(["rev-list", "--count", &max_count_arg, "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("spawn git rev-list to check commit-graph threshold")?;
+
+        {
+            let mut stdin = child
+                .stdin
+                .take()
+                .context("open git rev-list stdin for commit-graph threshold")?;
+            for tip in commit_tips {
+                writeln!(stdin, "{tip}")?;
+            }
+        }
+
+        let output = child
+            .wait_with_output()
+            .context("wait for git rev-list for commit-graph threshold")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            bail!(
+                "git rev-list failed while checking commit-graph threshold{}",
+                if stderr.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {stderr}")
+                }
+            );
+        }
+
+        let count: usize = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .context("parse git rev-list --count output")?;
+        Ok(count >= min_commits)
+    }
+
+    fn run_git_commit_graph_write(
+        temp_objects_dir: &std::path::Path,
+        alternates_env: &std::ffi::OsStr,
+        commit_tips: &[String],
+        split_arg: &str,
+        with_changed_paths: bool,
+    ) -> Result<()> {
+        let mut cmd = Command::new("git");
+        cmd.args(["commit-graph", "write", "--stdin-commits", split_arg]);
+        if with_changed_paths {
+            cmd.arg("--changed-paths");
+        }
+        cmd.arg("--no-progress")
+            .env("GIT_OBJECT_DIRECTORY", temp_objects_dir)
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates_env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().context("spawn git commit-graph write")?;
+        {
+            let mut stdin = child
+                .stdin
+                .take()
+                .context("open git commit-graph write stdin")?;
+            for tip in commit_tips {
+                writeln!(stdin, "{tip}")?;
+            }
+        }
+
+        let output = child
+            .wait_with_output()
+            .context("wait for git commit-graph write")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            bail!(
+                "git commit-graph write {} failed{}",
+                split_arg,
+                if stderr.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {stderr}")
+                }
+            );
+        }
+        Ok(())
+    }
+
+    fn hydrate_commit_graph_base_dir(
+        graphs_dir: &std::path::Path,
+        base_files: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<bool> {
+        let Some(chain_bytes) = base_files.get("commit-graph-chain") else {
+            return Ok(false);
+        };
+        let hashes: Vec<String> = String::from_utf8_lossy(chain_bytes)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if hashes.is_empty() || hashes.iter().any(|h| !Self::is_hex_object_id(h)) {
+            return Ok(false);
+        }
+        for hash in &hashes {
+            let name = format!("graph-{hash}.graph");
+            if !base_files.contains_key(&name) {
+                return Ok(false);
+            }
+        }
+
+        std::fs::write(graphs_dir.join("commit-graph-chain"), chain_bytes)
+            .context("write hydrated commit-graph-chain")?;
+        for hash in &hashes {
+            let name = format!("graph-{hash}.graph");
+            if let Some(bytes) = base_files.get(&name) {
+                std::fs::write(graphs_dir.join(&name), bytes)
+                    .with_context(|| format!("write hydrated {name}"))?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Generate a standard Git split commit-graph chain (with `--changed-paths` Bloom
+    /// filters when supported) in a private temporary object directory without touching
+    /// the user's local `.git/objects/info/`.
+    pub(super) fn generate_git_commit_graph(
+        commit_tips: &[String],
+        base_files: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<BTreeMap<String, Vec<u8>>> {
+        if commit_tips.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+
+        let cwd = std::env::current_dir().context("resolve current directory")?;
+        let raw_objects_dir = Self::git_object_directory()?;
+        let real_objects_dir = if raw_objects_dir.is_relative() {
+            cwd.join(raw_objects_dir)
+        } else {
+            raw_objects_dir
+        };
+
+        let temp_dir = Self::create_pack_temp_dir()?;
+        let temp_abs = if temp_dir.path().is_relative() {
+            cwd.join(temp_dir.path())
+        } else {
+            temp_dir.path().to_path_buf()
+        };
+        let graphs_dir = temp_abs.join("info").join("commit-graphs");
+        std::fs::create_dir_all(&graphs_dir)
+            .with_context(|| format!("create {}", graphs_dir.display()))?;
+
+        let mut alt_paths = vec![real_objects_dir];
+        if let Some(existing) = std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES") {
+            alt_paths.extend(std::env::split_paths(&existing));
+        }
+        let alternates_env =
+            std::env::join_paths(&alt_paths).context("join GIT_ALTERNATE_OBJECT_DIRECTORIES")?;
+
+        let hydrated_base = Self::hydrate_commit_graph_base_dir(&graphs_dir, base_files)?;
+
+        // When no remote chain was hydrated, force `--split=replace` so Git builds a
+        // self-contained base layer in `temp_abs` instead of chaining onto any pre-existing
+        // commit-graph inside the user's local alternate object directory.
+        let write_result = if hydrated_base {
+            match Self::run_git_commit_graph_write(
+                &temp_abs,
+                &alternates_env,
+                commit_tips,
+                "--split",
+                true,
+            ) {
+                Ok(()) => Ok(()),
+                Err(split_err) => {
+                    warn!(
+                        "Incremental split commit-graph write failed ({}); rebuilding self-contained base layer",
+                        split_err
+                    );
+                    let _ = std::fs::remove_dir_all(&graphs_dir);
+                    std::fs::create_dir_all(&graphs_dir)
+                        .with_context(|| format!("recreate {}", graphs_dir.display()))?;
+                    Self::run_git_commit_graph_write(
+                        &temp_abs,
+                        &alternates_env,
+                        commit_tips,
+                        "--split=replace",
+                        true,
+                    )
+                }
+            }
+        } else {
+            Self::run_git_commit_graph_write(
+                &temp_abs,
+                &alternates_env,
+                commit_tips,
+                "--split=replace",
+                true,
+            )
+        };
+
+        if let Err(err) = write_result {
+            warn!(
+                "Commit-graph write with --changed-paths failed ({}); retrying without Bloom filters",
+                err
+            );
+            let _ = std::fs::remove_dir_all(&graphs_dir);
+            std::fs::create_dir_all(&graphs_dir)
+                .with_context(|| format!("recreate {}", graphs_dir.display()))?;
+            Self::run_git_commit_graph_write(
+                &temp_abs,
+                &alternates_env,
+                commit_tips,
+                "--split=replace",
+                false,
+            )?;
+        }
+
+        let chain_path = graphs_dir.join("commit-graph-chain");
+        let chain_bytes =
+            std::fs::read(&chain_path).with_context(|| format!("read {}", chain_path.display()))?;
+        let hashes: Vec<String> = String::from_utf8_lossy(&chain_bytes)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if hashes.is_empty() || hashes.iter().any(|h| !Self::is_hex_object_id(h)) {
+            bail!("git commit-graph write produced an invalid commit-graph-chain");
+        }
+
+        let mut files = BTreeMap::new();
+        files.insert("commit-graph-chain".to_string(), chain_bytes);
+        for hash in &hashes {
+            let name = format!("graph-{hash}.graph");
+            let path = graphs_dir.join(&name);
+            let bytes = std::fs::read(&path).with_context(|| {
+                format!(
+                    "commit-graph layer missing from temp dir: {}",
+                    path.display()
+                )
+            })?;
+            files.insert(name, bytes);
+        }
         Ok(files)
     }
 

@@ -2773,6 +2773,153 @@ fn test_git_pack_checkpoint_ignores_untracked_gitignored_files() {
 }
 
 #[test]
+fn test_git_commit_graph_creates_verified_split_chain_without_mutating_local_objects() {
+    let _env_lock = ENV_LOCK.lock().expect("env lock");
+    let repo = TempDir::new().expect("temp repo");
+    assert!(git(repo.path(), &["init", "-q", "-b", "main"]).status.success());
+    assert!(git(repo.path(), &["config", "user.email", "test@example.invalid"])
+        .status
+        .success());
+    assert!(git(repo.path(), &["config", "user.name", "Test User"])
+        .status
+        .success());
+    assert!(git(repo.path(), &["config", "commit.gpgsign", "false"])
+        .status
+        .success());
+
+    for i in 0..18 {
+        std::fs::write(repo.path().join("file.txt"), format!("rev {i}\n")).expect("write fixture");
+        assert!(git(repo.path(), &["add", "file.txt"]).status.success());
+        assert!(git(repo.path(), &["commit", "-qm", &format!("commit {i}")])
+            .status
+            .success());
+    }
+    let tip1 = String::from_utf8_lossy(&git(repo.path(), &["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_string();
+    assert!(git(repo.path(), &["tag", "-a", "v1", "-m", "release v1"])
+        .status
+        .success());
+    let tag_oid = String::from_utf8_lossy(&git(repo.path(), &["rev-parse", "v1"]).stdout)
+        .trim()
+        .to_string();
+    let tree_oid = String::from_utf8_lossy(&git(repo.path(), &["rev-parse", "HEAD^{tree}"]).stdout)
+        .trim()
+        .to_string();
+
+    // Write a pre-existing local commit-graph inside `.git/objects/info` to verify
+    // we neither mutate it nor accidentally chain onto it during initial generation.
+    assert!(git(repo.path(), &["commit-graph", "write", "--reachable", "--split"])
+        .status
+        .success());
+    let local_cg_dir = repo.path().join(".git/objects/info/commit-graphs");
+    let local_chain_before =
+        std::fs::read(local_cg_dir.join("commit-graph-chain")).expect("local chain before");
+
+    let _cwd = CwdGuard::set(repo.path());
+
+    let peeled = RemoteHelper::peel_local_commit_tips(&[
+        tag_oid,
+        tree_oid,
+        "0000000000000000000000000000000000000000".to_string(),
+    ])
+    .expect("peel commit tips");
+    assert_eq!(peeled, vec![tip1]);
+    assert!(RemoteHelper::reachable_commits_at_least(&peeled, 16).unwrap());
+    assert!(!RemoteHelper::reachable_commits_at_least(&peeled, 19).unwrap());
+
+    let base_files =
+        RemoteHelper::generate_git_commit_graph(&peeled, &std::collections::BTreeMap::new())
+            .expect("generate base split commit-graph");
+    let base_chain: Vec<String> = String::from_utf8(
+        base_files
+            .get("commit-graph-chain")
+            .expect("base chain")
+            .clone(),
+    )
+    .unwrap()
+    .lines()
+    .map(str::trim)
+    .filter(|l| !l.is_empty())
+    .map(str::to_string)
+    .collect();
+    assert_eq!(base_chain.len(), 1);
+    let base_layer_name = format!("graph-{}.graph", base_chain[0]);
+    let base_layer_bytes = base_files
+        .get(&base_layer_name)
+        .expect("base layer present")
+        .clone();
+    assert_eq!(&base_layer_bytes[..4], b"CGPH");
+
+    // Local repo's own commit-graph must remain untouched.
+    assert_eq!(
+        std::fs::read(local_cg_dir.join("commit-graph-chain")).expect("local chain after"),
+        local_chain_before
+    );
+
+    // Add 2 more commits and generate an incremental split update on top of base_files.
+    for i in 18..20 {
+        std::fs::write(repo.path().join("file.txt"), format!("rev {i}\n")).expect("write fixture");
+        assert!(git(repo.path(), &["add", "file.txt"]).status.success());
+        assert!(git(repo.path(), &["commit", "-qm", &format!("commit {i}")])
+            .status
+            .success());
+    }
+    let tip2 = String::from_utf8_lossy(&git(repo.path(), &["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_string();
+    let updated_files =
+        RemoteHelper::generate_git_commit_graph(&[tip2], &base_files).expect("split update");
+    let updated_chain: Vec<String> = String::from_utf8(
+        updated_files
+            .get("commit-graph-chain")
+            .expect("updated chain")
+            .clone(),
+    )
+    .unwrap()
+    .lines()
+    .map(str::trim)
+    .filter(|l| !l.is_empty())
+    .map(str::to_string)
+    .collect();
+    assert_eq!(
+        updated_chain.len(),
+        2,
+        "incremental push should append a small split layer"
+    );
+    assert_eq!(
+        updated_chain[0], base_chain[0],
+        "base layer hash must remain unchanged"
+    );
+    assert_eq!(
+        updated_files.get(&base_layer_name),
+        Some(&base_layer_bytes),
+        "base layer bytes must remain byte-for-byte identical"
+    );
+
+    // Verify the generated 2-layer split commit-graph passes `git commit-graph verify`.
+    let verify_dir = TempDir::new().expect("verify dir");
+    let verify_graphs = verify_dir.path().join("info/commit-graphs");
+    std::fs::create_dir_all(&verify_graphs).unwrap();
+    for (name, bytes) in &updated_files {
+        std::fs::write(verify_graphs.join(name), bytes).unwrap();
+    }
+    let status = Command::new("git")
+        .args(["commit-graph", "verify"])
+        .env("GIT_OBJECT_DIRECTORY", verify_dir.path())
+        .env(
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            repo.path().join(".git/objects"),
+        )
+        .status()
+        .expect("run git commit-graph verify");
+    assert!(
+        status.success(),
+        "git commit-graph verify should succeed on split chain"
+    );
+}
+
+#[test]
 fn test_git_pack_install_streams_pack_and_index_files() {
     let _env_lock = ENV_LOCK.lock().expect("env lock");
     let home = TempDir::new().expect("temp home");

@@ -68,6 +68,9 @@ impl RemoteHelper {
         for (name, value) in &refs {
             self.storage.import_ref(name, value)?;
         }
+        if let Err(err) = self.prepare_git_commit_graph(&[], false) {
+            tracing::warn!("Git commit-graph skipped during local rebuild: {}", err);
+        }
         let root =
             self.build_tree_with_progress("Rebuilding complete repository from local Git")?;
         let tree = HashTree::new(HashTreeConfig::new(self.storage.store().clone()));
