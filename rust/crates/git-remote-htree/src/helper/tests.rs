@@ -2776,10 +2776,15 @@ fn test_git_pack_checkpoint_ignores_untracked_gitignored_files() {
 fn test_git_commit_graph_creates_verified_split_chain_without_mutating_local_objects() {
     let _env_lock = ENV_LOCK.lock().expect("env lock");
     let repo = TempDir::new().expect("temp repo");
-    assert!(git(repo.path(), &["init", "-q", "-b", "main"]).status.success());
-    assert!(git(repo.path(), &["config", "user.email", "test@example.invalid"])
+    assert!(git(repo.path(), &["init", "-q", "-b", "main"])
         .status
         .success());
+    assert!(git(
+        repo.path(),
+        &["config", "user.email", "test@example.invalid"]
+    )
+    .status
+    .success());
     assert!(git(repo.path(), &["config", "user.name", "Test User"])
         .status
         .success());
@@ -2809,9 +2814,12 @@ fn test_git_commit_graph_creates_verified_split_chain_without_mutating_local_obj
 
     // Write a pre-existing local commit-graph inside `.git/objects/info` to verify
     // we neither mutate it nor accidentally chain onto it during initial generation.
-    assert!(git(repo.path(), &["commit-graph", "write", "--reachable", "--split"])
-        .status
-        .success());
+    assert!(git(
+        repo.path(),
+        &["commit-graph", "write", "--reachable", "--split"]
+    )
+    .status
+    .success());
     let local_cg_dir = repo.path().join(".git/objects/info/commit-graphs");
     let local_chain_before =
         std::fs::read(local_cg_dir.join("commit-graph-chain")).expect("local chain before");

@@ -3999,7 +3999,10 @@ mod tests {
         let layer1_name = format!("graph-{hash1}.graph");
         let layer1_bytes = b"CGPH-layer-1-bytes".to_vec();
         let mut cg1 = BTreeMap::new();
-        cg1.insert("commit-graph-chain".to_string(), format!("{hash1}\n").into_bytes());
+        cg1.insert(
+            "commit-graph-chain".to_string(),
+            format!("{hash1}\n").into_bytes(),
+        );
         cg1.insert(layer1_name.clone(), layer1_bytes.clone());
         storage.set_commit_graph_files(Some(cg1.clone())).unwrap();
 
@@ -4012,11 +4015,10 @@ mod tests {
         );
         let layer1_cid_v1 = storage
             .runtime
-            .block_on(
-                storage
-                    .tree
-                    .resolve_path(&root1, &format!(".git/objects/info/commit-graphs/{layer1_name}")),
-            )
+            .block_on(storage.tree.resolve_path(
+                &root1,
+                &format!(".git/objects/info/commit-graphs/{layer1_name}"),
+            ))
             .unwrap()
             .expect("layer1 exists in root1");
 
@@ -4036,7 +4038,11 @@ mod tests {
         storage.set_commit_graph_files(Some(cg2.clone())).unwrap();
 
         let root2 = storage
-            .build_tree_with_base_objects(Some(&storage.tree), Some(&root1), Some(&tree_oid.to_hex()))
+            .build_tree_with_base_objects(
+                Some(&storage.tree),
+                Some(&root1),
+                Some(&tree_oid.to_hex()),
+            )
             .unwrap();
         assert_eq!(
             storage
@@ -4046,11 +4052,10 @@ mod tests {
         );
         let layer1_cid_v2 = storage
             .runtime
-            .block_on(
-                storage
-                    .tree
-                    .resolve_path(&root2, &format!(".git/objects/info/commit-graphs/{layer1_name}")),
-            )
+            .block_on(storage.tree.resolve_path(
+                &root2,
+                &format!(".git/objects/info/commit-graphs/{layer1_name}"),
+            ))
             .unwrap()
             .expect("layer1 exists in root2");
         assert_eq!(
@@ -4067,7 +4072,10 @@ mod tests {
             .block_on(storage.tree.get(&packs_cid_v2, None))
             .unwrap()
             .unwrap();
-        assert_eq!(String::from_utf8(packs_v2).unwrap(), format!("P {pack1_name}\n"));
+        assert_eq!(
+            String::from_utf8(packs_v2).unwrap(),
+            format!("P {pack1_name}\n")
+        );
 
         // Incremental build updating only packs (commit_graph_files = None) must preserve commit-graphs.
         let pack2_name = "pack-2222222222222222222222222222222222222222.pack".to_string();
@@ -4079,7 +4087,11 @@ mod tests {
         storage.set_commit_graph_files(None).unwrap();
 
         let root3 = storage
-            .build_tree_with_base_objects(Some(&storage.tree), Some(&root2), Some(&tree_oid.to_hex()))
+            .build_tree_with_base_objects(
+                Some(&storage.tree),
+                Some(&root2),
+                Some(&tree_oid.to_hex()),
+            )
             .unwrap();
         assert_eq!(
             storage

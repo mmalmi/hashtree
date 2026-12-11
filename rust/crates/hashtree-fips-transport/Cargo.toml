@@ -1,6 +1,6 @@
 [package]
 name = "hashtree-fips-transport"
-version = "0.5.8"
+version = "0.5.9"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -20,7 +20,7 @@ async-trait.workspace = true
 nvpn-fips-core = { version = "0.4.134" }
 nvpn-fips-tcp = { version = "0.2.7" }
 nvpn-fips-tcp-endpoint = { version = "0.2.68" }
-hashtree-core = { version = "0.3.7", path = "../hashtree-core" }
+hashtree-core = { version = "0.3.8", path = "../hashtree-core" }
 hex = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
