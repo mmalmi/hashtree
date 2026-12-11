@@ -1872,9 +1872,13 @@ impl RemoteHelper {
                 base_has_pack_checkpoint,
                 current_tree_trees.as_ref(),
             )?;
-            if worktree_sha != sha && !objects_to_import.contains(&worktree_sha) {
-                // The root takes its files from HEAD's commit, which is not
-                // among the objects listed for the pushed branch.
+            if !objects_to_import.iter().any(|oid| oid == &worktree_sha)
+                && Self::commit_available_locally(&worktree_sha)
+            {
+                // The root takes its files from HEAD's commit. A delta push whose
+                // target already exists on the remote (e.g. a lightweight tag on HEAD
+                // or a pack-checkpointed commit) can list zero objects even when
+                // worktree_sha == sha, so always ensure HEAD's commit object is present.
                 objects_to_import.push(worktree_sha.clone());
             }
             if checkpoint_covered.is_empty() && !inherited_pack_covered.is_empty() {
@@ -2028,7 +2032,6 @@ impl RemoteHelper {
         };
         // The working tree follows HEAD's branch: at its pushed commit when it
         // is part of this push, otherwise at its current tip (prev_head_tip).
-        let mut import_head_tip = false;
         head_branch = match kept_branch.clone() {
             Some(branch) => {
                 if let Some((sha, _, _)) = updates.iter().find(|(_, d, _)| *d == branch) {
@@ -2037,7 +2040,6 @@ impl RemoteHelper {
                     .as_deref()
                     .is_some_and(Self::commit_available_locally)
                 {
-                    import_head_tip = true;
                     None
                 } else {
                     if let Some((ref pushed, _)) = new_head {
@@ -2084,9 +2086,12 @@ impl RemoteHelper {
             base_has_pack_checkpoint,
             current_tree_trees.as_ref(),
         )?;
-        if import_head_tip && !objects_to_import.iter().any(|oid| oid == head_sha) {
-            // HEAD's commit is not among the pushed objects; the root takes its
-            // files from it.
+        if !objects_to_import.iter().any(|oid| oid == head_sha)
+            && Self::commit_available_locally(head_sha)
+        {
+            // HEAD's commit may already exist on the remote (excluded from the
+            // delta list) or live on another branch; always keep it available
+            // so build_tree resolves the root working tree.
             objects_to_import.push(head_sha.to_string());
         }
         if !inherited_pack_covered.is_empty() {

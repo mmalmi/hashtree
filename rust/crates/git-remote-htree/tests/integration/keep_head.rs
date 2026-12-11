@@ -197,6 +197,29 @@ fn test_pushing_other_branches_keeps_head() {
         &["push", url, "refs/tags/v-annot"],
     );
     assert_head(dir, &env, url, "master", "single annotated tag");
+
+    // Lightweight and annotated tags pointing directly at HEAD (master) must
+    // also preserve the root working tree even when zero new Git objects are
+    // listed for the push.
+    git(dir, &env, &["tag", "v-light-head", "master"]);
+    git(
+        dir,
+        &server.writer_env(&relay.url()).env(),
+        &["push", url, "refs/tags/v-light-head"],
+    );
+    assert_head(dir, &env, url, "master", "single lightweight tag on HEAD");
+
+    git(
+        dir,
+        &env,
+        &["tag", "-a", "v-annot-head", "-m", "head release", "master"],
+    );
+    git(
+        dir,
+        &server.writer_env(&relay.url()).env(),
+        &["push", url, "refs/tags/v-annot-head"],
+    );
+    assert_head(dir, &env, url, "master", "single annotated tag on HEAD");
 }
 
 #[test]

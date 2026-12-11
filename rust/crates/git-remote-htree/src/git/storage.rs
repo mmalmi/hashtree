@@ -797,6 +797,33 @@ impl GitStorage {
     }
 
     /// Get the tree SHA from a commit object
+    fn parse_commit_tree_from_content(content: &[u8]) -> Option<String> {
+        let content_str = std::str::from_utf8(content).ok()?;
+        let first_line = content_str.lines().next()?;
+        first_line
+            .strip_prefix("tree ")
+            .map(|tree_hash| tree_hash.to_string())
+    }
+
+    async fn resolve_base_head_commit<S: Store>(
+        base_tree: &HashTree<S>,
+        base_root: &Cid,
+    ) -> Option<String> {
+        let head_cid = base_tree.resolve_path(base_root, ".git/HEAD").await.ok()??;
+        let head_bytes = base_tree.get(&head_cid, None).await.ok()??;
+        let head_str = std::str::from_utf8(&head_bytes).ok()?.trim();
+        if let Some(target) = head_str.strip_prefix("ref: ") {
+            let ref_path = format!(".git/{}", target.trim());
+            let ref_cid = base_tree.resolve_path(base_root, &ref_path).await.ok()??;
+            let ref_bytes = base_tree.get(&ref_cid, None).await.ok()??;
+            let oid = std::str::from_utf8(&ref_bytes).ok()?.trim();
+            return (oid.len() == 40 && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| oid.to_ascii_lowercase());
+        }
+        (head_str.len() == 40 && head_str.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| head_str.to_ascii_lowercase())
+    }
+
     fn get_commit_tree(
         &self,
         commit_oid: &str,
@@ -816,12 +843,7 @@ impl GitStorage {
         let null_pos = decompressed.iter().position(|&b| b == 0)?;
         let content = &decompressed[null_pos + 1..];
 
-        // Parse commit content - first line is "tree <sha>"
-        let content_str = std::str::from_utf8(content).ok()?;
-        let first_line = content_str.lines().next()?;
-        first_line
-            .strip_prefix("tree ")
-            .map(|tree_hash| tree_hash.to_string())
+        Self::parse_commit_tree_from_content(content)
     }
 
     /// Get git object content (decompressed, without header)
@@ -1381,11 +1403,6 @@ impl GitStorage {
             }
         };
 
-        // Get tree SHA from commit
-        let tree_sha = commit_sha
-            .as_ref()
-            .and_then(|sha| self.get_commit_tree(sha, &objects));
-
         // Objects seeded from the base root go into a private copy, made only
         // when the first one is needed.
         let mut seeded_objects: Option<HashMap<String, Vec<u8>>> = None;
@@ -1410,6 +1427,43 @@ impl GitStorage {
             None
         };
 
+        // Resolve HEAD's root tree SHA from in-memory delta objects first, then
+        // from base loose objects when a delta push (e.g. a lightweight tag on HEAD)
+        // did not need to re-import HEAD's commit object.
+        let mut tree_sha = commit_sha
+            .as_ref()
+            .and_then(|sha| self.get_commit_tree(sha, &objects));
+        if tree_sha.is_none() {
+            if let (Some(sha), Some(base_tree), Some(base_objects_cid)) =
+                (commit_sha.as_deref(), base_tree, base_objects_cid.as_ref())
+            {
+                if let Ok(Some((ObjectType::Commit, content))) = self.runtime.block_on(
+                    self.get_object_content_from_base(sha, base_tree, base_objects_cid),
+                ) {
+                    tree_sha = Self::parse_commit_tree_from_content(&content);
+                }
+            }
+        }
+
+        // If HEAD still points to the same commit as the base root (for example
+        // on a tag push over a pack-only base where HEAD's commit was not in loose
+        // objects), preserve the base root's working tree and `.git/index` instead
+        // of publishing a `.git`-only root.
+        let preserve_base_worktree = if tree_sha.is_none() {
+            if let (Some(sha), Some(base_tree), Some(base_root)) =
+                (commit_sha.as_deref(), base_tree, base_root)
+            {
+                self.runtime
+                    .block_on(Self::resolve_base_head_commit(base_tree, base_root))
+                    .as_deref()
+                    == Some(sha)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         let base_tree_sha = base_tree_sha.map(str::to_string);
 
         let base_root_entries = if let (Some(base_tree), Some(base_root)) = (base_tree, base_root) {
@@ -1424,7 +1478,7 @@ impl GitStorage {
 
         // Load old `.git/index` once so incremental index builds can reuse
         // unchanged subtrees in O(log N + k) without traversing untouched dirs.
-        let base_index_entries: Option<Vec<(String, [u8; 20], u32, u32)>> =
+        let base_index_entry: Option<(Cid, Vec<u8>)> =
             if let (Some(base_tree), Some(base_root)) = (base_tree, base_root) {
                 self.runtime.block_on(async {
                     let cid = base_tree
@@ -1432,11 +1486,14 @@ impl GitStorage {
                         .await
                         .ok()??;
                     let bytes = base_tree.get(&cid, None).await.ok()??;
-                    Self::parse_index_bytes(&bytes)
+                    Some((cid, bytes))
                 })
             } else {
                 None
             };
+        let base_index_entries: Option<Vec<(String, [u8; 20], u32, u32)>> = base_index_entry
+            .as_ref()
+            .and_then(|(_, bytes)| Self::parse_index_bytes(bytes));
 
         let root_cid = loop {
             let objects_clone: &HashMap<String, Vec<u8>> =
@@ -1542,6 +1599,13 @@ impl GitStorage {
                             debug!("Failed to build git index file: {} - continuing without index", e);
                         }
                     }
+                } else if preserve_base_worktree {
+                    if let Some((ref index_cid, ref index_bytes)) = base_index_entry {
+                        git_entries.push(
+                            DirEntry::from_cid("index", index_cid)
+                                .with_size(index_bytes.len() as u64),
+                        );
+                    }
                 }
 
                 if let Some(progress) = progress {
@@ -1583,6 +1647,18 @@ impl GitStorage {
                     };
                     root_entries.extend(working_tree_entries);
                     info!("Added {} working tree entries to root", root_entries.len() - 1);
+                } else if preserve_base_worktree {
+                    if let Some(ref old_root_entries) = base_root_entries {
+                        for entry in old_root_entries {
+                            if entry.name != ".git" {
+                                root_entries.push(Self::tree_entry_to_dir_entry(entry));
+                            }
+                        }
+                        info!(
+                            "Preserved {} unchanged base working tree entries in root",
+                            root_entries.len() - 1
+                        );
+                    }
                 }
 
                 // Sort entries for deterministic ordering
@@ -4113,6 +4189,81 @@ mod tests {
         assert_eq!(
             String::from_utf8(packs_v3).unwrap(),
             format!("P {pack1_name}\nP {pack2_name}\n")
+        );
+    }
+
+    #[test]
+    fn test_zero_object_tag_push_on_head_preserves_working_tree_and_index() {
+        let (storage, _temp) = create_test_storage();
+        let readme_oid = storage
+            .write_raw_object(ObjectType::Blob, b"# Hashtree\n")
+            .unwrap();
+        let tree_oid = write_root_tree(&storage, &[("README.md", readme_oid)]);
+        let commit_oid = write_commit_for_tree(&storage, tree_oid, "initial");
+        storage
+            .write_ref("refs/heads/master", &Ref::Direct(commit_oid))
+            .unwrap();
+        storage
+            .write_ref("HEAD", &Ref::Symbolic("refs/heads/master".to_string()))
+            .unwrap();
+
+        // Simulate a pack-only base where HEAD's commit is not stored loose.
+        let pack_name = "pack-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.pack".to_string();
+        let idx_name = "pack-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.idx".to_string();
+        let mut pack_files = BTreeMap::new();
+        pack_files.insert(pack_name, b"pack".to_vec());
+        pack_files.insert(idx_name, b"idx".to_vec());
+        storage
+            .set_pack_checkpoint_files(
+                pack_files,
+                HashSet::from([commit_oid.to_hex(), tree_oid.to_hex(), readme_oid.to_hex()]),
+            )
+            .unwrap();
+        let base_root = storage.build_tree().unwrap();
+        assert!(
+            storage
+                .runtime
+                .block_on(storage.tree.resolve_path(&base_root, "README.md"))
+                .unwrap()
+                .is_some(),
+            "base root has README.md"
+        );
+
+        // Now simulate a lightweight tag push on HEAD with zero in-memory objects.
+        storage
+            .set_pack_checkpoint_files(BTreeMap::new(), HashSet::new())
+            .unwrap();
+        storage.objects.write().unwrap().clear();
+        storage
+            .write_ref("refs/tags/v-light-head", &Ref::Direct(commit_oid))
+            .unwrap();
+
+        let tag_root = storage
+            .build_tree_with_base_objects(
+                Some(&storage.tree),
+                Some(&base_root),
+                Some(&tree_oid.to_hex()),
+            )
+            .unwrap();
+
+        let readme_cid = storage
+            .runtime
+            .block_on(storage.tree.resolve_path(&tag_root, "README.md"))
+            .unwrap()
+            .expect("README.md must remain in root after lightweight tag push on HEAD");
+        let readme = storage
+            .runtime
+            .block_on(storage.tree.get(&readme_cid, None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(readme, b"# Hashtree\n");
+        assert!(
+            storage
+                .runtime
+                .block_on(storage.tree.resolve_path(&tag_root, ".git/index"))
+                .unwrap()
+                .is_some(),
+            ".git/index must remain preserved"
         );
     }
 }
