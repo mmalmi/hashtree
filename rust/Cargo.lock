@@ -4036,7 +4036,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-fips-credit-link"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "hashtree-peer-payments",
  "nvpn-fips-core",
@@ -4268,7 +4268,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-peer-payments"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cashu-credit 0.3.1",
  "fs2",

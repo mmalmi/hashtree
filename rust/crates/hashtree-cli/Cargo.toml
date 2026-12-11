@@ -35,8 +35,8 @@ hashtree-fips-transport.workspace = true
 hashtree-network.workspace = true
 hashtree-buckets.workspace = true
 hashtree-paid-retrieval = { workspace = true, features = ["cashu", "fips", "peer-credit"] }
-peer-payments = { package = "hashtree-peer-payments", path = "../../vendor/peer-payments", version = "=0.1.1" }
-fips-credit-link = { package = "hashtree-fips-credit-link", path = "../../vendor/fips-credit-link", version = "=0.1.2" }
+peer-payments = { package = "hashtree-peer-payments", path = "../../vendor/peer-payments", version = "=0.1.2" }
+fips-credit-link = { package = "hashtree-fips-credit-link", path = "../../vendor/fips-credit-link", version = "=0.1.3" }
 hashtree-bittorrent = { version = "0.2.7", path = "../hashtree-bittorrent", optional = true, features = ["libtorrent"] }
 hashtree-resolver = { workspace = true, features = ["nostr"] }
 hashtree-updater = { workspace = true, features = ["nostr-pubsub"] }

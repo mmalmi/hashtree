@@ -22,7 +22,7 @@ test-support = ["tokio/sync"]
 fips = ["dep:nvpn-fips-core", "dep:nvpn-fips-tcp", "dep:nvpn-fips-tcp-endpoint", "tokio/sync", "tokio/time"]
 
 [dependencies]
-peer-payments = { package = "hashtree-peer-payments", version = "=0.1.1", path = "../../vendor/peer-payments", optional = true }
+peer-payments = { package = "hashtree-peer-payments", version = "=0.1.2", path = "../../vendor/peer-payments", optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
