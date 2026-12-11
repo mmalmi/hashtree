@@ -1062,7 +1062,8 @@ fn run_command(
         Commands::Load { cid: cid_input } => command_future!({
             let resolved = resolve_cid_input(&cid_input).await?;
             let store = Arc::new(HashtreeStore::new(&data_dir)?);
-            let fetcher = Fetcher::new(FetchConfig::default());
+            let fetcher = Fetcher::new(FetchConfig::default())
+                .with_additional_read_servers(&resolved.author_blossom_servers);
             let progress = Arc::new(FetchProgress::new());
             let target_cid = run_with_fetch_progress("Loading", Arc::clone(&progress), async {
                 resolve_load_target_cid(&fetcher, &store, &resolved, Some(progress.as_ref())).await
@@ -1100,7 +1101,8 @@ fn run_command(
             let cid = resolved.cid.clone();
 
             let store = Arc::new(HashtreeStore::new(&data_dir)?);
-            let fetcher = Fetcher::new(FetchConfig::default());
+            let fetcher = Fetcher::new(FetchConfig::default())
+                .with_additional_read_servers(&resolved.author_blossom_servers);
             let progress = Arc::new(FetchProgress::new());
             let target_cid = run_with_fetch_progress("Fetching", Arc::clone(&progress), async {
                 resolve_load_target_cid(&fetcher, &store, &resolved, Some(progress.as_ref())).await
@@ -1208,7 +1210,8 @@ fn run_command(
             let resolved = resolve_cid_input_with_opts(&input, &opts).await?;
 
             let store = Arc::new(HashtreeStore::new(&data_dir)?);
-            let fetcher = Fetcher::new(FetchConfig::default());
+            let fetcher = Fetcher::new(FetchConfig::default())
+                .with_additional_read_servers(&resolved.author_blossom_servers);
             let target_cid = resolve_cat_target_cid(&fetcher, &store, &resolved).await?;
             let mut stdout = std::io::stdout().lock();
             store.write_file_by_cid_to_writer(&target_cid, &mut stdout)?;

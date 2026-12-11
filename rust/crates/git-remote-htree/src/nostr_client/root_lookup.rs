@@ -115,6 +115,7 @@ impl RootLookup {
                 local_only,
                 relays: Vec::new(),
                 read_servers: config.blossom.all_read_servers(),
+                discover_author_servers: config.blossom.discover_author_servers,
                 resolve_window: Duration::from_secs(3),
                 request_timeout: Duration::from_secs(2),
             },
@@ -164,15 +165,35 @@ impl RootLookup {
         Ok((store, cache))
     }
 
+    #[cfg(test)]
     pub(super) async fn query(
         &self,
         filter: Filter,
         relays: &[String],
         window: Duration,
     ) -> Result<Vec<Event>> {
+        let (events, _) = self
+            .query_with_extra_filter(filter, None, relays, window)
+            .await?;
+        Ok(events)
+    }
+
+    pub(super) async fn query_with_extra_filter(
+        &self,
+        filter: Filter,
+        extra_filter: Option<Filter>,
+        relays: &[String],
+        window: Duration,
+    ) -> Result<(Vec<Event>, Vec<Event>)> {
         let mut filters = vec![filter.clone()];
+        if let Some(extra) = extra_filter.as_ref() {
+            filters.push(extra.clone());
+        }
         filters.extend(index_filters(RELAY_INDEX_LIMIT));
         let mut cached_filters = vec![filter.clone()];
+        if let Some(extra) = extra_filter.as_ref() {
+            cached_filters.push(extra.clone());
+        }
         cached_filters.extend(index_filters(MAX_ROOT_EVENTS));
         let read_slots = Arc::new(tokio::sync::Semaphore::new(INDEX_READ_CONCURRENCY));
 
@@ -307,6 +328,14 @@ impl RootLookup {
             }
             Err(error) => failures.push(error.to_string()),
         }
+        let extra_events = match extra_filter.as_ref() {
+            Some(extra) => observed
+                .iter()
+                .filter(|e| extra.match_event(e, Default::default()))
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        };
         observed.retain(|e| filter.match_event(e, Default::default()));
         for error in &failures {
             warn!(%error, "Repository root source unavailable; observation may be incomplete");
@@ -314,7 +343,7 @@ impl RootLookup {
         if observed.is_empty() && !failures.is_empty() {
             return Err(RootObservationIncomplete(failures.join("; ")).into());
         }
-        Ok(observed)
+        Ok((observed, extra_events))
     }
 }
 

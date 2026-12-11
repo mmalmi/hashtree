@@ -93,9 +93,28 @@ describe('tree root freshness', () => {
 
     expect(nostrSubscribe).toHaveBeenCalledWith(
       `tree-${pubkey.slice(0, 8)}`,
+      [
+        {
+          kinds: [...HASHTREE_ROOT_KINDS],
+          authors: [pubkey],
+        },
+        {
+          kinds: [10063],
+          authors: [pubkey],
+        },
+      ],
+      expect.objectContaining({
+        cache: 'cache-first',
+      }),
+    );
+
+    const optOutPubkey = 'f'.repeat(64);
+    subscribeToTreeRoots(optOutPubkey, { includeBlossomServerList: false });
+    expect(nostrSubscribe).toHaveBeenCalledWith(
+      `tree-${optOutPubkey.slice(0, 8)}`,
       [{
         kinds: [...HASHTREE_ROOT_KINDS],
-        authors: [pubkey],
+        authors: [optOutPubkey],
       }],
       expect.objectContaining({
         cache: 'cache-first',

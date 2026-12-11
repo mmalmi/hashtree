@@ -8,6 +8,7 @@
 
 import type { CID } from '@hashtree/core';
 import {
+  BLOSSOM_SERVER_LIST_KIND,
   HASHTREE_LABEL,
   HASHTREE_ROOT_KINDS,
   isHashtreeRootKind,
@@ -383,10 +384,18 @@ export function setNotifyCallback(
   notifyCallback = callback;
 }
 
+export interface SubscribeTreeRootsOptions {
+  /** Include author BUD-03 kind 10063 Blossom server list in the subscription. Defaults to true. */
+  includeBlossomServerList?: boolean;
+}
+
 /**
- * Subscribe to tree roots for a specific pubkey
+ * Subscribe to tree roots (and optionally BUD-03 kind 10063 Blossom server lists) for a specific pubkey
  */
-export function subscribeToTreeRoots(pubkeyHex: string): () => void {
+export function subscribeToTreeRoots(
+  pubkeyHex: string,
+  options: SubscribeTreeRootsOptions = {},
+): () => void {
   // Already subscribed?
   if (activeSubscriptions.has(pubkeyHex)) {
     return () => unsubscribeFromTreeRoots(pubkeyHex);
@@ -395,10 +404,18 @@ export function subscribeToTreeRoots(pubkeyHex: string): () => void {
   const subId = `tree-${pubkeyHex.slice(0, 8)}`;
   activeSubscriptions.set(pubkeyHex, subId);
 
-  nostrSubscribe(subId, [{
+  const filters = [{
     kinds: [...HASHTREE_ROOT_KINDS],
     authors: [pubkeyHex],
-  }], {
+  }];
+  if (options.includeBlossomServerList !== false) {
+    filters.push({
+      kinds: [BLOSSOM_SERVER_LIST_KIND],
+      authors: [pubkeyHex],
+    });
+  }
+
+  nostrSubscribe(subId, filters, {
     cache: 'cache-first',
   });
 

@@ -23,6 +23,7 @@ hashtree-fs.workspace = true
 hashtree-lmdb = { workspace = true, optional = true }
 hashtree-config.workspace = true
 hashtree-client = { version = "0.2.11", path = "../hashtree-client" }
+hashtree-resolver = { workspace = true, features = ["nostr"] }
 hashtree-nostr.workspace = true
 hashtree-nostr-pubsub.workspace = true
 

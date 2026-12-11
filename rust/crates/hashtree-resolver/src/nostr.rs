@@ -13,7 +13,14 @@ use std::time::Duration;
 use tokio::sync::{mpsc, RwLock};
 use tokio::task::JoinSet;
 
+mod blossom_servers;
 mod open;
+
+pub use blossom_servers::{
+    blossom_server_list_filter, merge_read_blossom_servers,
+    parse_author_blossom_server_list_event, sanitize_author_blossom_server_url,
+    select_latest_author_blossom_servers, BLOSSOM_SERVER_LIST_KIND, MAX_AUTHOR_BLOSSOM_SERVERS,
+};
 
 use hashtree_core::{decrypt, mask_object_key, LinkKeyBytes, LinkSecretError, ObjectKey};
 
@@ -2224,5 +2231,64 @@ mod tests {
         let list_5x_ms = t0.elapsed().as_secs_f64() * 1000.0;
         resolver.stop().await.unwrap();
         println!("BENCH_RESOLVER list_4relays_100events_5x_ms={list_5x_ms:.2}");
+    }
+
+    #[tokio::test]
+    async fn resolve_author_blossom_servers_selects_latest_verified_and_sanitizes() {
+        let author = Keys::generate();
+        let other = Keys::generate();
+
+        let older = EventBuilder::new(Kind::Custom(BLOSSOM_SERVER_LIST_KIND), "")
+            .tags([Tag::custom(
+                TagKind::Custom("server".into()),
+                ["https://old.example.com/"],
+            )])
+            .custom_created_at(Timestamp::from(100))
+            .sign_with_keys(&author)
+            .unwrap();
+        let newer = EventBuilder::new(Kind::Custom(BLOSSOM_SERVER_LIST_KIND), "")
+            .tags([
+                Tag::custom(TagKind::Custom("server".into()), ["https://img.sprovoost.nl/"]),
+                Tag::custom(TagKind::Custom("server".into()), ["http://127.0.0.1:8080/"]),
+                Tag::custom(TagKind::Custom("server".into()), ["https://192.168.1.2/"]),
+            ])
+            .custom_created_at(Timestamp::from(200))
+            .sign_with_keys(&author)
+            .unwrap();
+        let spoofed = EventBuilder::new(Kind::Custom(BLOSSOM_SERVER_LIST_KIND), "")
+            .tags([Tag::custom(
+                TagKind::Custom("server".into()),
+                ["https://evil.example.com/"],
+            )])
+            .custom_created_at(Timestamp::from(300))
+            .sign_with_keys(&other)
+            .unwrap();
+
+        let relay = TestRelay::with_events(vec![older, spoofed, newer]);
+        let resolver = NostrRootResolver::new(NostrResolverConfig {
+            relays: vec![relay.url()],
+            resolve_timeout: Duration::from_secs(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let npub = author.public_key().to_bech32().unwrap();
+        let prod = resolver
+            .resolve_author_blossom_servers(&format!("{npub}/bitcoin"), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(prod, vec!["https://img.sprovoost.nl"]);
+
+        let with_loopback = resolver
+            .resolve_author_blossom_servers_with_options(&npub, Duration::from_secs(2), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            with_loopback,
+            vec!["https://img.sprovoost.nl", "http://127.0.0.1:8080"]
+        );
+
+        resolver.stop().await.unwrap();
     }
 }

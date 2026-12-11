@@ -10,10 +10,11 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Resolved CID with optional path.
+/// Resolved CID with optional path and discovered read-only author Blossom servers.
 pub(crate) struct ResolvedCid {
     pub(crate) cid: hashtree_core::Cid,
     pub(crate) path: Option<String>,
+    pub(crate) author_blossom_servers: Vec<String>,
 }
 
 #[derive(Default, Clone)]
@@ -89,8 +90,11 @@ pub(crate) async fn resolve_get_input(
     };
     let key = target.resolver_key();
     eprintln!("Resolving {}...", key);
+    let app_config = Config::load()?;
+    let discover_author_servers =
+        app_config.blossom.enabled && app_config.blossom.discover_author_servers;
     let resolver = NostrRootResolver::new(NostrResolverConfig {
-        relays: Config::load()?.nostr.active_relays(),
+        relays: app_config.nostr.active_relays(),
         ..Default::default()
     })
     .await
@@ -101,14 +105,29 @@ pub(crate) async fn resolve_get_input(
         .filter(|ms| *ms > 0)
         .map(Duration::from_millis)
         .unwrap_or_else(|| Duration::from_secs(10));
-    let resolved = match link_key {
-        Some(link_key) => {
-            resolver
-                .resolve_open_shared(&key, link_key.as_ref(), window)
-                .await
-        }
-        None => resolver.resolve_open(&key, window).await,
-    };
+    let author_blossom_timeout = window.min(Duration::from_secs(3));
+    let (resolved, author_blossom_servers) = tokio::join!(
+        async {
+            match link_key {
+                Some(link_key) => {
+                    resolver
+                        .resolve_open_shared(&key, link_key.as_ref(), window)
+                        .await
+                }
+                None => resolver.resolve_open(&key, window).await,
+            }
+        },
+        async {
+            if discover_author_servers {
+                resolver
+                    .resolve_author_blossom_servers(&key, author_blossom_timeout)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        },
+    );
     // Stop the owned connection on both success and resolution failure.
     let stopped = resolver.stop().await;
     let cid = resolved?;
@@ -117,6 +136,7 @@ pub(crate) async fn resolve_get_input(
     Ok(ResolvedCid {
         cid,
         path: target.path,
+        author_blossom_servers,
     })
 }
 
@@ -151,6 +171,7 @@ pub(crate) async fn resolve_cid_input_with_opts(
                 key: data.decrypt_key,
             },
             path: url_path.map(|p| p.to_string()),
+            author_blossom_servers: Vec::new(),
         });
     }
 
@@ -167,6 +188,7 @@ pub(crate) async fn resolve_cid_input_with_opts(
         return Ok(ResolvedCid {
             cid,
             path: url_path.map(|p| p.to_string()),
+            author_blossom_servers: Vec::new(),
         });
     }
 
@@ -183,15 +205,37 @@ pub(crate) async fn resolve_cid_input_with_opts(
             config.secret_key = opts.secret_key.clone();
         }
 
+        let author_blossom_timeout = config
+            .resolve_timeout
+            .max(Duration::from_millis(500))
+            .min(Duration::from_secs(2));
         let resolver = NostrRootResolver::new(config)
             .await
             .context("Failed to create nostr resolver")?;
 
-        let resolved = if let Some(link_key) = opts.link_key {
-            resolver.resolve_shared(&key, link_key.as_ref()).await
-        } else {
-            resolver.resolve(&key).await
-        };
+        let discover_author_servers = Config::load()
+            .map(|c| c.blossom.enabled && c.blossom.discover_author_servers)
+            .unwrap_or(true);
+        let (resolved, author_blossom_servers) = tokio::join!(
+            async {
+                if let Some(link_key) = opts.link_key {
+                    resolver.resolve_shared(&key, link_key.as_ref()).await
+                } else {
+                    resolver.resolve(&key).await
+                }
+            },
+            async {
+                if discover_author_servers {
+                    resolver
+                        .resolve_author_blossom_servers(&key, author_blossom_timeout)
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            },
+        );
+        let _ = resolver.stop().await;
 
         match resolved {
             Ok(Some(cid)) => {
@@ -199,6 +243,7 @@ pub(crate) async fn resolve_cid_input_with_opts(
                 return Ok(ResolvedCid {
                     cid,
                     path: parsed_target.path,
+                    author_blossom_servers,
                 });
             }
             Ok(None) => {
@@ -267,6 +312,7 @@ fn resolve_cached_published_target_from_cache(
     Ok(Some(ResolvedCid {
         cid,
         path: parsed_target.path.clone(),
+        author_blossom_servers: Vec::new(),
     }))
 }
 

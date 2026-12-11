@@ -466,6 +466,13 @@ pub struct BlossomConfig {
     /// Maximum in-memory upload body bytes waiting for background replication.
     #[serde(default = "default_replicate_queue_mb")]
     pub replicate_queue_mb: u64,
+    /// Discover read-only Blossom servers advertised by remote authors via BUD-03 (kind 10063).
+    #[serde(default = "default_discover_author_servers")]
+    pub discover_author_servers: bool,
+}
+
+fn default_discover_author_servers() -> bool {
+    true
 }
 
 fn dedup_preserve_order(servers: Vec<String>) -> Vec<String> {
@@ -875,6 +882,7 @@ impl Default for BlossomConfig {
             optimistic_uploads: default_optimistic_uploads(),
             replicate_servers: Vec::new(),
             replicate_queue_mb: default_replicate_queue_mb(),
+            discover_author_servers: default_discover_author_servers(),
         }
     }
 }
@@ -1515,6 +1523,7 @@ chunk_target_bytes = 65536
             optimistic_uploads: default_optimistic_uploads(),
             replicate_servers: Vec::new(),
             replicate_queue_mb: default_replicate_queue_mb(),
+            discover_author_servers: default_discover_author_servers(),
         };
 
         let read = config.all_read_servers();
@@ -1550,6 +1559,7 @@ chunk_target_bytes = 65536
             optimistic_uploads: default_optimistic_uploads(),
             replicate_servers: Vec::new(),
             replicate_queue_mb: default_replicate_queue_mb(),
+            discover_author_servers: default_discover_author_servers(),
         };
         assert!(blossom.all_read_servers().is_empty());
         assert!(blossom.all_write_servers().is_empty());

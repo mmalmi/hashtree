@@ -89,7 +89,7 @@ impl Drop for InFlightGuard {
 }
 
 pub struct BlobStore {
-    cache: FsBlobStore,
+    cache: Arc<FsBlobStore>,
     config: ClientConfig,
     pub(crate) http: reqwest::Client,
     daemon_down_until: Arc<Mutex<Option<Instant>>>,
@@ -157,7 +157,7 @@ fn redacted_origin(server: &str) -> String {
 impl BlobStore {
     pub fn new(cache: &Path, config: ClientConfig) -> Result<Self> {
         Ok(Self {
-            cache: FsBlobStore::new(cache)?,
+            cache: Arc::new(FsBlobStore::new(cache)?),
             http: reqwest::Client::builder()
                 .timeout(config.request_timeout)
                 .redirect(reqwest::redirect::Policy::none())
@@ -166,6 +166,25 @@ impl BlobStore {
             daemon_down_until: Arc::new(Mutex::new(None)),
             in_flight_gets: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Return a scoped view of this store that also tries additional read-only Blossom servers
+    /// after the configured servers, without mutating shared config or leaking across authors.
+    pub fn with_additional_read_servers(&self, extra_servers: &[String]) -> Self {
+        let mut config = self.config.clone();
+        if !extra_servers.is_empty() {
+            config.read_servers = hashtree_resolver::nostr::merge_read_blossom_servers(
+                &config.read_servers,
+                extra_servers,
+            );
+        }
+        Self {
+            cache: Arc::clone(&self.cache),
+            config,
+            http: self.http.clone(),
+            daemon_down_until: Arc::clone(&self.daemon_down_until),
+            in_flight_gets: Arc::clone(&self.in_flight_gets),
+        }
     }
 
     fn active_servers(&self) -> Vec<(&str, bool)> {

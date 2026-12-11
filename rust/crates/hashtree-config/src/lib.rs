@@ -280,6 +280,9 @@ pub struct BlossomConfig {
     /// Force upload all blobs, skipping "server already has" check
     #[serde(default)]
     pub force_upload: bool,
+    /// Discover read-only Blossom servers advertised by remote authors via BUD-03 (kind 10063).
+    #[serde(default = "default_discover_author_servers")]
+    pub discover_author_servers: bool,
 }
 
 impl Default for BlossomConfig {
@@ -292,6 +295,7 @@ impl Default for BlossomConfig {
             require_random_untrusted_ingest: default_require_random_untrusted_ingest(),
             upload_concurrency: default_upload_concurrency(),
             force_upload: false,
+            discover_author_servers: default_discover_author_servers(),
         }
     }
 }
@@ -328,6 +332,10 @@ fn default_require_random_untrusted_ingest() -> bool {
 
 fn default_upload_concurrency() -> usize {
     4
+}
+
+fn default_discover_author_servers() -> bool {
+    true
 }
 
 impl BlossomConfig {
@@ -842,6 +850,14 @@ upload_concurrency = 24
         assert_eq!(config.blossom.write_servers, vec!["https://custom.server"]);
         assert_eq!(config.blossom.upload_concurrency, 24);
         assert!(!config.blossom.read_servers.is_empty());
+        assert!(config.blossom.discover_author_servers);
+
+        let disabled_toml = r#"
+[blossom]
+discover_author_servers = false
+"#;
+        let disabled: Config = toml::from_str(disabled_toml).unwrap();
+        assert!(!disabled.blossom.discover_author_servers);
     }
 
     #[test]
@@ -872,6 +888,7 @@ upload_concurrency = 24
             require_random_untrusted_ingest: default_require_random_untrusted_ingest(),
             upload_concurrency: default_upload_concurrency(),
             force_upload: false,
+            discover_author_servers: default_discover_author_servers(),
         };
 
         let mut expected_read = default_read_servers();

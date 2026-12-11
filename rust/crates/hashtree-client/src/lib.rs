@@ -8,15 +8,21 @@ pub use store::BlobStore;
 
 use anyhow::{ensure, Context, Result};
 pub use hashtree_core::Cid;
-use hashtree_core::{HashTree, HashTreeConfig};
+use hashtree_core::{Hash, HashTree, HashTreeConfig};
 use hashtree_resolver::{
     nostr::{NostrResolverConfig, NostrRootResolver},
     RootResolver,
 };
 use nostr::{nips::nip19::ToBech32, PublicKey};
 use percent_encoding::percent_decode_str;
-use std::{path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 use tokio::sync::OnceCell;
+
+const MAX_ROOT_READ_SERVER_ENTRIES: usize = 64;
 
 /// A public mutable tree reference. The first path segment is the tree name;
 /// percent-encoded slashes belong to that name. Later segments select a directory.
@@ -62,6 +68,8 @@ pub struct Client {
     config: ClientConfig,
     store: Arc<BlobStore>,
     daemon: OnceCell<Option<String>>,
+    root_read_servers: Mutex<HashMap<Hash, Vec<String>>>,
+    allow_loopback_author_servers: bool,
 }
 
 impl Client {
@@ -71,11 +79,47 @@ impl Client {
             config,
             store,
             daemon: OnceCell::new(),
+            root_read_servers: Mutex::new(HashMap::new()),
+            allow_loopback_author_servers: false,
         })
+    }
+
+    /// Allow loopback HTTP/HTTPS URLs in author BUD-03 kind 10063 lists (for local tests only).
+    pub fn with_allow_loopback_author_servers(mut self, allow: bool) -> Self {
+        self.allow_loopback_author_servers = allow;
+        self
     }
 
     pub fn store(&self) -> Arc<BlobStore> {
         self.store.clone()
+    }
+
+    /// Return a blob store scoped to `root`, including any read-only BUD-03 Blossom servers
+    /// discovered for the author when `root` was resolved.
+    pub fn store_for_root(&self, root: &Cid) -> Arc<BlobStore> {
+        let extra = self
+            .root_read_servers
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&root.hash).cloned())
+            .unwrap_or_default();
+        if extra.is_empty() {
+            self.store.clone()
+        } else {
+            Arc::new(self.store.with_additional_read_servers(&extra))
+        }
+    }
+
+    fn record_root_read_servers(&self, root: &Cid, servers: &[String]) {
+        if servers.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.root_read_servers.lock() {
+            if map.len() >= MAX_ROOT_READ_SERVER_ENTRIES && !map.contains_key(&root.hash) {
+                map.clear();
+            }
+            map.insert(root.hash, servers.to_vec());
+        }
     }
 
     pub async fn daemon_url(&self) -> Option<&str> {
@@ -96,16 +140,31 @@ impl Client {
             .as_deref()
     }
 
-    async fn observe(&self, key: &str, relays: Vec<String>) -> Result<Cid> {
+    async fn observe(&self, key: &str, relays: Vec<String>) -> Result<(Cid, Vec<String>)> {
         let resolver = NostrRootResolver::new(NostrResolverConfig {
             relays,
             resolve_timeout: self.config.resolve_window,
             secret_key: None,
         })
         .await?;
-        let result = resolver.resolve_open(key, self.config.resolve_window).await;
+        let (result, author_servers) = if self.config.discover_author_servers && !self.config.local_only {
+            let (root_res, blossom_res) = tokio::join!(
+                resolver.resolve_open(key, self.config.resolve_window),
+                resolver.resolve_author_blossom_servers_with_options(
+                    key,
+                    self.config.resolve_window,
+                    self.allow_loopback_author_servers,
+                ),
+            );
+            (root_res, blossom_res.unwrap_or_default())
+        } else {
+            (
+                resolver.resolve_open(key, self.config.resolve_window).await,
+                Vec::new(),
+            )
+        };
         resolver.stop().await?;
-        Ok(result?)
+        Ok((result?, author_servers))
     }
 
     /// Observe signed roots for the configured window, including after EOSE.
@@ -136,8 +195,33 @@ impl Client {
         } else {
             None
         };
-        let root = match local_result {
-            Some(Ok(root)) => root,
+        let (root, author_servers) = match local_result {
+            Some(Ok((root, mut author_servers))) => {
+                if author_servers.is_empty()
+                    && self.config.discover_author_servers
+                    && !self.config.local_only
+                    && !self.config.relays.is_empty()
+                {
+                    if let Ok(resolver) = NostrRootResolver::new(NostrResolverConfig {
+                        relays: self.config.relays.clone(),
+                        resolve_timeout: self.config.resolve_window,
+                        secret_key: None,
+                    })
+                    .await
+                    {
+                        author_servers = resolver
+                            .resolve_author_blossom_servers_with_options(
+                                &reference.key,
+                                self.config.resolve_window,
+                                self.allow_loopback_author_servers,
+                            )
+                            .await
+                            .unwrap_or_default();
+                        let _ = resolver.stop().await;
+                    }
+                }
+                (root, author_servers)
+            }
             Some(Err(error)) if self.config.local_only => return Err(error),
             None if self.config.local_only => {
                 anyhow::bail!("HTREE_LOCAL_DAEMON_ONLY requires a running local htree daemon")
@@ -147,13 +231,17 @@ impl Client {
                     .await?
             }
         };
+        self.record_root_read_servers(&root, &author_servers);
         if reference.path.is_empty() {
             return Ok(root);
         }
-        self.tree()
+        let resolved = self
+            .tree_for_root(&root)
             .resolve(&root, &reference.path)
             .await?
-            .context("Hashtree directory is missing")
+            .context("Hashtree directory is missing")?;
+        self.record_root_read_servers(&resolved, &author_servers);
+        Ok(resolved)
     }
 
     /// Return a usable signed root immediately; this does not promise the latest
@@ -197,39 +285,66 @@ impl Client {
         })
         .await?;
         let lookup = resolver.resolve_ready(&reference.key, self.config.resolve_window);
-        tokio::pin!(lookup);
-        let result = if let Some(url) = refresh_url {
-            tokio::select! {
-                result = &mut lookup => result,
-                _ = self.store.http.get(url).send() => lookup.await,
+        let discover_author = self.config.discover_author_servers && !self.config.local_only;
+        let author_timeout = self
+            .config
+            .resolve_window
+            .min(std::time::Duration::from_millis(500));
+        let author_lookup = async {
+            if discover_author {
+                resolver
+                    .resolve_author_blossom_servers_with_options(
+                        &reference.key,
+                        author_timeout,
+                        self.allow_loopback_author_servers,
+                    )
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
             }
-        } else {
-            lookup.await
         };
+        let (result, author_servers) = tokio::join!(
+            async {
+                tokio::pin!(lookup);
+                if let Some(url) = refresh_url {
+                    tokio::select! {
+                        result = &mut lookup => result,
+                        _ = self.store.http.get(url).send() => lookup.await,
+                    }
+                } else {
+                    lookup.await
+                }
+            },
+            author_lookup,
+        );
         resolver.stop().await?;
         let root = result?;
+        self.record_root_read_servers(&root, &author_servers);
         if reference.path.is_empty() {
             return Ok(root);
         }
-        self.tree()
+        let resolved = self
+            .tree_for_root(&root)
             .resolve(&root, &reference.path)
             .await?
-            .context("Hashtree directory is missing")
+            .context("Hashtree directory is missing")?;
+        self.record_root_read_servers(&resolved, &author_servers);
+        Ok(resolved)
     }
 
-    fn tree(&self) -> HashTree<BlobStore> {
-        HashTree::new(HashTreeConfig::new(self.store.clone()))
+    fn tree_for_root(&self, root: &Cid) -> HashTree<BlobStore> {
+        HashTree::new(HashTreeConfig::new(self.store_for_root(root)))
     }
 
     /// Read a logical file from an immutable root, verifying every raw block.
     pub async fn read_file(&self, root: &Cid, path: &str, limit: usize) -> Result<Vec<u8>> {
-        let cid = self
-            .tree()
+        let tree = self.tree_for_root(root);
+        let cid = tree
             .resolve(root, path)
             .await?
             .context("Hashtree file is missing")?;
-        self.tree()
-            .get(&cid, Some(limit as u64))
+        tree.get(&cid, Some(limit as u64))
             .await?
             .context("Hashtree file is unavailable")
     }

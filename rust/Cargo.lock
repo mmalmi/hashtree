@@ -3486,6 +3486,7 @@ dependencies = [
  "hashtree-lmdb",
  "hashtree-nostr",
  "hashtree-nostr-pubsub",
+ "hashtree-resolver",
  "hex",
  "libc",
  "nostr",

@@ -129,5 +129,18 @@ export {
   type ResolvePublishLabelsOptions,
 } from './publishLabels.js';
 
+export {
+  BLOSSOM_SERVER_LIST_KIND,
+  MAX_AUTHOR_BLOSSOM_SERVERS,
+  sanitizeAuthorBlossomServerUrl,
+  isNewerReplaceableEvent,
+  parseAuthorBlossomServerListEvent,
+  mergeBlossomServersWithAuthorReadServers,
+  type BlossomServerConfigLike,
+  type BlossomServerListEventLike,
+  type SanitizeAuthorBlossomUrlOptions,
+  type ParseAuthorBlossomEventOptions,
+} from './blossomServers.js';
+
 // Routed full-text Nostr event search catalog, projection, overlay, and query engine
 export * from './search/index.js';

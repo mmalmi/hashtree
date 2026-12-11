@@ -8,6 +8,7 @@ pub struct ClientConfig {
     pub local_only: bool,
     pub relays: Vec<String>,
     pub read_servers: Vec<String>,
+    pub discover_author_servers: bool,
     pub resolve_window: Duration,
     pub request_timeout: Duration,
 }
@@ -67,11 +68,13 @@ impl ClientConfig {
             })
             .unwrap_or(config.nostr.relays);
         let read_servers = config.blossom.all_read_servers();
+        let discover_author_servers = config.blossom.discover_author_servers;
         Ok(Self {
             daemon_url: daemon_url.map(|s| s.trim_end_matches('/').to_string()),
             local_only,
             relays,
             read_servers,
+            discover_author_servers,
             resolve_window: Duration::from_secs(3),
             request_timeout: Duration::from_secs(30),
         })

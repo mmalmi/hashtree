@@ -389,3 +389,79 @@ async fn shared_unreadable_cid_between_third_party_and_author_still_marks_incomp
     );
     handle.abort();
 }
+
+#[tokio::test]
+async fn resolve_root_discovers_author_bud03_read_servers_and_respects_opt_out() {
+    let directory = tempfile::tempdir().unwrap();
+    let author = Keys::generate();
+    let root_hash = "11".repeat(32);
+
+    let root_event = EventBuilder::new(Kind::Custom(KIND_HASHTREE_ROOT), &root_hash)
+        .tags([
+            Tag::identifier("bitcoin"),
+            Tag::custom(TagKind::Custom("l".into()), ["hashtree"]),
+            Tag::custom(TagKind::Custom("hash".into()), [&root_hash]),
+        ])
+        .sign_with_keys(&author)
+        .unwrap();
+    let blossom_event = EventBuilder::new(
+        Kind::Custom(hashtree_resolver::nostr::BLOSSOM_SERVER_LIST_KIND),
+        "",
+    )
+    .tags([
+        Tag::custom(
+            TagKind::Custom("server".into()),
+            ["https://img.sprovoost.nl/"],
+        ),
+        Tag::custom(TagKind::Custom("server".into()), ["http://127.0.0.1:8080/"]),
+    ])
+    .sign_with_keys(&author)
+    .unwrap();
+
+    let (relay_url, handle) = spawn_event_relay(vec![root_event, blossom_event]).await;
+
+    let mut config = Config::default();
+    config.storage.data_dir = directory.path().to_string_lossy().into_owned();
+    config.nostr.relays = vec![relay_url.clone()];
+    config.blossom.read_servers = vec!["https://cdn.iris.to".to_string()];
+    config.blossom.write_servers = vec!["https://upload.iris.to".to_string()];
+    config.server.bind_address = "127.0.0.1:1".to_string();
+
+    let client = NostrClient::new(
+        &author.public_key().to_hex(),
+        None,
+        None,
+        false,
+        &config,
+    )
+    .unwrap();
+    let resolved = client
+        .resolve_root_async_with_timeout("bitcoin", 1, false)
+        .await
+        .unwrap();
+    assert_eq!(resolved.root_hash.as_deref(), Some(root_hash.as_str()));
+    assert_eq!(resolved.author_blossom_servers, vec!["https://img.sprovoost.nl"]);
+    assert_eq!(client.blossom.write_servers(), &["https://upload.iris.to"]);
+
+    let mut disabled_config = config.clone();
+    disabled_config.blossom.discover_author_servers = false;
+    let disabled_client = NostrClient::new(
+        &author.public_key().to_hex(),
+        None,
+        None,
+        false,
+        &disabled_config,
+    )
+    .unwrap();
+    let resolved_disabled = disabled_client
+        .resolve_root_async_with_timeout("bitcoin", 1, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        resolved_disabled.root_hash.as_deref(),
+        Some(root_hash.as_str())
+    );
+    assert!(resolved_disabled.author_blossom_servers.is_empty());
+
+    handle.abort();
+}

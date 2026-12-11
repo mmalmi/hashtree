@@ -125,6 +125,7 @@ fn config(
         local_only: false,
         relays,
         read_servers,
+        discover_author_servers: true,
         resolve_window: Duration::from_secs(1),
         request_timeout: Duration::from_secs(2),
     }
@@ -404,5 +405,108 @@ async fn ready_root_races_slow_local_refresh_and_respects_local_only() -> anyhow
     assert!(error.to_string().contains("Timed out"), "{error}");
     public_task.abort();
     local_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn reads_tree_hosted_only_on_author_bud03_server_and_respects_opt_out() -> anyhow::Result<()> {
+    let author = Keys::generate();
+    let other_author = Keys::generate();
+    let author_store = Arc::new(MemoryStore::new());
+    let tree = HashTree::new(HashTreeConfig::new(author_store.clone()));
+    let (file_cid, _) = tree.put(b"served from author bud03 server").await?;
+    let root = tree
+        .put_directory(vec![
+            hashtree_core::DirEntry::from_cid("hello.txt", &file_cid).with_size(31),
+        ])
+        .await?;
+
+    let other_root = HashTree::new(HashTreeConfig::new(Arc::new(MemoryStore::new())))
+        .put_directory(vec![])
+        .await?;
+
+    let author_reads = Arc::new(AtomicUsize::new(0));
+    let (author_blossom_url, author_blossom_task) = serve(Fixture {
+        store: author_store,
+        events: vec![],
+        reads: author_reads.clone(),
+        corrupt: false,
+        primed: Arc::new(AtomicBool::new(false)),
+        prime_signal: Arc::new(tokio::sync::Notify::new()),
+        require_prime: false,
+        refresh_delay: Duration::ZERO,
+    })
+    .await;
+
+    let root_event =
+        NostrRootResolver::root_event_builder("repo", &root, None).sign_with_keys(&author)?;
+    let blossom_event = nostr::EventBuilder::new(
+        nostr::Kind::Custom(hashtree_resolver::nostr::BLOSSOM_SERVER_LIST_KIND),
+        "",
+    )
+    .tags([nostr::Tag::custom(
+        nostr::TagKind::Custom("server".into()),
+        [format!("{author_blossom_url}/")],
+    )])
+    .sign_with_keys(&author)?;
+    let other_root_event = NostrRootResolver::root_event_builder("other", &other_root, None)
+        .sign_with_keys(&other_author)?;
+
+    let (relay_http_url, relay_task) = serve(Fixture {
+        store: Arc::new(MemoryStore::new()),
+        events: vec![root_event, blossom_event, other_root_event],
+        reads: Arc::new(AtomicUsize::new(0)),
+        corrupt: false,
+        primed: Arc::new(AtomicBool::new(false)),
+        prime_signal: Arc::new(tokio::sync::Notify::new()),
+        require_prime: false,
+        refresh_delay: Duration::ZERO,
+    })
+    .await;
+    let relay_ws = relay_http_url.replace("http:", "ws:") + "/ws";
+
+    let reference = Reference::parse(&format!(
+        "htree://{}/repo",
+        author.public_key().to_bech32()?
+    ))?;
+    let other_ref = Reference::parse(&format!(
+        "htree://{}/other",
+        other_author.public_key().to_bech32()?
+    ))?;
+
+    let temp = tempfile::tempdir()?;
+    // Default discover_author_servers = true succeeds even with empty viewer read_servers.
+    let client = Client::new(
+        config(None, vec![relay_ws.clone()], vec![]),
+        &temp.path().join("enabled"),
+    )?
+    .with_allow_loopback_author_servers(true);
+    let resolved = client.resolve(&reference).await?;
+    assert_eq!(resolved, root);
+    let bytes = client.read_file(&resolved, "hello.txt", 1024).await?;
+    assert_eq!(bytes, b"served from author bud03 server");
+    assert!(author_reads.load(Ordering::SeqCst) > 0);
+
+    // Another author's root must NOT inherit the first author's BUD-03 server.
+    let other_resolved = client.resolve(&other_ref).await?;
+    let reads_before_other = author_reads.load(Ordering::SeqCst);
+    let _ = client.read_file(&other_resolved, "missing.txt", 1024).await;
+    assert_eq!(author_reads.load(Ordering::SeqCst), reads_before_other);
+
+    // Opt-out: discover_author_servers = false must not contact author's Blossom server.
+    let reads_before_opt_out = author_reads.load(Ordering::SeqCst);
+    let mut disabled_cfg = config(None, vec![relay_ws], vec![]);
+    disabled_cfg.discover_author_servers = false;
+    let disabled_client = Client::new(disabled_cfg, &temp.path().join("disabled"))?
+        .with_allow_loopback_author_servers(true);
+    let resolved_disabled = disabled_client.resolve(&reference).await?;
+    assert!(disabled_client
+        .read_file(&resolved_disabled, "hello.txt", 1024)
+        .await
+        .is_err());
+    assert_eq!(author_reads.load(Ordering::SeqCst), reads_before_opt_out);
+
+    author_blossom_task.abort();
+    relay_task.abort();
     Ok(())
 }

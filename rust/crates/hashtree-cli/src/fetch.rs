@@ -232,6 +232,19 @@ impl Fetcher {
         Self { blossom }
     }
 
+    /// Append additional read-only Blossom servers (for example author BUD-03 servers)
+    /// after configured read servers without modifying write servers.
+    pub fn with_additional_read_servers(mut self, extra_servers: &[String]) -> Self {
+        if !extra_servers.is_empty() {
+            let merged = hashtree_resolver::nostr::merge_read_blossom_servers(
+                self.blossom.read_servers(),
+                extra_servers,
+            );
+            self.blossom = self.blossom.with_read_servers(merged);
+        }
+        self
+    }
+
     /// Get the underlying BlossomClient
     pub fn blossom(&self) -> &BlossomClient {
         &self.blossom

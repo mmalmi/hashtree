@@ -2644,6 +2644,7 @@ async fn test_resolve_cat_target_cid_resolves_tree_paths_with_decryption_key() {
     let resolved = ResolvedCid {
         cid: Cid::parse(&root).expect("parse encrypted root cid"),
         path: Some("root.json".to_string()),
+        author_blossom_servers: Vec::new(),
     };
 
     let fetcher = Fetcher::new(FetchConfig::default());
@@ -2679,6 +2680,7 @@ async fn test_resolve_load_target_cid_resolves_tree_paths_with_decryption_key() 
     let resolved = ResolvedCid {
         cid: Cid::parse(&root).expect("parse encrypted root cid"),
         path: Some("root.json".to_string()),
+        author_blossom_servers: Vec::new(),
     };
 
     let fetcher = Fetcher::new(FetchConfig::default());
@@ -2713,6 +2715,7 @@ async fn test_resolve_load_target_cid_keeps_file_root_when_input_has_display_pat
     let resolved = ResolvedCid {
         cid: parsed.clone(),
         path: Some("notes.txt".to_string()),
+        author_blossom_servers: Vec::new(),
     };
 
     let fetcher = Fetcher::new(FetchConfig::default());
@@ -2770,6 +2773,7 @@ async fn test_resolve_cat_target_cid_rejects_directories_without_path() {
     let resolved = ResolvedCid {
         cid: Cid::parse(&root).expect("parse encrypted root cid"),
         path: None,
+        author_blossom_servers: Vec::new(),
     };
 
     let fetcher = Fetcher::new(FetchConfig::default());

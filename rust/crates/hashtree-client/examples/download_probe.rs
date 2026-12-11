@@ -71,6 +71,7 @@ async fn main() -> anyhow::Result<()> {
                     local_only: false,
                     relays: vec![],
                     read_servers: sources.iter().map(|s| s.to_string()).collect(),
+                    discover_author_servers: true,
                     resolve_window: Duration::from_secs(3),
                     request_timeout: Duration::from_secs(30),
                 },

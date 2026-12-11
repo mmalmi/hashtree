@@ -109,6 +109,7 @@ fn config(sources: Vec<String>) -> ClientConfig {
         local_only: false,
         relays: vec![],
         read_servers: sources,
+        discover_author_servers: true,
         resolve_window: Duration::from_millis(50),
         request_timeout: Duration::from_secs(2),
     }

@@ -385,8 +385,12 @@ struct ResolvedRoot {
     root_hash: Option<String>,
     encryption_key: Option<ObjectKey>,
     source: Option<RootResolveSource>,
+    author_blossom_servers: Vec<String>,
 }
 use hashtree_config::Config;
+use hashtree_resolver::nostr::{
+    blossom_server_list_filter, merge_read_blossom_servers, select_latest_author_blossom_servers,
+};
 
 /// Result of publishing to relays
 #[derive(Debug, Clone)]
@@ -469,6 +473,10 @@ pub struct NostrClient {
     local_daemon_url: Option<String>,
     /// Require all root and blob reads to use the local daemon.
     local_daemon_only: bool,
+    /// Discover read-only Blossom servers advertised by remote authors via BUD-03 (kind 10063).
+    discover_author_servers: bool,
+    /// Allow loopback HTTP/HTTPS author Blossom URLs (local tests only).
+    allow_loopback_author_blossom_servers: bool,
     /// Shared HTTP client for local daemon requests.
     daemon_http: reqwest::Client,
     root_lookup: root_lookup::RootLookup,
@@ -633,6 +641,8 @@ impl NostrClient {
             is_private,
             local_daemon_url,
             local_daemon_only,
+            discover_author_servers: config.blossom.discover_author_servers,
+            allow_loopback_author_blossom_servers: false,
             daemon_http,
             root_lookup,
             #[cfg(test)]
@@ -880,6 +890,24 @@ impl NostrClient {
             timeout_secs,
             allow_local_daemon,
         ))?;
+
+        if self.discover_author_servers
+            && !self.local_daemon_only
+            && !resolved.author_blossom_servers.is_empty()
+        {
+            let merged = merge_read_blossom_servers(
+                self.blossom.read_servers(),
+                &resolved.author_blossom_servers,
+            );
+            if merged != self.blossom.read_servers() {
+                tracing::info!(
+                    "Merged author BUD-03 read_servers for {}: {:?}",
+                    repo_name,
+                    resolved.author_blossom_servers
+                );
+                self.blossom = self.blossom.clone().with_read_servers(merged);
+            }
+        }
 
         match self.fetch_refs_for_resolved_root(repo_name, &resolved) {
             Ok(fetched) => Ok(fetched),
@@ -1166,18 +1194,22 @@ impl NostrClient {
                         "local-daemon-only root lookup returned no root for {repo_name}; relay fallback disabled"
                     )
                 })?;
-            return self.finish_resolved_root(repo_name, root_data);
+            return self.finish_resolved_root(repo_name, root_data, Vec::new());
         }
 
         let author = PublicKey::from_hex(&self.pubkey)
             .map_err(|e| anyhow::anyhow!("Invalid pubkey: {}", e))?;
         let filter = build_repo_event_filter(author, repo_name);
+        let author_blossom_filter = self
+            .discover_author_servers
+            .then(|| blossom_server_list_filter(author));
         // Preserve the caller's observation window past EOSE. The blob resolver's
         // shorter resolve_window is unrelated to how long signed roots may arrive.
         let (query_window, retry_delay) = root_query_window(timeout_secs);
         let mut root_data = None;
         let mut daemon_fallback = None;
         let mut query_error = None;
+        let mut author_blossom_events = Vec::new();
         for attempt in 0..2 {
             if allow_local_daemon {
                 if let Some(data) = self
@@ -1194,10 +1226,16 @@ impl NostrClient {
             }
             match self
                 .root_lookup
-                .query(filter.clone(), &self.relays, query_window)
+                .query_with_extra_filter(
+                    filter.clone(),
+                    author_blossom_filter.clone(),
+                    &self.relays,
+                    query_window,
+                )
                 .await
             {
-                Ok(events) => {
+                Ok((events, extra_blossom_events)) => {
+                    author_blossom_events.extend(extra_blossom_events);
                     if let Some(event) = pick_latest_repo_event(events.iter(), repo_name) {
                         let observed = Self::parse_root_event_data_from_event(event);
                         root_data = Some(match daemon_fallback.take() {
@@ -1236,13 +1274,24 @@ impl NostrClient {
             }
         };
 
-        self.finish_resolved_root(repo_name, root_data)
+        let author_blossom_servers = if self.discover_author_servers {
+            select_latest_author_blossom_servers(
+                author_blossom_events.iter(),
+                &author,
+                self.allow_loopback_author_blossom_servers,
+            )
+        } else {
+            Vec::new()
+        };
+
+        self.finish_resolved_root(repo_name, root_data, author_blossom_servers)
     }
 
     fn finish_resolved_root(
         &self,
         repo_name: &str,
         root_data: RootEventData,
+        author_blossom_servers: Vec<String>,
     ) -> Result<ResolvedRoot> {
         let root_hash = root_data.root_hash;
 
@@ -1252,6 +1301,7 @@ impl NostrClient {
                 root_hash: None,
                 encryption_key: None,
                 source: None,
+                author_blossom_servers,
             });
         }
 
@@ -1338,6 +1388,7 @@ impl NostrClient {
             root_hash: Some(root_hash),
             encryption_key: unmasked_key,
             source: Some(root_source),
+            author_blossom_servers,
         })
     }
 
