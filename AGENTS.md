@@ -7,5 +7,5 @@
 - Local Rust tests use `TestRelay`/`TestServer` with no network deps; reserve `#[ignore]` for external infra.
 - Never pull/rebase from `htree://self/*`; it is publish/storage. If non-ff, resolve locally and push intentionally.
 - After relevant checks pass, commit and push to `htree://self/hashtree`.
-- For installing `hashtree-cli` (`htree` + `git-remote-htree`) and basic `htree://` Git, PR, and issue workflows, see [docs/agents.md](docs/agents.md) (also at <https://hashtree.cc/agents.md>).
+- For installing `hashtree-cli` (`htree` + `git-remote-htree`) and basic `htree://` Git, PR, and issue workflows, see [README.md](README.md#quick-start-humans-and-agents).
 - For NIP-34 operations beyond `htree pr`/`htree issue` (PR status `applied`/`close`/`reopen`, labels, kind `1617` patches, or `nostr://` repos), use `ngit --repo nostr://<npub>/<repo>`; run `ngit --help` first (install from <https://ngit.dev/install> if missing).

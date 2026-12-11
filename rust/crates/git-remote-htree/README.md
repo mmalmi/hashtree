@@ -2,39 +2,23 @@
 
 Git remote helper for hashtree - push/pull git repos via Nostr and hashtree.
 
-For a complete single-file guide to installation, agent identity, Git pushes,
-NIP-34 pull requests/issues (`htree pr`, `htree issue`), and `ngit` interop,
-start with [Hashtree for humans and agents](../../../docs/agents.md) (also at
-<https://hashtree.cc/agents.md>).
+For installation (`hashtree-cli` = `htree` + `git-remote-htree`), agent
+identity, NIP-34 pull requests/issues, and `ngit` interop, see the root
+[README.md](../../../README.md#quick-start-humans-and-agents).
 
 ## Installation
 
-Install **`hashtree-cli`** (recommended — bundles `htree`, `htree-cashu`, and
-`git-remote-htree` so you also get `htree user`, `htree pr`, and `htree issue`):
+Install **`hashtree-cli`** (recommended — includes `htree`, `htree-cashu`, and
+`git-remote-htree`), or install the standalone Git helper with Cargo:
 
 ```bash
-curl -fsSL https://upload.iris.to/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/releases%2Fhashtree/latest/install.sh -o /tmp/install-hashtree.sh
-# Inspect the installer, then run it:
-sh /tmp/install-hashtree.sh
+cargo install hashtree-cli        # CLI + Git helper (recommended for PRs/issues)
+cargo install git-remote-htree    # Standalone Git helper only
 ```
 
-That installs `htree`, `htree-cashu`, and `git-remote-htree` into `~/.local/bin` by default. Prebuilt release binaries intentionally omit FUSE mount support so `htree` runs without platform FUSE libraries installed. For a system-wide install, pass a target directory, for example `sh /tmp/install-hashtree.sh /usr/local/bin`.
-
-To pin a release, replace `latest` with a CLI tag such as `v0.5.21` (matching archives are also published on [GitHub Releases](https://github.com/mmalmi/hashtree/releases); avoid GitHub's `latest` redirect, which can point to a TypeScript package release).
-
-Windows note: this shell bootstrap is not supported on Windows. Download the latest `hashtree-x86_64-pc-windows-msvc.zip` release asset, extract it, and add `htree.exe`, `htree-cashu.exe`, and `git-remote-htree.exe` to your PATH. The Windows release zip does not include FUSE mount support.
-
-Or install with Cargo:
-
-```bash
-cargo install hashtree-cli
-```
-
-For the standalone Git helper:
-
-```bash
-cargo install git-remote-htree
-```
+Prebuilt binaries (macOS, Linux, Windows) and Homebrew instructions are in the
+root [README.md](../../../README.md#1-install-hashtree-cli-and-optionally-ngit)
+and [rust/README.md](../../README.md#installation).
 
 ## Usage
 

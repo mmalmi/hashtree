@@ -13,10 +13,11 @@ optional daemon. A daemon is not required for basic Git operations.
 1. Check `htree --version` and `command -v git-remote-htree`. Install
    **`hashtree-cli`** (which bundles both `htree` and `git-remote-htree` so you
    also get `htree user`, `htree pr`, and `htree issue`) using the
-   [workflow guide](https://hashtree.cc/agents.md), or `cargo install hashtree-cli`
-   if a Rust build is appropriate. Install [`ngit`](https://ngit.dev/install)
-   as well if you need PR status updates (`applied`/`close`/`reopen`), labels,
-   kind `1617` patches, CI, or `nostr://` (Grasp) repositories.
+   [README quick start](https://raw.githubusercontent.com/mmalmi/hashtree/master/README.md),
+   or `cargo install hashtree-cli` if a Rust build is appropriate. Install
+   [`ngit`](https://ngit.dev/install) as well if you need PR status updates
+   (`applied`/`close`/`reopen`), labels, kind `1617` patches, CI, or
+   `nostr://` (Grasp) repositories.
 2. Use the identity the user intends. `htree user` generates a key if absent and
    shows public identities, with the default first. For an agent's independent
    profile, set `HTREE_CONFIG_DIR` and `HTREE_DATA_DIR` to persistent private
@@ -90,6 +91,5 @@ Preserve failed work for retry. A relay timeout is not proof a repository is
 absent. Storage operators control availability and retention, so promise no
 unlimited storage or permanent hosting.
 
-For the complete single-file walkthrough, see
-[Hashtree for humans and agents](https://hashtree.cc/agents.md)
-([source](https://github.com/mmalmi/hashtree/blob/master/docs/agents.md)).
+For the complete quick start, see
+[README.md](https://raw.githubusercontent.com/mmalmi/hashtree/master/README.md).

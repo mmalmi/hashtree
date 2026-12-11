@@ -2,7 +2,7 @@
 
 The plugin teaches an agent to use the existing command line tool. It contains
 one portable skill, no background hooks, and no hosted service or API key.
-Install the tool on the agent's execution host using the [workflow guide](https://hashtree.cc/agents.md) ([in-repo copy](../../docs/agents.md)).
+Install the tool on the agent's execution host using the [README quick start](../../README.md#quick-start-humans-and-agents).
 Installing the plugin alone does not install binaries or start a service.
 
 ## Codex and ChatGPT desktop
@@ -42,7 +42,7 @@ grok inspect --json
 ```
 
 Start a new session and use its plugin/skills menu to select the workflow.
-Grok Bot is a separate surface: give it the [workflow guide](https://hashtree.cc/agents.md) and ask it to perform the task
+Grok Bot is a separate surface: give it the [README quick start](https://raw.githubusercontent.com/mmalmi/hashtree/master/README.md) and ask it to perform the task
 with its terminal, then save the verified procedure as a skill. This repository
 is not automatically listed in Grok Bot's Connect apps directory.
 
