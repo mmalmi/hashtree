@@ -1075,13 +1075,11 @@ impl RemoteHelper {
 
     /// Point HEAD at the pushed branch when it needs a target, and return the
     /// commit whose files the root will show. When HEAD keeps another branch,
-    /// that is its tip, whose objects this push must import as well; if that
-    /// commit is not available locally, the pushed branch becomes HEAD, as
-    /// before.
+    /// that is its tip, whose objects this push must import as well (including
+    /// for single-ref tag pushes); if that commit is not available locally, a
+    /// pushed branch becomes HEAD, as before.
     fn update_head_for_push(&self, dst_ref: &str, sha: &str) -> Result<String> {
-        if !dst_ref.starts_with("refs/heads/") {
-            return Ok(sha.to_string());
-        }
+        let is_branch = dst_ref.starts_with("refs/heads/");
         if !self.head_needs_target()? {
             let head_tip = match self.storage.default_branch()? {
                 Some(branch) if branch != dst_ref => match self.storage.read_ref(&branch)? {
@@ -1093,17 +1091,20 @@ impl RemoteHelper {
             match head_tip {
                 None => return Ok(sha.to_string()),
                 Some((_, tip)) if Self::commit_available_locally(&tip) => return Ok(tip),
-                Some((branch, tip)) => eprintln!(
+                Some((branch, tip)) if is_branch => eprintln!(
                     "  Warning: HEAD's branch {} is at {}, which is not in this repository; {} becomes HEAD",
                     branch,
                     &tip[..12.min(tip.len())],
                     dst_ref
                 ),
+                Some(_) => return Ok(sha.to_string()),
             }
         }
-        self.storage
-            .write_ref("HEAD", &Ref::Symbolic(dst_ref.to_string()))?;
-        debug!("Set HEAD -> {}", dst_ref);
+        if is_branch {
+            self.storage
+                .write_ref("HEAD", &Ref::Symbolic(dst_ref.to_string()))?;
+            debug!("Set HEAD -> {}", dst_ref);
+        }
         Ok(sha.to_string())
     }
 

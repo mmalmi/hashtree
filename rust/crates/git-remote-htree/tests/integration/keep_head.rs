@@ -175,6 +175,24 @@ fn test_pushing_other_branches_keeps_head() {
         ],
     );
     assert_head(dir, &env, url, "master", "HEAD's branch with another");
+
+    // Single-ref lightweight and annotated tag pushes on another branch must
+    // also keep HEAD and the root working tree on master.
+    git(dir, &env, &["tag", "v-light", "zzz"]);
+    git(
+        dir,
+        &server.writer_env(&relay.url()).env(),
+        &["push", url, "refs/tags/v-light"],
+    );
+    assert_head(dir, &env, url, "master", "single lightweight tag");
+
+    git(dir, &env, &["tag", "-a", "v-annot", "-m", "annotated tag", "zzz"]);
+    git(
+        dir,
+        &server.writer_env(&relay.url()).env(),
+        &["push", url, "refs/tags/v-annot"],
+    );
+    assert_head(dir, &env, url, "master", "single annotated tag");
 }
 
 #[test]
