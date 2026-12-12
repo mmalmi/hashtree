@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.5.26 - 2026-12-12
+
+- Fixed a privacy bug in `git-remote-htree` 0.4.18 and `hashtree-cli` 0.5.26. Earlier helpers could make a restricted repository public when the owner pushed without its URL fragment. Pushes now stop when an observed private or link-visible root cannot be opened, including with `--force` and `force_upload`. Private clone URLs printed after a push now include `#private`.
+- Check existing remotes for `#private` or the original `#k=` fragment before pushing. If a repository was already published publicly, treat its history as exposed and rotate affected credentials. Updating the helper cannot retract previously published data.
+
 ## 0.5.25 - 2026-12-12
 
 - **Git remote helper packing, deletions, worktree preservation, and Blossom diagnostics (`git-remote-htree 0.4.17`, `hashtree-cli 0.5.25`, `hashtree-embedded 0.4.18`, `hashtree-embedded-ffi 0.3.15`):** Preserve the base working tree and `.git/index` in O(1) when `HEAD` is unchanged over pack-only bases (avoiding `ObjectNotFound` repair hydrations) and import `HEAD`'s tree/blobs on uncached/force non-HEAD pushes; publish updated repository roots on deletion-only pushes (re-pointing `HEAD` if its target branch is deleted) instead of reporting `[deleted]` without publishing; use `git merge-base` for forked branch/tag delta pushes and build self-contained `<= 16 MiB` pack checkpoints across both single-ref fork pushes and multi-ref batch pushes; fail fast after the initial ≤16-blob / ≤256 KiB upload wave with an actionable `blossom.write_servers` message when a Blossom writer does not track ownership for the caller's key.
