@@ -803,8 +803,13 @@ fn test_pr_status_transitions_draft_close_reopen_and_merge() {
     let close_json: Value = serde_json::from_slice(&close_out.stdout).expect("close json");
     assert_eq!(close_json["state"], "closed");
 
-    let list_closed =
-        fixture.run_htree(&["pr", "list", &fixture.target_repo_url(), "--state", "closed"]);
+    let list_closed = fixture.run_htree(&[
+        "pr",
+        "list",
+        &fixture.target_repo_url(),
+        "--state",
+        "closed",
+    ]);
     assert!(list_closed.status.success());
     assert!(
         String::from_utf8_lossy(&list_closed.stdout).contains("Lifecycle status PR"),

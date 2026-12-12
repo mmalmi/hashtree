@@ -809,7 +809,10 @@ impl GitStorage {
         base_tree: &HashTree<S>,
         base_root: &Cid,
     ) -> Option<String> {
-        let head_cid = base_tree.resolve_path(base_root, ".git/HEAD").await.ok()??;
+        let head_cid = base_tree
+            .resolve_path(base_root, ".git/HEAD")
+            .await
+            .ok()??;
         let head_bytes = base_tree.get(&head_cid, None).await.ok()??;
         let head_str = std::str::from_utf8(&head_bytes).ok()?.trim();
         if let Some(target) = head_str.strip_prefix("ref: ") {
@@ -1437,9 +1440,10 @@ impl GitStorage {
             if let (Some(sha), Some(base_tree), Some(base_objects_cid)) =
                 (commit_sha.as_deref(), base_tree, base_objects_cid.as_ref())
             {
-                if let Ok(Some((ObjectType::Commit, content))) = self.runtime.block_on(
-                    self.get_object_content_from_base(sha, base_tree, base_objects_cid),
-                ) {
+                if let Ok(Some((ObjectType::Commit, content))) = self
+                    .runtime
+                    .block_on(self.get_object_content_from_base(sha, base_tree, base_objects_cid))
+                {
                     tree_sha = Self::parse_commit_tree_from_content(&content);
                 }
             }

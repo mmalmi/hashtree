@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.5.24 - 2026-12-12
+
+- **NIP-34 pull request status commands and default relay parity (`hashtree-cli 0.5.24`, `git-remote-htree 0.4.16`, `hashtree-config 0.2.88`):** Add `htree pr merge` (aliases `apply`/`applied`, optional `--merge-commit <sha>`), `htree pr close`, `htree pr reopen`, and `htree pr draft` publishing NIP-34 status events (kinds `1630`–`1633`) with `"root"` markers; add `wss://relay.ditto.pub` to `DEFAULT_RELAYS` to match TypeScript and Iris Git defaults; update quick-start docs and agent skill instructions.
+- **Git tag & same-SHA push safety and workspace cohort (`git-remote-htree 0.4.16`, `hashtree-blossom 0.3.9`, `hashtree-client 0.2.13`, `hashtree-cashu-cli 0.3.7`, `hashtree-ffi 0.3.9`, `hashtree-updater 0.3.10`, `tauri-plugin-hashtree-updater 0.3.10`, `hashtree-embedded 0.4.17`, `hashtree-embedded-ffi 0.3.14`):** Preserve the HEAD working tree on tag and same-SHA delta pushes, and update dependent workspace crates for the `0.5.24` release cohort.
+
 ## 0.5.23 - 2026-12-11
 
 - **Author BUD-03 (kind 10063) Blossom server discovery and opt-in publishing (`hashtree-config 0.2.87`, `hashtree-resolver 0.3.7`, `hashtree-client 0.2.12`, `git-remote-htree 0.4.15`, `hashtree-cli 0.5.23`):** Automatically discover and append viewed authors' sanitized public HTTPS Blossom read servers from kind `10063` (enabled by default, configurable via `blossom.discover_author_servers`), and add merge-safe opt-in kind `10063` publishing via `NostrRootResolver::publish_blossom_servers`, `htree blossom list`, and `htree blossom publish` (`--replace`, `--dry-run`).

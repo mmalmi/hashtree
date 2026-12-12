@@ -3164,7 +3164,15 @@ fn test_cli_parses_issue_and_pr_commands() {
         }
     ));
     assert!(matches!(
-        Cli::parse_from(["htree", "pr", "close", "abcdef123456", "--reason", "Superseded"]).command,
+        Cli::parse_from([
+            "htree",
+            "pr",
+            "close",
+            "abcdef123456",
+            "--reason",
+            "Superseded"
+        ])
+        .command,
         Commands::Pr {
             command: PrCommands::Close { .. }
         }
