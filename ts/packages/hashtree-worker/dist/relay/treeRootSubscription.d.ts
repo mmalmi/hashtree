@@ -35,10 +35,14 @@ export declare function resolveTreeRootNow(npub: string, treeName: string, timeo
  * Set callback to notify main thread of tree root updates
  */
 export declare function setNotifyCallback(callback: (npub: string, treeName: string, record: TreeRootRecord) => void): void;
+export interface SubscribeTreeRootsOptions {
+    /** Include author BUD-03 kind 10063 Blossom server list in the subscription. Defaults to true. */
+    includeBlossomServerList?: boolean;
+}
 /**
- * Subscribe to tree roots for a specific pubkey
+ * Subscribe to tree roots (and optionally BUD-03 kind 10063 Blossom server lists) for a specific pubkey
  */
-export declare function subscribeToTreeRoots(pubkeyHex: string): () => void;
+export declare function subscribeToTreeRoots(pubkeyHex: string, options?: SubscribeTreeRootsOptions): () => void;
 /**
  * Unsubscribe from tree roots for a specific pubkey
  */

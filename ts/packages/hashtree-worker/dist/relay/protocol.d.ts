@@ -320,6 +320,10 @@ export interface BlossomServerConfig {
 export interface WorkerConfig {
     relays: string[];
     blossomServers?: BlossomServerConfig[];
+    /** Discover read-only Blossom servers advertised by subscribed tree authors via BUD-03 (kind 10063). Defaults to true. */
+    discoverAuthorBlossomServers?: boolean;
+    /** Allow loopback HTTP/HTTPS URLs in BUD-03 kind 10063 lists (local tests only). Defaults to false. */
+    allowLoopbackAuthorBlossomServers?: boolean;
     pubkey: string;
     nsec?: string;
     /** Keep incoming events in local IndexedDB indexes; existing portable history and the outbox stay readable. */

@@ -13,6 +13,8 @@ import { BlobRouter } from '@hashtree/mesh';
 import { DexieStore } from '@hashtree/dexie';
 import { initTreeRootCache, getCachedRootInfo, setCachedRoot, mergeCachedRootKey, clearMemoryCache } from './treeRootCache';
 import { handleTreeRootEvent, isTreeRootEvent, setNotifyCallback as setTreeRootNotifyCallback, subscribeToTreeRoots, unsubscribeFromTreeRoots } from './treeRootSubscription';
+import { AuthorBlossomServerTracker } from './authorBlossomServers';
+import { BLOSSOM_SERVER_LIST_KIND } from '@hashtree/nostr';
 import { initNostrRuntime, addSource, removeSource, query as queryNostr, ingestEvents, closeNostrRuntime, subscribe as nostrSubscribe, unsubscribe as nostrUnsubscribe, publish as nostrPublish, setOnEvent, setOnEose, getRelayStats as getNostrRelayStats, republishTrees, republishTree, setRelays as nostrSetRelays, } from './nostrRuntime';
 import { initIdentity, setIdentity, clearIdentity } from './identity';
 import { setResponseSender, signEvent, clearConversationKeyCache, handleSignedResponse, handleEncryptedResponse, handleDecryptedResponse, } from './signing';
@@ -66,6 +68,18 @@ const p2pBridge = new P2PBridge({
 });
 const p2pPeerRoutes = new P2PPeerRoutes(p2pBridge);
 const treeRootSubscriptionRefs = new Map();
+const authorBlossomTracker = new AuthorBlossomServerTracker();
+function applyEffectiveBlossomServers(servers, reason) {
+    if (servers.length > 0) {
+        blossomStore = createTrackedBlossomStore(servers);
+        console.log(`[Worker] BlossomStore ${reason} with`, servers.length, 'servers');
+    }
+    else {
+        blossomStore = null;
+        console.log('[Worker] BlossomStore disabled (no servers configured)');
+    }
+    emitBlossomBandwidthSnapshot();
+}
 // Storage quota management
 let storageMaxBytes = 1024 * 1024 * 1024; // Default 1GB
 let evictionCheckPending = false;
@@ -705,21 +719,15 @@ self.onmessage = async (e) => {
                 await handleGetStorageStats(msg.id);
                 break;
             // Blossom configuration
-            case 'setBlossomServers':
+            case 'setBlossomServers': {
                 if (_config) {
                     _config.blossomServers = msg.servers;
                 }
-                if (msg.servers && msg.servers.length > 0) {
-                    blossomStore = createTrackedBlossomStore(msg.servers);
-                    console.log('[Worker] BlossomStore updated with', msg.servers.length, 'servers');
-                }
-                else {
-                    blossomStore = null;
-                    console.log('[Worker] BlossomStore disabled (no servers configured)');
-                }
-                emitBlossomBandwidthSnapshot();
+                const { effectiveServers } = authorBlossomTracker.setConfiguredServers(msg.servers ?? []);
+                applyEffectiveBlossomServers(effectiveServers, 'updated');
                 respond({ type: 'void', id: msg.id });
                 break;
+            }
             // Storage quota configuration
             case 'setStorageMaxBytes':
                 storageMaxBytes = msg.maxBytes;
@@ -871,9 +879,18 @@ async function handleInit(id, cfg, hasP2PProvider, peerListSupported = true) {
         initIdentity(cfg.pubkey, cfg.nsec);
         console.log('[Worker] User pubkey:', cfg.pubkey.slice(0, 16) + '...');
         // Initialize Blossom store with signer for uploads and progress callback
-        if (cfg.blossomServers && cfg.blossomServers.length > 0) {
-            blossomStore = createTrackedBlossomStore(cfg.blossomServers);
-            console.log('[Worker] Initialized BlossomStore with', cfg.blossomServers.length, 'servers');
+        treeRootSubscriptionRefs.clear();
+        const { effectiveServers } = authorBlossomTracker.configure({
+            enabled: cfg.discoverAuthorBlossomServers !== false,
+            allowLoopbackHttp: cfg.allowLoopbackAuthorBlossomServers === true,
+            configuredServers: cfg.blossomServers ?? [],
+        });
+        if (effectiveServers.length > 0) {
+            blossomStore = createTrackedBlossomStore(effectiveServers);
+            console.log('[Worker] Initialized BlossomStore with', effectiveServers.length, 'servers');
+        }
+        else {
+            blossomStore = null;
         }
         // Use the shared event runtime and the existing Hashtree block cache.
         await initNostrRuntime(cfg.relays, {
@@ -895,6 +912,12 @@ async function handleInit(id, cfg, hasP2PProvider, peerListSupported = true) {
                 handleTreeRootEvent(event).catch((err) => {
                     console.warn('[Worker] Failed to handle tree root event:', err);
                 });
+            }
+            if (event.kind === BLOSSOM_SERVER_LIST_KIND) {
+                const update = authorBlossomTracker.handleEvent(event);
+                if (update.changed) {
+                    applyEffectiveBlossomServers(update.effectiveServers, 'updated with author BUD-03 servers');
+                }
             }
             // Route to SocialGraph handler (all socialgraph-* subscriptions)
             if (subId.startsWith('socialgraph-') && (event.kind === KIND_CONTACTS || event.kind === 10000)) {
@@ -996,8 +1019,9 @@ async function handleSetIdentity(id, pubkey, nsec) {
     notifySocialGraphVersionUpdate(socialGraphDirty);
     console.log('[Worker] SocialGraph root updated:', pubkey.slice(0, 16) + '...');
     // Reinitialize Blossom with new signer and progress callback
-    if (_config?.blossomServers && _config.blossomServers.length > 0) {
-        blossomStore = createTrackedBlossomStore(_config.blossomServers);
+    const effectiveServers = authorBlossomTracker.getEffectiveServers();
+    if (effectiveServers.length > 0) {
+        blossomStore = createTrackedBlossomStore(effectiveServers);
     }
     else {
         blossomStore = null;
@@ -1112,6 +1136,8 @@ async function handleClose(id) {
     blobRouter = null;
     tree = null;
     blossomStore = null;
+    treeRootSubscriptionRefs.clear();
+    authorBlossomTracker.reset();
     p2pPeerRoutes.setEnabled(false);
     blossomBandwidthTracker.reset();
     _config = null;
@@ -1380,7 +1406,13 @@ async function handleSubscribeTreeRoots(id, pubkey) {
         const count = treeRootSubscriptionRefs.get(normalized) ?? 0;
         treeRootSubscriptionRefs.set(normalized, count + 1);
         if (count === 0) {
-            subscribeToTreeRoots(normalized);
+            const update = authorBlossomTracker.activateAuthor(normalized);
+            if (update.changed) {
+                applyEffectiveBlossomServers(update.effectiveServers, 'updated with cached author BUD-03 servers');
+            }
+            subscribeToTreeRoots(normalized, {
+                includeBlossomServerList: authorBlossomTracker.isEnabled(),
+            });
         }
         respond({ type: 'void', id });
     }
@@ -1403,6 +1435,10 @@ async function handleUnsubscribeTreeRoots(id, pubkey) {
         if (count <= 1) {
             treeRootSubscriptionRefs.delete(normalized);
             unsubscribeFromTreeRoots(normalized);
+            const update = authorBlossomTracker.deactivateAuthor(normalized);
+            if (update.changed) {
+                applyEffectiveBlossomServers(update.effectiveServers, 'updated after unsubscribing author');
+            }
         }
         else {
             treeRootSubscriptionRefs.set(normalized, count - 1);

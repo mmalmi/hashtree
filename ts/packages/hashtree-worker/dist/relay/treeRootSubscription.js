@@ -5,7 +5,7 @@
  * Worker subscribes directly to tree root events (kind 30064 with legacy 30078 support).
  * Updates local cache and notifies main thread of changes.
  */
-import { HASHTREE_LABEL, HASHTREE_ROOT_KINDS, isHashtreeRootKind, storeTreeEventSnapshot, } from '@hashtree/nostr';
+import { BLOSSOM_SERVER_LIST_KIND, HASHTREE_LABEL, HASHTREE_ROOT_KINDS, isHashtreeRootKind, storeTreeEventSnapshot, } from '@hashtree/nostr';
 import { query, subscribe as nostrSubscribe, unsubscribe as nostrUnsubscribe } from './nostrRuntime';
 import { compareReplaceableEventOrder, flushCachedRoots, getCachedRoot, getCachedRootInfo, getTreeRootCacheStore, isRedundantRootEvent, peekCachedRootInfo, setCachedRoot, stageCachedRoot, } from './treeRootCache';
 import { CoalescingBatch } from './coalescingBatch';
@@ -289,19 +289,26 @@ export function setNotifyCallback(callback) {
     notifyCallback = callback;
 }
 /**
- * Subscribe to tree roots for a specific pubkey
+ * Subscribe to tree roots (and optionally BUD-03 kind 10063 Blossom server lists) for a specific pubkey
  */
-export function subscribeToTreeRoots(pubkeyHex) {
+export function subscribeToTreeRoots(pubkeyHex, options = {}) {
     // Already subscribed?
     if (activeSubscriptions.has(pubkeyHex)) {
         return () => unsubscribeFromTreeRoots(pubkeyHex);
     }
     const subId = `tree-${pubkeyHex.slice(0, 8)}`;
     activeSubscriptions.set(pubkeyHex, subId);
-    nostrSubscribe(subId, [{
+    const filters = [{
             kinds: [...HASHTREE_ROOT_KINDS],
             authors: [pubkeyHex],
-        }], {
+        }];
+    if (options.includeBlossomServerList !== false) {
+        filters.push({
+            kinds: [BLOSSOM_SERVER_LIST_KIND],
+            authors: [pubkeyHex],
+        });
+    }
+    nostrSubscribe(subId, filters, {
         cache: 'cache-first',
     });
     return () => unsubscribeFromTreeRoots(pubkeyHex);
