@@ -513,3 +513,424 @@ fn push_to_file_servers_cold_cache_uses_batch_prefetch_and_recovers_corrupt_loca
         "corrupt local blob should trigger single fallback fetch from Blossom"
     );
 }
+
+#[test]
+fn delete_only_push_publishes_new_root_without_deleted_ref_and_preserves_worktree() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo, _base_sha, master_sha, dev_sha) = create_repo_with_diverged_master_and_dev();
+    let _home = HomeGuard::set(home.path());
+    let _cwd = CwdGuard::set(repo.path());
+    let _git_dir = EnvGuard::clear("GIT_DIR");
+    let _mode = EnvGuard::clear("HTREE_GIT_REBUILD_FROM_LOCAL");
+    let data = TempDir::new().unwrap();
+    let _data = EnvGuard::set("HTREE_DATA_DIR", data.path().to_str().unwrap());
+
+    let blossom = CountingBlossomServer::new();
+    let mut config = Config::default();
+    config.nostr.relays.clear();
+    config.blossom.read_servers = vec![blossom.base_url().to_string()];
+    config.blossom.write_servers = config.blossom.read_servers.clone();
+    config.server.bind_address = blossom.base_url().trim_start_matches("http://").to_string();
+    let keys = nostr::Keys::generate();
+    let helper = RemoteHelper::new(
+        &keys.public_key().to_hex(),
+        "test-repo",
+        Some(hex::encode(keys.secret_key().to_secret_bytes())),
+        None,
+        false,
+        config.clone(),
+    )
+    .unwrap();
+
+    // Seed initial remote tree containing master (HEAD) and dev.
+    let all_objects = helper
+        .list_objects_for_shas(&[master_sha.clone(), dev_sha.clone()], &[])
+        .unwrap();
+    let all_contents = helper.read_git_objects_batch(&all_objects).unwrap();
+    helper
+        .storage
+        .write_raw_objects_batch(&all_contents)
+        .unwrap();
+    helper
+        .storage
+        .import_ref("refs/heads/master", &master_sha)
+        .unwrap();
+    helper
+        .storage
+        .import_ref("refs/heads/dev", &dev_sha)
+        .unwrap();
+    helper
+        .storage
+        .import_ref("HEAD", "ref: refs/heads/master")
+        .unwrap();
+    let initial_root = helper.storage.build_tree().unwrap();
+    let seed_upload =
+        helper.push_to_file_servers(&hex::encode(initial_root.hash), initial_root.key.as_ref());
+    assert!(seed_upload.failed.is_empty(), "{:?}", seed_upload.failed);
+
+    // Perform a delete-only push of `refs/heads/dev`.
+    let mut deleter = RemoteHelper::new(
+        &keys.public_key().to_hex(),
+        "test-repo",
+        Some(hex::encode(keys.secret_key().to_secret_bytes())),
+        None,
+        false,
+        config.clone(),
+    )
+    .unwrap();
+    let remote_refs = HashMap::from([
+        ("HEAD".to_string(), "ref: refs/heads/master".to_string()),
+        ("refs/heads/master".to_string(), master_sha.clone()),
+        ("refs/heads/dev".to_string(), dev_sha.clone()),
+    ]);
+    deleter.nostr.force_fetch_refs_success_for_test(
+        remote_refs,
+        Some(hex::encode(initial_root.hash)),
+        initial_root.key,
+    );
+    deleter.queue_push(":refs/heads/dev").unwrap();
+
+    // Without configured relays, Nostr publish fails — and unlike before, the
+    // helper MUST NOT falsely emit `ok refs/heads/dev` when publication failed,
+    // while still having built and uploaded the updated root without `dev`.
+    let results = deleter
+        .execute_push()
+        .unwrap()
+        .expect("push should return status lines");
+    assert!(
+        results
+            .iter()
+            .any(|line| line.starts_with("error refs/heads/dev ")),
+        "failed delete publish must report error rather than false ok, got: {results:?}"
+    );
+
+    let new_root = deleter
+        .storage
+        .get_root_cid()
+        .unwrap()
+        .expect("delete-only push must build and publish a new root");
+    assert_ne!(
+        new_root.hash, initial_root.hash,
+        "published root hash must change after deleting a ref"
+    );
+
+    // Fresh reader confirms `refs/heads/dev` is gone while `refs/heads/master`
+    // and working-tree files remain intact.
+    let fresh_data = TempDir::new().unwrap();
+    let _fresh_data = EnvGuard::set("HTREE_DATA_DIR", fresh_data.path().to_str().unwrap());
+    let fresh = create_test_helper_with_config(config).unwrap();
+    let fetched_refs = block_on_result(
+        fresh
+            .nostr
+            .fetch_refs_from_hashtree(&hex::encode(new_root.hash), new_root.key.as_ref()),
+    )
+    .unwrap();
+    assert_eq!(fetched_refs.get("refs/heads/master"), Some(&master_sha));
+    assert_eq!(fetched_refs.get("refs/heads/dev"), None);
+    let (tree, _) = fresh.build_cached_fetch_tree().unwrap();
+    assert!(
+        crate::runtime::block_on(tree.resolve_path(&new_root, "master-only.txt"))
+            .unwrap()
+            .unwrap()
+            .is_some(),
+        "working tree must remain intact after delete-only push"
+    );
+    assert!(
+        crate::runtime::block_on(tree.resolve_path(&new_root, ".git/index"))
+            .unwrap()
+            .unwrap()
+            .is_some(),
+        ".git/index must remain intact after delete-only push"
+    );
+}
+
+#[test]
+fn forked_branch_uses_merge_base_delta_and_packs_only_fork_objects() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo, base_sha, master_sha, dev_sha) = create_repo_with_diverged_master_and_dev();
+    let _home = HomeGuard::set(home.path());
+    let _cwd = CwdGuard::set(repo.path());
+    let _git_dir = EnvGuard::clear("GIT_DIR");
+    let _mode = EnvGuard::clear("HTREE_GIT_REBUILD_FROM_LOCAL");
+    let _min_objects = EnvGuard::set("HTREE_GIT_PACK_CHECKPOINT_MIN_OBJECTS", "3");
+    let _underfull = EnvGuard::set("HTREE_GIT_PACK_CHECKPOINT_UNDERFULL_MIN_OBJECTS", "3");
+    let data = TempDir::new().unwrap();
+    let _data = EnvGuard::set("HTREE_DATA_DIR", data.path().to_str().unwrap());
+
+    let blossom = CountingBlossomServer::new();
+    let mut config = Config::default();
+    config.nostr.relays.clear();
+    config.blossom.read_servers = vec![blossom.base_url().to_string()];
+    config.blossom.write_servers = config.blossom.read_servers.clone();
+    config.server.bind_address = blossom.base_url().trim_start_matches("http://").to_string();
+    let keys = nostr::Keys::generate();
+
+    // Initial push of `master` creates a pack checkpoint.
+    let mut initial = RemoteHelper::new(
+        &keys.public_key().to_hex(),
+        "test-repo",
+        Some(hex::encode(keys.secret_key().to_secret_bytes())),
+        None,
+        false,
+        config.clone(),
+    )
+    .unwrap();
+    initial
+        .nostr
+        .force_fetch_refs_success_for_test(HashMap::new(), None, None);
+    initial
+        .queue_push("refs/heads/master:refs/heads/master")
+        .unwrap();
+    let _ = initial.execute_push().unwrap();
+    let master_root = initial.storage.get_root_cid().unwrap().unwrap();
+    let (tree, _) = initial.build_cached_fetch_tree().unwrap();
+    let master_pack_cid =
+        crate::runtime::block_on(tree.resolve_path(&master_root, ".git/objects/pack"))
+            .unwrap()
+            .unwrap()
+            .expect("initial master push should have a pack checkpoint");
+    let master_pack_names: Vec<String> =
+        crate::runtime::block_on(tree.list_directory(&master_pack_cid))
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.name.ends_with(".pack"))
+            .map(|e| e.name)
+            .collect();
+    assert!(
+        !master_pack_names.is_empty(),
+        "initial master push should have pack checkpoint(s)"
+    );
+
+    // Push forked `dev` alone (forked off `base_sha`, so `master_sha` is NOT its ancestor).
+    let mut fork_pusher = RemoteHelper::new(
+        &keys.public_key().to_hex(),
+        "test-repo",
+        Some(hex::encode(keys.secret_key().to_secret_bytes())),
+        None,
+        false,
+        config.clone(),
+    )
+    .unwrap();
+    let remote_refs = HashMap::from([
+        ("HEAD".to_string(), "ref: refs/heads/master".to_string()),
+        ("refs/heads/master".to_string(), master_sha.clone()),
+    ]);
+    fork_pusher.nostr.force_fetch_refs_success_for_test(
+        remote_refs,
+        Some(hex::encode(master_root.hash)),
+        master_root.key,
+    );
+    fork_pusher
+        .remote_refs
+        .insert("refs/heads/master".to_string(), master_sha.clone());
+    assert_eq!(
+        fork_pusher.delta_base_for_push(&dev_sha, false, None),
+        Some(base_sha.clone()),
+        "forked branch must resolve merge-base with remote ref as delta_base"
+    );
+
+    fork_pusher
+        .queue_push("refs/heads/dev:refs/heads/dev")
+        .unwrap();
+    let _ = fork_pusher.execute_push().unwrap();
+    assert_eq!(
+        fork_pusher
+            .cached_root_build_attempts
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "same-HEAD fork push over pack-only base must not fall back to repair hydration"
+    );
+
+    let fork_root = fork_pusher.storage.get_root_cid().unwrap().unwrap();
+    let (tree2, _) = fork_pusher.build_cached_fetch_tree().unwrap();
+    let fork_pack_cid =
+        crate::runtime::block_on(tree2.resolve_path(&fork_root, ".git/objects/pack"))
+            .unwrap()
+            .unwrap()
+            .expect("fork push should preserve and add pack checkpoints");
+    let fork_pack_names: Vec<String> =
+        crate::runtime::block_on(tree2.list_directory(&fork_pack_cid))
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.name.ends_with(".pack"))
+            .map(|e| e.name)
+            .collect();
+    assert_eq!(
+        fork_pack_names.len(),
+        master_pack_names.len() + 1,
+        "expected inherited master packs plus new fork delta pack, got: {fork_pack_names:?}"
+    );
+    assert!(
+        crate::runtime::block_on(tree2.resolve_path(&fork_root, "master-only.txt"))
+            .unwrap()
+            .unwrap()
+            .is_some(),
+        "master working tree must remain intact after pushing forked branch"
+    );
+    assert!(
+        crate::runtime::block_on(tree2.resolve_path(&fork_root, "dev-only.txt"))
+            .unwrap()
+            .unwrap()
+            .is_none(),
+        "forked branch files must not replace HEAD working tree"
+    );
+}
+
+#[test]
+fn batch_multi_ref_push_builds_pack_checkpoints_for_initial_and_incremental_refs() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo, _base_sha, master_sha, dev_sha) = create_repo_with_diverged_master_and_dev();
+    let _home = HomeGuard::set(home.path());
+    let _cwd = CwdGuard::set(repo.path());
+    let _git_dir = EnvGuard::clear("GIT_DIR");
+    let _mode = EnvGuard::clear("HTREE_GIT_REBUILD_FROM_LOCAL");
+    let _min_objects = EnvGuard::set("HTREE_GIT_PACK_CHECKPOINT_MIN_OBJECTS", "3");
+    let _underfull = EnvGuard::set("HTREE_GIT_PACK_CHECKPOINT_UNDERFULL_MIN_OBJECTS", "3");
+    let data = TempDir::new().unwrap();
+    let _data = EnvGuard::set("HTREE_DATA_DIR", data.path().to_str().unwrap());
+
+    // Add an annotated tag on `dev` so we have a multi-ref batch with branch + tag.
+    let tag_out = std::process::Command::new("git")
+        .args(["tag", "-a", "v-dev", "-m", "annotated dev tag", &dev_sha])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(tag_out.status.success());
+
+    let blossom = CountingBlossomServer::new();
+    let mut config = Config::default();
+    config.nostr.relays.clear();
+    config.blossom.read_servers = vec![blossom.base_url().to_string()];
+    config.blossom.write_servers = config.blossom.read_servers.clone();
+    config.server.bind_address = blossom.base_url().trim_start_matches("http://").to_string();
+    let keys = nostr::Keys::generate();
+
+    // Case 1: Initial batch push of `master`, `dev`, and `v-dev` together.
+    let mut initial_batch = RemoteHelper::new(
+        &keys.public_key().to_hex(),
+        "test-repo-initial-batch",
+        Some(hex::encode(keys.secret_key().to_secret_bytes())),
+        None,
+        false,
+        config.clone(),
+    )
+    .unwrap();
+    initial_batch
+        .nostr
+        .force_fetch_refs_success_for_test(HashMap::new(), None, None);
+    initial_batch
+        .queue_push("refs/heads/master:refs/heads/master")
+        .unwrap();
+    initial_batch
+        .queue_push("refs/heads/dev:refs/heads/dev")
+        .unwrap();
+    initial_batch
+        .queue_push("refs/tags/v-dev:refs/tags/v-dev")
+        .unwrap();
+    let _ = initial_batch.execute_push().unwrap();
+
+    let root1 = initial_batch.storage.get_root_cid().unwrap().unwrap();
+    let (tree1, _) = initial_batch.build_cached_fetch_tree().unwrap();
+    let pack1_cid = crate::runtime::block_on(tree1.resolve_path(&root1, ".git/objects/pack"))
+        .unwrap()
+        .unwrap()
+        .expect("initial multi-ref batch push must build pack checkpoint(s)");
+    let pack1_names: Vec<String> = crate::runtime::block_on(tree1.list_directory(&pack1_cid))
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.name.ends_with(".pack"))
+        .map(|e| e.name)
+        .collect();
+    assert!(
+        pack1_names.len() >= 2,
+        "expected bucketed master pack plus extra-ref batch pack, got: {pack1_names:?}"
+    );
+
+    // Case 2: Push `master` first, then batch-push `dev` + `v-dev` onto pack-checkpointed `master`.
+    let mut step1 = RemoteHelper::new(
+        &keys.public_key().to_hex(),
+        "test-repo-incremental-batch",
+        Some(hex::encode(keys.secret_key().to_secret_bytes())),
+        None,
+        false,
+        config.clone(),
+    )
+    .unwrap();
+    step1
+        .nostr
+        .force_fetch_refs_success_for_test(HashMap::new(), None, None);
+    step1
+        .queue_push("refs/heads/master:refs/heads/master")
+        .unwrap();
+    let _ = step1.execute_push().unwrap();
+    let master_root = step1.storage.get_root_cid().unwrap().unwrap();
+    let (step1_tree, _) = step1.build_cached_fetch_tree().unwrap();
+    let step1_pack_cid =
+        crate::runtime::block_on(step1_tree.resolve_path(&master_root, ".git/objects/pack"))
+            .unwrap()
+            .unwrap()
+            .expect("step1 master push should have pack checkpoint(s)");
+    let step1_pack_count = crate::runtime::block_on(step1_tree.list_directory(&step1_pack_cid))
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.name.ends_with(".pack"))
+        .count();
+
+    let mut step2 = RemoteHelper::new(
+        &keys.public_key().to_hex(),
+        "test-repo-incremental-batch",
+        Some(hex::encode(keys.secret_key().to_secret_bytes())),
+        None,
+        false,
+        config.clone(),
+    )
+    .unwrap();
+    step2.nostr.force_fetch_refs_success_for_test(
+        HashMap::from([
+            ("HEAD".to_string(), "ref: refs/heads/master".to_string()),
+            ("refs/heads/master".to_string(), master_sha.clone()),
+        ]),
+        Some(hex::encode(master_root.hash)),
+        master_root.key,
+    );
+    step2.queue_push("refs/heads/dev:refs/heads/dev").unwrap();
+    step2.queue_push("refs/tags/v-dev:refs/tags/v-dev").unwrap();
+    let _ = step2.execute_push().unwrap();
+    assert_eq!(
+        step2
+            .cached_root_build_attempts
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "incremental non-HEAD batch push over pack-only master must not trigger repair hydration"
+    );
+
+    let root2 = step2.storage.get_root_cid().unwrap().unwrap();
+    let (tree2, _) = step2.build_cached_fetch_tree().unwrap();
+    let pack2_cid = crate::runtime::block_on(tree2.resolve_path(&root2, ".git/objects/pack"))
+        .unwrap()
+        .unwrap()
+        .expect("incremental batch push must preserve and add pack checkpoints");
+    let pack2_names: Vec<String> = crate::runtime::block_on(tree2.list_directory(&pack2_cid))
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.name.ends_with(".pack"))
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(
+        pack2_names.len(),
+        step1_pack_count + 1,
+        "expected inherited master packs plus new incremental batch pack, got: {pack2_names:?}"
+    );
+    assert!(
+        crate::runtime::block_on(tree2.resolve_path(&root2, "master-only.txt"))
+            .unwrap()
+            .unwrap()
+            .is_some(),
+        "master working tree must remain intact after incremental batch push"
+    );
+}

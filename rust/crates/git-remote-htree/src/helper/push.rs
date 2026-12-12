@@ -629,6 +629,25 @@ async fn archive_hashes(
     walk_result
 }
 
+const GIT_BATCH_MAX_PACK_SIZE: &str = "16m";
+const UNTRACKED_OWNER_PROBE_MAX_BLOBS: usize = 16;
+const UNTRACKED_OWNER_PROBE_MAX_BYTES: usize = 256 * 1024;
+type PackCheckpointBundle = (BTreeMap<String, Vec<u8>>, HashSet<String>);
+
+fn untracked_owner_list_error(server: &str, uploaded: usize, total: usize) -> String {
+    if uploaded < total {
+        format!(
+            "owner list did not confirm any of the first {} uploaded blobs ({} required); {} accepted the uploads but does not appear to track ownership for your key (configure a Blossom write server that tracks your key in `blossom.write_servers` in ~/.hashtree/config.toml)",
+            uploaded, total, server
+        )
+    } else {
+        format!(
+            "owner list did not confirm any of the {} required blobs; {} accepted the uploads but does not appear to track ownership for your key (configure a Blossom write server that tracks your key in `blossom.write_servers` in ~/.hashtree/config.toml)",
+            total, server
+        )
+    }
+}
+
 async fn upload_archive_to_writer(
     store: &super::cached_store::CachedStore,
     hashes: &HashSet<[u8; 32]>,
@@ -643,8 +662,17 @@ async fn upload_archive_to_writer(
     let mut batch_supported = true;
     let mut window = Vec::new();
     let mut bytes = 0usize;
+    let mut probe_checked = false;
+    let mut uploaded_so_far = 0usize;
 
     const UPLOAD_READ_CHUNK: usize = 256;
+
+    let had_zero_confirmed_before = match &plan {
+        hashtree_blossom::OwnerUploadPlan::BatchChecked { unconfirmed }
+        | hashtree_blossom::OwnerUploadPlan::PagedList { unconfirmed, .. } => {
+            !hashes.is_empty() && unconfirmed.len() == hashes.len()
+        }
+    };
 
     match plan {
         hashtree_blossom::OwnerUploadPlan::BatchChecked { unconfirmed } => {
@@ -660,6 +688,7 @@ async fn upload_archive_to_writer(
                 .filter(|hash| force_upload || unconfirmed.contains(hash))
                 .collect();
             to_upload.sort_unstable();
+            let total_to_upload = to_upload.len();
             for chunk in to_upload.chunks(UPLOAD_READ_CHUNK) {
                 let blobs = store.get_many(chunk).await?;
                 for (&hash, blob) in chunk.iter().zip(blobs) {
@@ -671,11 +700,26 @@ async fn upload_archive_to_writer(
                     })?;
                     bytes = bytes.saturating_add(data.len());
                     window.push(PendingUpload { hash, data });
-                    if bytes >= PENDING_UPLOAD_FLUSH_BYTES
+                    let flush_for_probe = had_zero_confirmed_before
+                        && !probe_checked
+                        && (bytes >= UNTRACKED_OWNER_PROBE_MAX_BYTES
+                            || window.len() >= UNTRACKED_OWNER_PROBE_MAX_BLOBS);
+                    if flush_for_probe
+                        || bytes >= PENDING_UPLOAD_FLUSH_BYTES
                         || window.len() >= hashtree_blossom::BATCH_UPLOAD_MAX_BLOBS
                     {
+                        let batch = std::mem::take(&mut window);
+                        let batch_len = batch.len();
+                        let should_probe = had_zero_confirmed_before
+                            && !probe_checked
+                            && uploaded_so_far + batch_len < total_to_upload;
+                        let probe_hashes: HashSet<[u8; 32]> = if should_probe {
+                            batch.iter().map(|item| item.hash).collect()
+                        } else {
+                            HashSet::new()
+                        };
                         upload_window_to_writer(
-                            std::mem::take(&mut window),
+                            batch,
                             blossom,
                             server,
                             counters,
@@ -684,6 +728,23 @@ async fn upload_archive_to_writer(
                         )
                         .await?;
                         bytes = 0;
+                        uploaded_so_far += batch_len;
+                        if should_probe {
+                            probe_checked = true;
+                            let missing = blossom
+                                .unconfirmed_owners_on_server(server, &probe_hashes)
+                                .await?;
+                            if missing.len() == probe_hashes.len() {
+                                anyhow::bail!(
+                                    "{}",
+                                    untracked_owner_list_error(
+                                        server,
+                                        probe_hashes.len(),
+                                        hashes.len()
+                                    )
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -697,13 +758,25 @@ async fn upload_archive_to_writer(
             // ownership check still run for the entire tree.
             let mut sorted_hashes: Vec<[u8; 32]> = hashes.iter().copied().collect();
             sorted_hashes.sort_unstable();
+            let total_to_upload = sorted_hashes.len();
             for chunk in sorted_hashes.chunks(UPLOAD_READ_CHUNK) {
                 let blobs = store.get_many(chunk).await?;
                 for (&hash, blob) in chunk.iter().zip(blobs) {
                     if unconfirmed.contains(&hash) {
                         if new_claims == hashtree_blossom::OWNER_LIST_PAGE_SIZE {
+                            let batch = std::mem::take(&mut window);
+                            let batch_len = batch.len();
+                            let should_probe = had_zero_confirmed_before
+                                && !probe_checked
+                                && batch_len > 0
+                                && uploaded_so_far + batch_len < total_to_upload;
+                            let probe_hashes: HashSet<[u8; 32]> = if should_probe {
+                                batch.iter().map(|item| item.hash).collect()
+                            } else {
+                                HashSet::new()
+                            };
                             upload_window_to_writer(
-                                std::mem::take(&mut window),
+                                batch,
                                 blossom,
                                 server,
                                 counters,
@@ -712,6 +785,23 @@ async fn upload_archive_to_writer(
                             )
                             .await?;
                             bytes = 0;
+                            uploaded_so_far += batch_len;
+                            if should_probe {
+                                probe_checked = true;
+                                let missing = blossom
+                                    .unconfirmed_owners_on_server(server, &probe_hashes)
+                                    .await?;
+                                if missing.len() == probe_hashes.len() {
+                                    anyhow::bail!(
+                                        "{}",
+                                        untracked_owner_list_error(
+                                            server,
+                                            probe_hashes.len(),
+                                            hashes.len()
+                                        )
+                                    );
+                                }
+                            }
                             // BUD-02 can only page by timestamp. Separate a full wave
                             // of new owner claims from the next by one server second.
                             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -727,11 +817,26 @@ async fn upload_archive_to_writer(
                     })?;
                     bytes = bytes.saturating_add(data.len());
                     window.push(PendingUpload { hash, data });
-                    if bytes >= PENDING_UPLOAD_FLUSH_BYTES
+                    let flush_for_probe = had_zero_confirmed_before
+                        && !probe_checked
+                        && (bytes >= UNTRACKED_OWNER_PROBE_MAX_BYTES
+                            || window.len() >= UNTRACKED_OWNER_PROBE_MAX_BLOBS);
+                    if flush_for_probe
+                        || bytes >= PENDING_UPLOAD_FLUSH_BYTES
                         || window.len() >= hashtree_blossom::BATCH_UPLOAD_MAX_BLOBS
                     {
+                        let batch = std::mem::take(&mut window);
+                        let batch_len = batch.len();
+                        let should_probe = had_zero_confirmed_before
+                            && !probe_checked
+                            && uploaded_so_far + batch_len < total_to_upload;
+                        let probe_hashes: HashSet<[u8; 32]> = if should_probe {
+                            batch.iter().map(|item| item.hash).collect()
+                        } else {
+                            HashSet::new()
+                        };
                         upload_window_to_writer(
-                            std::mem::take(&mut window),
+                            batch,
                             blossom,
                             server,
                             counters,
@@ -740,6 +845,23 @@ async fn upload_archive_to_writer(
                         )
                         .await?;
                         bytes = 0;
+                        uploaded_so_far += batch_len;
+                        if should_probe {
+                            probe_checked = true;
+                            let missing = blossom
+                                .unconfirmed_owners_on_server(server, &probe_hashes)
+                                .await?;
+                            if missing.len() == probe_hashes.len() {
+                                anyhow::bail!(
+                                    "{}",
+                                    untracked_owner_list_error(
+                                        server,
+                                        probe_hashes.len(),
+                                        hashes.len()
+                                    )
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -755,11 +877,18 @@ async fn upload_archive_to_writer(
     )
     .await?;
     let missing = blossom.unconfirmed_owners_on_server(server, hashes).await?;
-    anyhow::ensure!(
-        missing.is_empty(),
-        "owner list did not confirm {} required blobs",
-        missing.len()
-    );
+    if !missing.is_empty() {
+        if had_zero_confirmed_before && missing.len() == hashes.len() {
+            anyhow::bail!(
+                "{}",
+                untracked_owner_list_error(server, hashes.len(), hashes.len())
+            );
+        }
+        anyhow::bail!(
+            "owner list did not confirm {} required blobs",
+            missing.len()
+        );
+    }
     if blossom.check_on_server(root_hash, server).await
         != hashtree_blossom::BlobAvailability::Present
     {
@@ -1028,13 +1157,17 @@ impl RemoteHelper {
     }
 
     fn find_existing_remote_delta_base(&self, sha: &str) -> Option<String> {
+        let default_branch = self.storage.default_branch().ok().flatten();
+        let mut default_tip = None;
         let mut heads = Vec::new();
         let mut other_refs = Vec::new();
         for (ref_name, ref_sha) in &self.remote_refs {
             if ref_sha == sha {
                 return Some(ref_sha.clone());
             }
-            if ref_name.starts_with("refs/heads/") {
+            if default_branch.as_deref() == Some(ref_name.as_str()) {
+                default_tip = Some(ref_sha.clone());
+            } else if ref_name.starts_with("refs/heads/") {
                 heads.push(ref_sha.clone());
             } else {
                 other_refs.push(ref_sha.clone());
@@ -1046,16 +1179,91 @@ impl RemoteHelper {
         other_refs.sort();
         other_refs.dedup();
 
-        let mut candidates = heads;
-        candidates.extend(other_refs);
-        for candidate in candidates {
-            match self.check_ancestor(&candidate, sha) {
-                AncestorCheck::Ancestor => return Some(candidate),
+        let mut candidates = Vec::new();
+        if let Some(tip) = default_tip {
+            candidates.push(tip);
+        }
+        for sha_cand in heads.into_iter().chain(other_refs) {
+            if !candidates.contains(&sha_cand) {
+                candidates.push(sha_cand);
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+
+        // First check if a remote ref is a direct ancestor (fast path for linear
+        // branches off HEAD or another remote branch).
+        for candidate in candidates.iter().take(64) {
+            match self.check_ancestor(candidate, sha) {
+                AncestorCheck::Ancestor => return Some(candidate.clone()),
                 AncestorCheck::NotAncestor | AncestorCheck::Unknown(_) => {}
             }
         }
 
-        None
+        // Otherwise find the closest merge-base with any locally available remote
+        // commit so forked release branches and tags only push & pack their delta
+        // past the fork point instead of re-listing/re-packing full history.
+        let target_commit = Self::peel_local_commit_tips(&[sha.to_string()])
+            .ok()?
+            .into_iter()
+            .next()?;
+        let peeled_remote = Self::peel_local_commit_tips(&candidates).ok()?;
+        if peeled_remote.is_empty() {
+            return None;
+        }
+        Self::find_best_merge_base(&target_commit, &peeled_remote)
+    }
+
+    fn find_best_merge_base(target_commit: &str, remote_commits: &[String]) -> Option<String> {
+        const CHUNK_SIZE: usize = 256;
+        let mut chunk_bases = Vec::new();
+        for chunk in remote_commits.chunks(CHUNK_SIZE) {
+            let mut cmd = Command::new("git");
+            cmd.arg("merge-base").arg(target_commit);
+            for commit in chunk {
+                cmd.arg(commit);
+            }
+            let Ok(output) = cmd.output() else {
+                continue;
+            };
+            if !output.status.success() {
+                continue;
+            }
+            if let Some(base) = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::trim)
+                .find(|line| Self::is_hex_object_id(line))
+            {
+                if base == target_commit {
+                    return Some(base.to_string());
+                }
+                chunk_bases.push(base.to_string());
+            }
+        }
+        chunk_bases.sort();
+        chunk_bases.dedup();
+        match chunk_bases.len() {
+            0 => None,
+            1 => chunk_bases.into_iter().next(),
+            _ => {
+                let mut cmd = Command::new("git");
+                cmd.arg("merge-base").arg(target_commit);
+                for base in &chunk_bases {
+                    cmd.arg(base);
+                }
+                let output = cmd.output().ok()?;
+                if !output.status.success() {
+                    return chunk_bases.into_iter().next();
+                }
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| Self::is_hex_object_id(line))
+                    .map(str::to_string)
+                    .or_else(|| chunk_bases.into_iter().next())
+            }
+        }
     }
 
     pub(super) fn repair_delta_tree_build(
@@ -1235,6 +1443,10 @@ impl RemoteHelper {
         let mut results = Vec::new();
         let mut pushed_refs: Vec<(String, String)> = Vec::new();
         let specs: Vec<_> = std::mem::take(&mut self.push_specs);
+        let initial_head_tip = self
+            .storage
+            .default_branch()?
+            .and_then(|branch| self.remote_refs.get(&branch).cloned());
 
         struct PendingRefUpdate {
             dst: String,
@@ -1243,6 +1455,7 @@ impl RemoteHelper {
             remote_tip: Option<String>,
         }
         let mut updates: Vec<PendingRefUpdate> = Vec::new();
+        let mut pending_deletes: Vec<(String, bool)> = Vec::new();
 
         for spec in specs {
             debug!(
@@ -1257,10 +1470,12 @@ impl RemoteHelper {
             };
 
             if sha.is_empty() {
+                let existed_remotely = self.remote_refs.contains_key(&spec.dst);
                 match self.storage.delete_ref(&spec.dst) {
-                    Ok(_) => {
+                    Ok(removed) => {
                         self.nostr.delete_ref(&self.repo_name, &spec.dst)?;
-                        results.push(format!("ok {}", spec.dst));
+                        self.remote_refs.remove(&spec.dst);
+                        pending_deletes.push((spec.dst, existed_remotely || removed));
                     }
                     Err(e) => results.push(push_error_status(&spec.dst, &e)),
                 }
@@ -1327,8 +1542,16 @@ impl RemoteHelper {
                 Ok(()) => {
                     results.push(format!("ok {}", u.dst));
                     pushed_refs.push((u.dst, u.sha));
+                    for (dst, _) in pending_deletes {
+                        results.push(format!("ok {}", dst));
+                    }
                 }
-                Err(e) => results.push(push_error_status(&u.dst, &e)),
+                Err(e) => {
+                    results.push(push_error_status(&u.dst, &e));
+                    for (dst, _) in pending_deletes {
+                        results.push(push_error_status(&dst, &e));
+                    }
+                }
             }
         } else if !updates.is_empty() {
             // Batch multi-ref pushes (`git push --all` / `--tags`) into a single
@@ -1343,10 +1566,36 @@ impl RemoteHelper {
                         results.push(format!("ok {}", u.dst));
                         pushed_refs.push((u.dst, u.sha));
                     }
+                    for (dst, _) in pending_deletes {
+                        results.push(format!("ok {}", dst));
+                    }
                 }
                 Err(e) => {
                     for u in updates {
                         results.push(push_error_status(&u.dst, &e));
+                    }
+                    for (dst, _) in pending_deletes {
+                        results.push(push_error_status(&dst, &e));
+                    }
+                }
+            }
+        } else if !pending_deletes.is_empty() {
+            let any_existed = pending_deletes.iter().any(|(_, existed)| *existed);
+            if !any_existed {
+                for (dst, _) in pending_deletes {
+                    results.push(format!("ok {}", dst));
+                }
+            } else {
+                match self.publish_ref_deletions(initial_head_tip.as_deref()) {
+                    Ok(()) => {
+                        for (dst, _) in pending_deletes {
+                            results.push(format!("ok {}", dst));
+                        }
+                    }
+                    Err(e) => {
+                        for (dst, _) in pending_deletes {
+                            results.push(push_error_status(&dst, &e));
+                        }
                     }
                 }
             }
@@ -1358,6 +1607,70 @@ impl RemoteHelper {
 
         results.push(String::new());
         Ok(Some(results))
+    }
+
+    fn publish_ref_deletions(&mut self, prev_head_tip: Option<&str>) -> Result<()> {
+        self.ensure_push_signing_key()?;
+
+        let mut head_changed = false;
+        if self.head_needs_target()? {
+            let remaining_refs = self.storage.list_refs()?;
+            let mut branches: Vec<(String, String)> = remaining_refs
+                .into_iter()
+                .filter(|(name, value)| {
+                    name.starts_with("refs/heads/") && !value.starts_with("ref: ")
+                })
+                .collect();
+            branches.sort_by(|a, b| a.0.cmp(&b.0));
+            let next_head = branches
+                .iter()
+                .find(|(name, _)| name == "refs/heads/main")
+                .or_else(|| {
+                    branches
+                        .iter()
+                        .find(|(name, _)| name == "refs/heads/master")
+                })
+                .or_else(|| branches.first())
+                .cloned();
+            if let Some((branch, tip)) = next_head {
+                self.storage.write_ref("HEAD", &Ref::Symbolic(branch))?;
+                head_changed = true;
+                if Self::commit_available_locally(&tip) {
+                    let mut needed = vec![tip.clone()];
+                    if let Ok(tree_objs) = Self::worktree_object_ids(&tip) {
+                        needed.extend(tree_objs);
+                    }
+                    let objects_with_content = self.read_git_objects_batch(&needed)?;
+                    Self::write_objects_to_local_store(&self.storage, objects_with_content)?;
+                }
+            }
+        }
+
+        let head_sha = match self.storage.default_branch()? {
+            Some(branch) => match self.storage.read_ref(&branch)? {
+                Some(Ref::Direct(oid)) => Some(oid.to_hex()),
+                _ => None,
+            },
+            None => None,
+        };
+        let has_remaining_refs = self.storage.list_refs()?.keys().any(|name| name != "HEAD");
+
+        let delta_base = if head_changed { None } else { prev_head_tip };
+        let root_cid = match self
+            .build_tree_with_cached_remote_root("Publishing ref deletions", delta_base)?
+        {
+            Some(cid) => cid,
+            None if !has_remaining_refs => {
+                self.build_tree_with_progress("Building empty repo tree")?
+            }
+            None => {
+                bail!(
+                    "cannot publish ref deletion without cached remote root; existing remote objects would be lost"
+                );
+            }
+        };
+
+        self.publish_built_root(root_cid, head_sha.as_deref().unwrap_or(""))
     }
 
     /// Load existing refs and objects from remote before pushing
@@ -1620,12 +1933,17 @@ impl RemoteHelper {
             return None;
         }
 
-        let local_root_commit = match self.git_root_commit_for_tip(sha) {
-            Ok(root_commit) => root_commit,
-            Err(err) => {
-                warn!("Could not determine root commit for NIP-34 euc: {}", err);
-                None
+        let has_valid_sha = Self::is_hex_object_id(sha);
+        let local_root_commit = if has_valid_sha {
+            match self.git_root_commit_for_tip(sha) {
+                Ok(root_commit) => root_commit,
+                Err(err) => {
+                    warn!("Could not determine root commit for NIP-34 euc: {}", err);
+                    None
+                }
             }
+        } else {
+            None
         };
 
         let fork_source = self.infer_htree_fork_source_repo();
@@ -1650,7 +1968,11 @@ impl RemoteHelper {
             Some(source) => (true, Some(source.canonical_url)),
             None => (false, None),
         };
-        let metadata = super::repo_metadata::extract_repo_metadata_for_commit(sha);
+        let metadata = if has_valid_sha {
+            super::repo_metadata::extract_repo_metadata_for_commit(sha)
+        } else {
+            Default::default()
+        };
 
         Some(RepoAnnouncementOptions {
             earliest_unique_commit,
@@ -1833,12 +2155,24 @@ impl RemoteHelper {
             let base_has_pack_checkpoint = self.cached_remote_root_pack_checkpoint_available();
             let rebuild_checkpoint_from_first_bucket =
                 delta_base.is_some() && !base_has_pack_checkpoint;
-            let mut checkpoint_covered = match self.prepare_git_pack_checkpoint_with_listed(
-                sha,
-                &objects,
-                delta_base.as_deref(),
-                rebuild_checkpoint_from_first_bucket,
-            ) {
+            let is_new_ref_delta =
+                remote_tip_sha.is_none() && delta_base.is_some() && base_has_pack_checkpoint;
+            let checkpoint_result = if is_new_ref_delta {
+                let base = delta_base.as_deref().expect("checked is_some");
+                self.prepare_git_pack_checkpoint_for_delta_revs(
+                    &[sha.to_string()],
+                    &[base.to_string()],
+                    &objects,
+                )
+            } else {
+                self.prepare_git_pack_checkpoint_with_listed(
+                    sha,
+                    &objects,
+                    delta_base.as_deref(),
+                    rebuild_checkpoint_from_first_bucket,
+                )
+            };
+            let mut checkpoint_covered = match checkpoint_result {
                 Ok(Some(covered)) => covered,
                 Ok(None) => HashSet::new(),
                 Err(err) => {
@@ -1880,6 +2214,17 @@ impl RemoteHelper {
                 // or a pack-checkpointed commit) can list zero objects even when
                 // worktree_sha == sha, so always ensure HEAD's commit object is present.
                 objects_to_import.push(worktree_sha.clone());
+            }
+            if delta_base.is_none()
+                && worktree_sha != sha
+                && Self::commit_available_locally(&worktree_sha)
+            {
+                // Building without a cached base root needs HEAD's tree and blobs
+                // even when this push only updated a non-HEAD branch (e.g. force push).
+                Self::extend_unique_objects(
+                    &mut objects_to_import,
+                    Self::worktree_object_ids(&worktree_sha)?,
+                );
             }
             if checkpoint_covered.is_empty() && !inherited_pack_covered.is_empty() {
                 self.storage
@@ -2060,6 +2405,7 @@ impl RemoteHelper {
             }
         }
 
+        let head_in_updates = head_branch.is_some();
         let head_sha = head_branch
             .as_ref()
             .map(|(_, sha)| sha.as_str())
@@ -2068,6 +2414,25 @@ impl RemoteHelper {
 
         let base_has_pack_checkpoint =
             can_merge_cached && self.cached_remote_root_pack_checkpoint_available();
+        let mut checkpoint_covered = match self.prepare_git_pack_checkpoint_for_batch(
+            head_sha,
+            head_in_updates,
+            prev_head_tip.as_deref(),
+            &include_shas,
+            &exclude_shas,
+            &objects,
+            base_has_pack_checkpoint,
+        ) {
+            Ok(Some(covered)) => covered,
+            Ok(None) => HashSet::new(),
+            Err(err) => {
+                warn!("Git batch pack checkpoint skipped: {}", err);
+                if self.is_slow() {
+                    eprintln!("  Warning: git pack checkpoint skipped: {}", err);
+                }
+                HashSet::new()
+            }
+        };
         let current_tree_trees = if base_has_pack_checkpoint {
             Some(Self::current_tree_tree_object_ids(head_sha)?)
         } else {
@@ -2078,11 +2443,16 @@ impl RemoteHelper {
         } else {
             HashSet::new()
         };
+        if !checkpoint_covered.is_empty() && !inherited_pack_covered.is_empty() {
+            self.storage
+                .add_pack_covered_objects(inherited_pack_covered.clone())?;
+            checkpoint_covered.extend(inherited_pack_covered.iter().cloned());
+        }
 
         let mut objects_to_import = self.select_objects_to_import_for_push_with_trees(
             head_sha,
             &objects,
-            &HashSet::new(),
+            &checkpoint_covered,
             base_has_pack_checkpoint,
             current_tree_trees.as_ref(),
         )?;
@@ -2094,12 +2464,31 @@ impl RemoteHelper {
             // so build_tree resolves the root working tree.
             objects_to_import.push(head_sha.to_string());
         }
-        if !inherited_pack_covered.is_empty() {
+        if !can_merge_cached
+            && !include_shas.iter().any(|sha| sha == head_sha)
+            && Self::commit_available_locally(head_sha)
+        {
+            // Building without a cached base root needs HEAD's tree and blobs
+            // even when this batch push only updated non-HEAD refs (e.g. force push).
+            Self::extend_unique_objects(
+                &mut objects_to_import,
+                Self::worktree_object_ids(head_sha)?,
+            );
+        }
+        if checkpoint_covered.is_empty() && !inherited_pack_covered.is_empty() {
             self.storage
                 .set_pack_checkpoint_files(BTreeMap::new(), inherited_pack_covered)?;
         }
 
-        eprintln!("  Reading objects...");
+        if checkpoint_covered.is_empty() {
+            eprintln!("  Reading objects...");
+        } else {
+            eprintln!(
+                "  Reading needed objects... {}/{} object(s)",
+                objects_to_import.len(),
+                objects.len()
+            );
+        }
         let objects_with_content = self.read_git_objects_batch(&objects_to_import)?;
         eprintln!("  Writing to local store...");
         Self::write_objects_to_local_store(&self.storage, objects_with_content)?;
@@ -2868,6 +3257,251 @@ impl RemoteHelper {
         bail!("failed to create unique private pack temp dir")
     }
 
+    fn worktree_object_ids(commit_sha: &str) -> Result<Vec<String>> {
+        let output = Command::new("git")
+            .args([
+                "rev-list",
+                "--objects",
+                "--no-object-names",
+                &format!("{commit_sha}^{{tree}}"),
+            ])
+            .output()
+            .context("run git rev-list for working tree objects")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            bail!(
+                "git rev-list failed while listing working tree objects for {}{}",
+                &commit_sha[..12.min(commit_sha.len())],
+                if stderr.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {stderr}")
+                }
+            );
+        }
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| Self::is_hex_object_id(line))
+            .map(str::to_string)
+            .collect())
+    }
+
+    fn extend_unique_objects(target: &mut Vec<String>, extra: Vec<String>) {
+        if extra.is_empty() {
+            return;
+        }
+        let mut seen: HashSet<String> = target.iter().cloned().collect();
+        for oid in extra {
+            if seen.insert(oid.clone()) {
+                target.push(oid);
+            }
+        }
+    }
+
+    fn build_delta_revs_pack(
+        include_tips: &[String],
+        exclude_tips: &[String],
+        listed_objects: &[String],
+        min_objects: usize,
+        underfull_min_objects: usize,
+        is_slow: bool,
+    ) -> Result<Option<PackCheckpointBundle>> {
+        if listed_objects.is_empty() || include_tips.is_empty() {
+            return Ok(None);
+        }
+        let meets_full = listed_objects.len() >= min_objects;
+        let meets_underfull =
+            underfull_min_objects > 0 && listed_objects.len() >= underfull_min_objects;
+        if !meets_full && !meets_underfull {
+            return Ok(None);
+        }
+
+        let pack_files = Self::generate_git_pack_checkpoints_for_revs(include_tips, exclude_tips)?;
+        if pack_files.is_empty() {
+            return Ok(None);
+        }
+        let covered_objects: HashSet<String> = listed_objects.iter().cloned().collect();
+        if !meets_full {
+            let total_bytes: usize = pack_files.values().map(Vec::len).sum();
+            let (worth_uploading, loose_bytes) =
+                Self::underfull_pack_checkpoint_is_worth_uploading(&covered_objects, total_bytes)?;
+            if !worth_uploading {
+                if is_slow {
+                    eprintln!(
+                        " skipped; git pack checkpoint is {} bytes versus {} bytes of loose Git content",
+                        total_bytes, loose_bytes
+                    );
+                }
+                return Ok(None);
+            }
+        }
+        Ok(Some((pack_files, covered_objects)))
+    }
+
+    fn prepare_git_pack_checkpoint_for_delta_revs(
+        &self,
+        include_tips: &[String],
+        exclude_tips: &[String],
+        listed_objects: &[String],
+    ) -> Result<Option<HashSet<String>>> {
+        self.storage
+            .set_pack_checkpoint_files(BTreeMap::new(), HashSet::new())?;
+        let min_objects = git_pack_checkpoint_min_objects();
+        if min_objects == 0 || listed_objects.is_empty() {
+            return Ok(None);
+        }
+        let underfull_min_objects = git_pack_checkpoint_underfull_min_objects();
+        let Some((pack_files, covered_objects)) = Self::build_delta_revs_pack(
+            include_tips,
+            exclude_tips,
+            listed_objects,
+            min_objects,
+            underfull_min_objects,
+            self.is_slow(),
+        )?
+        else {
+            return Ok(None);
+        };
+        let total_bytes: usize = pack_files.values().map(Vec::len).sum();
+        let file_count = pack_files.len();
+        self.storage
+            .set_pack_checkpoint_files(pack_files, covered_objects.clone())?;
+        if self.is_slow() {
+            eprintln!(
+                "  Built git pack checkpoint: {} files, {} bytes",
+                file_count, total_bytes
+            );
+        }
+        Ok(Some(covered_objects))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_git_pack_checkpoint_for_batch(
+        &self,
+        head_sha: &str,
+        head_in_updates: bool,
+        prev_head_tip: Option<&str>,
+        include_shas: &[String],
+        exclude_shas: &[String],
+        listed_objects: &[String],
+        base_has_pack_checkpoint: bool,
+    ) -> Result<Option<HashSet<String>>> {
+        self.storage
+            .set_pack_checkpoint_files(BTreeMap::new(), HashSet::new())?;
+        let min_objects = git_pack_checkpoint_min_objects();
+        if min_objects == 0 || listed_objects.is_empty() {
+            return Ok(None);
+        }
+        let underfull_min_objects = git_pack_checkpoint_underfull_min_objects();
+        let mut batch_pack_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut batch_covered_objects: HashSet<String> = HashSet::new();
+
+        if head_in_updates && Self::commit_available_locally(head_sha) {
+            let head_delta_base = if exclude_shas.is_empty() {
+                None
+            } else {
+                prev_head_tip
+            };
+            let rebuild_from_first_bucket = head_delta_base.is_some() && !base_has_pack_checkpoint;
+            let head_object_count = if head_delta_base.is_none() && !rebuild_from_first_bucket {
+                Self::reachable_git_object_count(head_sha)?
+            } else {
+                listed_objects.len()
+            };
+            if let Some(plan) = Self::plan_git_pack_checkpoint_with_listed(
+                head_sha,
+                head_object_count,
+                None,
+                head_delta_base,
+                min_objects,
+                underfull_min_objects,
+                rebuild_from_first_bucket,
+            )? {
+                if self.is_slow() {
+                    eprintln!("  Building git pack checkpoint...");
+                }
+                let mut head_packs = BTreeMap::new();
+                for pack in &plan.packs {
+                    let generated =
+                        Self::generate_git_pack_checkpoint(&pack.tip, pack.exclude_tip.as_deref())?;
+                    head_packs.extend(generated);
+                }
+                let keep_head_packs = if plan.require_byte_savings {
+                    let total_bytes: usize = head_packs.values().map(Vec::len).sum();
+                    Self::underfull_pack_checkpoint_is_worth_uploading(
+                        &plan.covered_objects,
+                        total_bytes,
+                    )?
+                    .0
+                } else {
+                    true
+                };
+                if keep_head_packs {
+                    batch_pack_files.extend(head_packs);
+                    batch_covered_objects.extend(plan.covered_objects);
+                }
+            }
+
+            let other_includes: Vec<String> = include_shas
+                .iter()
+                .filter(|sha| sha.as_str() != head_sha)
+                .cloned()
+                .collect();
+            if !other_includes.is_empty() {
+                let mut other_excludes = exclude_shas.to_vec();
+                if !other_excludes.iter().any(|sha| sha == head_sha) {
+                    other_excludes.push(head_sha.to_string());
+                }
+                let other_objects = self.list_objects_for_shas(&other_includes, &other_excludes)?;
+                if let Some((extra_packs, extra_covered)) = Self::build_delta_revs_pack(
+                    &other_includes,
+                    &other_excludes,
+                    &other_objects,
+                    min_objects,
+                    underfull_min_objects,
+                    self.is_slow(),
+                )? {
+                    batch_pack_files.extend(extra_packs);
+                    batch_covered_objects.extend(extra_covered);
+                }
+            }
+        }
+
+        // Handle non-HEAD batch pushes (e.g. release branch + tags on top of
+        // master), or small-HEAD multi-ref pushes where the combined object count
+        // crosses the checkpoint threshold even though neither side did alone.
+        if batch_pack_files.is_empty() {
+            if let Some((packs, covered)) = Self::build_delta_revs_pack(
+                include_shas,
+                exclude_shas,
+                listed_objects,
+                min_objects,
+                underfull_min_objects,
+                self.is_slow(),
+            )? {
+                batch_pack_files.extend(packs);
+                batch_covered_objects.extend(covered);
+            }
+        }
+
+        if batch_pack_files.is_empty() {
+            return Ok(None);
+        }
+
+        let total_bytes: usize = batch_pack_files.values().map(Vec::len).sum();
+        let file_count = batch_pack_files.len();
+        self.storage
+            .set_pack_checkpoint_files(batch_pack_files, batch_covered_objects.clone())?;
+        if self.is_slow() {
+            eprintln!(
+                "  Built git pack checkpoint: {} files, {} bytes",
+                file_count, total_bytes
+            );
+        }
+        Ok(Some(batch_covered_objects))
+    }
+
     pub(super) fn generate_git_pack_checkpoint(
         tip: &str,
         exclude_tip: Option<&str>,
@@ -2945,6 +3579,91 @@ impl RemoteHelper {
             idx_name,
             std::fs::read(&idx_path).with_context(|| format!("read {}", idx_path.display()))?,
         );
+        Ok(files)
+    }
+
+    pub(super) fn generate_git_pack_checkpoints_for_revs(
+        include_tips: &[String],
+        exclude_tips: &[String],
+    ) -> Result<BTreeMap<String, Vec<u8>>> {
+        if include_tips.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let temp_dir = Self::create_pack_temp_dir()?;
+        let pack_prefix = temp_dir.path().join("pack");
+        let pack_prefix_str = pack_prefix
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("temporary pack path is not valid UTF-8"))?;
+
+        let mut child = Command::new("git")
+            .args([
+                "pack-objects",
+                "--threads=1",
+                "--window=10",
+                "--depth=50",
+                "--compression=6",
+                "--no-reuse-delta",
+                "--no-reuse-object",
+                "--no-use-bitmap-index",
+                "--max-pack-size",
+                GIT_BATCH_MAX_PACK_SIZE,
+                "--revs",
+                pack_prefix_str,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("spawn git pack-objects for batch checkpoint")?;
+
+        {
+            let stdin = child
+                .stdin
+                .as_mut()
+                .context("open git pack-objects stdin")?;
+            for tip in include_tips {
+                writeln!(stdin, "{}", tip)?;
+            }
+            for exclude in exclude_tips {
+                writeln!(stdin, "^{}", exclude)?;
+            }
+        }
+
+        let output = child
+            .wait_with_output()
+            .context("wait for git pack-objects")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            bail!(
+                "git pack-objects failed{}",
+                if stderr.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {stderr}")
+                }
+            );
+        }
+
+        let mut files = BTreeMap::new();
+        for pack_hash in String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| Self::is_hex_object_id(line))
+        {
+            let pack_name = format!("pack-{}.pack", pack_hash);
+            let idx_name = format!("pack-{}.idx", pack_hash);
+            let pack_path = temp_dir.path().join(&pack_name);
+            let idx_path = temp_dir.path().join(&idx_name);
+            files.insert(
+                pack_name,
+                std::fs::read(&pack_path)
+                    .with_context(|| format!("read {}", pack_path.display()))?,
+            );
+            files.insert(
+                idx_name,
+                std::fs::read(&idx_path).with_context(|| format!("read {}", idx_path.display()))?,
+            );
+        }
         Ok(files)
     }
 

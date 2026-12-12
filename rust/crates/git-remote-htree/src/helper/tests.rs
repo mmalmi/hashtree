@@ -84,6 +84,7 @@ impl Store for TransientMissingStore {
 struct CountingBlossomState {
     claims: OwnerClaims,
     unretained_hash: Option<String>,
+    drop_all_claims: bool,
     blobs: HashMap<String, Vec<u8>>,
     get_requests: usize,
     batch_download_requests: usize,
@@ -413,7 +414,7 @@ async fn upload_blob(
     }
 
     let mut state = state.lock().expect("state lock");
-    if state.unretained_hash.as_ref() != Some(&computed_hash) {
+    if !state.drop_all_claims && state.unretained_hash.as_ref() != Some(&computed_hash) {
         state
             .claims
             .record(signed_author(&headers, "upload").as_deref(), &computed_hash);
@@ -592,7 +593,7 @@ async fn upload_blob_batch_binary(
                 .body(Body::empty())
                 .unwrap();
         }
-        if state.unretained_hash.as_ref() != Some(&expected_hash) {
+        if !state.drop_all_claims && state.unretained_hash.as_ref() != Some(&expected_hash) {
             state.claims.record(author.as_deref(), &expected_hash);
         }
         if state.blobs.insert(expected_hash.clone(), data).is_none() {
@@ -3963,4 +3964,51 @@ fn test_periodic_reporter_finishes_promptly_without_losing_cancel() {
         );
     })
     .unwrap();
+}
+
+#[test]
+fn test_untracked_blossom_writer_fails_fast_with_actionable_error() {
+    let _env_lock = ENV_LOCK.lock().expect("env lock");
+    let home = TempDir::new().expect("temp home");
+    let _home_guard = HomeGuard::set(home.path());
+    let server = CountingBlossomServer::new();
+    server.state.lock().unwrap().drop_all_claims = true;
+    write_test_config(home.path(), server.base_url(), false);
+
+    let mut config = Config::default();
+    config.nostr.relays = vec![];
+    config.blossom.read_servers = vec![server.base_url().to_string()];
+    config.blossom.write_servers = vec![server.base_url().to_string()];
+    config.blossom.upload_concurrency = 1;
+
+    let helper = create_signed_test_helper(config);
+    // Create > UNTRACKED_OWNER_PROBE_MAX_BLOBS (16) distinct files so uploading
+    // exercises the fail-fast probe after the initial small wave instead of
+    // uploading the entire tree to an untracked writer.
+    let total_files = 80;
+    let root = crate::runtime::block_on(async {
+        let store = helper.storage.store().clone();
+        let tree = hashtree_core::HashTree::new(hashtree_core::HashTreeConfig::new(store).public());
+        let mut entries = Vec::with_capacity(total_files);
+        for i in 0..total_files {
+            let content = format!("untracked-key-blob-{i:04}");
+            let (cid, size) = tree.put(content.as_bytes()).await?;
+            entries.push(
+                hashtree_core::DirEntry::from_cid(format!("f{i:04}.txt"), &cid).with_size(size),
+            );
+        }
+        tree.put_directory(entries).await
+    })
+    .unwrap()
+    .unwrap();
+
+    let result = helper.push_to_file_servers(&hex::encode(root.hash), root.key.as_ref());
+    assert!(result.succeeded.is_empty());
+    assert_eq!(result.failed, vec![server.base_url().to_string()]);
+    assert!(super::push::ensure_blossom_publish_ready(&result).is_err());
+    let uploaded_blobs = server.state.lock().unwrap().blobs.len();
+    assert!(
+        uploaded_blobs <= 16,
+        "should fail fast after initial 16-blob probe instead of uploading all {total_files} blobs (uploaded {uploaded_blobs})"
+    );
 }
