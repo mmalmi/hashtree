@@ -3124,6 +3124,64 @@ fn test_cli_parses_issue_and_pr_commands() {
         _ => panic!("expected pr comment"),
     }
 
+    match Cli::parse_from([
+        "htree",
+        "pr",
+        "merge",
+        "abcdef123456",
+        "--merge-commit",
+        "0123456789abcdef0123456789abcdef01234567",
+        "--reason",
+        "Applied on master",
+        "--json",
+    ])
+    .command
+    {
+        Commands::Pr {
+            command:
+                PrCommands::Merge {
+                    id,
+                    merge_commit,
+                    reason,
+                    json,
+                    ..
+                },
+        } => {
+            assert_eq!(id, "abcdef123456");
+            assert_eq!(
+                merge_commit.as_deref(),
+                Some("0123456789abcdef0123456789abcdef01234567")
+            );
+            assert_eq!(reason.as_deref(), Some("Applied on master"));
+            assert!(json);
+        }
+        _ => panic!("expected pr merge"),
+    }
+    assert!(matches!(
+        Cli::parse_from(["htree", "pr", "apply", "abcdef123456"]).command,
+        Commands::Pr {
+            command: PrCommands::Merge { .. }
+        }
+    ));
+    assert!(matches!(
+        Cli::parse_from(["htree", "pr", "close", "abcdef123456", "--reason", "Superseded"]).command,
+        Commands::Pr {
+            command: PrCommands::Close { .. }
+        }
+    ));
+    assert!(matches!(
+        Cli::parse_from(["htree", "pr", "reopen", "abcdef123456"]).command,
+        Commands::Pr {
+            command: PrCommands::Reopen { .. }
+        }
+    ));
+    assert!(matches!(
+        Cli::parse_from(["htree", "pr", "draft", "abcdef123456"]).command,
+        Commands::Pr {
+            command: PrCommands::Draft { .. }
+        }
+    ));
+
     match Cli::parse_from(["htree", "pr", "list", "--max-distance", "2"]).command {
         Commands::Pr {
             command: PrCommands::List {

@@ -2896,6 +2896,79 @@ fn run_command(
             } => {
                 super::issue::comment_pr(&id, &body, repo.as_deref(), &relays, json).await?;
             }
+            PrCommands::Merge {
+                id,
+                merge_commit,
+                reason,
+                repo,
+                relays,
+                json,
+            } => {
+                super::issue::set_pr_state(
+                    &id,
+                    git_remote_htree::nostr_client::PullRequestState::Applied,
+                    merge_commit.as_deref(),
+                    reason.as_deref(),
+                    repo.as_deref(),
+                    &relays,
+                    json,
+                )
+                .await?;
+            }
+            PrCommands::Close {
+                id,
+                reason,
+                repo,
+                relays,
+                json,
+            } => {
+                super::issue::set_pr_state(
+                    &id,
+                    git_remote_htree::nostr_client::PullRequestState::Closed,
+                    None,
+                    reason.as_deref(),
+                    repo.as_deref(),
+                    &relays,
+                    json,
+                )
+                .await?;
+            }
+            PrCommands::Reopen {
+                id,
+                reason,
+                repo,
+                relays,
+                json,
+            } => {
+                super::issue::set_pr_state(
+                    &id,
+                    git_remote_htree::nostr_client::PullRequestState::Open,
+                    None,
+                    reason.as_deref(),
+                    repo.as_deref(),
+                    &relays,
+                    json,
+                )
+                .await?;
+            }
+            PrCommands::Draft {
+                id,
+                reason,
+                repo,
+                relays,
+                json,
+            } => {
+                super::issue::set_pr_state(
+                    &id,
+                    git_remote_htree::nostr_client::PullRequestState::Draft,
+                    None,
+                    reason.as_deref(),
+                    repo.as_deref(),
+                    &relays,
+                    json,
+                )
+                .await?;
+            }
         }),
         Commands::Issue { command } => command_future!(match command {
             IssueCommands::List {

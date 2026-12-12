@@ -754,6 +754,74 @@ pub(crate) enum PrCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Mark a pull request as merged/applied (NIP-34 kind 1631)
+    #[command(alias = "apply", alias = "applied")]
+    Merge {
+        /// Event ID (nevent1..., note1..., hex ID, or hex prefix)
+        id: String,
+        /// Optional merged commit SHA (40-char hex, attached as NIP-34 merge-commit tag)
+        #[arg(long = "merge-commit", alias = "commit")]
+        merge_commit: Option<String>,
+        /// Optional merge note
+        #[arg(long)]
+        reason: Option<String>,
+        /// Target repository (optional for exact IDs; used to resolve hex prefixes)
+        repo: Option<String>,
+        /// Override Nostr relay URL(s) (repeatable)
+        #[arg(long = "relay")]
+        relays: Vec<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Close a pull request without merging (NIP-34 kind 1632)
+    Close {
+        /// Event ID (nevent1..., note1..., hex ID, or hex prefix)
+        id: String,
+        /// Optional closing reason
+        #[arg(long)]
+        reason: Option<String>,
+        /// Target repository (optional for exact IDs; used to resolve hex prefixes)
+        repo: Option<String>,
+        /// Override Nostr relay URL(s) (repeatable)
+        #[arg(long = "relay")]
+        relays: Vec<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reopen a closed or draft pull request (NIP-34 kind 1630)
+    Reopen {
+        /// Event ID (nevent1..., note1..., hex ID, or hex prefix)
+        id: String,
+        /// Optional reopen note
+        #[arg(long)]
+        reason: Option<String>,
+        /// Target repository (optional for exact IDs; used to resolve hex prefixes)
+        repo: Option<String>,
+        /// Override Nostr relay URL(s) (repeatable)
+        #[arg(long = "relay")]
+        relays: Vec<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mark a pull request as draft (NIP-34 kind 1633)
+    Draft {
+        /// Event ID (nevent1..., note1..., hex ID, or hex prefix)
+        id: String,
+        /// Optional draft note
+        #[arg(long)]
+        reason: Option<String>,
+        /// Target repository (optional for exact IDs; used to resolve hex prefixes)
+        repo: Option<String>,
+        /// Override Nostr relay URL(s) (repeatable)
+        #[arg(long = "relay")]
+        relays: Vec<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]

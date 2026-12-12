@@ -496,8 +496,49 @@ pub fn build_status_event(
     status_kind: u16,
     reason: &str,
 ) -> Result<Event> {
+    build_status_event_with_merge_commit(
+        keys,
+        target_event_id,
+        target_author_pubkey,
+        repo_address,
+        status_kind,
+        reason,
+        None,
+    )
+}
+
+/// Build a signed NIP-34 status event (kinds 1630–1633) with an optional `merge-commit` tag.
+pub fn build_status_event_with_merge_commit(
+    keys: &Keys,
+    target_event_id: &str,
+    target_author_pubkey: &str,
+    repo_address: Option<&str>,
+    status_kind: u16,
+    reason: &str,
+    merge_commit: Option<&str>,
+) -> Result<Event> {
+    let normalized_merge_commit = match merge_commit.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(commit) => {
+            if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+                anyhow::bail!(
+                    "Invalid merge commit '{}': expected a 40-character hex Git commit SHA",
+                    commit
+                );
+            }
+            Some(commit.to_ascii_lowercase())
+        }
+        None => None,
+    };
+
     let mut tags = vec![
-        Tag::custom(TagKind::custom("e"), vec![target_event_id.to_string()]),
+        Tag::custom(
+            TagKind::custom("e"),
+            vec![
+                target_event_id.to_string(),
+                String::new(),
+                "root".to_string(),
+            ],
+        ),
         Tag::custom(TagKind::custom("p"), vec![target_author_pubkey.to_string()]),
     ];
     if let Some(addr) = repo_address {
@@ -507,6 +548,9 @@ pub fn build_status_event(
                 tags.push(Tag::custom(TagKind::custom("p"), vec![owner]));
             }
         }
+    }
+    if let Some(commit) = normalized_merge_commit {
+        tags.push(Tag::custom(TagKind::custom("merge-commit"), vec![commit]));
     }
     EventBuilder::new(Kind::Custom(status_kind), reason)
         .tags(tags)
@@ -1222,6 +1266,46 @@ mod tests {
             .expect("PR detail must be found");
         assert_eq!(pr_detail.pr.subject.as_deref(), Some("Fix root lookup"));
         assert_eq!(pr_detail.content, "Fix body");
+        assert_eq!(pr_detail.pr.state, PullRequestState::Open);
+
+        let merge_commit = "0123456789abcdef0123456789abcdef01234567";
+        let applied_event = build_status_event_with_merge_commit(
+            &owner,
+            &pr_event.id.to_hex(),
+            &contributor.public_key().to_hex(),
+            Some(&format!("30617:{owner_hex}:hashtree")),
+            KIND_STATUS_APPLIED,
+            "Merged on master",
+            Some(merge_commit),
+        )
+        .unwrap();
+        assert!(applied_event.tags.iter().any(|t| {
+            let s = t.as_slice();
+            s.len() >= 4 && s[0] == "e" && s[1] == pr_event.id.to_hex() && s[3] == "root"
+        }));
+        assert!(applied_event.tags.iter().any(|t| {
+            let s = t.as_slice();
+            s.len() >= 2 && s[0] == "merge-commit" && s[1] == merge_commit
+        }));
+        assert!(build_status_event_with_merge_commit(
+            &owner,
+            &pr_event.id.to_hex(),
+            &contributor.public_key().to_hex(),
+            None,
+            KIND_STATUS_APPLIED,
+            "",
+            Some("not-a-sha"),
+        )
+        .is_err());
+
+        publish_event_to_relays(&relays, &applied_event)
+            .await
+            .unwrap();
+        let pr_detail_after = fetch_pr_detail(&relays, &pr_event.id.to_hex(), None)
+            .await
+            .unwrap()
+            .expect("PR detail must be found after merge");
+        assert_eq!(pr_detail_after.pr.state, PullRequestState::Applied);
 
         handle.abort();
     }

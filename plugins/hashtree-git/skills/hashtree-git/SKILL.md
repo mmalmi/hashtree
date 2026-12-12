@@ -15,9 +15,8 @@ optional daemon. A daemon is not required for basic Git operations.
    also get `htree user`, `htree pr`, and `htree issue`) using the
    [README quick start](https://raw.githubusercontent.com/mmalmi/hashtree/master/README.md),
    or `cargo install hashtree-cli` if a Rust build is appropriate. Install
-   [`ngit`](https://ngit.dev/install) as well if you need PR status updates
-   (`applied`/`close`/`reopen`), labels, kind `1617` patches, CI, or
-   `nostr://` (Grasp) repositories.
+   [`ngit`](https://ngit.dev/install) as well if you need labels, kind `1617`
+   patches, CI, or `nostr://` (Grasp) repositories.
 2. Use the identity the user intends. `htree user` generates a key if absent and
    shows public identities, with the default first. For an agent's independent
    profile, set `HTREE_CONFIG_DIR` and `HTREE_DATA_DIR` to persistent private
@@ -75,10 +74,10 @@ own fork (`htree://self/FORK_NAME`), and open a NIP-34 PR with `htree pr create`
 (pass `--clone-url htree://YOUR_NPUB/FORK_NAME` whenever the fork name differs
 from the target repo). Use `htree issue` (`list`, `view`, `create`, `comment`,
 `close`, `resolve`, `reopen`) and `htree pr` (`list`, `view`, `comment`,
-`create`) with `--json` or `--relay` to browse and manage NIP-34 issues and pull
-requests; use `ngit --repo nostr://OWNER_NPUB/REPO` (run `ngit --help` first)
-for PR status updates (`applied`, `close`, `reopen`, `draft`), labels, or kind
-`1617` patches. Forking does not grant writes to the original. Do not share
+`create`, `merge`/`apply`, `close`, `reopen`, `draft`) with `--json` or
+`--relay` to browse and manage NIP-34 issues and pull requests; use
+`ngit --repo nostr://OWNER_NPUB/REPO` (run `ngit --help` first) for labels or
+kind `1617` patches. Forking does not grant writes to the original. Do not share
 signing keys between agents or force-push over unexpected remote refs. Fetch by
 the author's public identity; do not use a `self` publish remote as an upstream
 to pull/rebase from.

@@ -15,6 +15,7 @@ pub const DEFAULT_WRITE_SERVERS: &[&str] = &["https://upload.iris.to"];
 
 /// Default nostr relays
 pub const DEFAULT_RELAYS: &[&str] = &[
+    "wss://relay.ditto.pub",
     "wss://temp.iris.to",
     "wss://nos.lol",
     "wss://relay.snort.social",

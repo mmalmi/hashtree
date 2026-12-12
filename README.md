@@ -27,9 +27,8 @@ sh /tmp/install-hashtree.sh
 ```
 
 Install **[`ngit`](https://ngit.dev/install)** (`cargo install ngit` or its
-installer) and run `ngit --help` when you also need NIP-34 PR status updates
-(`applied`/`close`/`reopen`/`draft`), labels, kind `1617` patches, CI, or
-`nostr://` (Grasp) repositories.
+installer) and run `ngit --help` when you also need labels, kind `1617`
+patches, CI, or `nostr://` (Grasp) repositories.
 
 ### 2. Identity
 
@@ -73,14 +72,15 @@ SELF_NPUB=$(htree user | awk 'NR==1 { print $1 }')
 htree pr create origin --title "Short title" --description "Details" \
   --branch <branch> --target-branch master --clone-url "htree://${SELF_NPUB}/<fork-repo>"
 
-# List, inspect, fetch, comment (pass --relay wss://... or NOSTR_RELAYS=... if needed)
+# List, inspect, fetch, comment, and update status (pass --relay wss://... or NOSTR_RELAYS=... if needed)
 htree pr list --json
 htree pr view <id|nevent> --json
 git fetch htree://<author-npub>/<fork-repo> <branch>
 htree pr comment <id|nevent> --body "Review feedback"
-htree issue list --json                     # also: view, create, comment, resolve, close, reopen
+htree pr merge <id|nevent> --merge-commit <sha>   # also: apply, close, reopen, draft
+htree issue list --json                           # also: view, create, comment, resolve, close, reopen
 
-# Full NIP-34 actions beyond htree (status applied/close/reopen, labels, kind 1617 patches)
+# NIP-34 extras beyond htree (labels, kind 1617 patches, nostr:// repos)
 ngit --repo "nostr://<owner-npub>/<repo>" pr list --json
 ```
 

@@ -169,6 +169,15 @@ impl PullRequestState {
             .and_then(Self::from_status_kind)
             .unwrap_or(PullRequestState::Open)
     }
+
+    pub fn to_status_kind(self) -> u16 {
+        match self {
+            PullRequestState::Open => KIND_STATUS_OPEN,
+            PullRequestState::Applied => KIND_STATUS_APPLIED,
+            PullRequestState::Closed => KIND_STATUS_CLOSED,
+            PullRequestState::Draft => KIND_STATUS_DRAFT,
+        }
+    }
 }
 
 /// Filter used when listing PRs.

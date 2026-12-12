@@ -2,13 +2,15 @@
 
 use anyhow::{Context, Result};
 use git_remote_htree::nostr_client::nip34::{
-    build_comment_event, build_issue_event, build_status_event, fetch_issue_detail, fetch_issues,
-    fetch_pr_detail, fetch_prs, parse_event_target, parse_repo_address, publish_event_to_relays,
-    resolve_prefix_id, EventTarget, IssueDetail, IssueListItem, IssueState, IssueStateFilter,
-    PullRequestDetail, ThreadComment, KIND_ISSUE,
+    build_comment_event, build_issue_event, build_status_event,
+    build_status_event_with_merge_commit, fetch_issue_detail, fetch_issues, fetch_pr_detail,
+    fetch_prs, parse_event_target, parse_repo_address, publish_event_to_relays, resolve_prefix_id,
+    EventTarget, IssueDetail, IssueListItem, IssueState, IssueStateFilter, PullRequestDetail,
+    ThreadComment, KIND_ISSUE,
 };
 use git_remote_htree::nostr_client::{
-    resolve_identity, PullRequestListItem, PullRequestStateFilter, KIND_PULL_REQUEST,
+    resolve_identity, PullRequestListItem, PullRequestState, PullRequestStateFilter,
+    KIND_PULL_REQUEST,
 };
 use nostr_sdk::prelude::*;
 use serde::Serialize;
@@ -911,6 +913,59 @@ pub(crate) async fn comment_pr(
     println!(
         "Comment added to PR {}",
         detail.pr.event_id.get(..12).unwrap_or(&detail.pr.event_id)
+    );
+    println!("  Event: {}", nevent);
+    Ok(())
+}
+
+/// Publish a NIP-34 status transition for a pull request (open / applied / closed / draft).
+pub(crate) async fn set_pr_state(
+    id: &str,
+    new_state: PullRequestState,
+    merge_commit: Option<&str>,
+    reason: Option<&str>,
+    repo: Option<&str>,
+    explicit_relays: &[String],
+    json: bool,
+) -> Result<()> {
+    let keys = load_self_keys()?;
+    let (event_id, relays, owner_pubkey) = resolve_pr_event_id(id, repo, explicit_relays).await?;
+    let Some(detail) = fetch_pr_detail(&relays, &event_id, owner_pubkey.as_deref()).await? else {
+        anyhow::bail!("Pull request '{}' not found on configured relays", id);
+    };
+
+    let event = build_status_event_with_merge_commit(
+        &keys,
+        &detail.pr.event_id,
+        &detail.pr.author_pubkey,
+        detail.repo_address.as_deref(),
+        new_state.to_status_kind(),
+        reason.unwrap_or(""),
+        merge_commit,
+    )?;
+    let confirmed = publish_event_to_relays(&relays, &event).await?;
+    let status_id = event.id.to_hex();
+    let nevent = encode_nevent(&status_id, &confirmed);
+
+    if json {
+        let mut payload = serde_json::json!({
+            "event_id": status_id,
+            "nevent": nevent,
+            "pr_id": detail.pr.event_id,
+            "state": new_state,
+            "confirmed_relays": confirmed,
+        });
+        if let Some(commit) = merge_commit.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["merge_commit"] = serde_json::json!(commit.to_ascii_lowercase());
+        }
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    println!(
+        "PR {} marked {}",
+        detail.pr.event_id.get(..12).unwrap_or(&detail.pr.event_id),
+        new_state.as_str()
     );
     println!("  Event: {}", nevent);
     Ok(())

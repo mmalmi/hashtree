@@ -735,3 +735,137 @@ fn test_pr_list_surfaces_fetch_failure_instead_of_empty_results() {
         "stderr missing fetch/connect failure message.\nstderr:\n{stderr}"
     );
 }
+
+#[test]
+fn test_pr_status_transitions_draft_close_reopen_and_merge() {
+    let fixture = setup_pr_list_fixture();
+    // Run `htree` as the repository owner so maintainer status transitions are trusted.
+    let target_nsec = fixture
+        .target_keys
+        .secret_key()
+        .to_bech32()
+        .expect("target nsec bech32");
+    write_keys_file(&fixture.config_dir, &target_nsec).expect("write owner keys file");
+
+    let pr_author = Keys::generate();
+    let pr_event = build_pr_event(
+        &pr_author,
+        &fixture.target_repo_address(),
+        "Lifecycle status PR",
+        "feat/lifecycle",
+        "master",
+        "1234567890abcdef1234567890abcdef12345678",
+        1_700_210_000,
+    );
+    fixture.publish(&pr_event);
+    let pr_id = pr_event.id.to_hex();
+    let pr_prefix = &pr_id[..12];
+
+    // 1. Mark draft
+    let draft_out = fixture.run_htree(&[
+        "pr",
+        "draft",
+        pr_prefix,
+        &fixture.target_repo_url(),
+        "--reason",
+        "WIP",
+        "--json",
+    ]);
+    assert!(
+        draft_out.status.success(),
+        "htree pr draft failed.\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&draft_out.stdout),
+        String::from_utf8_lossy(&draft_out.stderr)
+    );
+    let draft_json: Value = serde_json::from_slice(&draft_out.stdout).expect("draft json");
+    assert_eq!(draft_json["state"], "draft");
+    assert_eq!(draft_json["pr_id"], pr_id);
+
+    // Ensure distinct created_at timestamps for subsequent status transitions
+    std::thread::sleep(std::time::Duration::from_secs(1));
+
+    // 2. Close PR
+    let close_out = fixture.run_htree(&[
+        "pr",
+        "close",
+        pr_prefix,
+        &fixture.target_repo_url(),
+        "--reason",
+        "Closing temporarily",
+        "--json",
+    ]);
+    assert!(
+        close_out.status.success(),
+        "htree pr close failed.\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&close_out.stdout),
+        String::from_utf8_lossy(&close_out.stderr)
+    );
+    let close_json: Value = serde_json::from_slice(&close_out.stdout).expect("close json");
+    assert_eq!(close_json["state"], "closed");
+
+    let list_closed =
+        fixture.run_htree(&["pr", "list", &fixture.target_repo_url(), "--state", "closed"]);
+    assert!(list_closed.status.success());
+    assert!(
+        String::from_utf8_lossy(&list_closed.stdout).contains("Lifecycle status PR"),
+        "expected closed PR in --state closed list.\nstdout:\n{}",
+        String::from_utf8_lossy(&list_closed.stdout)
+    );
+
+    std::thread::sleep(std::time::Duration::from_secs(1));
+
+    // 3. Reopen PR
+    let reopen_out = fixture.run_htree(&["pr", "reopen", &pr_id, "--json"]);
+    assert!(
+        reopen_out.status.success(),
+        "htree pr reopen failed.\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&reopen_out.stdout),
+        String::from_utf8_lossy(&reopen_out.stderr)
+    );
+    let reopen_json: Value = serde_json::from_slice(&reopen_out.stdout).expect("reopen json");
+    assert_eq!(reopen_json["state"], "open");
+
+    std::thread::sleep(std::time::Duration::from_secs(1));
+
+    // 4. Merge (via `apply` alias) with --merge-commit
+    let merge_sha = "abcdef0123456789abcdef0123456789abcdef01";
+    let merge_out = fixture.run_htree(&[
+        "pr",
+        "apply",
+        pr_prefix,
+        &fixture.target_repo_url(),
+        "--merge-commit",
+        merge_sha,
+        "--reason",
+        "Merged onto master",
+        "--json",
+    ]);
+    assert!(
+        merge_out.status.success(),
+        "htree pr apply failed.\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&merge_out.stdout),
+        String::from_utf8_lossy(&merge_out.stderr)
+    );
+    let merge_json: Value = serde_json::from_slice(&merge_out.stdout).expect("merge json");
+    assert_eq!(merge_json["state"], "applied");
+    assert_eq!(merge_json["merge_commit"], merge_sha);
+
+    let list_applied = fixture.run_htree(&[
+        "pr",
+        "list",
+        &fixture.target_repo_url(),
+        "--state",
+        "applied",
+    ]);
+    assert!(list_applied.status.success());
+    assert!(
+        String::from_utf8_lossy(&list_applied.stdout).contains("Lifecycle status PR"),
+        "expected applied PR in --state applied list.\nstdout:\n{}",
+        String::from_utf8_lossy(&list_applied.stdout)
+    );
+
+    let view_out = fixture.run_htree(&["pr", "view", &pr_id, "--json"]);
+    assert!(view_out.status.success());
+    let view_json: Value = serde_json::from_slice(&view_out.stdout).expect("view json");
+    assert_eq!(view_json["state"], "applied");
+}
