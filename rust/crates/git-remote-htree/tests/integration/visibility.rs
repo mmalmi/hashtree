@@ -200,6 +200,12 @@ fn test_private_visibility_enforcement() {
         "Push should succeed: {stderr}"
     );
 
+    assert!(stderr.lines().any(|line| line
+        == format!(
+            "Published to: htree://{}/private-test#private",
+            test_env.npub
+        )));
+
     // 1. Author clone with #private succeeds.
     let clone_dir = TempDir::new().unwrap();
     let clone_path = clone_dir.path().join("cloned");
@@ -237,4 +243,99 @@ fn test_private_visibility_enforcement() {
         clone_failed,
         "Clone without #private should fail. Stderr: {clone_stderr}"
     );
+}
+
+/// A missing URL fragment is not permission to publish an existing restricted root.
+#[test]
+fn pushes_cannot_drop_restricted_visibility() {
+    if skip_if_no_binary() {
+        return;
+    }
+    let Some(server) = TestServer::new() else {
+        return;
+    };
+    for (fragment, tag) in [
+        ("private".to_owned(), "selfEncryptedKey"),
+        (format!("k={}", random_secret()), "encryptedKey"),
+    ] {
+        let relay = TestRelay::new();
+        let writer = server.writer_env(&relay.url());
+        let repo = create_test_repo();
+        let bare = "htree://self/restricted";
+        let restricted = format!("{bare}#{fragment}");
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .envs(writer.env())
+                .output()
+                .unwrap()
+        };
+        let push = git(&["push", &restricted, "master"]);
+        assert!(
+            push.status.success(),
+            "{}",
+            String::from_utf8_lossy(&push.stderr)
+        );
+        let published = || {
+            let mut ids = Vec::new();
+            for event in relay.stored_events() {
+                let kind = event["kind"].as_u64().unwrap();
+                assert!(
+                    !matches!(kind, 30617 | 30618),
+                    "unexpected public Git metadata"
+                );
+                if kind == 30064 {
+                    let tags = event["tags"].as_array().unwrap();
+                    assert!(tags.iter().any(|t| t[0] == tag), "lost {tag}");
+                    assert!(
+                        !tags.iter().any(|t| t[0] == "key"),
+                        "published plaintext key"
+                    );
+                    ids.push(event["id"].as_str().unwrap().to_owned());
+                }
+            }
+            ids.sort();
+            ids
+        };
+        let before = published();
+        assert_eq!(before.len(), 1);
+        assert!(git(&["commit", "--allow-empty", "-m", "private update"])
+            .status
+            .success());
+        for option in ["--no-force", "--force"] {
+            let attempt = git(&["push", option, bare, "master"]);
+            let stderr = String::from_utf8_lossy(&attempt.stderr);
+            assert_eq!(published(), before, "changed restricted root with {option}");
+            assert!(
+                !attempt.status.success() && stderr.contains("refusing to push"),
+                "{stderr}"
+            );
+        }
+        // force_upload skips the initial ref advertisement. The independent
+        // check at push time must still reject the missing fragment.
+        let config = writer.home_dir.join(".hashtree/config.toml");
+        let original = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            original.replace("[blossom]", "[blossom]\nforce_upload = true"),
+        )
+        .unwrap();
+        let forced = git(&["push", "--force", bare, "master"]);
+        assert!(!forced.status.success());
+        assert!(String::from_utf8_lossy(&forced.stderr).contains("refusing to push"));
+        assert_eq!(published(), before);
+        std::fs::write(config, original).unwrap();
+        let push = git(&["push", &restricted, "master"]);
+        assert!(
+            push.status.success(),
+            "{}",
+            String::from_utf8_lossy(&push.stderr)
+        );
+        assert_ne!(
+            published(),
+            before,
+            "matching URL must still update the root"
+        );
+    }
 }

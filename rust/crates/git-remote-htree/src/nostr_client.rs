@@ -382,6 +382,12 @@ pub(crate) struct RootNotObserved {
 #[error("Repository root observation incomplete: {0}")]
 pub(crate) struct RootObservationIncomplete(pub(crate) String);
 
+/// A protected root was observed but the caller cannot open it. Never treat
+/// this as an absent repository or allow a ref force-push to bypass it.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct RestrictedRootAccess(pub(crate) &'static str);
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum RootResolveSource {
     #[default]
@@ -975,25 +981,26 @@ impl NostrClient {
             .map(|t| t.as_slice()[1].to_string())
             .unwrap_or_else(|| event.content.to_string());
 
-        let (encryption_key, key_tag_name, self_encrypted_ciphertext) = event
+        // A public key tag must never hide a restricted marker, even a
+        // malformed one. Preserve the order of the protected tags themselves.
+        let key_tag = event
             .tags
             .iter()
-            .find_map(|t| {
-                let slice = t.as_slice();
-                if slice.len() < 2 {
-                    return None;
-                }
-                let tag_name = slice[0].as_str();
-                let tag_value = slice[1].to_string();
-                if tag_name == "selfEncryptedKey" {
-                    return Some((None, Some(tag_name.to_string()), Some(tag_value)));
-                }
-                if tag_name == "key" || tag_name == "encryptedKey" {
-                    return Some((Some(tag_value), Some(tag_name.to_string()), None));
-                }
-                None
+            .find(|tag| {
+                matches!(
+                    tag.as_slice()[0].as_str(),
+                    "selfEncryptedKey" | "encryptedKey"
+                )
             })
-            .unwrap_or((None, None, None));
+            .or_else(|| event.tags.iter().find(|tag| tag.as_slice()[0] == "key"));
+        let key_tag_name = key_tag.map(|tag| tag.as_slice()[0].clone());
+        let value = key_tag.and_then(|tag| tag.content()).map(str::to_owned);
+        let (encryption_key, self_encrypted_ciphertext) =
+            if key_tag_name.as_deref() == Some("selfEncryptedKey") {
+                (None, value)
+            } else {
+                (value, None)
+            };
         let key_id = event
             .tags
             .iter()
@@ -1304,16 +1311,6 @@ impl NostrClient {
     ) -> Result<ResolvedRoot> {
         let root_hash = root_data.root_hash;
 
-        if root_hash.is_empty() {
-            debug!("Empty root hash in event");
-            return Ok(ResolvedRoot {
-                root_hash: None,
-                encryption_key: None,
-                source: None,
-                author_blossom_servers,
-            });
-        }
-
         let encryption_key = root_data.encryption_key;
         let key_tag_name = root_data.key_tag_name;
         let self_encrypted_ciphertext = root_data.self_encrypted_ciphertext;
@@ -1322,52 +1319,38 @@ impl NostrClient {
         // Process encryption key based on tag type
         let unmasked_key = match key_tag_name.as_deref() {
             Some("encryptedKey") => {
-                // Link-visible: XOR the masked key with url_secret
-                if let (Some(masked), Some(secret)) = (encryption_key, self.url_secret) {
-                    Some(secret.unmask(&hex::decode(masked)?, root_data.key_id.as_deref())?)
-                } else {
-                    anyhow::bail!(
-                        "This repo is link-visible and requires a secret key.\n\
-                         Use: htree://.../{repo_name}#k=<secret>\n\
-                         Ask the repo owner for the full URL with the secret."
-                    );
-                }
+                let access = RestrictedRootAccess(
+                    "This repo is link-visible and requires the correct secret key. Use the original #k=<secret> URL.",
+                );
+                let secret = self.url_secret.context(access)?;
+                let invalid = RestrictedRootAccess(
+                    "Cannot open link-visible repo. Check the original #k=<secret> URL.",
+                );
+                let masked = encryption_key.context(invalid)?;
+                let bytes = hex::decode(masked).context(invalid)?;
+                Some(
+                    secret
+                        .unmask(&bytes, root_data.key_id.as_deref())
+                        .context(invalid)?,
+                )
             }
             Some("selfEncryptedKey") => {
-                // Private: only decrypt if #private is in the URL
                 if !self.is_private {
-                    anyhow::bail!(
-                        "This repo is private (author-only).\n\
-                         Use: htree://.../{repo_name}#private\n\
-                         Only the author can access this repo."
-                    );
+                    return Err(RestrictedRootAccess(
+                        "This repo is private (author-only). Use the repository URL ending in #private.",
+                    ).into());
                 }
-
-                // Decrypt with NIP-44 using our secret key
-                if let Some(keys) = &self.keys {
-                    if let Some(ciphertext) = self_encrypted_ciphertext {
-                        // Decrypt with NIP-44 (encrypted to self)
-                        let pubkey = keys.public_key();
-                        match nip44::decrypt(keys.secret_key(), &pubkey, &ciphertext) {
-                            Ok(key_hex) => Some(ObjectKey::from_hex(&key_hex)?),
-                            Err(e) => {
-                                anyhow::bail!(
-                                    "Failed to decrypt private repo: {}\n\
-                                     The repo may be corrupted or published with a different key.",
-                                    e
-                                );
-                            }
-                        }
-                    } else {
-                        anyhow::bail!("selfEncryptedKey tag has invalid format");
-                    }
-                } else {
-                    anyhow::bail!(
-                        "Cannot access this private repo.\n\
-                         Private repos can only be accessed by their author.\n\
-                         You don't have the secret key for this repo's owner."
-                    );
-                }
+                let keys = self.keys.as_ref().context(RestrictedRootAccess(
+                    "Cannot access this private repo without the owner's secret key.",
+                ))?;
+                let ciphertext = self_encrypted_ciphertext.context(RestrictedRootAccess(
+                    "Private repo has an invalid selfEncryptedKey tag.",
+                ))?;
+                let invalid =
+                    RestrictedRootAccess("Failed to decrypt private repo. Check the owner's key.");
+                let key_hex = nip44::decrypt(keys.secret_key(), &keys.public_key(), &ciphertext)
+                    .context(invalid)?;
+                Some(ObjectKey::from_hex(&key_hex).context(invalid)?)
             }
             Some("key") | None => {
                 // Public: use key directly
@@ -1384,6 +1367,16 @@ impl NostrClient {
                     .transpose()?
             }
         };
+
+        if root_hash.is_empty() {
+            debug!("Empty root hash in event");
+            return Ok(ResolvedRoot {
+                root_hash: None,
+                encryption_key: None,
+                source: None,
+                author_blossom_servers,
+            });
+        }
 
         info!(
             "Found root hash {} for {} (encrypted: {}, link_visible: {})",
@@ -1853,7 +1846,7 @@ impl NostrClient {
     ///   tags: [["d", repo_name], ["l", "hashtree"], ["hash", root_hash], ["key"|"encryptedKey", encryption_key]]
     ///   content: <merkle-root-hash>
     /// Returns: (npub URL, relay result with connected/failed details)
-    /// If is_private is true, uses "encryptedKey" tag (XOR masked); otherwise uses "key" tag (plaintext CHK)
+    /// Private roots use selfEncryptedKey, link-visible roots encryptedKey, and public roots key.
     pub fn publish_repo(
         &self,
         repo_name: &str,

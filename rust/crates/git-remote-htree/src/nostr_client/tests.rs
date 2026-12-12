@@ -1266,3 +1266,25 @@ fn test_latest_trusted_pr_status_kinds_ignores_newer_untrusted_status() {
         Some(KIND_STATUS_OPEN)
     );
 }
+
+#[test]
+fn restricted_markers_cannot_be_hidden_by_public_keys_or_an_empty_hash() {
+    let keys = Keys::generate();
+    let client = NostrClient::new(TEST_PUBKEY, None, None, false, &test_config()).unwrap();
+    for marker in ["selfEncryptedKey", "encryptedKey"] {
+        for protected in [
+            Tag::parse([marker]).unwrap(),
+            Tag::parse([marker, "broken"]).unwrap(),
+        ] {
+            let event = EventBuilder::new(Kind::Custom(30064), "")
+                .tags([Tag::parse(["key", &"11".repeat(32)]).unwrap(), protected])
+                .sign_with_keys(&keys)
+                .unwrap();
+            let data = NostrClient::parse_root_event_data_from_event(&event);
+            let error = client
+                .finish_resolved_root("repo", data, vec![])
+                .unwrap_err();
+            assert!(error.is::<RestrictedRootAccess>());
+        }
+    }
+}

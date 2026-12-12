@@ -84,8 +84,12 @@ fn incomplete_observation_is_not_a_visibility_change() {
         assert!(!super::super::push::is_visibility_access_error(
             &incomplete.context(format!("private source: {message}"))
         ));
-        assert!(super::super::push::is_visibility_access_error(
+        assert!(!super::super::push::is_visibility_access_error(
             &anyhow::anyhow!(message.to_owned())
+        ));
+        let restricted: anyhow::Error = crate::nostr_client::RestrictedRootAccess(message).into();
+        assert!(super::super::push::is_visibility_access_error(
+            &restricted.context("lookup failed")
         ));
     }
 }

@@ -480,6 +480,10 @@ impl RemoteHelper {
             Err(err) if rebuild => {
                 return Err(err).context("local rebuild requires readable existing refs")
             }
+            // Do not lose evidence of a protected root if a second lookup is quiet.
+            Err(err) if for_push && push::is_visibility_access_error(&err) => {
+                return Err(err).context("refusing to push over a restricted repository");
+            }
             Err(err) if for_push && Self::is_repo_unobserved_error(&err) => {
                 debug!(
                     "No repository root observed during push ref advertisement; treating as empty"
@@ -492,6 +496,10 @@ impl RemoteHelper {
                     match self.reupload_cached_remote_root_after_missing_download(&message) {
                         Ok(true) => match self.nostr.fetch_refs(&self.repo_name) {
                             Ok(refs) => refs,
+                            Err(err) if push::is_visibility_access_error(&err) => {
+                                return Err(err)
+                                    .context("refusing to push over a restricted repository");
+                            }
                             Err(retry_err) => {
                                 message = retry_err.to_string();
                                 warn!(

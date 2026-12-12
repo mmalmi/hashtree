@@ -50,6 +50,11 @@ git remote add origin htree://self/myrepo#private
 git push origin main
 ```
 
+Keep `#private` or the original `#k=<secret>` on every push to a restricted
+repository. If the helper observes a restricted root it cannot open, the push
+stops, including with `--force` or `force_upload`. Always check the remote URL
+before pushing. A relay may not return an existing root.
+
 When a push updates a ref, configure at least one Blossom write server that keeps
 blobs for your signing identity and supports the authenticated BUD-02 owner
 list. The helper checks that one server has retained the entire reachable

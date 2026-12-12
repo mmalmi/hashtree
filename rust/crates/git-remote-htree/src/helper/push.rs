@@ -44,13 +44,7 @@ pub(super) fn push_error_status(dst: &str, error: &impl std::fmt::Display) -> St
 }
 
 pub(super) fn is_visibility_access_error(error: &anyhow::Error) -> bool {
-    let message = error.to_string();
-    error
-        .downcast_ref::<crate::nostr_client::RootObservationIncomplete>()
-        .is_none()
-        && (message.contains("link-visible")
-            || message.contains("private")
-            || message.contains("secret key"))
+    error.is::<crate::nostr_client::RestrictedRootAccess>()
 }
 
 fn symbolic_head_target_is_deleted(
@@ -1399,13 +1393,16 @@ impl RemoteHelper {
             loaded?;
         } else if let Err(e) = loaded {
             let err_str = e.to_string();
-            let is_access_error = is_visibility_access_error(&e);
             let is_likely_new_repo =
                 err_str.contains("No root hash") || Self::is_repo_unobserved_error(&e);
 
-            if is_access_error {
-                debug!("Cannot access existing repo (visibility change): {}", e);
-            } else if has_force_push {
+            if is_visibility_access_error(&e) {
+                return Err(e).context("refusing to push over a restricted repository");
+            }
+            if has_force_push && e.is::<crate::nostr_client::RootObservationIncomplete>() {
+                return Err(e).context("refusing to force push with unknown repository visibility");
+            }
+            if has_force_push {
                 eprintln!("  Warning: Could not load existing remote state: {}", e);
                 eprintln!("  Proceeding with force push (may overwrite other branches)");
             } else if is_likely_new_repo {
@@ -2592,6 +2589,8 @@ impl RemoteHelper {
 
         let full_url = if let Some(secret) = self.url_secret {
             crate::keyed_clone_url(&npub_url, secret)
+        } else if self.is_private {
+            format!("{npub_url}#private")
         } else {
             npub_url.clone()
         };
