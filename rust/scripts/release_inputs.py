@@ -105,8 +105,9 @@ def configure_macos(sdk):
     require(run(["xcodebuild", "-version"], env=environment) == expected, "Xcode version changed")
     require(run(["xcrun", "--sdk", "macosx", "--show-sdk-version"], env=environment) == sdk["sdk_version"],
             "macOS SDK version changed")
-    require(run(["sw_vers", "-productVersion"]) == sdk["macos_version"], "macOS runner version changed")
-    require(run(["sw_vers", "-buildVersion"]) == sdk["macos_build"], "macOS runner build changed")
+    version = run(["sw_vers", "-productVersion"])
+    build = run(["sw_vers", "-buildVersion"])
+    require(sdk["macos_builds"].get(version) == build, "Unrecognized macOS runner version and build")
     export_environment({"DEVELOPER_DIR": str(developer)})
 
 

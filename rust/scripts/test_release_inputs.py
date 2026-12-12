@@ -39,6 +39,21 @@ def archive_bytes(members):
 
 
 class ReleaseInputsTests(unittest.TestCase):
+    def test_macos_runner_versions_require_the_matching_build(self):
+        manifest = Path(__file__).resolve().parents[1] / "release-inputs.json"
+        native = json.loads(manifest.read_text())["native"]
+        for target in ("x86_64-apple-darwin", "aarch64-apple-darwin"):
+            sdk = native[target]["sdk"]
+            for version, build in (("15.8.2", "24H232"), ("15.8.3", "24H241")):
+                with self.subTest(target=target, version=version), patch.object(Path, "is_dir", return_value=True), \
+                        patch.object(release_inputs, "run") as run, patch.object(release_inputs, "export_environment"):
+                    tools = ["Xcode 16.4\nBuild version 16F6", "15.5"]
+                    run.side_effect = tools + [version, build]
+                    release_inputs.configure_macos(sdk)
+                    run.side_effect = tools + [version, "24H241" if build == "24H232" else "24H232"]
+                    with self.assertRaisesRegex(ValueError, "macOS runner"):
+                        release_inputs.configure_macos(sdk)
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="release-inputs-test-")
         self.addCleanup(self.directory.cleanup)
@@ -244,7 +259,7 @@ class WindowsEnvironmentProfileTests(unittest.TestCase):
         manifest = Path(__file__).resolve().parents[1] / "release-inputs.json"
         sdk = json.loads(manifest.read_text())["native"]["x86_64-pc-windows-msvc"]["sdk"]
         profiles = sdk["profiles"]
-        for image in ("20261112.366.7", "20261116.370.1", "20261123.376.1", "20261129.381.1"):
+        for image in ("20261112.366.7", "20261116.370.1", "20261123.376.1", "20261129.381.1", "20261207.389.1"):
             self.assertIn({
                 "image_version": image,
                 "visual_studio_version": "17.14.37906.3",
