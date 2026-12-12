@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.5.25 - 2026-12-12
+
+- **Git remote helper packing, deletions, worktree preservation, and Blossom diagnostics (`git-remote-htree 0.4.17`, `hashtree-cli 0.5.25`, `hashtree-embedded 0.4.18`, `hashtree-embedded-ffi 0.3.15`):** Preserve the base working tree and `.git/index` in O(1) when `HEAD` is unchanged over pack-only bases (avoiding `ObjectNotFound` repair hydrations) and import `HEAD`'s tree/blobs on uncached/force non-HEAD pushes; publish updated repository roots on deletion-only pushes (re-pointing `HEAD` if its target branch is deleted) instead of reporting `[deleted]` without publishing; use `git merge-base` for forked branch/tag delta pushes and build self-contained `<= 16 MiB` pack checkpoints across both single-ref fork pushes and multi-ref batch pushes; fail fast after the initial ≤16-blob / ≤256 KiB upload wave with an actionable `blossom.write_servers` message when a Blossom writer does not track ownership for the caller's key.
+
 ## 0.5.24 - 2026-12-12
 
 - **NIP-34 pull request status commands and default relay parity (`hashtree-cli 0.5.24`, `git-remote-htree 0.4.16`, `hashtree-config 0.2.88`):** Add `htree pr merge` (aliases `apply`/`applied`, optional `--merge-commit <sha>`), `htree pr close`, `htree pr reopen`, and `htree pr draft` publishing NIP-34 status events (kinds `1630`–`1633`) with `"root"` markers; add `wss://relay.ditto.pub` to `DEFAULT_RELAYS` to match TypeScript and Iris Git defaults; update quick-start docs and agent skill instructions.
