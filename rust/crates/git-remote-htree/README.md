@@ -116,10 +116,10 @@ git config htree.announce false   # Never publish kind: 30617 (or HTREE_ANNOUNCE
 git config htree.announce true    # Non-destructively merge htree:// into an existing 30617
 ```
 
-When adding a new `htree://` URL as an `--additional-clone` in `ngit`, push once
-directly (`git push htree://self/<repo> <branch>`) so `git ls-remote` observes
-the initial root; subsequent pushes to the `nostr://` remote update GRASP,
-mirrors, and `htree://` together without clobbering `kind: 30617`.
+When an `htree://` URL is added as an `--additional-clone` in `ngit`, `git push`
+and `ngit sync` on the `nostr://` remote update GRASP, mirrors, and `htree://`
+together (including bootstrapping a newly-announced `htree://` target on the
+first push) without clobbering `kind: 30617`.
 
 ## Performance Tuning
 

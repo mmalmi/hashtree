@@ -2083,7 +2083,7 @@ impl RemoteHelper {
         }
     }
 
-    fn has_external_nostr_repo_management(&self) -> bool {
+    pub(super) fn has_external_nostr_repo_management(&self) -> bool {
         if let Ok(output) = Command::new("git")
             .args(["config", "--get", "nostr.repo"])
             .output()

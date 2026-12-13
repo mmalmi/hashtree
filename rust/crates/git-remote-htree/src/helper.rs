@@ -490,6 +490,20 @@ impl RemoteHelper {
                 );
                 HashMap::new()
             }
+            Err(err)
+                if !for_push
+                    && !self.is_private
+                    && self.url_secret.is_none()
+                    && Self::is_repo_unobserved_error(&err)
+                    && ((self.nostr.can_sign() && self.has_external_nostr_repo_management())
+                        || self.nostr.has_announced_htree_clone(&self.repo_name)) =>
+            {
+                debug!(
+                    "No repository root observed for announced/ngit-managed repo '{}'; treating as empty",
+                    self.repo_name
+                );
+                HashMap::new()
+            }
             Err(err) if for_push => {
                 let mut message = err.to_string();
                 if Self::is_missing_root_download_error(&message) {

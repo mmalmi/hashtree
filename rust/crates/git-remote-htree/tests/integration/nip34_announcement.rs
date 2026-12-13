@@ -760,7 +760,26 @@ fn test_ngit_single_push_updates_mirror_and_htree_without_clobbering_30617() {
         .expect("30617 id")
         .to_string();
 
-    // 3. Push via git to the nostr:// remote created by ngit.
+    // 3. Verify unannounced repo names still fail `git ls-remote`, while the announced
+    // (never-pushed) htree:// target succeeds with empty refs so ngit can bootstrap it directly.
+    let typo_ls = run_git(
+        &[
+            "ls-remote",
+            &format!("htree://{}/never-announced-typo", test_env.npub),
+        ],
+        mirror_dir.path(),
+        &env_vars,
+    );
+    assert!(
+        !typo_ls.status.success(),
+        "unannounced repo name must still fail git ls-remote"
+    );
+    assert!(
+        String::from_utf8_lossy(&typo_ls.stderr).contains("No repository root observed"),
+        "expected No repository root observed on typo, got:\n{}",
+        String::from_utf8_lossy(&typo_ls.stderr)
+    );
+
     // Pass nsec via git config nostr.nsec so git-remote-nostr signs 30618 non-interactively.
     assert_git_success(
         &["config", "nostr.nsec", "<nsec>"],
@@ -771,20 +790,29 @@ fn test_ngit_single_push_updates_mirror_and_htree_without_clobbering_30617() {
         ),
     );
 
-    // Seed htree once so `git ls-remote htree://...` observes the initial repository root
-    // (also verifies direct push alongside ngit's nostr:// remote does not clobber 30617).
-    assert_git_success(
-        &["push", &htree_clone_url, "master"],
-        &run_git(
-            &["push", &htree_clone_url, "master"],
-            repo.path(),
-            &env_vars,
-        ),
+    // Bootstrap the brand-new, never-pushed htree:// target directly via `ngit sync` (zero manual seed push!).
+    let sync_out = run_ngit(&[
+        "--nsec",
+        &test_env.nsec,
+        "--repo-relay-only",
+        "sync",
+        "--json",
+    ]);
+    assert!(
+        sync_out.status.success(),
+        "ngit sync failed to bootstrap brand-new htree:// target:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&sync_out.stdout),
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+    assert_eq!(
+        events_of_kind_and_d(&relay, KIND_HASHTREE_ROOT as u64, repo_name).len(),
+        1,
+        "ngit sync should bootstrap kind:30064 on a brand-new htree:// target without manual seeding"
     );
     assert_eq!(
         events_of_kind_and_d(&relay, KIND_REPO_ANNOUNCEMENT as u64, repo_name).len(),
         announcements_before_push.len(),
-        "direct htree push in an ngit repo must not clobber ngit's kind:30617"
+        "ngit sync invoking git-remote-htree must not clobber ngit's kind:30617"
     );
 
     // Make a new commit and push ONCE via ngit's nostr:// remote — should update BOTH
@@ -818,7 +846,7 @@ fn test_ngit_single_push_updates_mirror_and_htree_without_clobbering_30617() {
         !states.is_empty(),
         "ngit should have published a kind:30618 state event"
     );
-    // (b) kind:30064 hashtree root published by git-remote-htree (initial seed + ngit push)
+    // (b) kind:30064 hashtree root published by git-remote-htree (ngit sync bootstrap + ngit push)
     let roots = events_of_kind_and_d(&relay, KIND_HASHTREE_ROOT as u64, repo_name);
     assert_eq!(
         roots.len(),

@@ -72,11 +72,11 @@ pub use nip34::{
 };
 use repo_metadata::{
     append_repo_discovery_labels, build_git_repo_list_filter, build_relay_list_filter,
-    build_repo_announcement_filter, build_repo_event_filter, existing_has_external_clone_urls,
-    existing_relays, extract_nip65_write_relays, extract_repo_announcement_euc,
-    has_non_local_relay, is_matching_repo_announcement, latest_repo_event_created_at,
-    latest_trusted_pr_status_kinds, list_git_repo_announcements, merge_clone_urls,
-    merge_publish_relay_urls, merge_relay_urls, next_replaceable_created_at,
+    build_repo_announcement_filter, build_repo_event_filter, existing_clone_urls,
+    existing_has_external_clone_urls, existing_relays, extract_nip65_write_relays,
+    extract_repo_announcement_euc, has_non_local_relay, is_matching_repo_announcement,
+    latest_repo_event_created_at, latest_trusted_pr_status_kinds, list_git_repo_announcements,
+    merge_clone_urls, merge_publish_relay_urls, merge_relay_urls, next_replaceable_created_at,
     normalize_relay_url_key, pick_latest_event, pick_latest_repo_event,
     repo_announcement_matches_existing, resolve_repo_announcement_options,
     validate_repo_publish_relays,
@@ -2513,6 +2513,77 @@ impl NostrClient {
             confirmed.len()
         );
         Ok(())
+    }
+
+    /// Check whether the author already announced this repository in a NIP-34 (`kind: 30617`)
+    /// event listing `htree://<npub>/<repo_name>` in its `clone` tag.
+    ///
+    /// Used so `git ls-remote` / `ngit` can bootstrap a newly-announced but not-yet-pushed
+    /// `htree://` repository as an empty repository without weakening missing-repo errors
+    /// for unannounced names.
+    pub fn has_announced_htree_clone(&self, repo_name: &str) -> bool {
+        if self.local_daemon_only || self.relays.is_empty() {
+            return false;
+        }
+        block_on_result(self.has_announced_htree_clone_async(repo_name)).unwrap_or(false)
+    }
+
+    async fn has_announced_htree_clone_async(&self, repo_name: &str) -> Result<bool> {
+        const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+        const MAX_EXTRA_RELAYS: usize = 8;
+
+        let author = PublicKey::from_hex(&self.pubkey)
+            .map_err(|e| anyhow::anyhow!("Invalid repo author pubkey: {}", e))?;
+        let expected_clone_url = format!("htree://{}/{repo_name}", self.npub());
+        let announcement_filter = build_repo_announcement_filter(author, repo_name);
+        let relay_list_filter = build_relay_list_filter(author);
+
+        let initial_report = nip34::query_relays_with_status(
+            &self.relays,
+            vec![announcement_filter.clone(), relay_list_filter],
+            LOOKUP_TIMEOUT,
+        )
+        .await;
+
+        let mut queried_relay_keys: std::collections::HashSet<String> = self
+            .relays
+            .iter()
+            .map(|relay| normalize_relay_url_key(relay))
+            .collect();
+        let mut announcements_by_id: HashMap<EventId, Event> = initial_report
+            .events
+            .iter()
+            .filter(|event| is_matching_repo_announcement(event, author, repo_name))
+            .map(|event| (event.id, event.clone()))
+            .collect();
+
+        let extra_nip65_relays: Vec<String> =
+            extract_nip65_write_relays(&initial_report.events, author)
+                .into_iter()
+                .filter(|relay| queried_relay_keys.insert(normalize_relay_url_key(relay)))
+                .take(MAX_EXTRA_RELAYS)
+                .collect();
+
+        if !extra_nip65_relays.is_empty() {
+            let nip65_report = nip34::query_relays_with_status(
+                &extra_nip65_relays,
+                vec![announcement_filter],
+                LOOKUP_TIMEOUT,
+            )
+            .await;
+            for event in nip65_report.events {
+                if is_matching_repo_announcement(&event, author, repo_name) {
+                    announcements_by_id.insert(event.id, event);
+                }
+            }
+        }
+
+        let Some(latest) = pick_latest_event(announcements_by_id.values()) else {
+            return Ok(false);
+        };
+        Ok(existing_clone_urls(latest)
+            .iter()
+            .any(|url| url == &expected_clone_url))
     }
 
     pub fn fetch_repo_announcement_euc(
