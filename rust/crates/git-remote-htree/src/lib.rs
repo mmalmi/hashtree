@@ -48,7 +48,7 @@ mod runtime;
 
 use hashtree_config::Config;
 use helper::RemoteHelper;
-use nostr_client::resolve_identity;
+use nostr_client::{load_key_lists, resolve_identity};
 
 fn htree_binary_available() -> bool {
     let Some(path) = std::env::var_os("PATH") else {
@@ -338,14 +338,41 @@ fn run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn missing_project_publisher_error() -> anyhow::Error {
+    let mut keys = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in load_key_lists().keys_file_entries {
+        if entry.secret_hex.is_none() || !seen.insert(entry.pubkey_hex.clone()) {
+            continue;
+        }
+        let npub = nostr_sdk::PublicKey::from_hex(&entry.pubkey_hex)
+            .ok()
+            .and_then(|pk| pk.to_bech32().ok())
+            .unwrap_or(entry.pubkey_hex);
+        let label = match entry.petname.as_deref().filter(|alias| !alias.is_empty()) {
+            Some(alias) => format!("  {npub} ({alias})"),
+            None => format!("  {npub}"),
+        };
+        keys.push(label);
+    }
+    if keys.is_empty() {
+        anyhow::anyhow!(
+            "No local publisher configured. Set `git config htree.publisher <npub1...>` (run `htree user` to see or create your local identity)."
+        )
+    } else {
+        anyhow::anyhow!(
+            "No local publisher configured. Set one with:\n  git config htree.publisher <npub1...>\n\nAvailable local signing keys (~/.hashtree/keys):\n{}",
+            keys.join("\n")
+        )
+    }
+}
+
 fn resolve_target_identity(identifier: &str) -> Result<(String, Option<String>)> {
     if identifier == "project" {
         if let Some(pubkey_hex) = helper::repo_metadata::read_git_config_publisher()? {
             return resolve_identity(&pubkey_hex);
         }
-        return resolve_identity(identifier).context(
-            "No local publisher configured. Set `git config htree.publisher <npub1...>`.",
-        );
+        return resolve_identity(identifier).map_err(|_| missing_project_publisher_error());
     }
     resolve_identity(identifier)
 }

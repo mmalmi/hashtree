@@ -681,6 +681,27 @@ fn test_local_git_config_publisher_routing_and_guards() {
         "checkout without local htree.publisher should push freely under self"
     );
 
+    // 0. Before setting git config htree.publisher, htree://project/<repo> fails fast
+    // and lists available local signing keys (npub + petname, never nsec).
+    let unset_project_push = run_git(
+        &["push", &format!("htree://project/{repo_name}"), "master"],
+        repo.path(),
+        &maintainer_vars,
+    );
+    assert!(
+        !unset_project_push.status.success(),
+        "expected htree://project push without git config htree.publisher to fail"
+    );
+    let unset_stderr = String::from_utf8_lossy(&unset_project_push.stderr);
+    assert!(
+        unset_stderr.contains("git config htree.publisher")
+            && unset_stderr.contains(&maintainer_env.npub)
+            && unset_stderr.contains(&project_npub)
+            && unset_stderr.contains("game-pub")
+            && !unset_stderr.contains("nsec1"),
+        "expected key list without secrets, got:\n{unset_stderr}"
+    );
+
     // Configure local-only `.git/config` publisher for maintainer checkout.
     assert_git_success(
         &["config", "htree.publisher", &project_npub],

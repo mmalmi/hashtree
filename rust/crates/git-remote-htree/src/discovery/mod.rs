@@ -86,11 +86,7 @@ pub fn explicit_target(input: &str) -> Result<Option<String>> {
         if let Some(pubkey_hex) = crate::helper::repo_metadata::read_git_config_publisher()? {
             (pubkey_hex, None)
         } else {
-            resolve_identity(owner).map_err(|_| {
-                anyhow::anyhow!(
-                    "No local publisher configured. Set `git config htree.publisher <npub1...>`."
-                )
-            })?
+            resolve_identity(owner).map_err(|_| crate::missing_project_publisher_error())?
         }
     } else {
         resolve_identity(owner)?
