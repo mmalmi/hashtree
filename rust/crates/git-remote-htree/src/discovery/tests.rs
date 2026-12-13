@@ -43,6 +43,8 @@ fn shared_query_preserves_owner_and_subpath() {
         }
     );
     assert_eq!(Query::parse("iris-chat").unwrap().owner, None);
+    assert!(!is_name_query("htree://project/my-repo"));
+    assert!(is_name_query("project"));
     for input in [
         "",
         "htree:///repo",

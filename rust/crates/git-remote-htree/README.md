@@ -101,6 +101,22 @@ nsec1xyz789... work
 
 Use petnames in remote URLs: `htree://work/myproject`
 
+### Repository publisher declaration (`.hashtree/project.toml`)
+
+A repository can declare its canonical public Nostr publisher key in `.hashtree/project.toml` (or `.hashtree/meta.toml`) alongside NIP-34 metadata (`description`, `topics`, `image`, `homepage`):
+
+```toml
+[project]
+description = "My project"
+publisher = "npub1..."   # Public key only (npub1... or 64-char hex); never commit an nsec
+```
+
+`publisher` is also accepted at top-level or under `[publish]`, or locally via `git config htree.publisher <npub>`.
+
+- Use `htree://project/<repo>` to resolve the declared publisher automatically and sign with the matching key from `~/.hashtree/keys`.
+- If you push to `htree://self/<repo>` while `~/.hashtree/keys` holds the declared `publisher` key (and it differs from `self`), the push fails fast instead of accidentally publishing under `self`. Set `git config htree.allowPublisherMismatch true` (or `HTREE_ALLOW_PUBLISHER_MISMATCH=true`) to push a personal fork; contributors who do not hold the project's signing key can always push forks to `htree://self/<repo>` normally.
+- Pushes reject commits whose `.hashtree/project.toml` contains an `nsec1...` secret key.
+
 ### NIP-34 announcements (`kind: 30617`) and GRASP/`ngit` coexistence
 
 Public pushes publish a NIP-34 repository announcement (`kind: 30617`) on first

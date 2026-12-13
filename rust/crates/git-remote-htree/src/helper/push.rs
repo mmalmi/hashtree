@@ -1527,6 +1527,7 @@ impl RemoteHelper {
 
     /// Execute queued push operations
     pub(super) fn execute_push(&mut self) -> Result<Option<Vec<String>>> {
+        self.validate_push_publisher()?;
         let rebuild = Self::local_rebuild_requested();
         if rebuild {
             self.validate_local_rebuild_mode()?;
@@ -2114,6 +2115,104 @@ impl RemoteHelper {
         }
 
         false
+    }
+
+    fn allow_publisher_mismatch() -> bool {
+        if let Ok(raw) = std::env::var("HTREE_ALLOW_PUBLISHER_MISMATCH") {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if matches!(trimmed.as_str(), "1" | "true" | "yes" | "on") {
+                return true;
+            }
+            if matches!(trimmed.as_str(), "0" | "false" | "no" | "off") {
+                return false;
+            }
+        }
+        Command::new("git")
+            .args(["config", "--bool", "--get", "htree.allowPublisherMismatch"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .is_some_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "true")
+    }
+
+    fn resolve_commit_for_ref(reference: &str) -> Option<String> {
+        let output = Command::new("git")
+            .args(["rev-parse", "--verify", &format!("{reference}^{{commit}}")])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if sha.is_empty() {
+            None
+        } else {
+            Some(sha)
+        }
+    }
+
+    fn enforce_self_publisher_guard(
+        &self,
+        declared: Option<super::repo_metadata::DeclaredPublisher>,
+    ) -> Result<()> {
+        if !self.using_self_identifier || Self::allow_publisher_mismatch() {
+            return Ok(());
+        }
+        let Some(declared) = declared else {
+            return Ok(());
+        };
+        if declared.pubkey_hex == self.pubkey {
+            return Ok(());
+        }
+        let has_declared_signing_key = resolve_identity(&declared.pubkey_hex)
+            .ok()
+            .and_then(|(_, secret)| secret)
+            .is_some();
+        if !has_declared_signing_key {
+            return Ok(());
+        }
+        let expected_npub = PublicKey::from_hex(&declared.pubkey_hex)
+            .ok()
+            .and_then(|pk| pk.to_bech32().ok())
+            .unwrap_or_else(|| declared.pubkey_hex.clone());
+        let self_npub = PublicKey::from_hex(&self.pubkey)
+            .ok()
+            .and_then(|pk| pk.to_bech32().ok())
+            .unwrap_or_else(|| self.pubkey.clone());
+        bail!(
+            "Refusing push to htree://self/{}: {} declares publisher {} (present in your local keys), while 'self' resolves to {}. Use htree://{}/{} or htree://project/{}, or set `git config htree.allowPublisherMismatch true` to push a personal fork.",
+            self.repo_name,
+            declared.source,
+            expected_npub,
+            self_npub,
+            expected_npub,
+            self.repo_name,
+            self.repo_name,
+        );
+    }
+
+    fn validate_push_publisher(&self) -> Result<()> {
+        let mut commit_shas = Vec::new();
+        let mut seen = HashSet::new();
+        for spec in &self.push_specs {
+            if spec.src.is_empty() {
+                continue;
+            }
+            if let Some(sha) = Self::resolve_commit_for_ref(&spec.src) {
+                if seen.insert(sha.clone()) {
+                    commit_shas.push(sha);
+                }
+            }
+        }
+        if commit_shas.is_empty() {
+            let declared = super::repo_metadata::resolve_repo_publisher_from_git()?;
+            return self.enforce_self_publisher_guard(declared);
+        }
+        for sha in commit_shas {
+            let declared = super::repo_metadata::resolve_repo_publisher_for_commit(&sha)?;
+            self.enforce_self_publisher_guard(declared)?;
+        }
+        Ok(())
     }
 
     fn repo_announcement_options_for_public_push(

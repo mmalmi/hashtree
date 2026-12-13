@@ -1,10 +1,13 @@
-//! Repository metadata extraction for NIP-34 (`kind: 30617`) announcements.
+//! Repository metadata and publisher extraction for NIP-34 (`kind: 30617`) announcements
+//! and repository publishing identity checks.
 //!
 //! Explicit sources (`.hashtree/project.toml`, `.hashtree/meta.toml`, `git config htree.*`)
 //! override any existing announcement fields; inferred sources (`package.json`, `Cargo.toml`,
 //! `pyproject.toml`, `.git/description`, `README`) act only as fallbacks when no explicit
 //! metadata or existing announcement field is present.
 
+use anyhow::{bail, Result};
+use nostr_sdk::PublicKey;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command;
@@ -13,6 +16,169 @@ const MAX_DESCRIPTION_CHARS: usize = 240;
 const MAX_TOPICS: usize = 12;
 const MAX_TOPIC_LEN: usize = 40;
 const MAX_READ_BYTES: usize = 64 * 1024;
+const PROJECT_CONFIG_PATHS: &[&str] = &[".hashtree/project.toml", ".hashtree/meta.toml"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeclaredPublisher {
+    pub(crate) pubkey_hex: String,
+    pub(crate) source: String,
+}
+
+pub(crate) fn parse_public_key_hex(raw: &str, source: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Empty publisher public key in {source}");
+    }
+    if trimmed.to_ascii_lowercase().starts_with("nsec1") {
+        bail!(
+            "{source} publisher must be a public key (npub1... or 64-char hex), never a secret key"
+        );
+    }
+    let pk = PublicKey::parse(trimmed).map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid publisher public key in {source}: expected npub1... or 64-char hex"
+        )
+    })?;
+    Ok(pk.to_hex())
+}
+
+pub(crate) fn parse_project_publisher(content: &str, source: &str) -> Result<Option<String>> {
+    let mut current_section = "";
+    let mut publisher: Option<String> = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            current_section = line[1..line.len() - 1].trim();
+            continue;
+        }
+        if !matches!(current_section, "" | "project" | "publish") {
+            continue;
+        }
+        let Some((key, value_part)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "publisher" {
+            continue;
+        }
+        let Some(value) = parse_toml_string(value_part) else {
+            bail!(
+                "Invalid publisher value in {source}: expected quoted public key string (npub1... or 64-char hex)"
+            );
+        };
+        let pubkey_hex = parse_public_key_hex(&value, source)?;
+        if let Some(existing) = &publisher {
+            if existing != &pubkey_hex {
+                bail!("Conflicting publisher keys in {source}");
+            }
+        } else {
+            publisher = Some(pubkey_hex);
+        }
+    }
+
+    Ok(publisher)
+}
+
+fn read_git_toplevel() -> Option<PathBuf> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(raw))
+    }
+}
+
+fn read_worktree_file(root: &std::path::Path, rel_path: &str) -> Option<String> {
+    let bytes = std::fs::read(root.join(rel_path)).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let slice = if bytes.len() > MAX_READ_BYTES {
+        &bytes[..MAX_READ_BYTES]
+    } else {
+        &bytes[..]
+    };
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
+pub(crate) fn read_git_config_publisher() -> Result<Option<DeclaredPublisher>> {
+    let Some(raw) = read_git_config_value("htree.publisher") else {
+        return Ok(None);
+    };
+    let pubkey_hex = parse_public_key_hex(&raw, "git config htree.publisher")?;
+    Ok(Some(DeclaredPublisher {
+        pubkey_hex,
+        source: "git config htree.publisher".to_string(),
+    }))
+}
+
+/// Resolve the repository's declared canonical publisher public key from local git config
+/// (`htree.publisher`) or `.hashtree/project.toml` / `.hashtree/meta.toml`.
+pub(crate) fn resolve_repo_publisher_from_git() -> Result<Option<DeclaredPublisher>> {
+    if let Some(configured) = read_git_config_publisher()? {
+        return Ok(Some(configured));
+    }
+    if let Some(root) = read_git_toplevel() {
+        for path in PROJECT_CONFIG_PATHS {
+            if let Some(content) = read_worktree_file(&root, path) {
+                if let Some(pubkey_hex) = parse_project_publisher(&content, path)? {
+                    return Ok(Some(DeclaredPublisher {
+                        pubkey_hex,
+                        source: (*path).to_string(),
+                    }));
+                }
+            }
+        }
+        return Ok(None);
+    }
+    for path in PROJECT_CONFIG_PATHS {
+        if let Some(content) = read_commit_file("HEAD", path) {
+            if let Some(pubkey_hex) = parse_project_publisher(&content, path)? {
+                return Ok(Some(DeclaredPublisher {
+                    pubkey_hex,
+                    source: (*path).to_string(),
+                }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Resolve and validate the declared publisher for a specific commit being pushed.
+/// Always validates any `.hashtree/project.toml` / `.hashtree/meta.toml` present in the commit
+/// so secret keys (`nsec1...`) or malformed publisher entries fail fast before upload.
+pub(crate) fn resolve_repo_publisher_for_commit(sha: &str) -> Result<Option<DeclaredPublisher>> {
+    let mut committed: Option<DeclaredPublisher> = None;
+    let root_entries = list_root_entries(sha);
+    if root_entries.contains(".hashtree") {
+        for path in PROJECT_CONFIG_PATHS {
+            if let Some(content) = read_commit_file(sha, path) {
+                if let Some(pubkey_hex) = parse_project_publisher(&content, path)? {
+                    if committed.is_none() {
+                        committed = Some(DeclaredPublisher {
+                            pubkey_hex,
+                            source: (*path).to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if let Some(configured) = read_git_config_publisher()? {
+        return Ok(Some(configured));
+    }
+    Ok(committed)
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct ExtractedRepoMetadata {
@@ -742,5 +908,67 @@ More details.
             sanitize_http_url("https://example.com/icon.png"),
             Some("https://example.com/icon.png".to_string())
         );
+    }
+
+    #[test]
+    fn parses_project_toml_publisher_and_rejects_secrets() {
+        use nostr_sdk::prelude::{Keys, ToBech32};
+
+        let keys = Keys::generate();
+        let npub = keys.public_key().to_bech32().unwrap();
+        let hex = keys.public_key().to_hex();
+        let nsec = keys.secret_key().to_bech32().unwrap();
+
+        assert_eq!(
+            parse_project_publisher(
+                &format!("[project]\npublisher = \"{npub}\"\n"),
+                ".hashtree/project.toml",
+            )
+            .unwrap()
+            .as_deref(),
+            Some(hex.as_str())
+        );
+        assert_eq!(
+            parse_project_publisher(
+                &format!("[publish]\npublisher = '{hex}'\n"),
+                ".hashtree/project.toml",
+            )
+            .unwrap()
+            .as_deref(),
+            Some(hex.as_str())
+        );
+        assert_eq!(
+            parse_project_publisher(
+                &format!("publisher = \"{npub}\" # canonical key\n"),
+                ".hashtree/project.toml",
+            )
+            .unwrap()
+            .as_deref(),
+            Some(hex.as_str())
+        );
+
+        let err = parse_project_publisher(
+            &format!("[project]\npublisher = \"{nsec}\"\n"),
+            ".hashtree/project.toml",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("never a secret key"),
+            "unexpected error: {err}"
+        );
+
+        assert!(parse_project_publisher(
+            "[project]\npublisher = \"not-a-key\"\n",
+            ".hashtree/project.toml"
+        )
+        .is_err());
+
+        let other = Keys::generate().public_key().to_bech32().unwrap();
+        assert!(parse_project_publisher(
+            &format!("publisher = \"{npub}\"\n[publish]\npublisher = \"{other}\"\n"),
+            ".hashtree/project.toml",
+        )
+        .is_err());
     }
 }

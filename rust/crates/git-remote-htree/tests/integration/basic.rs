@@ -613,3 +613,180 @@ fn test_git_push_clone_and_pull_across_two_clients_local() {
         "consumer clone should fast-forward to author's pushed HEAD"
     );
 }
+
+#[test]
+fn test_project_toml_publisher_routing_and_guards() {
+    use nostr::ToBech32;
+
+    if skip_if_no_binary() {
+        return;
+    }
+
+    let relay = TestRelay::new();
+    let project_keys = nostr::Keys::generate();
+    let project_npub = project_keys.public_key().to_bech32().expect("project npub");
+    let project_nsec = project_keys.secret_key().to_bech32().expect("project nsec");
+    let project_hex = project_keys.public_key().to_hex();
+    let contributor_keys = nostr::Keys::generate();
+    let contributor_nsec = contributor_keys
+        .secret_key()
+        .to_bech32()
+        .expect("contributor nsec");
+    let contributor_hex = contributor_keys.public_key().to_hex();
+
+    let server = match TestServer::with_additional_writers(&[
+        project_keys.public_key(),
+        contributor_keys.public_key(),
+    ]) {
+        Some(s) => s,
+        None => {
+            println!("SKIP: htree binary not found. Run `cargo build --bin htree` first.");
+            return;
+        }
+    };
+
+    // Maintainer has BOTH personal (`self`) and project publisher keys in ~/.hashtree/keys.
+    let maintainer_env = server.writer_env(&relay.url());
+    let maintainer_keys_path = maintainer_env.home_dir.join(".hashtree/keys");
+    let mut keys_text = std::fs::read_to_string(&maintainer_keys_path).expect("read keys");
+    keys_text.push_str(&format!("{project_nsec} game-pub\n"));
+    std::fs::write(&maintainer_keys_path, keys_text).expect("append project key");
+    let maintainer_vars = maintainer_env.env();
+
+    // Third-party contributor only has their own key (does NOT hold project_keys).
+    let contributor_env = TestEnv::with_nsec(
+        Some(&server.base_url()),
+        Some(&relay.url()),
+        &contributor_nsec,
+    );
+    let contributor_vars = contributor_env.env();
+
+    let repo = create_test_repo();
+    let repo_name = "project-publisher-demo";
+    std::fs::create_dir_all(repo.path().join(".hashtree")).expect("mkdir .hashtree");
+    std::fs::write(
+        repo.path().join(".hashtree/project.toml"),
+        format!("[project]\npublisher = \"{project_npub}\"\n"),
+    )
+    .expect("write project.toml");
+    assert_git_success(
+        &["add", ".hashtree/project.toml"],
+        &run_git(
+            &["add", ".hashtree/project.toml"],
+            repo.path(),
+            &maintainer_vars,
+        ),
+    );
+    assert_git_success(
+        &["commit"],
+        &run_git(
+            &["commit", "-m", "Declare project publisher"],
+            repo.path(),
+            &maintainer_vars,
+        ),
+    );
+
+    // 1. Maintainer accidentally pushing to htree://self/<repo> is blocked fail-fast.
+    let wrong_push = run_git(
+        &["push", &format!("htree://self/{repo_name}"), "master"],
+        repo.path(),
+        &maintainer_vars,
+    );
+    assert!(
+        !wrong_push.status.success(),
+        "expected htree://self push to fail when local keyring owns declared project publisher"
+    );
+    let wrong_stderr = String::from_utf8_lossy(&wrong_push.stderr);
+    assert!(
+        wrong_stderr.contains(&project_npub) && wrong_stderr.contains("htree://project/"),
+        "expected actionable mismatch error, got:\n{wrong_stderr}"
+    );
+
+    // 2. Pushing via htree://project/<repo> resolves .hashtree/project.toml and signs with project_keys.
+    let project_push = run_git(
+        &["push", &format!("htree://project/{repo_name}"), "master"],
+        repo.path(),
+        &maintainer_vars,
+    );
+    assert_git_push_ok(&project_push);
+
+    let published_root = wait_for_event_by_kind_and_d(&relay, KIND_HASHTREE_ROOT as u64, repo_name);
+    assert_eq!(
+        published_root["pubkey"].as_str(),
+        Some(project_hex.as_str()),
+        "htree://project/<repo> must publish under the declared project publisher key"
+    );
+
+    // 3. Third-party contributor (without project_keys) pushing a fork to htree://self/<repo> succeeds.
+    let fork_push = run_git(
+        &["push", &format!("htree://self/{repo_name}"), "master"],
+        repo.path(),
+        &contributor_vars,
+    );
+    assert_git_push_ok(&fork_push);
+    let contributor_events = relay.stored_events();
+    assert!(
+        contributor_events.iter().any(|e| {
+            e["kind"].as_u64() == Some(KIND_HASHTREE_ROOT as u64)
+                && e["pubkey"].as_str() == Some(contributor_hex.as_str())
+        }),
+        "third-party contributor fork push to htree://self/<repo> should publish under contributor key"
+    );
+
+    // 4. Maintainer can explicitly opt in to a personal fork with htree.allowPublisherMismatch.
+    assert_git_success(
+        &["config", "htree.allowPublisherMismatch", "true"],
+        &run_git(
+            &["config", "htree.allowPublisherMismatch", "true"],
+            repo.path(),
+            &maintainer_vars,
+        ),
+    );
+    let opt_in_push = run_git(
+        &["push", &format!("htree://self/{repo_name}"), "master"],
+        repo.path(),
+        &maintainer_vars,
+    );
+    assert_git_push_ok(&opt_in_push);
+
+    // 5. Committing an nsec in .hashtree/project.toml is always refused before upload.
+    std::fs::write(
+        repo.path().join(".hashtree/project.toml"),
+        format!("[project]\npublisher = \"{project_nsec}\"\n"),
+    )
+    .expect("write nsec project.toml");
+    assert_git_success(
+        &["add", ".hashtree/project.toml"],
+        &run_git(
+            &["add", ".hashtree/project.toml"],
+            repo.path(),
+            &maintainer_vars,
+        ),
+    );
+    assert_git_success(
+        &["commit"],
+        &run_git(
+            &["commit", "-m", "Accidental nsec"],
+            repo.path(),
+            &maintainer_vars,
+        ),
+    );
+    let nsec_push = run_git(
+        &[
+            "push",
+            &format!("htree://{project_npub}/{repo_name}"),
+            "master",
+        ],
+        repo.path(),
+        &maintainer_vars,
+    );
+    assert!(
+        !nsec_push.status.success(),
+        "expected push with nsec in .hashtree/project.toml to be rejected"
+    );
+    let nsec_stderr = String::from_utf8_lossy(&nsec_push.stderr);
+    assert!(
+        nsec_stderr.contains("never a secret key"),
+        "expected secret-key rejection message, got:\n{nsec_stderr}"
+    );
+}

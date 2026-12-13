@@ -54,6 +54,7 @@ pub fn is_name_query(input: &str) -> bool {
     let raw = input.strip_prefix("htree://").unwrap_or(input);
     let owner = raw.split('/').next().unwrap_or(raw);
     if owner == "self"
+        || (owner == "project" && raw.contains('/'))
         || owner.starts_with("npub1")
         || owner.starts_with("nhash1")
         || owner.len() == 64
@@ -81,7 +82,19 @@ pub fn explicit_target(input: &str) -> Result<Option<String>> {
         .split_once('/')
         .ok_or_else(|| anyhow::anyhow!("An explicit publisher needs a tree name"))?;
     ensure!(!rest.is_empty(), "An explicit publisher needs a tree name");
-    let (pubkey, _) = resolve_identity(owner)?;
+    let (pubkey, _) = if owner == "project" {
+        if let Some(declared) = crate::helper::repo_metadata::resolve_repo_publisher_from_git()? {
+            (declared.pubkey_hex, None)
+        } else {
+            resolve_identity(owner).map_err(|_| {
+                anyhow::anyhow!(
+                    "No project publisher configured. Set publisher = \"npub1...\" in .hashtree/project.toml (or git config htree.publisher)."
+                )
+            })?
+        }
+    } else {
+        resolve_identity(owner)?
+    };
     Ok(Some(format!(
         "htree://{}/{}",
         PublicKey::from_hex(&pubkey)?.to_bech32()?,

@@ -173,7 +173,7 @@ fn run(args: &[String]) -> Result<()> {
         let secret_hex = hex::encode(key);
 
         // We need npub for the shareable URL, resolve identity first
-        let npub = match resolve_identity(&identifier) {
+        let npub = match resolve_target_identity(&identifier) {
             Ok((pubkey, _)) => hex::decode(&pubkey)
                 .ok()
                 .filter(|b| b.len() == 32)
@@ -214,7 +214,7 @@ fn run(args: &[String]) -> Result<()> {
 
     // Resolve identifier to pubkey
     // If "self" is used and no keys exist, auto-generate
-    let (pubkey, signing_key) = match resolve_identity(&identifier) {
+    let (pubkey, signing_key) = match resolve_target_identity(&identifier) {
         Ok(result) => result,
         Err(e) => {
             // If resolution failed and user intended "self", suggest using htree://self/repo
@@ -275,7 +275,8 @@ fn run(args: &[String]) -> Result<()> {
         url_secret,
         is_private,
         config,
-    )?;
+    )?
+    .with_self_identifier(identifier == "self");
 
     // Read commands from stdin, write responses to stdout
     let stdin = std::io::stdin();
@@ -335,6 +336,18 @@ fn run(args: &[String]) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn resolve_target_identity(identifier: &str) -> Result<(String, Option<String>)> {
+    if identifier == "project" {
+        if let Some(declared) = helper::repo_metadata::resolve_repo_publisher_from_git()? {
+            return resolve_identity(&declared.pubkey_hex);
+        }
+        return resolve_identity(identifier).context(
+            "No project publisher configured. Set publisher = \"npub1...\" in .hashtree/project.toml (or git config htree.publisher).",
+        );
+    }
+    resolve_identity(identifier)
 }
 
 /// Parsed htree URL components

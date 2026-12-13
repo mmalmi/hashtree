@@ -173,6 +173,8 @@ pub struct RemoteHelper {
     is_private: bool,
     /// Start time for current operation (for conditional verbose logging)
     op_start: Option<Instant>,
+    /// Whether the remote URL used the implicit `self` identifier
+    using_self_identifier: bool,
     #[cfg(test)]
     cached_root_build_attempts: std::sync::atomic::AtomicUsize,
 }
@@ -361,9 +363,15 @@ impl RemoteHelper {
             url_secret,
             is_private,
             op_start: None,
+            using_self_identifier: false,
             #[cfg(test)]
             cached_root_build_attempts: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    pub fn with_self_identifier(mut self, using_self_identifier: bool) -> Self {
+        self.using_self_identifier = using_self_identifier;
+        self
     }
 
     pub fn should_exit(&self) -> bool {
