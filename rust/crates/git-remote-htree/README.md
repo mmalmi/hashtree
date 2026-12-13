@@ -101,21 +101,17 @@ nsec1xyz789... work
 
 Use petnames in remote URLs: `htree://work/myproject`
 
-### Repository publisher declaration (`.hashtree/project.toml`)
+### Local repository publisher (`git config htree.publisher`)
 
-A repository can declare its canonical public Nostr publisher key in `.hashtree/project.toml` (or `.hashtree/meta.toml`) alongside NIP-34 metadata (`description`, `topics`, `image`, `homepage`):
+Each checkout can configure its own publishing public key locally in `.git/config` (untracked by Git, so different owners and forks never conflict):
 
-```toml
-[project]
-description = "My project"
-publisher = "npub1..."   # Public key only (npub1... or 64-char hex); never commit an nsec
+```bash
+git config htree.publisher npub1...   # Public key only (npub1... or 64-char hex); never store an nsec
 ```
 
-`publisher` is also accepted at top-level or under `[publish]`, or locally via `git config htree.publisher <npub>`.
-
-- Use `htree://project/<repo>` to resolve the declared publisher automatically and sign with the matching key from `~/.hashtree/keys`.
-- If you push to `htree://self/<repo>` while `~/.hashtree/keys` holds the declared `publisher` key (and it differs from `self`), the push fails fast instead of accidentally publishing under `self`. Set `git config htree.allowPublisherMismatch true` (or `HTREE_ALLOW_PUBLISHER_MISMATCH=true`) to push a personal fork; contributors who do not hold the project's signing key can always push forks to `htree://self/<repo>` normally.
-- Pushes reject commits whose `.hashtree/project.toml` contains an `nsec1...` secret key.
+- Use `htree://project/<repo>` (or `htree://<npub>/<repo>`) to sign with the matching key from `~/.hashtree/keys`.
+- When `htree.publisher` is configured locally and differs from `self`, pushes to `htree://self/<repo>` fail fast instead of accidentally publishing under `self`. Set `git config htree.allowPublisherMismatch true` (or `HTREE_ALLOW_PUBLISHER_MISMATCH=true`) to push under `self` intentionally.
+- Secret keys (`nsec1...`) in `htree.publisher` are rejected fail-fast.
 
 ### NIP-34 announcements (`kind: 30617`) and GRASP/`ngit` coexistence
 

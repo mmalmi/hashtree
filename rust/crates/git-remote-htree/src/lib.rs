@@ -340,11 +340,11 @@ fn run(args: &[String]) -> Result<()> {
 
 fn resolve_target_identity(identifier: &str) -> Result<(String, Option<String>)> {
     if identifier == "project" {
-        if let Some(declared) = helper::repo_metadata::resolve_repo_publisher_from_git()? {
-            return resolve_identity(&declared.pubkey_hex);
+        if let Some(pubkey_hex) = helper::repo_metadata::read_git_config_publisher()? {
+            return resolve_identity(&pubkey_hex);
         }
         return resolve_identity(identifier).context(
-            "No project publisher configured. Set publisher = \"npub1...\" in .hashtree/project.toml (or git config htree.publisher).",
+            "No local publisher configured. Set `git config htree.publisher <npub1...>`.",
         );
     }
     resolve_identity(identifier)

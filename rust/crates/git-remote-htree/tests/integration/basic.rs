@@ -615,7 +615,7 @@ fn test_git_push_clone_and_pull_across_two_clients_local() {
 }
 
 #[test]
-fn test_project_toml_publisher_routing_and_guards() {
+fn test_local_git_config_publisher_routing_and_guards() {
     use nostr::ToBech32;
 
     if skip_if_no_binary() {
@@ -653,7 +653,7 @@ fn test_project_toml_publisher_routing_and_guards() {
     std::fs::write(&maintainer_keys_path, keys_text).expect("append project key");
     let maintainer_vars = maintainer_env.env();
 
-    // Third-party contributor only has their own key (does NOT hold project_keys).
+    // Separate checkout without local git config htree.publisher (e.g., a fork or another owner).
     let contributor_env = TestEnv::with_nsec(
         Some(&server.base_url()),
         Some(&relay.url()),
@@ -662,65 +662,13 @@ fn test_project_toml_publisher_routing_and_guards() {
     let contributor_vars = contributor_env.env();
 
     let repo = create_test_repo();
-    let repo_name = "project-publisher-demo";
-    std::fs::create_dir_all(repo.path().join(".hashtree")).expect("mkdir .hashtree");
-    std::fs::write(
-        repo.path().join(".hashtree/project.toml"),
-        format!("[project]\npublisher = \"{project_npub}\"\n"),
-    )
-    .expect("write project.toml");
-    assert_git_success(
-        &["add", ".hashtree/project.toml"],
-        &run_git(
-            &["add", ".hashtree/project.toml"],
-            repo.path(),
-            &maintainer_vars,
-        ),
-    );
-    assert_git_success(
-        &["commit"],
-        &run_git(
-            &["commit", "-m", "Declare project publisher"],
-            repo.path(),
-            &maintainer_vars,
-        ),
-    );
+    let repo_name = "local-publisher-demo";
 
-    // 1. Maintainer accidentally pushing to htree://self/<repo> is blocked fail-fast.
-    let wrong_push = run_git(
-        &["push", &format!("htree://self/{repo_name}"), "master"],
-        repo.path(),
-        &maintainer_vars,
-    );
-    assert!(
-        !wrong_push.status.success(),
-        "expected htree://self push to fail when local keyring owns declared project publisher"
-    );
-    let wrong_stderr = String::from_utf8_lossy(&wrong_push.stderr);
-    assert!(
-        wrong_stderr.contains(&project_npub) && wrong_stderr.contains("htree://project/"),
-        "expected actionable mismatch error, got:\n{wrong_stderr}"
-    );
-
-    // 2. Pushing via htree://project/<repo> resolves .hashtree/project.toml and signs with project_keys.
-    let project_push = run_git(
-        &["push", &format!("htree://project/{repo_name}"), "master"],
-        repo.path(),
-        &maintainer_vars,
-    );
-    assert_git_push_ok(&project_push);
-
-    let published_root = wait_for_event_by_kind_and_d(&relay, KIND_HASHTREE_ROOT as u64, repo_name);
-    assert_eq!(
-        published_root["pubkey"].as_str(),
-        Some(project_hex.as_str()),
-        "htree://project/<repo> must publish under the declared project publisher key"
-    );
-
-    // 3. Third-party contributor (without project_keys) pushing a fork to htree://self/<repo> succeeds.
+    // A separate clone without local git config can always push to htree://self/<repo>.
+    let fork_repo = create_test_repo();
     let fork_push = run_git(
         &["push", &format!("htree://self/{repo_name}"), "master"],
-        repo.path(),
+        fork_repo.path(),
         &contributor_vars,
     );
     assert_git_push_ok(&fork_push);
@@ -730,10 +678,55 @@ fn test_project_toml_publisher_routing_and_guards() {
             e["kind"].as_u64() == Some(KIND_HASHTREE_ROOT as u64)
                 && e["pubkey"].as_str() == Some(contributor_hex.as_str())
         }),
-        "third-party contributor fork push to htree://self/<repo> should publish under contributor key"
+        "checkout without local htree.publisher should push freely under self"
     );
 
-    // 4. Maintainer can explicitly opt in to a personal fork with htree.allowPublisherMismatch.
+    // Configure local-only `.git/config` publisher for maintainer checkout.
+    assert_git_success(
+        &["config", "htree.publisher", &project_npub],
+        &run_git(
+            &["config", "htree.publisher", &project_npub],
+            repo.path(),
+            &maintainer_vars,
+        ),
+    );
+
+    // 1. Pushing to htree://self/<repo> is blocked fail-fast when local htree.publisher differs.
+    let wrong_push = run_git(
+        &["push", &format!("htree://self/{repo_name}"), "master"],
+        repo.path(),
+        &maintainer_vars,
+    );
+    assert!(
+        !wrong_push.status.success(),
+        "expected htree://self push to fail when local git config htree.publisher differs from self"
+    );
+    let wrong_stderr = String::from_utf8_lossy(&wrong_push.stderr);
+    assert!(
+        wrong_stderr.contains(&project_npub) && wrong_stderr.contains("htree://project/"),
+        "expected actionable mismatch error, got:\n{wrong_stderr}"
+    );
+
+    // 2. Pushing via htree://project/<repo> resolves local git config and signs with project_keys.
+    let project_push = run_git(
+        &["push", &format!("htree://project/{repo_name}"), "master"],
+        repo.path(),
+        &maintainer_vars,
+    );
+    assert_git_push_ok(&project_push);
+
+    let published_root = wait_for_event_by_kind_and_d(&relay, KIND_HASHTREE_ROOT as u64, repo_name);
+    let project_events = relay.stored_events();
+    assert!(
+        published_root["pubkey"].as_str() == Some(project_hex.as_str())
+            || project_events.iter().any(|e| {
+                e["kind"].as_u64() == Some(KIND_HASHTREE_ROOT as u64)
+                    && e["pubkey"].as_str() == Some(project_hex.as_str())
+            }),
+        "htree://project/<repo> must publish under the configured local publisher key"
+    );
+
+    // 3. Explicit opt-in with htree.allowPublisherMismatch allows pushing under htree://self/<repo>.
     assert_git_success(
         &["config", "htree.allowPublisherMismatch", "true"],
         &run_git(
@@ -749,24 +742,24 @@ fn test_project_toml_publisher_routing_and_guards() {
     );
     assert_git_push_ok(&opt_in_push);
 
-    // 5. Committing an nsec in .hashtree/project.toml is always refused before upload.
-    std::fs::write(
-        repo.path().join(".hashtree/project.toml"),
-        format!("[project]\npublisher = \"{project_nsec}\"\n"),
-    )
-    .expect("write nsec project.toml");
+    // 4. Configuring an nsec in git config htree.publisher is rejected fail-fast.
+    std::fs::write(repo.path().join("next.txt"), "next commit\n").expect("write next.txt");
     assert_git_success(
-        &["add", ".hashtree/project.toml"],
+        &["add", "next.txt"],
+        &run_git(&["add", "next.txt"], repo.path(), &maintainer_vars),
+    );
+    assert_git_success(
+        &["commit"],
         &run_git(
-            &["add", ".hashtree/project.toml"],
+            &["commit", "-m", "Next commit"],
             repo.path(),
             &maintainer_vars,
         ),
     );
     assert_git_success(
-        &["commit"],
+        &["config", "htree.publisher", &project_nsec],
         &run_git(
-            &["commit", "-m", "Accidental nsec"],
+            &["config", "htree.publisher", &project_nsec],
             repo.path(),
             &maintainer_vars,
         ),
@@ -782,11 +775,21 @@ fn test_project_toml_publisher_routing_and_guards() {
     );
     assert!(
         !nsec_push.status.success(),
-        "expected push with nsec in .hashtree/project.toml to be rejected"
+        "expected push with nsec in git config htree.publisher to be rejected"
     );
     let nsec_stderr = String::from_utf8_lossy(&nsec_push.stderr);
     assert!(
         nsec_stderr.contains("never a secret key"),
         "expected secret-key rejection message, got:\n{nsec_stderr}"
+    );
+    let nsec_project_push = run_git(
+        &["push", &format!("htree://project/{repo_name}"), "master"],
+        repo.path(),
+        &maintainer_vars,
+    );
+    assert!(!nsec_project_push.status.success());
+    assert!(
+        String::from_utf8_lossy(&nsec_project_push.stderr).contains("never a secret key"),
+        "expected secret-key rejection on htree://project/ push"
     );
 }
