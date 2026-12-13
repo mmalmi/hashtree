@@ -26,6 +26,13 @@ and [rust/README.md](../../README.md#installation).
 # Clone a repo
 git clone htree://npub1.../repo-name
 
+# Clone or fetch a read-only immutable snapshot (no Nostr relays required)
+git clone htree://nhash1.../repo-name
+git fetch htree://nhash1... main
+
+# Native SHA-256 Git repos (`git init --object-format=sha256`) work the same way
+git push htree://self/my-sha256-repo main
+
 # Find a repo by name and choose its publisher
 htree clone iris-chat
 htree clone alice/iris-chat

@@ -1,4 +1,6 @@
-use crate::git::object::{GitObject, ObjectId, ObjectType};
+use crate::git::object::{
+    verify_compressed_loose_object, GitObject, ObjectFormat, ObjectId, ObjectType,
+};
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -80,15 +82,47 @@ impl RemoteHelper {
         Ok(())
     }
 
+    /// Detect the local repository's Git object hash format (`sha1` or `sha256`).
+    pub(super) fn detect_local_git_object_format() -> Result<ObjectFormat> {
+        let output = Command::new("git")
+            .args(["rev-parse", "--show-object-format"])
+            .output()
+            .context("run git rev-parse --show-object-format")?;
+        if output.status.success() {
+            let raw = String::from_utf8_lossy(&output.stdout);
+            let trimmed = raw.trim();
+            if let Some(format) = ObjectFormat::from_name(trimmed) {
+                return Ok(format);
+            }
+            bail!("Unsupported local Git object format: {trimmed}");
+        }
+
+        let cfg = Command::new("git")
+            .args(["config", "--get", "extensions.objectFormat"])
+            .output()
+            .context("run git config --get extensions.objectFormat")?;
+        if cfg.status.success() {
+            let raw = String::from_utf8_lossy(&cfg.stdout);
+            let trimmed = raw.trim();
+            if let Some(format) = ObjectFormat::from_name(trimmed) {
+                return Ok(format);
+            }
+            bail!("Unsupported local Git extensions.objectFormat: {trimmed}");
+        }
+        Ok(ObjectFormat::Sha1)
+    }
+
     /// Recover a loose object from Git's ODB, including packed objects, without
     /// trusting the requested OID or cat-file's header as proof of its contents.
     pub(super) fn read_verified_compressed_git_object(&self, oid: &str) -> Result<Vec<u8>> {
+        let expected_oid =
+            ObjectId::from_hex(oid).ok_or_else(|| anyhow::anyhow!("Invalid object id: {oid}"))?;
         let mut objects = self.read_git_objects_batch(&[oid.to_string()])?;
         let (obj_type, content) = objects.pop().context("Missing local Git object")?;
         let object = GitObject::new(obj_type, content);
-        let actual_oid = object.id().to_hex();
-        if actual_oid != oid {
-            bail!("Local Git object id mismatch: expected {oid}, got {actual_oid}");
+        let actual_oid = object.try_id(expected_oid.format())?;
+        if actual_oid != expected_oid {
+            bail!("Local Git object id mismatch: expected {expected_oid}, got {actual_oid}");
         }
 
         let mut encoder =
@@ -133,7 +167,7 @@ impl RemoteHelper {
             let mut line = String::new();
             while reader.read_line(&mut line)? > 0 {
                 let trimmed = line.trim();
-                if trimmed.len() == 40 && !trimmed.contains(' ') {
+                if matches!(trimmed.len(), 40 | 64) && !trimmed.contains(' ') {
                     existing.insert(trimmed.to_string());
                 }
                 line.clear();
@@ -153,8 +187,8 @@ impl RemoteHelper {
         PathBuf::from(std::env::var("GIT_DIR").unwrap_or_else(|_| ".git".to_string()))
     }
 
-    /// Write loose object to a git object store.
-    /// The data is zlib-compressed loose object format.
+    /// Write loose object to a git object store after verifying its zlib
+    /// framing, declared size, and OID hash (with SHA1DC for SHA-1 or SHA-256).
     #[cfg(test)]
     pub(super) fn write_git_object_to_dir(git_dir: &Path, oid: &str, data: &[u8]) -> Result<()> {
         let mut created_dirs = HashSet::new();
@@ -167,12 +201,10 @@ impl RemoteHelper {
         data: &[u8],
         created_dirs: &mut HashSet<[u8; 2]>,
     ) -> Result<()> {
-        // Git objects are stored as .git/objects/xx/yy... where xx is first 2 chars
-        if oid.len() < 3 {
-            bail!("Invalid object id: {}", oid);
-        }
-
-        let (dir_name, file_name) = oid.split_at(2);
+        let expected_oid =
+            ObjectId::from_hex(oid).ok_or_else(|| anyhow::anyhow!("Invalid object id: {oid}"))?;
+        let canonical_oid = expected_oid.to_hex();
+        let (dir_name, file_name) = canonical_oid.split_at(2);
         let obj_dir = git_dir.join("objects").join(dir_name);
         let prefix_bytes = dir_name.as_bytes();
         let dir_key = if prefix_bytes.len() == 2 {
@@ -192,8 +224,22 @@ impl RemoteHelper {
             return Ok(());
         }
 
-        std::fs::write(&obj_path, data).context("Failed to write git object")?;
-        debug!("Wrote git object {} as loose object", oid);
+        verify_compressed_loose_object(&expected_oid, data)
+            .with_context(|| format!("Refusing to write unverified Git loose object {canonical_oid}"))?;
+
+        let tmp_path = obj_dir.join(format!(".tmp-{}-{file_name}", std::process::id()));
+        if let Err(err) = std::fs::write(&tmp_path, data) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err).context("Failed to write temporary git object");
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, &obj_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            if obj_path.exists() {
+                return Ok(());
+            }
+            return Err(err).context("Failed to move verified git object into place");
+        }
+        debug!("Wrote verified git object {} as loose object", canonical_oid);
         Ok(())
     }
 

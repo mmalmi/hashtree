@@ -54,12 +54,16 @@ impl RemoteHelper {
         let contents = self.read_git_objects_batch(&objects)?;
         // Prove exact contents before replacing any cached import state. Batch
         // reads keep this practical for repositories with thousands of objects.
+        let local_format = Self::detect_local_git_object_format()?;
         for (oid, (kind, content)) in objects.iter().zip(&contents) {
-            if ObjectId::hash_object(*kind, content).to_hex() != *oid {
+            let expected = ObjectId::from_hex_for_format(oid, local_format)
+                .ok_or_else(|| anyhow::anyhow!("local rebuild invalid {local_format} oid {oid}"))?;
+            if ObjectId::try_hash_object(local_format, *kind, content)? != expected {
                 bail!("local rebuild Git object id mismatch for {oid}");
             }
         }
         self.storage.clear()?;
+        self.storage.set_object_format(local_format)?;
         self.storage
             .set_pack_checkpoint_files(BTreeMap::new(), HashSet::new())?;
         for (kind, content) in contents {

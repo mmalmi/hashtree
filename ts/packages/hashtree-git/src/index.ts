@@ -1,5 +1,12 @@
 import type { CID, TreeVisibility } from '@hashtree/core';
-import { fromHex, toHex, objectKeyFromHex, decryptKeyFromLink } from '@hashtree/core';
+import {
+  fromHex,
+  toHex,
+  objectKeyFromHex,
+  decryptKeyFromLink,
+  nhashDecode,
+  nhashEncode,
+} from '@hashtree/core';
 
 const HEX_32_RE = /^[0-9a-fA-F]{64}$/;
 const KEY_HEX = /^[0-9a-fA-F]{64}(?:[0-9a-fA-F]{2})?$/;
@@ -18,14 +25,14 @@ function assertValidHtreeUrlPart(label: string, value: string, allowSlashes: boo
   }
 }
 
-
-
 export interface HtreeUrlParts {
   identifier: string;
   repo: string;
   visibility: TreeVisibility;
   linkKey?: string;
   autoGenerateLinkKey: boolean;
+  /** Decoded immutable root CID when the URL targets `htree://nhash1...[/<name>]`. */
+  immutableRoot?: CID;
 }
 
 export interface HtreeUrlOptions {
@@ -34,10 +41,70 @@ export interface HtreeUrlOptions {
   autoGenerateLinkKey?: boolean;
 }
 
+export interface HtreeNhashUrlParts {
+  nhash: string;
+  cid: CID;
+  repo?: string;
+}
+
+export function isHtreeNhashUrl(uri: string): boolean {
+  if (!uri.startsWith('htree://')) return false;
+  const withoutScheme = uri.slice('htree://'.length);
+  const firstSegment = withoutScheme.split('#', 1)[0].split('/', 1)[0];
+  return firstSegment.startsWith('nhash1');
+}
+
 /**
- * Parse htree://<identifier>/<repo>[#fragment]
+ * Parse an immutable `htree://nhash1...[/<name>]` URL.
+ */
+export function parseHtreeNhashUrl(uri: string): HtreeNhashUrlParts {
+  if (!uri.startsWith('htree://')) {
+    throw new Error('Invalid Htree URI: must start with "htree://"');
+  }
+  const withoutScheme = uri.slice('htree://'.length);
+  const [pathPart, fragment] = withoutScheme.split('#', 2);
+  if (fragment) {
+    throw new Error('Invalid Htree URI: immutable nhash URLs do not accept fragments');
+  }
+  const trimmed = pathPart.replace(/\/+$/, '');
+  const slashIdx = trimmed.indexOf('/');
+  const nhash = slashIdx >= 0 ? trimmed.slice(0, slashIdx) : trimmed;
+  const repo = slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : undefined;
+  if (!nhash.startsWith('nhash1')) {
+    throw new Error('Invalid Htree URI: expected nhash1 identifier');
+  }
+  assertValidHtreeUrlPart('nhash', nhash, false);
+  if (repo !== undefined) {
+    assertValidHtreeUrlPart('repository name', repo, true);
+  }
+  const cid = nhashDecode(nhash);
+  return { nhash, cid, repo };
+}
+
+/**
+ * Build an immutable read-only `htree://nhash1...[/<name>]` clone URL.
+ */
+export function buildHtreeNhashUrl(target: CID | string, repoName?: string): string {
+  const nhash = typeof target === 'string' ? target : nhashEncode(target);
+  if (!nhash.startsWith('nhash1')) {
+    throw new Error('Invalid Htree nhash');
+  }
+  assertValidHtreeUrlPart('nhash', nhash, false);
+  if (!repoName) {
+    return `htree://${nhash}`;
+  }
+  const cleanName = repoName.replace(/^\/+|\/+$/g, '');
+  if (!cleanName) {
+    return `htree://${nhash}`;
+  }
+  assertValidHtreeUrlPart('repository name', cleanName, true);
+  return `htree://${nhash}/${cleanName}`;
+}
+
+/**
+ * Parse `htree://<identifier>/<repo>[#fragment]` or immutable `htree://nhash1...[/<name>]`.
  *
- * Supported fragments:
+ * Supported fragments (mutable URLs only):
  * - #k=<64-or-66-hex-chars> (link-visible with explicit key)
  * - #link-visible (auto-generate key on push)
  * - #private (author-only)
@@ -45,6 +112,17 @@ export interface HtreeUrlOptions {
 export function parseHtreeUrl(uri: string): HtreeUrlParts {
   if (!uri.startsWith('htree://')) {
     throw new Error('Invalid Htree URI: must start with "htree://"');
+  }
+
+  if (isHtreeNhashUrl(uri)) {
+    const parsed = parseHtreeNhashUrl(uri);
+    return {
+      identifier: parsed.nhash,
+      repo: parsed.repo ?? parsed.nhash,
+      visibility: 'public',
+      autoGenerateLinkKey: false,
+      immutableRoot: parsed.cid,
+    };
   }
 
   const withoutScheme = uri.slice('htree://'.length);
@@ -97,6 +175,9 @@ export function parseHtreeUrl(uri: string): HtreeUrlParts {
  * Build htree:// clone URL for the repository.
  */
 export function buildHtreeUrl(identifier: string, repo: string, options: HtreeUrlOptions = {}): string {
+  if (identifier.startsWith('nhash1')) {
+    return buildHtreeNhashUrl(identifier, repo);
+  }
   assertValidHtreeUrlPart('identifier', identifier, false);
   assertValidHtreeUrlPart('repository name', repo, true);
   let url = `htree://${identifier}/${repo}`;
@@ -119,6 +200,10 @@ export function buildHtreeUrl(identifier: string, repo: string, options: HtreeUr
 }
 
 export function formatHtreeUrl(parts: HtreeUrlParts): string {
+  if (parts.immutableRoot || parts.identifier.startsWith('nhash1')) {
+    const repoName = parts.repo && parts.repo !== parts.identifier ? parts.repo : undefined;
+    return buildHtreeNhashUrl(parts.immutableRoot ?? parts.identifier, repoName);
+  }
   return buildHtreeUrl(parts.identifier, parts.repo, {
     visibility: parts.visibility,
     linkKey: parts.linkKey,
@@ -244,3 +329,5 @@ export async function resolveHtreeRootCid(options: ResolveHtreeRootCidOptions): 
 
   return { hash: rootHash };
 }
+
+export * from './reader/index.js';

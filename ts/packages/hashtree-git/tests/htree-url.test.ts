@@ -1,5 +1,13 @@
 import { describe, it, expect } from 'vitest';
-import { buildHtreeUrl, parseHtreeUrl } from '../src/index.js';
+import { nhashEncode, toHex } from '@hashtree/core';
+import {
+  buildHtreeNhashUrl,
+  buildHtreeUrl,
+  formatHtreeUrl,
+  isHtreeNhashUrl,
+  parseHtreeNhashUrl,
+  parseHtreeUrl,
+} from '../src/index.js';
 
 const KEY_HEX = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
@@ -49,5 +57,37 @@ describe('htree url helpers', () => {
 
   it('rejects invalid key when building', () => {
     expect(() => buildHtreeUrl('npub1deadbeef', 'repo', { visibility: 'link-visible', linkKey: 'bad' })).toThrow();
+  });
+
+  it('builds and parses immutable nhash urls', () => {
+    const hash = new Uint8Array(32).fill(0xab);
+    const key = new Uint8Array(32).fill(0xcd);
+    const nhash = nhashEncode({ hash, key });
+
+    const bare = buildHtreeNhashUrl({ hash, key });
+    expect(bare).toBe(`htree://${nhash}`);
+    expect(isHtreeNhashUrl(bare)).toBe(true);
+
+    const named = buildHtreeNhashUrl({ hash, key }, 'my-repo');
+    expect(named).toBe(`htree://${nhash}/my-repo`);
+
+    const parsedBare = parseHtreeUrl(bare);
+    expect(parsedBare.identifier).toBe(nhash);
+    expect(parsedBare.repo).toBe(nhash);
+    expect(parsedBare.immutableRoot).toBeDefined();
+    expect(toHex(parsedBare.immutableRoot!.hash)).toBe('ab'.repeat(32));
+    expect(toHex(parsedBare.immutableRoot!.key!)).toBe('cd'.repeat(32));
+    expect(formatHtreeUrl(parsedBare)).toBe(bare);
+
+    const parsedNamed = parseHtreeUrl(named);
+    expect(parsedNamed.repo).toBe('my-repo');
+    expect(formatHtreeUrl(parsedNamed)).toBe(named);
+
+    const direct = parseHtreeNhashUrl(named);
+    expect(direct.nhash).toBe(nhash);
+    expect(direct.repo).toBe('my-repo');
+
+    expect(() => parseHtreeUrl(`${named}#private`)).toThrow();
+    expect(() => parseHtreeUrl(`${named}#k=${KEY_HEX}`)).toThrow();
   });
 });

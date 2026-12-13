@@ -22,7 +22,7 @@ const documents = [
   ['packages/hashtree-index/README.md', ['Garden\nbook:1 Garden\nbook:2 Orchard\nnull', 'one']],
   ['packages/hashtree-dexie/README.md', ['true']],
   ['packages/hashtree-mesh/README.md', ['From origin\ntrue']],
-  ['packages/hashtree-git/README.md', ['htree://self/myrepo#private\nmyrepo\nprivate']],
+  ['packages/hashtree-git/README.md', ['htree://self/myrepo#private\nmyrepo\nprivate', 'myrepo 0 0 0 null']],
   ['packages/hashtree-merge/README.md', ['updated\nedits\n2']],
   ['packages/hashtree-nostr/README.md', [null, 'Hello from Nostr\nHello from Nostr']],
   ['packages/hashtree-nostr-pubsub/README.md', [null, 'Indexed note']],

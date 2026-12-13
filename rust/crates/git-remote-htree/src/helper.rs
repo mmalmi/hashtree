@@ -3,6 +3,7 @@
 //! Implements the stateless git remote helper protocol.
 //! See: https://git-scm.com/docs/gitremote-helpers
 
+use crate::git::object::{ObjectFormat, ObjectId};
 use crate::git::storage::GitStorage;
 use crate::runtime::block_on_result;
 use anyhow::{bail, Context, Result};
@@ -12,6 +13,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io::{IsTerminal, Write};
 use std::path::Path;
+#[cfg(test)]
 use std::process::Command;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -175,6 +177,12 @@ pub struct RemoteHelper {
     op_start: Option<Instant>,
     /// Whether the remote URL used the implicit `self` identifier
     using_self_identifier: bool,
+    /// Immutable hashtree snapshot root when cloned/fetched via `htree://nhash1...`
+    immutable_root: Option<Cid>,
+    /// Whether Git requested `:object-format <alg>` in `list` output
+    advertise_object_format: bool,
+    /// Detected object format of the remote repository (`sha1` or `sha256`)
+    remote_object_format: Option<ObjectFormat>,
     #[cfg(test)]
     cached_root_build_attempts: std::sync::atomic::AtomicUsize,
 }
@@ -204,7 +212,9 @@ struct GitPackLocation {
     pack_cid: Cid,
     pack_size: u64,
     idx_name: String,
+    #[allow(dead_code)]
     idx_cid: Option<Cid>,
+    #[allow(dead_code)]
     idx_size: Option<u64>,
 }
 
@@ -229,12 +239,21 @@ enum AncestorCheck {
 }
 
 fn is_safe_git_pack_name(name: &str) -> bool {
-    name.len() == "pack-".len() + 40 + ".pack".len()
-        && name.starts_with("pack-")
-        && name.ends_with(".pack")
-        && name["pack-".len()..name.len() - ".pack".len()]
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit())
+    let Some(hash) = name
+        .strip_prefix("pack-")
+        .and_then(|rest| rest.strip_suffix(".pack"))
+    else {
+        return false;
+    };
+    matches!(hash.len(), 40 | 64) && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn pack_hash_from_name(name: &str) -> Option<&str> {
+    let hash = name
+        .strip_prefix("pack-")
+        .and_then(|rest| rest.strip_suffix(".pack"))?;
+    (matches!(hash.len(), 40 | 64) && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then_some(hash)
 }
 
 fn is_git_hex_name(name: &str, len: usize) -> bool {
@@ -364,9 +383,18 @@ impl RemoteHelper {
             is_private,
             op_start: None,
             using_self_identifier: false,
+            immutable_root: None,
+            advertise_object_format: false,
+            remote_object_format: None,
             #[cfg(test)]
             cached_root_build_attempts: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    pub fn new_immutable(root_cid: Cid, repo_name: &str, config: Config) -> Result<Self> {
+        let mut helper = Self::new("", repo_name, None, None, false, config)?;
+        helper.immutable_root = Some(root_cid);
+        Ok(helper)
     }
 
     pub fn with_self_identifier(mut self, using_self_identifier: bool) -> Self {
@@ -438,14 +466,19 @@ impl RemoteHelper {
                 Ok(Some(vec![String::new()]))
             }
             "option" => {
-                // Options like "option verbosity 1"
+                // Options like "option verbosity 1" or "option object-format true"
                 if let Some(arg) = arg {
                     let mut parts = arg.split_whitespace();
                     let name = parts.next().unwrap_or("");
+                    let value = parts.next().unwrap_or("");
                     if name == "update-head-ok" {
                         return Ok(Some(vec!["ok".to_string()]));
                     }
                     if name == "progress" || name == "verbosity" {
+                        return Ok(Some(vec!["ok".to_string()]));
+                    }
+                    if name == "object-format" && value == "true" {
+                        self.advertise_object_format = true;
                         return Ok(Some(vec!["ok".to_string()]));
                     }
                 }
@@ -465,12 +498,163 @@ impl RemoteHelper {
             "fetch".to_string(),
             "push".to_string(),
             "option".to_string(),
+            "object-format".to_string(),
             String::new(), // Empty line terminates
         ]
     }
 
+    fn fetch_refs_from_immutable_root(
+        &self,
+        root_cid: &Cid,
+    ) -> Result<(HashMap<String, String>, ObjectFormat)> {
+        let (tree, local_store_for_eviction) = self.build_cached_fetch_tree()?;
+        let result = block_on_result(async {
+            use hashtree_core::LinkType;
+
+            let Some(git_dir_cid) = tree
+                .resolve_path(root_cid, ".git")
+                .await
+                .context("Failed to resolve .git directory in immutable nhash root")?
+            else {
+                bail!("Immutable nhash root does not contain a .git directory");
+            };
+
+            let git_entries = Self::list_required_git_directory(
+                &tree,
+                &git_dir_cid,
+                ".git directory in immutable nhash root",
+            )
+            .await?;
+
+            let mut refs = HashMap::new();
+            let mut config_format = None;
+
+            if let Some(config_entry) = git_entries
+                .iter()
+                .find(|entry| entry.name == "config" && entry.link_type != LinkType::Dir)
+            {
+                let config_cid = Cid {
+                    hash: config_entry.hash,
+                    key: config_entry.key,
+                };
+                if let Some(bytes) = tree
+                    .get(&config_cid, None)
+                    .await
+                    .context("Failed to read .git/config from immutable nhash root")?
+                {
+                    let text = String::from_utf8_lossy(&bytes);
+                    config_format = Some(
+                        ObjectFormat::parse_git_config(&text)
+                            .context("Failed to parse .git/config objectFormat")?,
+                    );
+                }
+            }
+
+            if let Some(head_entry) = git_entries
+                .iter()
+                .find(|entry| entry.name == "HEAD" && entry.link_type != LinkType::Dir)
+            {
+                let head_cid = Cid {
+                    hash: head_entry.hash,
+                    key: head_entry.key,
+                };
+                let head_bytes = tree
+                    .get(&head_cid, None)
+                    .await
+                    .context("Failed to read .git/HEAD from immutable nhash root")?
+                    .context("Missing .git/HEAD blob in immutable nhash root")?;
+                let head_content = String::from_utf8_lossy(&head_bytes).trim().to_string();
+                if !crate::nostr_client::is_valid_git_head_value(&head_content) {
+                    bail!("Invalid remote Git HEAD value in immutable nhash root");
+                }
+                refs.insert("HEAD".to_string(), head_content);
+            }
+
+            if let Some(refs_entry) = git_entries
+                .iter()
+                .find(|entry| entry.name == "refs" && entry.link_type == LinkType::Dir)
+            {
+                let mut dir_queue = vec![(
+                    "refs".to_string(),
+                    Cid {
+                        hash: refs_entry.hash,
+                        key: refs_entry.key,
+                    },
+                )];
+                while let Some((prefix, dir_cid)) = dir_queue.pop() {
+                    let entries = Self::list_required_git_directory(
+                        &tree,
+                        &dir_cid,
+                        &format!(".git/{prefix} directory"),
+                    )
+                    .await?;
+                    for entry in entries {
+                        if !crate::nostr_client::is_safe_git_ref_segment(&entry.name) {
+                            bail!("Invalid Git ref path segment: {:?}", entry.name);
+                        }
+                        let ref_path = format!("{prefix}/{}", entry.name);
+                        let entry_cid = Cid {
+                            hash: entry.hash,
+                            key: entry.key,
+                        };
+                        if entry.link_type == LinkType::Dir {
+                            dir_queue.push((ref_path, entry_cid));
+                        } else {
+                            let bytes = tree
+                                .get(&entry_cid, None)
+                                .await
+                                .with_context(|| format!("Failed to read {ref_path}"))?
+                                .with_context(|| format!("Missing ref blob for {ref_path}"))?;
+                            let target = String::from_utf8_lossy(&bytes).trim().to_string();
+                            if target.is_empty()
+                                || !crate::nostr_client::is_valid_git_ref_target(&target)
+                            {
+                                bail!("Invalid Git ref target for {ref_path}");
+                            }
+                            refs.insert(ref_path, target);
+                        }
+                    }
+                }
+            }
+
+            let format = crate::nostr_client::resolve_remote_object_format(config_format, &refs)?;
+            let _ = local_store_for_eviction.evict_if_needed().await;
+            Ok((refs, format))
+        });
+        result
+    }
+
     /// List refs available on remote
     fn list_refs(&mut self, for_push: bool) -> Result<Option<Vec<String>>> {
+        if let Some(root_cid) = self.immutable_root.clone() {
+            if for_push {
+                bail!(
+                    "Cannot push to an immutable nhash remote; use htree://<npub>/<repo> for pushes"
+                );
+            }
+            self.remote_refs.clear();
+            let (refs, format) = self.fetch_refs_from_immutable_root(&root_cid)?;
+            self.remote_object_format = Some(format);
+            let mut lines = Vec::new();
+            if self.advertise_object_format {
+                lines.push(format!(":object-format {}", format.as_str()));
+            }
+            for (name, sha) in &refs {
+                self.remote_refs.insert(name.clone(), sha.clone());
+                if name == "HEAD" {
+                    if let Some(target_branch) = sha.strip_prefix("ref: ") {
+                        lines.push(format!("@{} HEAD", target_branch));
+                    } else {
+                        lines.push(format!("{} HEAD", sha));
+                    }
+                } else {
+                    lines.push(format!("{} {}", sha, name));
+                }
+            }
+            lines.push(String::new());
+            return Ok(Some(lines));
+        }
+
         let rebuild = for_push && Self::local_rebuild_requested();
         if rebuild && self.config.blossom.force_upload {
             bail!("local rebuild cannot be combined with force_upload");
@@ -478,11 +662,18 @@ impl RemoteHelper {
         if for_push && self.config.blossom.force_upload {
             debug!("Returning empty refs for push because force_upload is enabled");
             self.remote_refs.clear();
-            return Ok(Some(vec![String::new()]));
+            let mut lines = Vec::new();
+            if self.advertise_object_format {
+                let format = Self::detect_local_git_object_format().unwrap_or(ObjectFormat::Sha1);
+                lines.push(format!(":object-format {}", format.as_str()));
+            }
+            lines.push(String::new());
+            return Ok(Some(lines));
         }
 
         // Advertise refs for clone/pull and for ordinary pushes so Git can skip true no-ops.
         self.remote_refs.clear();
+        self.remote_object_format = None;
         let refs = match self.nostr.fetch_refs(&self.repo_name) {
             Ok(refs) => refs,
             Err(err) if rebuild => {
@@ -561,7 +752,23 @@ impl RemoteHelper {
             Self::require_local_rebuild_refs(&refs)?;
         }
 
+        self.remote_object_format = self.nostr.get_cached_object_format(&self.repo_name);
+        if self.remote_object_format.is_none() && !refs.is_empty() {
+            self.remote_object_format =
+                Some(crate::nostr_client::resolve_remote_object_format(None, &refs)?);
+        }
+
         let mut lines = Vec::new();
+        if self.advertise_object_format {
+            let advertised_format = if let Some(format) = self.remote_object_format {
+                format
+            } else if for_push {
+                Self::detect_local_git_object_format().unwrap_or(ObjectFormat::Sha1)
+            } else {
+                ObjectFormat::Sha1
+            };
+            lines.push(format!(":object-format {}", advertised_format.as_str()));
+        }
 
         for (name, sha) in &refs {
             self.remote_refs.insert(name.clone(), sha.clone());
@@ -607,6 +814,28 @@ impl RemoteHelper {
         info!("Fetching {} refs", self.fetch_specs.len());
         for spec in &self.fetch_specs {
             debug!(sha = %spec.sha, name = %spec.name, "Queued fetch");
+        }
+
+        if let Some(root_cid) = self.immutable_root.clone() {
+            let root_hex = hex::encode(root_cid.hash);
+            let stats = block_on_result(self.fetch_git_objects_to_local_git_async(
+                &root_hex,
+                root_cid.key.as_ref(),
+            ))?;
+            info!(
+                "Fetched {} git objects from immutable nhash root ({} new, {} cached)",
+                stats.enumerated, stats.written, stats.cached
+            );
+            if self.is_slow() {
+                eprintln!(
+                    "  Fetch stages: enumerate {:?}, local-check {:?}, download+write {:?}",
+                    stats.enumerate_elapsed,
+                    stats.local_check_elapsed,
+                    stats.download_write_elapsed
+                );
+            }
+            self.fetch_specs.clear();
+            return Ok(());
         }
 
         // Get the cached root hash from nostr (set during list command)
@@ -941,7 +1170,7 @@ impl RemoteHelper {
                 continue;
             }
 
-            if is_git_hex_name(&entry.name, 40) {
+            if is_git_hex_name(&entry.name, 40) || is_git_hex_name(&entry.name, 64) {
                 fetch_tasks.push(GitObjectLocation {
                     oid: entry.name.clone(),
                     cid: Cid {
@@ -965,7 +1194,10 @@ impl RemoteHelper {
 
                     let mut locations = Vec::new();
                     for entry in entries {
-                        if entry.link_type == LinkType::Dir || !is_git_hex_name(&entry.name, 38) {
+                        if entry.link_type == LinkType::Dir
+                            || (!is_git_hex_name(&entry.name, 38)
+                                && !is_git_hex_name(&entry.name, 62))
+                        {
                             continue;
                         }
                         locations.push(GitObjectLocation {
@@ -1325,13 +1557,8 @@ impl RemoteHelper {
         for location in pack_locations {
             let pack_path = git_pack_dir.join(&location.pack_name);
             let idx_path = git_pack_dir.join(&location.idx_name);
-            if !pack_path.exists() {
+            if !pack_path.exists() || !idx_path.exists() {
                 prefetch_cids.push(location.pack_cid.clone());
-            }
-            if let Some(idx_cid) = &location.idx_cid {
-                if !idx_path.exists() {
-                    prefetch_cids.push(idx_cid.clone());
-                }
             }
         }
         if !prefetch_cids.is_empty() {
@@ -1420,18 +1647,42 @@ impl RemoteHelper {
                     continue;
                 }
 
-                let pack_size = if pack_path.exists() {
+                let expected_pack_hash = pack_hash_from_name(&location.pack_name)
+                    .ok_or_else(|| anyhow::anyhow!("Invalid git pack name {}", location.pack_name))?
+                    .to_ascii_lowercase();
+                let pack_format = ObjectFormat::from_hex_len(expected_pack_hash.len())
+                    .ok_or_else(|| anyhow::anyhow!("Invalid git pack hash {}", location.pack_name))?;
+                if let Some(expected_format) = self.remote_object_format {
+                    if pack_format != expected_format {
+                        bail!(
+                            "Refusing pack {} with {} hash in {} repository",
+                            location.pack_name,
+                            pack_format,
+                            expected_format
+                        );
+                    }
+                }
+
+                let pid = std::process::id();
+                let staged_pack_path =
+                    git_pack_dir.join(format!(".{}.{pid}.verify.pack", location.pack_name));
+                let staged_idx_path =
+                    git_pack_dir.join(format!(".{}.{pid}.verify.idx", location.idx_name));
+                let _ = std::fs::remove_file(&staged_pack_path);
+                let _ = std::fs::remove_file(&staged_idx_path);
+
+                let (pack_to_index, pack_size, streamed_to_stage) = if pack_path.exists() {
                     let pack_size = std::fs::metadata(&pack_path)
                         .map(|metadata| metadata.len())
                         .unwrap_or(location.pack_size);
                     loaded_pack_bytes.fetch_add(pack_size, Ordering::Relaxed);
-                    pack_size
+                    (pack_path.clone(), pack_size, false)
                 } else {
                     phase.store(GIT_PACK_PHASE_DOWNLOADING, Ordering::Relaxed);
                     let pack_size = Self::stream_git_pack_file(
                         tree,
                         &location.pack_cid,
-                        &pack_path,
+                        &staged_pack_path,
                         location.pack_name.clone(),
                         Some(location.pack_size),
                         Some(&current_pack_bytes),
@@ -1440,41 +1691,74 @@ impl RemoteHelper {
                     .with_context(|| format!("read {}", location.pack_name))?;
                     current_pack_bytes.store(0, Ordering::Relaxed);
                     loaded_pack_bytes.fetch_add(pack_size, Ordering::Relaxed);
-                    pack_size
+                    (staged_pack_path.clone(), pack_size, true)
                 };
 
-                if let Some(idx_cid) = &location.idx_cid {
-                    if !idx_path.exists() {
-                        phase.store(GIT_PACK_PHASE_DOWNLOADING, Ordering::Relaxed);
-                        Self::stream_git_pack_file(
-                            tree,
-                            idx_cid,
-                            &idx_path,
-                            location.idx_name.clone(),
-                            location.idx_size,
-                            None,
-                        )
-                        .await
-                        .with_context(|| format!("read {}", location.idx_name))?;
+                // Always verify downloaded packs locally with `git index-pack`
+                // (SHA1DC / SHA-256 object hashing + checksum + fresh local .idx)
+                // instead of trusting a remote `.idx` file.
+                phase.store(GIT_PACK_PHASE_INDEXING, Ordering::Relaxed);
+                let index_pack_path = pack_to_index.clone();
+                let index_out_path = staged_idx_path.clone();
+                let index_format = pack_format;
+                let output = tokio::task::spawn_blocking(move || {
+                    let mut cmd = Self::strict_git_command();
+                    cmd.arg("index-pack")
+                        .arg(format!("--object-format={}", index_format.as_str()))
+                        .arg("-o")
+                        .arg(&index_out_path)
+                        .arg(&index_pack_path);
+                    cmd.output()
+                })
+                .await
+                .context("git index-pack task panicked")?
+                .context("run git index-pack")?;
+
+                if !output.status.success() {
+                    let _ = std::fs::remove_file(&staged_idx_path);
+                    if streamed_to_stage {
+                        let _ = std::fs::remove_file(&staged_pack_path);
                     }
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    bail!(
+                        "git index-pack verification failed for {}: {}",
+                        location.pack_name,
+                        stderr.trim()
+                    );
                 }
 
-                if !idx_path.exists() {
-                    phase.store(GIT_PACK_PHASE_INDEXING, Ordering::Relaxed);
-                    let index_pack_path = pack_path.clone();
-                    let status = tokio::task::spawn_blocking(move || {
-                        Command::new("git")
-                            .arg("index-pack")
-                            .arg("--")
-                            .arg(&index_pack_path)
-                            .status()
-                    })
-                    .await
-                    .context("git index-pack task panicked")?
-                    .context("run git index-pack")?;
-                    if !status.success() {
-                        bail!("git index-pack failed for {}", pack_path.display());
+                let verified_hash = String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .rsplit('\t')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if verified_hash != expected_pack_hash {
+                    let _ = std::fs::remove_file(&staged_idx_path);
+                    if streamed_to_stage {
+                        let _ = std::fs::remove_file(&staged_pack_path);
                     }
+                    bail!(
+                        "git pack checksum mismatch for {}: verified {}, expected {}",
+                        location.pack_name,
+                        verified_hash,
+                        expected_pack_hash
+                    );
+                }
+
+                if streamed_to_stage {
+                    if let Err(err) = std::fs::rename(&staged_pack_path, &pack_path) {
+                        let _ = std::fs::remove_file(&staged_pack_path);
+                        let _ = std::fs::remove_file(&staged_idx_path);
+                        return Err(err).with_context(|| {
+                            format!("install verified pack {}", pack_path.display())
+                        });
+                    }
+                }
+                if let Err(err) = std::fs::rename(&staged_idx_path, &idx_path) {
+                    let _ = std::fs::remove_file(&staged_idx_path);
+                    return Err(err)
+                        .with_context(|| format!("install verified idx {}", idx_path.display()));
                 }
 
                 let _ = pack_size;
@@ -1743,12 +2027,20 @@ impl RemoteHelper {
         let concurrency =
             git_object_download_concurrency_for_read_servers(self.nostr.blossom().read_servers());
         const WRITE_QUEUE_CAPACITY: usize = 256;
+        let expected_format = self.remote_object_format;
         let git_dir = Self::git_dir_path();
         let (write_tx, mut write_rx) = mpsc::channel::<(String, Vec<u8>)>(WRITE_QUEUE_CAPACITY);
         let writer_task = tokio::task::spawn_blocking(move || {
             let mut written = 0usize;
             let mut created_dirs = std::collections::HashSet::new();
             while let Some((oid, content)) = write_rx.blocking_recv() {
+                if let Some(format) = expected_format {
+                    if ObjectId::from_hex_for_format(&oid, format).is_none() {
+                        bail!(
+                            "Refusing loose object {oid} that does not match {format} repository format"
+                        );
+                    }
+                }
                 Self::write_git_object_to_dir_cached(&git_dir, &oid, &content, &mut created_dirs)?;
                 written += 1;
             }

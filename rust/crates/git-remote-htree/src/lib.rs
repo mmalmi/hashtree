@@ -157,88 +157,11 @@ fn run(args: &[String]) -> Result<()> {
         );
     }
 
-    // Parse URL: htree://<identifier>/<repo-name>#k=<secret>
+    // Parse URL: htree://<identifier>/<repo-name>[#fragment] or htree://<nhash1...>[/<name>]
     let parsed = parse_htree_url(url)?;
     let identifier = parsed.identifier;
     let repo_name = parsed.repo_name;
     let is_private = parsed.is_private; // Self-only visibility
-
-    // Handle link-visible mode: either explicit key from URL or fail with setup instructions
-    let url_secret = if let Some(key) = parsed.secret_key {
-        // Explicit key from #k=<hex>
-        Some(key)
-    } else if parsed.auto_generate_secret {
-        // #link-visible - generate key and fail with setup instructions
-        let key = generate_secret_key();
-        let secret_hex = hex::encode(key);
-
-        // We need npub for the shareable URL, resolve identity first
-        let npub = match resolve_target_identity(&identifier) {
-            Ok((pubkey, _)) => hex::decode(&pubkey)
-                .ok()
-                .filter(|b| b.len() == 32)
-                .and_then(|pk_bytes| nostr_sdk::PublicKey::from_slice(&pk_bytes).ok())
-                .and_then(|pk| pk.to_bech32().ok())
-                .unwrap_or(pubkey),
-            Err(_) => identifier.clone(),
-        };
-
-        let local_url = format!("htree://{}/{}#k={}", identifier, repo_name, secret_hex);
-        let share_url = keyed_clone_url(&format!("htree://{npub}/{repo_name}"), key);
-
-        eprintln!();
-        eprintln!("=== Link-Visible Repository Setup ===");
-        eprintln!();
-        eprintln!("A secret key has been generated for this link-visible repository.");
-        eprintln!();
-        eprintln!("Step 1: Update your remote URL with the generated key:");
-        eprintln!("  git remote set-url {} {}", remote_name, local_url);
-        eprintln!();
-        eprintln!("Step 2: Push again (same command you just ran)");
-        eprintln!();
-        eprintln!("Shareable URL (for others to clone):");
-        eprintln!("  {}", share_url);
-        eprintln!();
-
-        // Exit without error code so git doesn't show confusing messages
-        std::process::exit(0);
-    } else {
-        None
-    };
-
-    if is_private {
-        info!("Private repo mode: only author can decrypt");
-    } else if url_secret.is_some() {
-        info!("Link-visible repo mode: using secret key from URL");
-    }
-
-    // Resolve identifier to pubkey
-    // If "self" is used and no keys exist, auto-generate
-    let (pubkey, signing_key) = match resolve_target_identity(&identifier) {
-        Ok(result) => result,
-        Err(e) => {
-            // If resolution failed and user intended "self", suggest using htree://self/repo
-            warn!("Failed to resolve identity '{}': {}", identifier, e);
-            info!("Tip: Use htree://self/<repo> to auto-generate identity on first use");
-            return Err(e);
-        }
-    };
-
-    if signing_key.is_some() {
-        debug!("Found signing key for {}", identifier);
-    } else {
-        debug!("No signing key for {} (read-only)", identifier);
-    }
-
-    // Convert pubkey to npub for display and shareable URLs
-    let npub = hex::decode(&pubkey)
-        .ok()
-        .filter(|b| b.len() == 32)
-        .and_then(|pk_bytes| nostr_sdk::PublicKey::from_slice(&pk_bytes).ok())
-        .and_then(|pk| pk.to_bech32().ok())
-        .unwrap_or_else(|| pubkey.clone());
-
-    info!("Using identity: {}", npub);
 
     // Load config
     let mut config = Config::load_or_default();
@@ -267,16 +190,100 @@ fn run(args: &[String]) -> Result<()> {
         });
     }
 
-    // Create helper and run protocol
-    let mut helper = RemoteHelper::new(
-        &pubkey,
-        &repo_name,
-        signing_key,
-        url_secret,
-        is_private,
-        config,
-    )?
-    .with_self_identifier(identifier == "self");
+    let mut helper = if let Some(root_cid) = parsed.immutable_root {
+        info!(
+            "Using immutable nhash root: {}",
+            &hex::encode(root_cid.hash)[..12]
+        );
+        RemoteHelper::new_immutable(root_cid, &repo_name, config)?
+    } else {
+        // Handle link-visible mode: either explicit key from URL or fail with setup instructions
+        let url_secret = if let Some(key) = parsed.secret_key {
+            // Explicit key from #k=<hex>
+            Some(key)
+        } else if parsed.auto_generate_secret {
+            // #link-visible - generate key and fail with setup instructions
+            let key = generate_secret_key();
+            let secret_hex = hex::encode(key);
+
+            // We need npub for the shareable URL, resolve identity first
+            let npub = match resolve_target_identity(&identifier) {
+                Ok((pubkey, _)) => hex::decode(&pubkey)
+                    .ok()
+                    .filter(|b| b.len() == 32)
+                    .and_then(|pk_bytes| nostr_sdk::PublicKey::from_slice(&pk_bytes).ok())
+                    .and_then(|pk| pk.to_bech32().ok())
+                    .unwrap_or(pubkey),
+                Err(_) => identifier.clone(),
+            };
+
+            let local_url = format!("htree://{}/{}#k={}", identifier, repo_name, secret_hex);
+            let share_url = keyed_clone_url(&format!("htree://{npub}/{repo_name}"), key);
+
+            eprintln!();
+            eprintln!("=== Link-Visible Repository Setup ===");
+            eprintln!();
+            eprintln!("A secret key has been generated for this link-visible repository.");
+            eprintln!();
+            eprintln!("Step 1: Update your remote URL with the generated key:");
+            eprintln!("  git remote set-url {} {}", remote_name, local_url);
+            eprintln!();
+            eprintln!("Step 2: Push again (same command you just ran)");
+            eprintln!();
+            eprintln!("Shareable URL (for others to clone):");
+            eprintln!("  {}", share_url);
+            eprintln!();
+
+            // Exit without error code so git doesn't show confusing messages
+            std::process::exit(0);
+        } else {
+            None
+        };
+
+        if is_private {
+            info!("Private repo mode: only author can decrypt");
+        } else if url_secret.is_some() {
+            info!("Link-visible repo mode: using secret key from URL");
+        }
+
+        // Resolve identifier to pubkey
+        // If "self" is used and no keys exist, auto-generate
+        let (pubkey, signing_key) = match resolve_target_identity(&identifier) {
+            Ok(result) => result,
+            Err(e) => {
+                // If resolution failed and user intended "self", suggest using htree://self/repo
+                warn!("Failed to resolve identity '{}': {}", identifier, e);
+                info!("Tip: Use htree://self/<repo> to auto-generate identity on first use");
+                return Err(e);
+            }
+        };
+
+        if signing_key.is_some() {
+            debug!("Found signing key for {}", identifier);
+        } else {
+            debug!("No signing key for {} (read-only)", identifier);
+        }
+
+        // Convert pubkey to npub for display and shareable URLs
+        let npub = hex::decode(&pubkey)
+            .ok()
+            .filter(|b| b.len() == 32)
+            .and_then(|pk_bytes| nostr_sdk::PublicKey::from_slice(&pk_bytes).ok())
+            .and_then(|pk| pk.to_bech32().ok())
+            .unwrap_or_else(|| pubkey.clone());
+
+        info!("Using identity: {}", npub);
+
+        RemoteHelper::new(
+            &pubkey,
+            &repo_name,
+            signing_key,
+            url_secret,
+            is_private,
+            config,
+        )?
+        .with_self_identifier(identifier == "self")
+    };
 
     // Read commands from stdin, write responses to stdout
     let stdin = std::io::stdin();
@@ -381,6 +388,8 @@ fn resolve_target_identity(identifier: &str) -> Result<(String, Option<String>)>
 pub struct ParsedUrl {
     pub identifier: String,
     pub repo_name: String,
+    /// Immutable hashtree CID when URL targets `htree://nhash1...[/<name>]`
+    pub immutable_root: Option<hashtree_core::Cid>,
     /// Secret key from #k=<hex> fragment (for link-visible repos)
     pub secret_key: Option<hashtree_core::LinkKeyBytes>,
     /// Whether this is a private (self-only) repo from #private fragment
@@ -395,6 +404,7 @@ pub struct ParsedUrl {
 /// - htree://identifier/repo#k=<hex> - link-visible repo with explicit key
 /// - htree://identifier/repo#link-visible - link-visible repo (auto-generate key)
 /// - htree://identifier/repo#private - private (self-only) repo
+/// - htree://nhash1...[/name] - read-only immutable snapshot
 fn parse_htree_url(url: &str) -> Result<ParsedUrl> {
     let url = url
         .strip_prefix("htree://")
@@ -419,6 +429,37 @@ fn parse_htree_url(url: &str) -> Result<ParsedUrl> {
         ),
     };
 
+    let trimmed_path = url_path.trim_end_matches('/');
+    let (first_segment, rest) = match trimmed_path.split_once('/') {
+        Some((first, rest)) => (first, Some(rest)),
+        None => (trimmed_path, None),
+    };
+
+    if first_segment.starts_with("nhash1") {
+        if is_private || auto_generate_secret || secret_key.is_some() {
+            bail!(
+                "Immutable nhash URLs do not accept visibility fragments (#private, #link-visible, #k=...)"
+            );
+        }
+        let decoded = hashtree_core::nhash_decode(first_segment)
+            .map_err(|e| anyhow::anyhow!("Invalid nhash in htree URL: {e}"))?;
+        let repo_name = rest
+            .filter(|name| !name.is_empty())
+            .unwrap_or(first_segment)
+            .to_string();
+        return Ok(ParsedUrl {
+            identifier: first_segment.to_string(),
+            repo_name,
+            immutable_root: Some(hashtree_core::Cid {
+                hash: decoded.hash,
+                key: decoded.decrypt_key,
+            }),
+            secret_key: None,
+            is_private: false,
+            auto_generate_secret: false,
+        });
+    }
+
     // Split on first /
     let (identifier, repo) = url_path
         .split_once('/')
@@ -437,6 +478,7 @@ fn parse_htree_url(url: &str) -> Result<ParsedUrl> {
     Ok(ParsedUrl {
         identifier: identifier.to_string(),
         repo_name,
+        immutable_root: None,
         secret_key,
         is_private,
         auto_generate_secret,
@@ -635,6 +677,31 @@ mod tests {
         let parsed = parse_htree_url("htree://self/myrepo#private").unwrap();
         assert!(parsed.is_private);
         assert!(!parsed.auto_generate_secret);
+    }
+
+    #[test]
+    fn test_parse_htree_url_immutable_nhash() {
+        let key = hashtree_core::ObjectKey::from_bytes(&[0xcdu8; 32]).unwrap();
+        let nhash = hashtree_core::nhash_encode_full(&hashtree_core::NHashData {
+            hash: [0xabu8; 32],
+            decrypt_key: Some(key),
+        })
+        .unwrap();
+
+        let bare = parse_htree_url(&format!("htree://{nhash}")).unwrap();
+        assert_eq!(bare.identifier, nhash);
+        assert_eq!(bare.repo_name, nhash);
+        let root = bare.immutable_root.expect("immutable_root");
+        assert_eq!(root.hash, [0xabu8; 32]);
+        assert_eq!(root.key, Some(key));
+
+        let named = parse_htree_url(&format!("htree://{nhash}/myrepo")).unwrap();
+        assert_eq!(named.identifier, nhash);
+        assert_eq!(named.repo_name, "myrepo");
+        assert!(named.immutable_root.is_some());
+
+        assert!(parse_htree_url(&format!("htree://{nhash}#private")).is_err());
+        assert!(parse_htree_url(&format!("htree://{nhash}/myrepo#link-visible")).is_err());
     }
 
     #[test]

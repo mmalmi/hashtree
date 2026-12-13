@@ -15,6 +15,7 @@ mod production;
 mod publisher_capabilities;
 mod relay_publish_guard;
 mod relay_query_timeout;
+mod security_nhash_sha256;
 mod server_coverage;
 mod shared_lmdb_eviction;
 mod standalone_pubsub_lookup;

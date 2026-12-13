@@ -313,7 +313,7 @@ async fn fetch_events_via_raw_relay_query(
     }
 }
 
-fn is_safe_git_ref_segment(segment: &str) -> bool {
+pub(crate) fn is_safe_git_ref_segment(segment: &str) -> bool {
     !segment.is_empty()
         && segment != "."
         && segment != ".."
@@ -331,12 +331,12 @@ fn is_valid_git_ref_name(name: &str) -> bool {
     name.starts_with("refs/") && name.split('/').skip(1).all(is_safe_git_ref_segment)
 }
 
-fn is_valid_git_sha1(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
+pub(crate) fn is_valid_git_oid(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn is_valid_git_ref_target(value: &str) -> bool {
-    if is_valid_git_sha1(value) {
+pub(crate) fn is_valid_git_ref_target(value: &str) -> bool {
+    if is_valid_git_oid(value) {
         return true;
     }
     value
@@ -344,8 +344,35 @@ fn is_valid_git_ref_target(value: &str) -> bool {
         .is_some_and(is_valid_git_ref_name)
 }
 
-fn is_valid_git_head_value(value: &str) -> bool {
+pub(crate) fn is_valid_git_head_value(value: &str) -> bool {
     is_valid_git_ref_target(value)
+}
+
+pub(crate) fn resolve_remote_object_format(
+    config_format: Option<crate::git::object::ObjectFormat>,
+    refs: &HashMap<String, String>,
+) -> Result<crate::git::object::ObjectFormat> {
+    let mut inferred: Option<crate::git::object::ObjectFormat> = config_format;
+    for (name, value) in refs {
+        if value.starts_with("ref: ") {
+            continue;
+        }
+        let Some(oid_format) = crate::git::object::ObjectFormat::from_hex_len(value.len()) else {
+            anyhow::bail!("Invalid Git ref target length for {name}");
+        };
+        if let Some(expected) = inferred {
+            if expected != oid_format {
+                anyhow::bail!(
+                    "Remote Git repository mixes {} and {} object IDs (ref {name})",
+                    expected,
+                    oid_format
+                );
+            }
+        } else {
+            inferred = Some(oid_format);
+        }
+    }
+    Ok(inferred.unwrap_or(crate::git::object::ObjectFormat::Sha1))
 }
 
 async fn connected_relay_count(client: &Client) -> (usize, usize) {
@@ -494,6 +521,8 @@ pub struct NostrClient {
     cached_root_hash: HashMap<String, String>,
     /// Cached encryption keys
     cached_encryption_key: HashMap<String, ObjectKey>,
+    /// Cached remote Git object format (SHA-1 or SHA-256)
+    cached_object_format: HashMap<String, crate::git::object::ObjectFormat>,
     /// Source of the cached root hash, used to retry tentative daemon roots via relays.
     cached_root_source: HashMap<String, RootResolveSource>,
     /// URL secret for link-visible repos (#k=<hex>)
@@ -668,6 +697,7 @@ impl NostrClient {
             cached_refs: HashMap::new(),
             cached_root_hash: HashMap::new(),
             cached_encryption_key: HashMap::new(),
+            cached_object_format: HashMap::new(),
             cached_root_source: HashMap::new(),
             url_secret,
             is_private,
@@ -864,6 +894,7 @@ impl NostrClient {
         self.cached_refs.remove(repo_name);
         self.cached_root_hash.remove(repo_name);
         self.cached_encryption_key.remove(repo_name);
+        self.cached_object_format.remove(repo_name);
         self.cached_root_source.remove(repo_name);
     }
 
@@ -979,14 +1010,22 @@ impl NostrClient {
             self.cache_resolved_root(repo_name, resolved);
         }
 
-        let refs = if let Some(ref root) = resolved.root_hash {
-            block_on_result(self.fetch_refs_from_hashtree(root, resolved.encryption_key.as_ref()))?
+        let (refs, object_format) = if let Some(ref root) = resolved.root_hash {
+            block_on_result(
+                self.fetch_refs_and_format_from_hashtree(root, resolved.encryption_key.as_ref()),
+            )?
         } else {
-            HashMap::new()
+            (HashMap::new(), None)
         };
 
         self.cache_resolved_root(repo_name, resolved);
         self.cached_refs.insert(repo_name.to_string(), refs.clone());
+        if let Some(format) = object_format {
+            self.cached_object_format
+                .insert(repo_name.to_string(), format);
+        } else {
+            self.cached_object_format.remove(repo_name);
+        }
         Ok((refs, resolved.root_hash.clone(), resolved.encryption_key))
     }
 
@@ -1483,11 +1522,26 @@ impl NostrClient {
 
     /// Fetch git refs from hashtree structure
     /// Structure: root -> .git/ -> refs/ -> heads/main -> <sha>
+    #[cfg(test)]
     pub(crate) async fn fetch_refs_from_hashtree(
         &self,
         root_hash: &str,
         encryption_key: Option<&ObjectKey>,
     ) -> Result<HashMap<String, String>> {
+        let (refs, _) = self
+            .fetch_refs_and_format_from_hashtree(root_hash, encryption_key)
+            .await?;
+        Ok(refs)
+    }
+
+    pub(crate) async fn fetch_refs_and_format_from_hashtree(
+        &self,
+        root_hash: &str,
+        encryption_key: Option<&ObjectKey>,
+    ) -> Result<(
+        HashMap<String, String>,
+        Option<crate::git::object::ObjectFormat>,
+    )> {
         let mut refs = HashMap::new();
         debug!(
             "fetch_refs_from_hashtree: downloading root {}",
@@ -1539,7 +1593,7 @@ impl NostrClient {
             }
             None => {
                 debug!("No .git directory in hashtree root");
-                return Ok(refs);
+                return Ok((refs, None));
             }
         };
 
@@ -1581,25 +1635,60 @@ impl NostrClient {
                 .collect::<Vec<_>>()
         );
 
-        // Find refs and optional HEAD in .git directory and fetch them together.
+        // Find refs, optional HEAD, and optional config in .git directory and fetch together.
         let refs_link = git_entries
             .iter()
             .find(|l| l.name.as_deref() == Some("refs"));
-        let Some(refs_link) = refs_link else {
-            debug!("No refs directory in .git");
-            return Ok(refs);
-        };
         let head_link = git_entries
             .iter()
             .find(|l| l.name.as_deref() == Some("HEAD"));
+        let config_link = git_entries
+            .iter()
+            .find(|l| l.name.as_deref() == Some("config") && l.link_type != LinkType::Dir);
 
-        let mut initial_hashes = vec![refs_link.hash];
+        let mut initial_hashes = Vec::new();
+        if let Some(refs_link) = refs_link {
+            initial_hashes.push(refs_link.hash);
+        }
         if let Some(head) = head_link {
             initial_hashes.push(head.hash);
+        }
+        if let Some(cfg) = config_link {
+            initial_hashes.push(cfg.hash);
         }
         let mut initial_blobs = self
             .download_blobs_batched(&initial_hashes, &mut batch_supported)
             .await;
+
+        let config_format = if let Some(config_link) = config_link {
+            let config_hash = hex::encode(config_link.hash);
+            let config_data = match initial_blobs.remove(&config_link.hash) {
+                Some(data) => data,
+                None => self
+                    .blossom
+                    .download(&config_hash)
+                    .await
+                    .with_context(|| format!("Failed to download config {}", &config_hash[..12]))?,
+            };
+            let config_text = if let Some(k) = config_link.key.as_ref() {
+                let decrypted = decrypt_object(&config_data, k)
+                    .with_context(|| format!("Failed to decrypt config {}", &config_hash[..12]))?;
+                String::from_utf8_lossy(&decrypted).into_owned()
+            } else {
+                String::from_utf8_lossy(&config_data).into_owned()
+            };
+            Some(
+                crate::git::object::ObjectFormat::parse_git_config(&config_text)
+                    .context("Failed to parse remote .git/config objectFormat")?,
+            )
+        } else {
+            None
+        };
+
+        let Some(refs_link) = refs_link else {
+            debug!("No refs directory in .git");
+            return Ok((refs, config_format));
+        };
 
         if let Some(head_link) = head_link {
             let head_hash = hex::encode(head_link.hash);
@@ -1734,8 +1823,13 @@ impl NostrClient {
             dir_queue = next_dirs;
         }
 
-        debug!("Found {} refs from hashtree", refs.len());
-        Ok(refs)
+        let resolved_format = resolve_remote_object_format(config_format, &refs)?;
+        debug!(
+            "Found {} refs from hashtree (object-format: {})",
+            refs.len(),
+            resolved_format
+        );
+        Ok((refs, Some(resolved_format)))
     }
 
     async fn download_blobs_batched(
@@ -1823,6 +1917,14 @@ impl NostrClient {
     /// Get cached encryption key for a repository
     pub fn get_cached_encryption_key(&self, repo_name: &str) -> Option<&ObjectKey> {
         self.cached_encryption_key.get(repo_name)
+    }
+
+    /// Get cached remote Git object format (`sha1` or `sha256`)
+    pub fn get_cached_object_format(
+        &self,
+        repo_name: &str,
+    ) -> Option<crate::git::object::ObjectFormat> {
+        self.cached_object_format.get(repo_name).copied()
     }
 
     pub(crate) fn cached_root_is_from_local_daemon(&self, repo_name: &str) -> bool {

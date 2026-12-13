@@ -13,6 +13,9 @@ pub enum Error {
     #[error("Invalid object format: {0}")]
     InvalidObjectFormat(String),
 
+    #[error("SHA-1 collision attack detected: {0}")]
+    CollisionDetected(String),
+
     #[error("Invalid ref name: {0}")]
     InvalidRefName(String),
 

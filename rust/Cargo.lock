@@ -3498,7 +3498,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha1 0.10.6",
+ "sha1collisiondetection",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
@@ -8278,6 +8278,15 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
  "digest 0.11.3",
+]
+
+[[package]]
+name = "sha1collisiondetection"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ede269b25aa300916047982f3bd252e2bd9aa0004d8fa58dffcd4d56992f7f03"
+dependencies = [
+ "generic-array",
 ]
 
 [[package]]

@@ -1,16 +1,21 @@
 # @hashtree/git
 
-Helpers for parsing repository URLs and reading root visibility from Nostr
-events. To clone/push repositories, install the [Rust Git remote helper](https://github.com/mmalmi/hashtree/blob/master/rust/README.md#build-from-source).
+Pure-TypeScript helpers for reading Git repositories stored in Hashtree and
+interoperating with `htree://` repository URLs and Nostr root events.
 
-## Install
+Works in browsers and Node.js with zero `wasm-git` requirement — suitable for
+`iris-git`, `gittr`, `gitworkshop.dev`, and other decentralized Git frontends.
+To clone/push via standard `git`, install the
+[Rust Git remote helper](https://github.com/mmalmi/hashtree/blob/master/rust/README.md#build-from-source).
 
-```bash
-npm install https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.7/hashtree-git-0.1.9.tgz
-```
+## Features
 
-This runtime archive is newer than the npm registry version. With npm 12+, add
-`--allow-remote=all`. [API reference](https://github.com/mmalmi/hashtree/blob/master/ts/API.md).
+- **`htree://` URL & visibility helpers:** Parse/build mutable `htree://<npub>/<repo>[#fragment]`
+  and immutable read-only `htree://nhash1...[/<name>]` snapshot URLs, and resolve Nostr root CIDs.
+- **Native Git-on-Hashtree reader (SHA-1 & SHA-256):** Read `.git` refs, `HEAD`, loose objects,
+  v2 packfiles/indexes (including `OFS_DELTA` and `REF_DELTA`), split commit-graphs with
+  changed-path Bloom filters, commit logs, trees, file contents, and tree diffs directly from
+  any `@hashtree/core` `HashTree` reader.
 
 ## Usage
 
@@ -24,14 +29,42 @@ console.log(parsed.repo);       // myrepo
 console.log(parsed.visibility); // private
 ```
 
-`self` is a local CLI identity alias; share an owner's `npub` URL with others.
-The parser validates URL structure, not the identity or existence of a repo.
-For link-visible URLs, supply a 64-hex-character `linkKey`, or
-`autoGenerateLinkKey: true` to request key generation on CLI push.
-Keep URLs containing `#k=...` private to the intended readers.
+Read a SHA-1 or SHA-256 Git repository directly from any `@hashtree/core` `HashTree`
+and build immutable `htree://nhash1...` snapshot URLs:
 
-`parseHtreeVisibility(tags)` reads key-disclosure metadata.
+```typescript
+import { HashTree, MemoryStore } from '@hashtree/core';
+import {
+  buildHtreeNhashUrl,
+  getCommitDiffEntries,
+  getFileAtCommit,
+  getGitLog,
+  parseHtreeUrl,
+  readGitRefs,
+} from '@hashtree/git';
+
+const tree = new HashTree({ store: new MemoryStore() });
+const { cid: rootCid } = await tree.putDirectory([]);
+const pinned = buildHtreeNhashUrl(rootCid, 'myrepo');
+const parsedPin = parseHtreeUrl(pinned);
+
+const refs = await readGitRefs(tree, rootCid);
+const commits = await getGitLog(tree, rootCid, { depth: 20 });
+const diff = await getCommitDiffEntries(tree, rootCid, 'HEAD');
+const readme = await getFileAtCommit(tree, rootCid, 'HEAD', 'README.md');
+console.log(parsedPin.repo, refs.branches.length, commits.length, diff.length, readme);
+```
+
+Optional fast synchronous zlib inflation (e.g. `fflate`'s `unzlibSync`) can be
+plugged in once via `configureGitInflate(unzlibSync)`; otherwise standard
+`DecompressionStream('deflate')` is used automatically.
+
+`self` is a local CLI identity alias; share an owner's `npub` URL or an
+immutable `nhash` snapshot URL with others. Keep URLs containing `#k=...`
+private to the intended readers.
+
+`parseHtreeVisibility(tags)` reads key-disclosure metadata and
 `resolveHtreeRootCid({ tags, content, linkKey, requirePrivate, decryptSelfKey })`
-extracts a usable CID; private roots need a decrypt callback. These helpers do
-not fetch relays or verify authorship: verify the signed event, expected author,
-kind, and tree name before trusting it. See [Nostr root discovery](https://github.com/mmalmi/hashtree/blob/master/ts/packages/hashtree-nostr/README.md).
+extracts a usable CID; private roots need a decrypt callback. Verify the signed
+Nostr event, expected author, kind, and tree name before trusting it. See
+[Nostr root discovery](https://github.com/mmalmi/hashtree/blob/master/ts/packages/hashtree-nostr/README.md).

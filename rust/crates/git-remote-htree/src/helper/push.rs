@@ -1442,6 +1442,9 @@ impl RemoteHelper {
 
     /// Queue a push operation
     pub(super) fn queue_push(&mut self, arg: &str) -> Result<()> {
+        if self.immutable_root.is_some() {
+            bail!("Cannot push to an immutable nhash remote; use htree://<npub>/<repo> for pushes");
+        }
         // Format: [+]<src>:<dst>
         let force = arg.starts_with('+');
         let arg = if force { &arg[1..] } else { arg };
@@ -1527,6 +1530,11 @@ impl RemoteHelper {
 
     /// Execute queued push operations
     pub(super) fn execute_push(&mut self) -> Result<Option<Vec<String>>> {
+        if self.immutable_root.is_some() {
+            bail!("Cannot push to an immutable nhash remote; use htree://<npub>/<repo> for pushes");
+        }
+        let local_object_format = Self::detect_local_git_object_format()?;
+        self.storage.set_object_format(local_object_format)?;
         self.validate_push_publisher()?;
         let rebuild = Self::local_rebuild_requested();
         if rebuild {
@@ -1596,6 +1604,16 @@ impl RemoteHelper {
                     .collect::<Vec<_>>();
                 results.push(String::new());
                 return Ok(Some(results));
+            }
+        }
+
+        if let Some(remote_format) = self.nostr.get_cached_object_format(&self.repo_name) {
+            if remote_format != local_object_format && !has_force_push {
+                bail!(
+                    "Cannot push {} repository to existing {} remote (use a separate repository name or --force to replace)",
+                    local_object_format,
+                    remote_format
+                );
             }
         }
 
@@ -2864,6 +2882,24 @@ impl RemoteHelper {
         };
 
         eprintln!("Published to: {}", full_url);
+        if !self.is_private && self.url_secret.is_none() {
+            if let Ok(nhash) = hashtree_core::nhash_encode_full(&hashtree_core::NHashData {
+                hash: root_cid.hash,
+                decrypt_key: root_cid.key,
+            }) {
+                let leaf_name = self
+                    .repo_name
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty());
+                if let Some(name) = leaf_name {
+                    eprintln!("Snapshot: htree://{nhash}/{name}");
+                } else {
+                    eprintln!("Snapshot: htree://{nhash}");
+                }
+            }
+        }
         if !relay_result.connected.is_empty() {
             eprintln!("  Relays: {}", relay_result.connected.join(", "));
         } else {
@@ -3171,7 +3207,7 @@ impl RemoteHelper {
             .split(|&b| b == b'\n')
             .filter(|line| {
                 let line = line.strip_suffix(b"\r").unwrap_or(line);
-                line.len() == 40 && line.iter().all(|byte| byte.is_ascii_hexdigit())
+                matches!(line.len(), 40 | 64) && line.iter().all(|byte| byte.is_ascii_hexdigit())
             })
             .count())
     }
@@ -3196,7 +3232,7 @@ impl RemoteHelper {
         Ok(String::from_utf8_lossy(&output.stdout)
             .lines()
             .map(str::trim)
-            .filter(|line| line.len() == 40 && line.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .filter(|line| Self::is_hex_object_id(line))
             .map(str::to_string)
             .collect())
     }
@@ -3222,7 +3258,7 @@ impl RemoteHelper {
         Ok(String::from_utf8_lossy(&output.stdout)
             .lines()
             .map(str::trim)
-            .filter(|line| line.len() == 40 && line.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .filter(|line| Self::is_hex_object_id(line))
             .map(str::to_string)
             .collect())
     }
@@ -3439,7 +3475,7 @@ impl RemoteHelper {
         Ok(String::from_utf8_lossy(&output.stdout)
             .lines()
             .map(str::trim)
-            .filter(|line| line.len() == 40 && line.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .filter(|line| Self::is_hex_object_id(line))
             .map(str::to_string)
             .collect())
     }
@@ -3828,7 +3864,7 @@ impl RemoteHelper {
             .lines()
             .last()
             .map(str::trim)
-            .filter(|line| line.len() == 40 && line.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .filter(|line| Self::is_hex_object_id(line))
             .ok_or_else(|| anyhow::anyhow!("git pack-objects did not print a pack hash"))?
             .to_string();
 
@@ -4295,7 +4331,7 @@ impl RemoteHelper {
     }
 
     fn is_hex_object_id(value: &str) -> bool {
-        value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
     }
 
     fn current_tree_object_ids_for_push(sha: &str, include_blobs: bool) -> Result<HashSet<String>> {

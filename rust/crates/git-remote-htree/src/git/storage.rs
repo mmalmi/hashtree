@@ -22,14 +22,16 @@ use hashtree_core::{Cid, DirEntry, HashTree, HashTreeConfig, LinkType};
 use hashtree_fs::FsBlobStore;
 #[cfg(feature = "lmdb")]
 use hashtree_lmdb::LmdbBlobStore;
-use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
-use super::object::{parse_tree, GitObject, ObjectId, ObjectType};
+use super::object::{
+    parse_tree_with_format, verify_compressed_loose_object, GitHasher, GitObject, ObjectFormat,
+    ObjectId, ObjectType,
+};
 use super::progress::{RepoTreeBuildPhase, RepoTreeBuildProgress};
 use super::refs::{validate_ref_name, Ref};
 use super::{Error, Result};
@@ -365,6 +367,7 @@ pub struct GitStorage {
     pack_files: std::sync::RwLock<BTreeMap<String, Vec<u8>>>,
     packed_object_ids: std::sync::RwLock<HashSet<String>>,
     commit_graph_files: std::sync::RwLock<Option<BTreeMap<String, Vec<u8>>>>,
+    object_format: std::sync::RwLock<ObjectFormat>,
     /// Cached root CID (hash + encryption key)
     root_cid: std::sync::RwLock<Option<Cid>>,
 }
@@ -423,8 +426,30 @@ impl GitStorage {
             pack_files: std::sync::RwLock::new(BTreeMap::new()),
             packed_object_ids: std::sync::RwLock::new(HashSet::new()),
             commit_graph_files: std::sync::RwLock::new(None),
+            object_format: std::sync::RwLock::new(ObjectFormat::Sha1),
             root_cid: std::sync::RwLock::new(None),
         })
+    }
+
+    pub fn object_format(&self) -> ObjectFormat {
+        self.object_format
+            .read()
+            .map(|guard| *guard)
+            .unwrap_or(ObjectFormat::Sha1)
+    }
+
+    pub fn set_object_format(&self, format: ObjectFormat) -> Result<()> {
+        let mut guard = self
+            .object_format
+            .write()
+            .map_err(|e| Error::StorageError(format!("lock: {}", e)))?;
+        if *guard != format {
+            *guard = format;
+            if let Ok(mut root) = self.root_cid.write() {
+                *root = None;
+            }
+        }
+        Ok(())
     }
 
     /// Evict old local blobs if storage is over the configured limit.
@@ -435,8 +460,12 @@ impl GitStorage {
     }
 
     /// Compress a git object directly from type + content without intermediate full-payload copies.
-    fn compress_raw_object(obj_type: ObjectType, content: &[u8]) -> Result<(ObjectId, Vec<u8>)> {
-        let oid = ObjectId::hash_object(obj_type, content);
+    fn compress_raw_object(
+        format: ObjectFormat,
+        obj_type: ObjectType,
+        content: &[u8],
+    ) -> Result<(ObjectId, Vec<u8>)> {
+        let oid = ObjectId::try_hash_object(format, obj_type, content)?;
         let initial_cap = (content.len() / 2).clamp(64, 256 * 1024);
         let mut encoder = ZlibEncoder::new(Vec::with_capacity(initial_cap), Compression::default());
         write!(encoder, "{} {}\0", obj_type.as_str(), content.len())?;
@@ -447,7 +476,8 @@ impl GitStorage {
 
     /// Write raw object data (type + content already parsed)
     pub fn write_raw_object(&self, obj_type: ObjectType, content: &[u8]) -> Result<ObjectId> {
-        let (oid, compressed) = Self::compress_raw_object(obj_type, content)?;
+        let format = self.object_format();
+        let (oid, compressed) = Self::compress_raw_object(format, obj_type, content)?;
         let key = oid.to_hex();
 
         let mut objects = self
@@ -471,6 +501,7 @@ impl GitStorage {
             return Ok(0);
         }
 
+        let format = self.object_format();
         let threads = if items.len() >= 16 {
             std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -484,7 +515,7 @@ impl GitStorage {
         let compressed_entries: Vec<(String, Vec<u8>)> = if threads <= 1 {
             let mut out = Vec::with_capacity(items.len());
             for (obj_type, content) in items {
-                let (oid, compressed) = Self::compress_raw_object(*obj_type, content)?;
+                let (oid, compressed) = Self::compress_raw_object(format, *obj_type, content)?;
                 out.push((oid.to_hex(), compressed));
             }
             out
@@ -498,7 +529,7 @@ impl GitStorage {
                             let mut part = Vec::with_capacity(chunk.len());
                             for (obj_type, content) in chunk {
                                 let (oid, compressed) =
-                                    Self::compress_raw_object(*obj_type, content)?;
+                                    Self::compress_raw_object(format, *obj_type, content)?;
                                 part.push((oid.to_hex(), compressed));
                             }
                             Ok(part)
@@ -632,22 +663,7 @@ impl GitStorage {
     pub fn import_compressed_object(&self, oid: &str, compressed_data: Vec<u8>) -> Result<()> {
         let expected_oid = ObjectId::from_hex(oid)
             .ok_or_else(|| Error::InvalidObjectFormat(format!("invalid object id: {}", oid)))?;
-        let mut decoder = ZlibDecoder::new(compressed_data.as_slice()).take(512 * 1024 * 1024 + 1);
-        let mut loose = Vec::new();
-        decoder.read_to_end(&mut loose)?;
-        if loose.len() > 512 * 1024 * 1024 {
-            return Err(Error::InvalidObjectFormat(
-                "decompressed git object exceeds size limit".to_string(),
-            ));
-        }
-        let object = GitObject::from_loose_format(&loose)?;
-        let actual_oid = object.id();
-        if actual_oid != expected_oid {
-            return Err(Error::InvalidObjectFormat(format!(
-                "object id mismatch: expected {}, got {}",
-                expected_oid, actual_oid
-            )));
-        }
+        verify_compressed_loose_object(&expected_oid, &compressed_data)?;
 
         let mut objects = self
             .objects
@@ -820,11 +836,9 @@ impl GitStorage {
             let ref_cid = base_tree.resolve_path(base_root, &ref_path).await.ok()??;
             let ref_bytes = base_tree.get(&ref_cid, None).await.ok()??;
             let oid = std::str::from_utf8(&ref_bytes).ok()?.trim();
-            return (oid.len() == 40 && oid.bytes().all(|b| b.is_ascii_hexdigit()))
-                .then(|| oid.to_ascii_lowercase());
+            return ObjectId::from_hex(oid).map(|id| id.to_hex());
         }
-        (head_str.len() == 40 && head_str.bytes().all(|b| b.is_ascii_hexdigit()))
-            .then(|| head_str.to_ascii_lowercase())
+        ObjectId::from_hex(head_str).map(|id| id.to_hex())
     }
 
     fn get_commit_tree(
@@ -914,7 +928,7 @@ impl GitStorage {
         base_tree: &HashTree<S>,
         base_objects_cid: &Cid,
     ) -> Result<Option<Vec<u8>>> {
-        if oid.len() != 40 {
+        if ObjectId::from_hex(oid).is_none() {
             return Err(Error::ObjectNotFound(oid.to_string()));
         }
 
@@ -976,7 +990,7 @@ impl GitStorage {
             )));
         }
 
-        parse_tree(&object.1)
+        parse_tree_with_format(&object.1, self.object_format())
     }
 
     fn tree_entry_to_dir_entry(entry: &hashtree_core::TreeEntry) -> DirEntry {
@@ -1107,12 +1121,13 @@ impl GitStorage {
     }
 
     fn is_safe_pack_name(name: &str) -> bool {
-        name.len() == "pack-".len() + 40 + ".pack".len()
-            && name.starts_with("pack-")
-            && name.ends_with(".pack")
-            && name["pack-".len()..name.len() - ".pack".len()]
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
+        let Some(hash) = name
+            .strip_prefix("pack-")
+            .and_then(|rest| rest.strip_suffix(".pack"))
+        else {
+            return false;
+        };
+        matches!(hash.len(), 40 | 64) && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
     }
 
     pub fn tree_root_has_git_pack_checkpoint<S: Store>(
@@ -1218,11 +1233,7 @@ impl GitStorage {
                 .filter(|line| !line.is_empty())
                 .map(str::to_ascii_lowercase)
                 .collect();
-            if hashes.is_empty()
-                || hashes
-                    .iter()
-                    .any(|h| h.len() != 40 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
-            {
+            if hashes.is_empty() || hashes.iter().any(|h| ObjectId::from_hex(h).is_none()) {
                 return Ok(BTreeMap::new());
             }
 
@@ -1261,11 +1272,7 @@ impl GitStorage {
                 .read()
                 .map_err(|e| Error::StorageError(format!("lock: {}", e)))?;
             refs.values()
-                .filter(|value| {
-                    !value.starts_with("ref: ")
-                        && value.len() == 40
-                        && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
+                .filter(|value| !value.starts_with("ref: ") && ObjectId::from_hex(value).is_some())
                 .cloned()
                 .collect()
         };
@@ -1476,9 +1483,10 @@ impl GitStorage {
             } else {
                 None
             };
-        let base_index_entries: Option<Vec<(String, [u8; 20], u32, u32)>> = base_index_entry
+        let object_format = self.object_format();
+        let base_index_entries: Option<Vec<(String, ObjectId, u32, u32)>> = base_index_entry
             .as_ref()
-            .and_then(|(_, bytes)| Self::parse_index_bytes(bytes));
+            .and_then(|(_, bytes)| Self::parse_index_bytes(bytes, object_format));
 
         // If HEAD still points to the exact same commit as the base root and
         // the base root already has a working tree or `.git/index` (or HEAD's
@@ -1559,12 +1567,22 @@ impl GitStorage {
                     DirEntry::from_cid("refs", &refs_cid).with_link_type(LinkType::Dir),
                 ];
 
-                // Add config if we have a default branch
-                if let Some(ref branch) = default_branch {
-                    let config = format!(
+                // Add config for SHA-256 repos (required by Git) or when we have a default branch
+                let config = match (object_format, default_branch.as_deref()) {
+                    (ObjectFormat::Sha256, Some(branch)) => Some(format!(
+                        "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = true\n[extensions]\n\tobjectformat = sha256\n[init]\n\tdefaultBranch = {}\n",
+                        branch.trim_start_matches("refs/heads/")
+                    )),
+                    (ObjectFormat::Sha256, None) => Some(
+                        "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = true\n[extensions]\n\tobjectformat = sha256\n".to_string()
+                    ),
+                    (ObjectFormat::Sha1, Some(branch)) => Some(format!(
                         "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n[init]\n\tdefaultBranch = {}\n",
                         branch.trim_start_matches("refs/heads/")
-                    );
+                    )),
+                    (ObjectFormat::Sha1, None) => None,
+                };
+                if let Some(config) = config {
                     let (config_cid, config_size) = self.tree.put(config.as_bytes()).await
                         .map_err(|e| Error::StorageError(format!("put config: {}", e)))?;
                     git_entries.push(DirEntry::from_cid("config", &config_cid).with_size(config_size));
@@ -1735,7 +1753,7 @@ impl GitStorage {
         }
 
         // Parse tree entries
-        let tree_entries = parse_tree(&content)?;
+        let tree_entries = parse_tree_with_format(&content, self.object_format())?;
 
         for entry in tree_entries {
             let oid_hex = entry.oid.to_hex();
@@ -2501,7 +2519,7 @@ impl GitStorage {
         progress: Option<&RepoTreeBuildProgress>,
     ) -> Result<Vec<u8>> {
         // Collect all file entries from the tree (recursively)
-        let mut entries: Vec<(String, [u8; 20], u32, u32)> = Vec::new(); // (path, sha1, mode, size)
+        let mut entries: Vec<(String, ObjectId, u32, u32)> = Vec::new(); // (path, oid, mode, size)
         self.collect_tree_entries_for_index(tree_oid, objects, "", &mut entries, progress)?;
 
         self.build_index_bytes(entries)
@@ -2513,9 +2531,9 @@ impl GitStorage {
         sources: &BaseObjectSources<'_, S>,
         base_tree_oid: &str,
         base_root_entries: Option<&Vec<hashtree_core::TreeEntry>>,
-        base_index_entries: Option<&[(String, [u8; 20], u32, u32)]>,
+        base_index_entries: Option<&[(String, ObjectId, u32, u32)]>,
     ) -> Result<Vec<u8>> {
-        let mut entries: Vec<(String, [u8; 20], u32, u32)> = Vec::new();
+        let mut entries: Vec<(String, ObjectId, u32, u32)> = Vec::new();
         let root_entries = base_root_entries.map(|entries| {
             entries
                 .iter()
@@ -2539,41 +2557,49 @@ impl GitStorage {
     }
 
     /// Parse a Git v2 index file produced by `build_index_bytes`, verifying its
-    /// header and trailing SHA-1 checksum. Returns entries sorted by path.
-    fn parse_index_bytes(data: &[u8]) -> Option<Vec<(String, [u8; 20], u32, u32)>> {
-        if data.len() < 32 || &data[0..4] != b"DIRC" {
+    /// header and trailing checksum for `format`. Returns entries sorted by path.
+    fn parse_index_bytes(
+        data: &[u8],
+        format: ObjectFormat,
+    ) -> Option<Vec<(String, ObjectId, u32, u32)>> {
+        let oid_len = format.oid_byte_len();
+        if data.len() < 12 + oid_len || &data[0..4] != b"DIRC" {
             return None;
         }
         let version = u32::from_be_bytes(data[4..8].try_into().ok()?);
         if version != 2 {
             return None;
         }
-        let body = &data[..data.len() - 20];
-        let expected_checksum = &data[data.len() - 20..];
-        let mut hasher = Sha1::new();
+        let body = &data[..data.len() - oid_len];
+        let expected_checksum = &data[data.len() - oid_len..];
+        let mut hasher = GitHasher::new(format);
         hasher.update(body);
-        if hasher.finalize().as_slice() != expected_checksum {
+        if hasher.finalize().ok()?.as_bytes() != expected_checksum {
             return None;
         }
 
         let count = u32::from_be_bytes(data[8..12].try_into().ok()?) as usize;
         let mut entries = Vec::with_capacity(count);
         let mut pos = 12usize;
+        let fixed_entry_len = 40 + oid_len + 2;
         for _ in 0..count {
             let entry_start = pos;
-            if pos + 62 > body.len() {
+            if pos + fixed_entry_len > body.len() {
                 return None;
             }
             let mode = u32::from_be_bytes(body[pos + 24..pos + 28].try_into().ok()?);
             let size = u32::from_be_bytes(body[pos + 36..pos + 40].try_into().ok()?);
-            let mut sha1 = [0u8; 20];
-            sha1.copy_from_slice(&body[pos + 40..pos + 60]);
-            let flags = u16::from_be_bytes(body[pos + 60..pos + 62].try_into().ok()?);
+            let oid = ObjectId::from_bytes(&body[pos + 40..pos + 40 + oid_len])?;
+            let flags = u16::from_be_bytes(
+                body[pos + 40 + oid_len..pos + fixed_entry_len]
+                    .try_into()
+                    .ok()?,
+            );
             // Extended/stage entries are never produced by us; fall back to walk.
             if (flags & 0xF000) != 0 {
                 return None;
             }
-            pos += 62;
+            pos += fixed_entry_len;
             let nul_rel = body[pos..].iter().position(|&b| b == 0)?;
             let path = std::str::from_utf8(&body[pos..pos + nul_rel])
                 .ok()?
@@ -2585,13 +2611,14 @@ impl GitStorage {
             if pos > body.len() {
                 return None;
             }
-            entries.push((path, sha1, mode, size));
+            entries.push((path, oid, mode, size));
         }
 
         Some(entries)
     }
 
-    fn build_index_bytes(&self, mut entries: Vec<(String, [u8; 20], u32, u32)>) -> Result<Vec<u8>> {
+    fn build_index_bytes(&self, mut entries: Vec<(String, ObjectId, u32, u32)>) -> Result<Vec<u8>> {
+        let format = self.object_format();
         // Sort entries by path (git index requirement)
         entries.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -2612,7 +2639,13 @@ impl GitStorage {
             .unwrap_or_default()
             .as_secs() as u32;
 
-        for (path, sha1, mode, size) in &entries {
+        for (path, oid, mode, size) in &entries {
+            if oid.format() != format {
+                return Err(Error::InvalidObjectFormat(format!(
+                    "index entry {path} has {} oid in {format} repository",
+                    oid.format()
+                )));
+            }
             let entry_start = index_data.len();
 
             // ctime sec, nsec
@@ -2631,8 +2664,8 @@ impl GitStorage {
             index_data.extend_from_slice(&0u32.to_be_bytes());
             // file size
             index_data.extend_from_slice(&size.to_be_bytes());
-            // SHA-1
-            index_data.extend_from_slice(sha1);
+            // OID (20 bytes for SHA-1, 32 bytes for SHA-256)
+            index_data.extend_from_slice(oid.as_bytes());
             // flags: path length (max 0xFFF) in low 12 bits
             let path_len = std::cmp::min(path.len(), 0xFFF) as u16;
             index_data.extend_from_slice(&path_len.to_be_bytes());
@@ -2646,11 +2679,11 @@ impl GitStorage {
             index_data.extend(std::iter::repeat_n(0, padding));
         }
 
-        // Calculate SHA-1 checksum of everything and append
-        let mut hasher = Sha1::new();
+        // Calculate trailing index checksum (SHA-1 or SHA-256) and append
+        let mut hasher = GitHasher::new(format);
         hasher.update(&index_data);
-        let checksum = hasher.finalize();
-        index_data.extend_from_slice(&checksum);
+        let checksum = hasher.finalize()?;
+        index_data.extend_from_slice(checksum.as_bytes());
 
         debug!(
             "Built git index: {} bytes, {} entries",
@@ -2666,7 +2699,7 @@ impl GitStorage {
         tree_oid: &str,
         objects: &HashMap<String, Vec<u8>>,
         prefix: &str,
-        entries: &mut Vec<(String, [u8; 20], u32, u32)>,
+        entries: &mut Vec<(String, ObjectId, u32, u32)>,
         progress: Option<&RepoTreeBuildProgress>,
     ) -> Result<()> {
         let (obj_type, content) = self
@@ -2680,7 +2713,7 @@ impl GitStorage {
             )));
         }
 
-        let tree_entries = parse_tree(&content)?;
+        let tree_entries = parse_tree_with_format(&content, self.object_format())?;
 
         for entry in tree_entries {
             let path = if prefix.is_empty() {
@@ -2700,14 +2733,7 @@ impl GitStorage {
                     .get(&oid_hex)
                     .and_then(|compressed| Self::parse_compressed_object_header(compressed))
                 {
-                    let mut sha1_bytes = [0u8; 20];
-                    if let Ok(bytes) = hex::decode(&oid_hex) {
-                        if bytes.len() == 20 {
-                            sha1_bytes.copy_from_slice(&bytes);
-                        }
-                    }
-
-                    entries.push((path, sha1_bytes, entry.mode, size as u32));
+                    entries.push((path, entry.oid, entry.mode, size as u32));
                     if let Some(progress) = progress {
                         progress.record_index_entry();
                     }
@@ -2724,9 +2750,9 @@ impl GitStorage {
         sources: &'a BaseObjectSources<'a, S>,
         old_tree_oid: Option<&'a str>,
         old_dir_entries: Option<&'a Vec<hashtree_core::TreeEntry>>,
-        base_index_entries: Option<&'a [(String, [u8; 20], u32, u32)]>,
+        base_index_entries: Option<&'a [(String, ObjectId, u32, u32)]>,
         prefix: &'a str,
-        entries: &'a mut Vec<(String, [u8; 20], u32, u32)>,
+        entries: &'a mut Vec<(String, ObjectId, u32, u32)>,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             // Fast path: when this entire tree matches the base commit tree and
@@ -2862,13 +2888,6 @@ impl GitStorage {
                     continue;
                 }
 
-                let mut sha1_bytes = [0u8; 20];
-                if let Ok(bytes) = hex::decode(&oid_hex) {
-                    if bytes.len() == 20 {
-                        sha1_bytes.copy_from_slice(&bytes);
-                    }
-                }
-
                 let size = if let (Some(old_tree_entry), Some(old_dir_entry)) =
                     (old_tree_entry.as_ref(), old_dir_entry.as_ref())
                 {
@@ -2896,7 +2915,7 @@ impl GitStorage {
                     .await? as u32
                 };
 
-                entries.push((path, sha1_bytes, entry.mode, size));
+                entries.push((path, entry.oid, entry.mode, size));
                 if let Some(progress) = sources.progress {
                     progress.record_index_entry();
                 }
@@ -4020,7 +4039,8 @@ mod tests {
         let (storage, _temp) = create_test_storage();
         let payload = vec![b'z'; 128 * 1024];
         let (oid, compressed) =
-            GitStorage::compress_raw_object(ObjectType::Blob, &payload).unwrap();
+            GitStorage::compress_raw_object(ObjectFormat::Sha1, ObjectType::Blob, &payload)
+                .unwrap();
         assert_eq!(
             GitStorage::parse_compressed_object_header(&compressed),
             Some((ObjectType::Blob, payload.len()))
@@ -4028,16 +4048,60 @@ mod tests {
         assert_eq!(oid, ObjectId::hash_object(ObjectType::Blob, &payload));
 
         let entries = vec![
-            ("a/file.rs".to_string(), [0x11; 20], 0o100644, 42),
-            ("b/longer-name.txt".to_string(), [0x22; 20], 0o100755, 1337),
+            (
+                "a/file.rs".to_string(),
+                ObjectId::Sha1([0x11; 20]),
+                0o100644,
+                42,
+            ),
+            (
+                "b/longer-name.txt".to_string(),
+                ObjectId::Sha1([0x22; 20]),
+                0o100755,
+                1337,
+            ),
         ];
         let raw_index = storage.build_index_bytes(entries.clone()).unwrap();
-        assert_eq!(GitStorage::parse_index_bytes(&raw_index), Some(entries));
+        assert_eq!(
+            GitStorage::parse_index_bytes(&raw_index, ObjectFormat::Sha1),
+            Some(entries)
+        );
 
         // Corrupt checksum must fail parsing and fall back cleanly.
         let mut corrupt = raw_index.clone();
         *corrupt.last_mut().unwrap() ^= 0xFF;
-        assert_eq!(GitStorage::parse_index_bytes(&corrupt), None);
+        assert_eq!(
+            GitStorage::parse_index_bytes(&corrupt, ObjectFormat::Sha1),
+            None
+        );
+
+        // SHA-256 index roundtrip & checksum check
+        storage.set_object_format(ObjectFormat::Sha256).unwrap();
+        let entries_256 = vec![
+            (
+                "a/file.rs".to_string(),
+                ObjectId::Sha256([0x33; 32]),
+                0o100644,
+                42,
+            ),
+            (
+                "b/longer-name.txt".to_string(),
+                ObjectId::Sha256([0x44; 32]),
+                0o100755,
+                1337,
+            ),
+        ];
+        let raw_index_256 = storage.build_index_bytes(entries_256.clone()).unwrap();
+        assert_eq!(
+            GitStorage::parse_index_bytes(&raw_index_256, ObjectFormat::Sha256),
+            Some(entries_256)
+        );
+        let mut corrupt_256 = raw_index_256.clone();
+        *corrupt_256.last_mut().unwrap() ^= 0xFF;
+        assert_eq!(
+            GitStorage::parse_index_bytes(&corrupt_256, ObjectFormat::Sha256),
+            None
+        );
     }
 
     #[test]
