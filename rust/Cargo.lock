@@ -3471,7 +3471,7 @@ dependencies = [
 
 [[package]]
 name = "git-remote-htree"
-version = "0.4.18"
+version = "0.4.19"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3847,7 +3847,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-cli"
-version = "0.5.26"
+version = "0.5.27"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3997,7 +3997,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-embedded"
-version = "0.4.19"
+version = "0.4.20"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4013,7 +4013,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-embedded-ffi"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "hashtree-embedded",
 ]

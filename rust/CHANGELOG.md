@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.5.27 - 2026-12-13
+
+- **Safe NIP-34 `kind: 30617` announcements and GRASP/`ngit` interop (`git-remote-htree 0.4.19`, `hashtree-cli 0.5.27`, `hashtree-embedded 0.4.20`, `hashtree-embedded-ffi 0.3.17`):** Preserve existing `name`, `clone`, `relays`, `euc`, `personal-fork`, `forked-from`, `maintainers`, `content`, and unknown NIP-34 tags instead of overwriting them on public pushes; skip redundant `kind: 30617` republishes when metadata is unchanged; avoid clobbering GRASP/`ngit`-managed announcements by checking local self `nostr://`/`grasp://` remotes (`nostr.repo`), querying all configured relays plus author NIP-65 (`kind: 10002`) write relays with EOSE tracking, refusing blind publishes on incomplete lookups, and adding `git config htree.announce false|true|auto` (`HTREE_ANNOUNCE`); treat announced or `ngit`-managed empty `htree://` targets as empty on `list` (`git ls-remote`) so `ngit sync`/`git push` can bootstrap brand-new `htree://` mirrors directly without a manual seed push.
+
 ## 0.5.26 - 2026-12-12
 
 - Fixed a privacy bug in `git-remote-htree` 0.4.18 and `hashtree-cli` 0.5.26. Earlier helpers could make a restricted repository public when the owner pushed without its URL fragment. Pushes now stop when an observed private or link-visible root cannot be opened, including with `--force` and `force_upload`. Private clone URLs printed after a push now include `#private`.
