@@ -71,11 +71,15 @@ pub use nip34::{
     KIND_COMMENT, KIND_ISSUE, KIND_TEXT_NOTE,
 };
 use repo_metadata::{
-    append_repo_discovery_labels, build_git_repo_list_filter, build_repo_announcement_filter,
-    build_repo_event_filter, extract_repo_announcement_euc, latest_repo_announcement,
-    latest_repo_event_created_at, latest_trusted_pr_status_kinds, list_git_repo_announcements,
-    next_replaceable_created_at, pick_latest_event, pick_latest_repo_event,
-    resolve_repo_announcement_options, validate_repo_publish_relays,
+    append_repo_discovery_labels, build_git_repo_list_filter, build_relay_list_filter,
+    build_repo_announcement_filter, build_repo_event_filter, existing_has_external_clone_urls,
+    existing_relays, extract_nip65_write_relays, extract_repo_announcement_euc,
+    has_non_local_relay, is_matching_repo_announcement, latest_repo_event_created_at,
+    latest_trusted_pr_status_kinds, list_git_repo_announcements, merge_clone_urls,
+    merge_publish_relay_urls, merge_relay_urls, next_replaceable_created_at,
+    normalize_relay_url_key, pick_latest_event, pick_latest_repo_event,
+    repo_announcement_matches_existing, resolve_repo_announcement_options,
+    validate_repo_publish_relays,
 };
 
 /// Event kind for hashtree roots.
@@ -422,6 +426,8 @@ pub struct RelayResult {
 /// Optional NIP-34 metadata to publish alongside the htree root event.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoAnnouncementOptions {
+    /// Human-readable repository name (preserved from a prior announcement when present).
+    pub name: Option<String>,
     /// NIP-34 earliest unique commit. Usually the root commit; forks should keep the source euc.
     pub earliest_unique_commit: Option<String>,
     /// Mark the repo announcement as a personal fork (`["t", "personal-fork"]`).
@@ -446,6 +452,17 @@ pub struct RepoAnnouncementOptions {
     pub extra_web_urls: Vec<String>,
     /// Maintainer pubkeys (hex) preserved from a prior announcement.
     pub maintainers: Vec<String>,
+    /// Existing `clone` URLs preserved from a prior announcement.
+    pub extra_clone_urls: Vec<String>,
+    /// Existing `relays` URLs preserved from a prior announcement.
+    pub extra_relays: Vec<String>,
+    /// Additional/unknown tags preserved verbatim from a prior announcement.
+    pub extra_tags: Vec<Vec<String>>,
+    /// Event content preserved from a prior announcement.
+    pub content: String,
+    /// Explicitly allow merging into an existing announcement that lists non-htree `clone` URLs
+    /// (e.g., GRASP or GitHub), instead of leaving externally-managed announcements untouched.
+    pub merge_external_announcement: bool,
 }
 
 /// Result of uploading to blossom servers
@@ -2037,13 +2054,7 @@ impl NostrClient {
         if relay_validation.is_ok() {
             if let Some(repo_announcement) = repo_announcement.as_ref() {
                 if let Err(err) = self
-                    .publish_repo_announcement_async(
-                        &client,
-                        keys,
-                        repo_name,
-                        &npub_url,
-                        repo_announcement,
-                    )
+                    .publish_repo_announcement_async(keys, repo_name, &npub_url, repo_announcement)
                     .await
                 {
                     warn!("Failed to publish NIP-34 repo announcement: {}", err);
@@ -2164,11 +2175,20 @@ impl NostrClient {
         relays: &[String],
         options: &RepoAnnouncementOptions,
     ) -> Vec<Tag> {
+        let display_name = options
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(repo_name);
+        let clone_urls = merge_clone_urls(&options.extra_clone_urls, clone_url);
         let mut tags = vec![
             Tag::custom(TagKind::custom("d"), vec![repo_name.to_string()]),
-            Tag::custom(TagKind::custom("name"), vec![repo_name.to_string()]),
-            Tag::custom(TagKind::custom("clone"), vec![clone_url.to_string()]),
+            Tag::custom(TagKind::custom("name"), vec![display_name.to_string()]),
         ];
+        if !clone_urls.is_empty() {
+            tags.push(Tag::custom(TagKind::custom("clone"), clone_urls));
+        }
 
         if let Some(description) = options
             .description
@@ -2215,8 +2235,9 @@ impl NostrClient {
             tags.push(Tag::custom(TagKind::custom("web"), vec![web_url]));
         }
 
-        if !relays.is_empty() {
-            tags.push(Tag::custom(TagKind::custom("relays"), relays.to_vec()));
+        let merged_relays = merge_relay_urls(&options.extra_relays, relays);
+        if !merged_relays.is_empty() {
+            tags.push(Tag::custom(TagKind::custom("relays"), merged_relays));
         }
 
         if let Some(euc) = options
@@ -2266,6 +2287,16 @@ impl NostrClient {
             ));
         }
 
+        for extra_tag in &options.extra_tags {
+            let Some((tag_name, values)) = extra_tag.split_first() else {
+                continue;
+            };
+            if tag_name.is_empty() {
+                continue;
+            }
+            tags.push(Tag::custom(TagKind::custom(tag_name), values.to_vec()));
+        }
+
         tags
     }
 
@@ -2301,24 +2332,160 @@ impl NostrClient {
 
     async fn publish_repo_announcement_async(
         &self,
-        client: &Client,
         keys: &Keys,
         repo_name: &str,
         clone_url: &str,
         options: &RepoAnnouncementOptions,
     ) -> Result<()> {
-        let existing =
-            latest_repo_announcement(client, keys.public_key(), repo_name, Duration::from_secs(2))
+        const ANNOUNCEMENT_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+        const MAX_EXTRA_ANNOUNCEMENT_RELAYS: usize = 8;
+
+        let author = keys.public_key();
+        let announcement_filter = build_repo_announcement_filter(author, repo_name);
+        let relay_list_filter = build_relay_list_filter(author);
+
+        let initial_report = nip34::query_relays_with_status(
+            &self.relays,
+            vec![announcement_filter.clone(), relay_list_filter],
+            ANNOUNCEMENT_QUERY_TIMEOUT,
+        )
+        .await;
+
+        let mut queried_relay_keys: std::collections::HashSet<String> = self
+            .relays
+            .iter()
+            .map(|relay| normalize_relay_url_key(relay))
+            .collect();
+        let mut completed_relays = initial_report.completed_relays;
+        let mut failed_relays = initial_report.failed_relays;
+        let mut announcements_by_id: HashMap<EventId, Event> = initial_report
+            .events
+            .iter()
+            .filter(|event| is_matching_repo_announcement(event, author, repo_name))
+            .map(|event| (event.id, event.clone()))
+            .collect();
+
+        // Also check the author's NIP-65 write relays so an existing GRASP/ngit announcement
+        // published outside htree's default relays is discovered before publishing.
+        let extra_nip65_relays: Vec<String> =
+            extract_nip65_write_relays(&initial_report.events, author)
+                .into_iter()
+                .filter(|relay| queried_relay_keys.insert(normalize_relay_url_key(relay)))
+                .take(MAX_EXTRA_ANNOUNCEMENT_RELAYS)
+                .collect();
+
+        let mut nip65_completed = true;
+        if !extra_nip65_relays.is_empty() {
+            let nip65_report = nip34::query_relays_with_status(
+                &extra_nip65_relays,
+                vec![announcement_filter.clone()],
+                ANNOUNCEMENT_QUERY_TIMEOUT,
+            )
+            .await;
+            nip65_completed = !nip65_report.completed_relays.is_empty();
+            completed_relays.extend(nip65_report.completed_relays);
+            failed_relays.extend(nip65_report.failed_relays);
+            for event in nip65_report.events {
+                if is_matching_repo_announcement(&event, author, repo_name) {
+                    announcements_by_id.insert(event.id, event);
+                }
+            }
+        }
+
+        let mut existing = pick_latest_event(announcements_by_id.values()).cloned();
+
+        if existing.is_none() {
+            if completed_relays.is_empty()
+                || (has_non_local_relay(&self.relays) && !has_non_local_relay(&completed_relays))
+                || (!extra_nip65_relays.is_empty() && !nip65_completed)
+            {
+                warn!(
+                    "Skipping NIP-34 repo announcement for '{}': existing announcement lookup did not complete on required relays (failed: {})",
+                    repo_name,
+                    failed_relays.join(", ")
+                );
+                return Ok(());
+            }
+        }
+
+        if let Some(existing_event) = existing.as_ref() {
+            if existing_has_external_clone_urls(existing_event)
+                && !options.merge_external_announcement
+            {
+                info!(
+                    "Skipping NIP-34 repo announcement for '{}': existing announcement includes external clone URL(s); set git config htree.announce true to merge",
+                    repo_name
+                );
+                return Ok(());
+            }
+
+            // Refresh from any unqueried relays listed in the existing announcement before editing.
+            let extra_repo_relays: Vec<String> = existing_relays(existing_event)
+                .into_iter()
+                .filter(|relay| queried_relay_keys.insert(normalize_relay_url_key(relay)))
+                .take(MAX_EXTRA_ANNOUNCEMENT_RELAYS)
+                .collect();
+            if !extra_repo_relays.is_empty() {
+                let repo_relay_report = nip34::query_relays_with_status(
+                    &extra_repo_relays,
+                    vec![announcement_filter],
+                    ANNOUNCEMENT_QUERY_TIMEOUT,
+                )
                 .await;
-        let created_at = next_replaceable_created_at(
-            Timestamp::now(),
-            existing.as_ref().map(|event| event.created_at),
-        );
+                for event in repo_relay_report.events {
+                    if is_matching_repo_announcement(&event, author, repo_name) {
+                        announcements_by_id.insert(event.id, event);
+                    }
+                }
+                existing = pick_latest_event(announcements_by_id.values()).cloned();
+                if let Some(refreshed) = existing.as_ref() {
+                    if existing_has_external_clone_urls(refreshed)
+                        && !options.merge_external_announcement
+                    {
+                        info!(
+                            "Skipping NIP-34 repo announcement for '{}': existing announcement includes external clone URL(s); set git config htree.announce true to merge",
+                            repo_name
+                        );
+                        return Ok(());
+                    }
+                }
+                if repo_relay_report.completed_relays.is_empty() {
+                    warn!(
+                        "Skipping NIP-34 repo announcement update for '{}': could not reach existing announcement relay(s) to verify latest state (failed: {})",
+                        repo_name,
+                        repo_relay_report.failed_relays.join(", ")
+                    );
+                    return Ok(());
+                }
+            }
+        }
+
         let iris_git_web_url = Self::iris_git_web_url_for_htree_clone(clone_url);
         let resolved_options = resolve_repo_announcement_options(
             options,
             existing.as_ref(),
             iris_git_web_url.as_deref(),
+        );
+        if let Some(existing_event) = existing.as_ref() {
+            if repo_announcement_matches_existing(
+                existing_event,
+                repo_name,
+                clone_url,
+                &self.relays,
+                &resolved_options,
+                iris_git_web_url.as_deref(),
+            ) {
+                debug!(
+                    "Skipping NIP-34 repo announcement for '{}': existing announcement already matches",
+                    repo_name
+                );
+                return Ok(());
+            }
+        }
+
+        let created_at = next_replaceable_created_at(
+            Timestamp::now(),
+            existing.as_ref().map(|event| event.created_at),
         );
         let tags = Self::build_repo_announcement_tags(
             repo_name,
@@ -2326,24 +2493,24 @@ impl NostrClient {
             &self.relays,
             &resolved_options,
         );
-        let event = EventBuilder::new(Kind::Custom(KIND_REPO_ANNOUNCEMENT), "")
-            .tags(tags)
-            .custom_created_at(created_at)
-            .sign_with_keys(keys)
-            .map_err(|e| anyhow::anyhow!("Failed to sign NIP-34 repo announcement: {}", e))?;
+        let event = EventBuilder::new(
+            Kind::Custom(KIND_REPO_ANNOUNCEMENT),
+            resolved_options.content.clone(),
+        )
+        .tags(tags)
+        .custom_created_at(created_at)
+        .sign_with_keys(keys)
+        .map_err(|e| anyhow::anyhow!("Failed to sign NIP-34 repo announcement: {}", e))?;
 
-        let output = client
-            .send_event(&event)
+        let publish_relays = merge_publish_relay_urls(&self.relays, &resolved_options.extra_relays);
+        let confirmed = nip34::publish_event_to_relays(&publish_relays, &event)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to publish NIP-34 repo announcement: {}", e))?;
-        if output.success.is_empty() {
-            anyhow::bail!("NIP-34 repo announcement was not confirmed by any relay");
-        }
 
         info!(
             "Published NIP-34 repo announcement {} to {} relays",
-            output.id(),
-            output.success.len()
+            event.id,
+            confirmed.len()
         );
         Ok(())
     }

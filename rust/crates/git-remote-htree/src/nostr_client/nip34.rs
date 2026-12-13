@@ -558,14 +558,23 @@ pub fn build_status_event_with_merge_commit(
         .map_err(|e| anyhow::anyhow!("Failed to sign status event: {}", e))
 }
 
-/// Query all relays concurrently with a per-relay timeout, verifying signatures and deduplicating.
-pub async fn query_relays_concurrent(
+/// Outcome of a concurrent multi-relay query with per-relay EOSE tracking.
+#[derive(Debug, Default)]
+pub(crate) struct RelayQueryReport {
+    pub(crate) events: Vec<Event>,
+    pub(crate) completed_relays: Vec<String>,
+    pub(crate) failed_relays: Vec<String>,
+}
+
+/// Query all relays concurrently with a per-relay timeout, returning verified events and
+/// which relays reached EOSE versus failed/timed out.
+pub(crate) async fn query_relays_with_status(
     relays: &[String],
     filters: Vec<Filter>,
     timeout: Duration,
-) -> Result<Vec<Event>> {
+) -> RelayQueryReport {
     if relays.is_empty() {
-        anyhow::bail!("No Nostr relays configured");
+        return RelayQueryReport::default();
     }
 
     let request_json = ClientMessage::req(SubscriptionId::generate(), filters).as_json();
@@ -611,14 +620,14 @@ pub async fn query_relays_concurrent(
             .await;
 
             match outcome {
-                Ok(Ok(pair)) => Some(pair),
+                Ok(Ok((events, reached_eose))) => (relay_url, events, reached_eose),
                 Ok(Err(err)) => {
                     debug!("NIP-34 query failed for {}: {}", relay_url, err);
-                    None
+                    (relay_url, Vec::new(), false)
                 }
                 Err(_) => {
                     debug!("NIP-34 query timed out for {}", relay_url);
-                    None
+                    (relay_url, Vec::new(), false)
                 }
             }
         }
@@ -626,20 +635,42 @@ pub async fn query_relays_concurrent(
     .await;
 
     let mut events_by_id = HashMap::<EventId, Event>::new();
-    let mut completed_any = false;
-    for result in results.into_iter().flatten() {
-        let (events, reached_eose) = result;
-        completed_any |= reached_eose;
+    let mut completed_relays = Vec::new();
+    let mut failed_relays = Vec::new();
+    for (relay_url, events, reached_eose) in results {
+        if reached_eose {
+            completed_relays.push(relay_url);
+        } else {
+            failed_relays.push(relay_url);
+        }
         for event in events {
             events_by_id.insert(event.id, event);
         }
     }
 
-    if !completed_any && events_by_id.is_empty() {
+    RelayQueryReport {
+        events: events_by_id.into_values().collect(),
+        completed_relays,
+        failed_relays,
+    }
+}
+
+/// Query all relays concurrently with a per-relay timeout, verifying signatures and deduplicating.
+pub async fn query_relays_concurrent(
+    relays: &[String],
+    filters: Vec<Filter>,
+    timeout: Duration,
+) -> Result<Vec<Event>> {
+    if relays.is_empty() {
+        anyhow::bail!("No Nostr relays configured");
+    }
+
+    let report = query_relays_with_status(relays, filters, timeout).await;
+    if report.completed_relays.is_empty() && report.events.is_empty() {
         anyhow::bail!("Failed to query any relay ({} configured)", relays.len());
     }
 
-    Ok(events_by_id.into_values().collect())
+    Ok(report.events)
 }
 
 /// Publish a signed event to all relays concurrently and return confirming relay URLs.

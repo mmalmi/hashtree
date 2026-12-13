@@ -101,6 +101,26 @@ nsec1xyz789... work
 
 Use petnames in remote URLs: `htree://work/myproject`
 
+### NIP-34 announcements (`kind: 30617`) and GRASP/`ngit` coexistence
+
+Public pushes publish a NIP-34 repository announcement (`kind: 30617`) on first
+publish or when metadata changes, while preserving existing tags. To avoid
+stepping on GRASP/`ngit`-managed announcements, `git-remote-htree` automatically
+skips `kind: 30617` when the repository has a matching `nostr://`/`grasp://`
+remote (or `nostr.repo`), or when an existing `30617` (including on NIP-65 write
+relays) lists non-`htree://` `clone` URLs. Override per repository or via
+environment variable:
+
+```bash
+git config htree.announce false   # Never publish kind: 30617 (or HTREE_ANNOUNCE=false)
+git config htree.announce true    # Non-destructively merge htree:// into an existing 30617
+```
+
+When adding a new `htree://` URL as an `--additional-clone` in `ngit`, push once
+directly (`git push htree://self/<repo> <branch>`) so `git ls-remote` observes
+the initial root; subsequent pushes to the `nostr://` remote update GRASP,
+mirrors, and `htree://` together without clobbering `kind: 30617`.
+
 ## Performance Tuning
 
 `git-remote-htree` fetches missing loose Git objects concurrently during clone/fetch. The default object download concurrency is 64, capped at 256. Override it for local experiments:

@@ -10,7 +10,7 @@ use crate::runtime::block_on_result;
 use anyhow::{bail, Context, Result};
 use flate2::{write::ZlibEncoder, Compression};
 use hashtree_core::{HashTree, LinkType, Store};
-use nostr_sdk::prelude::{PublicKey, ToBech32};
+use nostr_sdk::prelude::{FromBech32, Nip19Coordinate, PublicKey, ToBech32};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -85,6 +85,167 @@ struct PendingUpload {
 enum BatchUploadOutcome {
     Uploaded,
     Unsupported(Vec<PendingUpload>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnnounceMode {
+    /// Default: publish for pure-htree repos, skip when ngit/GRASP manages the repo
+    /// or an existing 30617 announcement includes external (non-htree) clone URLs.
+    Auto,
+    /// Explicitly disabled (`HTREE_ANNOUNCE=false` or `git config htree.announce false`).
+    Disabled,
+    /// Explicitly enabled (`HTREE_ANNOUNCE=true` or `git config htree.announce true`):
+    /// publish/merge non-destructively even when nostr:// remotes or external clones exist.
+    Enabled,
+}
+
+fn parse_announce_mode(raw: &str) -> Option<AnnounceMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(AnnounceMode::Auto),
+        "0" | "false" | "no" | "off" => Some(AnnounceMode::Disabled),
+        "1" | "true" | "yes" | "on" => Some(AnnounceMode::Enabled),
+        _ => None,
+    }
+}
+
+fn resolve_announce_mode() -> AnnounceMode {
+    if let Ok(raw) = std::env::var("HTREE_ANNOUNCE") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if let Some(mode) = parse_announce_mode(trimmed) {
+                return mode;
+            }
+            warn!(
+                "Ignoring invalid HTREE_ANNOUNCE value '{}'; expected auto, true, or false",
+                trimmed
+            );
+        }
+    }
+
+    if let Ok(output) = Command::new("git")
+        .args(["config", "--get", "htree.announce"])
+        .output()
+    {
+        if output.status.success() {
+            let raw = String::from_utf8_lossy(&output.stdout);
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                if let Some(mode) = parse_announce_mode(trimmed) {
+                    return mode;
+                }
+                warn!(
+                    "Ignoring invalid git config htree.announce value '{}'; expected auto, true, or false",
+                    trimmed
+                );
+            }
+        }
+    }
+
+    AnnounceMode::Auto
+}
+
+fn strip_optional_git_suffix(value: &str) -> &str {
+    value
+        .strip_suffix(".git")
+        .or_else(|| value.strip_suffix(".GIT"))
+        .unwrap_or(value)
+}
+
+fn repo_path_matches(path: &str, repo_name: &str) -> bool {
+    let cleaned_path = strip_optional_git_suffix(path.trim().trim_matches('/'));
+    let cleaned_repo = strip_optional_git_suffix(repo_name.trim().trim_matches('/'));
+    if cleaned_path.is_empty() || cleaned_repo.is_empty() {
+        return false;
+    }
+    cleaned_path == cleaned_repo || cleaned_path.ends_with(&format!("/{cleaned_repo}"))
+}
+
+pub(super) fn nostr_coordinate_matches_self_repo(
+    raw: &str,
+    self_pubkey_hex: &str,
+    repo_name: &str,
+) -> bool {
+    let trimmed = raw.trim();
+    let trimmed = trimmed.strip_prefix("nostr:").unwrap_or(trimmed).trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    if trimmed.to_ascii_lowercase().starts_with("naddr1") {
+        return match Nip19Coordinate::from_bech32(trimmed) {
+            Ok(coord) => {
+                coord
+                    .coordinate
+                    .public_key
+                    .to_hex()
+                    .eq_ignore_ascii_case(self_pubkey_hex)
+                    && (coord.coordinate.identifier.is_empty()
+                        || coord.coordinate.identifier == repo_name)
+            }
+            Err(_) => true,
+        };
+    }
+
+    if let Some((owner, name)) = crate::nostr_client::nip34::parse_repo_address(trimmed) {
+        return owner.eq_ignore_ascii_case(self_pubkey_hex) && name == repo_name;
+    }
+
+    true
+}
+
+pub(super) fn remote_url_matches_self_nostr_or_grasp(
+    url: &str,
+    self_pubkey_hex: &str,
+    repo_name: &str,
+) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let prefix_len = if lower.starts_with("nostr://") {
+        "nostr://".len()
+    } else if lower.starts_with("grasp://") {
+        "grasp://".len()
+    } else {
+        return false;
+    };
+
+    let without_scheme = &trimmed[prefix_len..];
+    let without_fragment = without_scheme.split(['#', '?']).next().unwrap_or("");
+    let rest = without_fragment.trim_matches('/');
+    if rest.is_empty() {
+        return false;
+    }
+
+    let rest = rest
+        .strip_prefix("ssh/")
+        .or_else(|| rest.strip_prefix("SSH/"))
+        .unwrap_or(rest);
+    let (first, tail) = rest.split_once('/').unwrap_or((rest, ""));
+
+    if first.to_ascii_lowercase().starts_with("naddr1") {
+        return nostr_coordinate_matches_self_repo(first, self_pubkey_hex, repo_name);
+    }
+
+    if first.to_ascii_lowercase().starts_with("npub1") {
+        if let Ok(pk) = PublicKey::parse(first) {
+            if !pk.to_hex().eq_ignore_ascii_case(self_pubkey_hex) {
+                return false;
+            }
+            return tail.is_empty() || repo_path_matches(tail, repo_name);
+        }
+    }
+
+    for segment in rest.split('/') {
+        if segment.to_ascii_lowercase().starts_with("npub1") {
+            if let Ok(pk) = PublicKey::parse(segment) {
+                if !pk.to_hex().eq_ignore_ascii_case(self_pubkey_hex) {
+                    return false;
+                }
+                return repo_path_matches(rest, repo_name);
+            }
+        }
+    }
+
+    repo_path_matches(rest, repo_name)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1922,12 +2083,64 @@ impl RemoteHelper {
         }
     }
 
+    fn has_external_nostr_repo_management(&self) -> bool {
+        if let Ok(output) = Command::new("git")
+            .args(["config", "--get", "nostr.repo"])
+            .output()
+        {
+            if output.status.success() {
+                let value = String::from_utf8_lossy(&output.stdout);
+                if nostr_coordinate_matches_self_repo(&value, &self.pubkey, &self.repo_name) {
+                    return true;
+                }
+            }
+        }
+
+        if let Ok(output) = Command::new("git")
+            .args(["config", "--get-regexp", r"^remote\..*\.(url|pushurl)$"])
+            .output()
+        {
+            if output.status.success() {
+                for line in String::from_utf8_lossy(&output.stdout).lines() {
+                    let Some(split_at) = line.find(char::is_whitespace) else {
+                        continue;
+                    };
+                    let url = line[split_at..].trim();
+                    if remote_url_matches_self_nostr_or_grasp(url, &self.pubkey, &self.repo_name) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        false
+    }
+
     fn repo_announcement_options_for_public_push(
         &self,
         sha: &str,
     ) -> Option<RepoAnnouncementOptions> {
         if self.is_private || self.url_secret.is_some() {
             return None;
+        }
+
+        let announce_mode = resolve_announce_mode();
+        match announce_mode {
+            AnnounceMode::Disabled => {
+                debug!(
+                    "Skipping NIP-34 repo announcement for '{}': disabled by htree.announce",
+                    self.repo_name
+                );
+                return None;
+            }
+            AnnounceMode::Auto if self.has_external_nostr_repo_management() => {
+                info!(
+                    "Skipping NIP-34 repo announcement for '{}': repository has a matching nostr:// or grasp:// remote (set git config htree.announce true to merge)",
+                    self.repo_name
+                );
+                return None;
+            }
+            AnnounceMode::Auto | AnnounceMode::Enabled => {}
         }
 
         let has_valid_sha = Self::is_hex_object_id(sha);
@@ -1972,6 +2185,7 @@ impl RemoteHelper {
         };
 
         Some(RepoAnnouncementOptions {
+            name: None,
             earliest_unique_commit,
             personal_fork,
             forked_from,
@@ -1984,6 +2198,11 @@ impl RemoteHelper {
             inferred_homepage: metadata.inferred_homepage,
             extra_web_urls: Vec::new(),
             maintainers: Vec::new(),
+            extra_clone_urls: Vec::new(),
+            extra_relays: Vec::new(),
+            extra_tags: Vec::new(),
+            content: String::new(),
+            merge_external_announcement: announce_mode == AnnounceMode::Enabled,
         })
     }
 

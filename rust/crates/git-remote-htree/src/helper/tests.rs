@@ -4012,3 +4012,123 @@ fn test_untracked_blossom_writer_fails_fast_with_actionable_error() {
         "should fail fast after initial 16-blob probe instead of uploading all {total_files} blobs (uploaded {uploaded_blobs})"
     );
 }
+
+#[test]
+fn test_nostr_and_grasp_remote_matching_distinguishes_self_from_foreign_repos() {
+    use nostr_sdk::prelude::{Coordinate, Keys, Kind, Nip19Coordinate, ToBech32};
+
+    let self_keys = Keys::generate();
+    let other_keys = Keys::generate();
+    let self_hex = self_keys.public_key().to_hex();
+    let self_npub = self_keys.public_key().to_bech32().unwrap();
+    let other_npub = other_keys.public_key().to_bech32().unwrap();
+
+    let self_naddr = Nip19Coordinate::new(
+        Coordinate::new(Kind::Custom(30617), self_keys.public_key()).identifier("demo"),
+        Vec::<nostr_sdk::RelayUrl>::new(),
+    )
+    .to_bech32()
+    .unwrap();
+    let self_other_repo_naddr = Nip19Coordinate::new(
+        Coordinate::new(Kind::Custom(30617), self_keys.public_key()).identifier("other"),
+        Vec::<nostr_sdk::RelayUrl>::new(),
+    )
+    .to_bech32()
+    .unwrap();
+    let other_naddr = Nip19Coordinate::new(
+        Coordinate::new(Kind::Custom(30617), other_keys.public_key()).identifier("demo"),
+        Vec::<nostr_sdk::RelayUrl>::new(),
+    )
+    .to_bech32()
+    .unwrap();
+
+    assert!(super::push::remote_url_matches_self_nostr_or_grasp(
+        &format!("nostr://{self_npub}/demo"),
+        &self_hex,
+        "demo",
+    ));
+    assert!(super::push::remote_url_matches_self_nostr_or_grasp(
+        &format!("nostr://{self_npub}/relay.ngit.dev/demo"),
+        &self_hex,
+        "demo",
+    ));
+    assert!(super::push::remote_url_matches_self_nostr_or_grasp(
+        &format!("nostr://ssh/{self_npub}/relay.ngit.dev/demo.git"),
+        &self_hex,
+        "demo",
+    ));
+    assert!(super::push::remote_url_matches_self_nostr_or_grasp(
+        &format!("nostr://{self_naddr}"),
+        &self_hex,
+        "demo",
+    ));
+    assert!(super::push::remote_url_matches_self_nostr_or_grasp(
+        &format!("grasp://grasp.example.com/{self_npub}/demo.git"),
+        &self_hex,
+        "demo",
+    ));
+    assert!(super::push::remote_url_matches_self_nostr_or_grasp(
+        "nostr://ngit.dev/demo.git",
+        &self_hex,
+        "demo",
+    ));
+
+    // Foreign repos or different repo identifiers should not suppress htree announcements.
+    assert!(!super::push::remote_url_matches_self_nostr_or_grasp(
+        &format!("nostr://{other_npub}/demo"),
+        &self_hex,
+        "demo",
+    ));
+    assert!(!super::push::remote_url_matches_self_nostr_or_grasp(
+        &format!("nostr://{other_naddr}"),
+        &self_hex,
+        "demo",
+    ));
+    assert!(!super::push::remote_url_matches_self_nostr_or_grasp(
+        &format!("nostr://{self_other_repo_naddr}"),
+        &self_hex,
+        "demo",
+    ));
+    assert!(!super::push::remote_url_matches_self_nostr_or_grasp(
+        &format!("nostr://{self_npub}/other"),
+        &self_hex,
+        "demo",
+    ));
+    assert!(!super::push::remote_url_matches_self_nostr_or_grasp(
+        &format!("grasp://grasp.example.com/{other_npub}/demo.git"),
+        &self_hex,
+        "demo",
+    ));
+    assert!(!super::push::remote_url_matches_self_nostr_or_grasp(
+        "https://github.com/owner/demo.git",
+        &self_hex,
+        "demo",
+    ));
+    assert!(!super::push::remote_url_matches_self_nostr_or_grasp(
+        "htree://self/demo",
+        &self_hex,
+        "demo",
+    ));
+
+    // `nostr.repo` coordinate matching
+    assert!(super::push::nostr_coordinate_matches_self_repo(
+        &self_naddr,
+        &self_hex,
+        "demo",
+    ));
+    assert!(super::push::nostr_coordinate_matches_self_repo(
+        &format!("30617:{self_hex}:demo"),
+        &self_hex,
+        "demo",
+    ));
+    assert!(!super::push::nostr_coordinate_matches_self_repo(
+        &other_naddr,
+        &self_hex,
+        "demo",
+    ));
+    assert!(!super::push::nostr_coordinate_matches_self_repo(
+        &self_other_repo_naddr,
+        &self_hex,
+        "demo",
+    ));
+}

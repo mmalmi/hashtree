@@ -608,6 +608,351 @@ fn test_resolve_repo_announcement_preserves_existing_over_inferred_and_prefers_e
 }
 
 #[test]
+fn test_resolve_and_build_repo_announcement_preserves_grasp_clones_relays_name_euc_and_unknown_tags(
+) {
+    let keys = Keys::generate();
+    let existing_euc = "1111111111111111111111111111111111111111";
+    let local_root_commit = "2222222222222222222222222222222222222222";
+    let maintainer_a = "a".repeat(64);
+    let maintainer_b = "b".repeat(64);
+    let existing = event_builder!(
+        Kind::Custom(KIND_REPO_ANNOUNCEMENT),
+        "GRASP announcement body",
+        [
+            Tag::custom(TagKind::custom("d"), vec!["my-repo".to_string()]),
+            Tag::custom(TagKind::custom("name"), vec!["My Human Repo".to_string()]),
+            Tag::custom(
+                TagKind::custom("clone"),
+                vec![
+                    "https://relay.ngit.dev/npub1owner/my-repo.git".to_string(),
+                    "https://github.com/owner/my-repo.git".to_string(),
+                ],
+            ),
+            Tag::custom(
+                TagKind::custom("relays"),
+                vec![
+                    "wss://relay.ngit.dev".to_string(),
+                    "wss://nos.lol/".to_string(),
+                ],
+            ),
+            Tag::custom(
+                TagKind::custom("web"),
+                vec!["https://gitworkshop.dev/npub1owner/my-repo".to_string()],
+            ),
+            Tag::custom(
+                TagKind::custom("r"),
+                vec![existing_euc.to_string(), "euc".to_string()],
+            ),
+            Tag::custom(
+                TagKind::custom("r"),
+                vec!["https://docs.example.com/spec".to_string()],
+            ),
+            Tag::custom(
+                TagKind::custom("u"),
+                vec!["30617:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:upstream".to_string()],
+            ),
+            Tag::custom(TagKind::custom("lead"), vec![maintainer_a.clone()]),
+            Tag::custom(TagKind::custom("t"), vec!["personal-fork".to_string()]),
+            Tag::custom(
+                TagKind::custom("forked-from"),
+                vec!["htree://npub1orig/my-repo".to_string()],
+            ),
+            Tag::custom(
+                TagKind::custom("maintainers"),
+                vec![maintainer_a.clone(), maintainer_b.clone()],
+            ),
+        ],
+    )
+    .sign_with_keys(&keys)
+    .unwrap();
+
+    assert!(existing_has_external_clone_urls(&existing));
+
+    let clone_url = "htree://npub1owner/my-repo";
+    let iris_web = NostrClient::iris_git_web_url_for_htree_clone(clone_url);
+    let resolved = resolve_repo_announcement_options(
+        &RepoAnnouncementOptions {
+            earliest_unique_commit: Some(local_root_commit.to_string()),
+            homepage: Some("https://my-repo.example".to_string()),
+            merge_external_announcement: true,
+            ..RepoAnnouncementOptions::default()
+        },
+        Some(&existing),
+        iris_web.as_deref(),
+    );
+
+    assert_eq!(resolved.name.as_deref(), Some("My Human Repo"));
+    assert_eq!(
+        resolved.earliest_unique_commit.as_deref(),
+        Some(existing_euc)
+    );
+    assert!(resolved.personal_fork);
+    assert_eq!(
+        resolved.forked_from.as_deref(),
+        Some("htree://npub1orig/my-repo")
+    );
+    assert_eq!(resolved.content, "GRASP announcement body");
+
+    let configured_relays = vec![
+        "ws://127.0.0.1:8080/ws".to_string(),
+        "wss://nos.lol".to_string(),
+        "wss://relay.ditto.pub".to_string(),
+    ];
+    let tags = NostrClient::build_repo_announcement_tags(
+        "my-repo",
+        clone_url,
+        &configured_relays,
+        &resolved,
+    );
+
+    assert!(tag_has_values(&tags, &["name", "My Human Repo"]));
+    assert!(tag_has_values(
+        &tags,
+        &[
+            "clone",
+            "https://relay.ngit.dev/npub1owner/my-repo.git",
+            "https://github.com/owner/my-repo.git",
+            clone_url,
+        ]
+    ));
+    assert!(tag_has_values(
+        &tags,
+        &[
+            "relays",
+            "wss://relay.ngit.dev",
+            "wss://nos.lol/",
+            "wss://relay.ditto.pub",
+        ]
+    ));
+    assert!(
+        !tags
+            .iter()
+            .any(|tag| tag.as_slice().iter().any(|v| v.contains("127.0.0.1"))),
+        "local loopback relay should not leak into public 30617 relays tag"
+    );
+    assert!(tag_has_values(&tags, &["r", existing_euc, "euc"]));
+    assert!(tag_has_values(
+        &tags,
+        &["r", "https://docs.example.com/spec"]
+    ));
+    assert!(tag_has_values(
+        &tags,
+        &[
+            "u",
+            "30617:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:upstream"
+        ]
+    ));
+    assert!(tag_has_values(&tags, &["lead", &maintainer_a]));
+    assert!(tag_has_values(&tags, &["t", "personal-fork"]));
+    assert!(tag_has_values(
+        &tags,
+        &["forked-from", "htree://npub1orig/my-repo"]
+    ));
+    assert!(tag_has_values(
+        &tags,
+        &["web", "https://git.iris.to/#/npub1owner/my-repo"]
+    ));
+    assert!(tag_has_values(&tags, &["web", "https://my-repo.example"]));
+    assert!(tag_has_values(
+        &tags,
+        &["web", "https://gitworkshop.dev/npub1owner/my-repo"]
+    ));
+    assert!(tag_has_values(
+        &tags,
+        &["maintainers", &maintainer_a, &maintainer_b]
+    ));
+}
+
+#[test]
+fn test_repo_announcement_matches_existing_detects_noops_and_changes() {
+    let keys = Keys::generate();
+    let clone_url = "htree://npub1owner/demo";
+    let iris_web = NostrClient::iris_git_web_url_for_htree_clone(clone_url);
+    let relays = vec![
+        "wss://relay.ditto.pub".to_string(),
+        "wss://nos.lol".to_string(),
+    ];
+
+    let existing = event_builder!(
+        Kind::Custom(KIND_REPO_ANNOUNCEMENT),
+        "",
+        [
+            Tag::custom(TagKind::custom("d"), vec!["demo".to_string()]),
+            Tag::custom(TagKind::custom("name"), vec!["Demo Repo".to_string()]),
+            Tag::custom(TagKind::custom("clone"), vec![clone_url.to_string()]),
+            Tag::custom(
+                TagKind::custom("description"),
+                vec!["Original description".to_string()],
+            ),
+            Tag::custom(
+                TagKind::custom("icon"),
+                vec!["https://example.com/icon.png".to_string()],
+            ),
+            Tag::custom(
+                TagKind::custom("web"),
+                vec![
+                    "https://git.iris.to/#/npub1owner/demo".to_string(),
+                    "https://example.com".to_string(),
+                ],
+            ),
+            Tag::custom(
+                TagKind::custom("relays"),
+                vec![
+                    "wss://nos.lol/".to_string(),
+                    "wss://relay.ditto.pub".to_string(),
+                ],
+            ),
+            Tag::custom(
+                TagKind::custom("r"),
+                vec![
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                    "euc".to_string()
+                ],
+            ),
+            Tag::custom(TagKind::custom("t"), vec!["nostr".to_string()]),
+        ],
+    )
+    .sign_with_keys(&keys)
+    .unwrap();
+
+    assert!(!existing_has_external_clone_urls(&existing));
+
+    let same_options = resolve_repo_announcement_options(
+        &RepoAnnouncementOptions {
+            earliest_unique_commit: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
+            inferred_description: Some("Ignored manifest description".to_string()),
+            ..RepoAnnouncementOptions::default()
+        },
+        Some(&existing),
+        iris_web.as_deref(),
+    );
+    assert!(repo_announcement_matches_existing(
+        &existing,
+        "demo",
+        clone_url,
+        &relays,
+        &same_options,
+        iris_web.as_deref(),
+    ));
+
+    let updated_desc = resolve_repo_announcement_options(
+        &RepoAnnouncementOptions {
+            description: Some("Updated description".to_string()),
+            ..RepoAnnouncementOptions::default()
+        },
+        Some(&existing),
+        iris_web.as_deref(),
+    );
+    assert!(!repo_announcement_matches_existing(
+        &existing,
+        "demo",
+        clone_url,
+        &relays,
+        &updated_desc,
+        iris_web.as_deref(),
+    ));
+
+    let extra_relays = vec![
+        "wss://relay.ditto.pub".to_string(),
+        "wss://nos.lol".to_string(),
+        "wss://relay.new.example".to_string(),
+    ];
+    assert!(!repo_announcement_matches_existing(
+        &existing,
+        "demo",
+        clone_url,
+        &extra_relays,
+        &same_options,
+        iris_web.as_deref(),
+    ));
+}
+
+#[test]
+fn test_extract_nip65_write_relays_uses_latest_and_skips_read_only() {
+    let keys = Keys::generate();
+    let other = Keys::generate();
+    let old_list = event_builder!(
+        Kind::Custom(10002),
+        "",
+        [Tag::custom(
+            TagKind::custom("r"),
+            vec!["wss://old.example".to_string()],
+        )],
+    )
+    .custom_created_at(Timestamp::from_secs(10))
+    .sign_with_keys(&keys)
+    .unwrap();
+    let new_list = event_builder!(
+        Kind::Custom(10002),
+        "",
+        [
+            Tag::custom(
+                TagKind::custom("r"),
+                vec!["wss://grasp.example".to_string()]
+            ),
+            Tag::custom(
+                TagKind::custom("r"),
+                vec!["wss://write.example/".to_string(), "write".to_string()],
+            ),
+            Tag::custom(
+                TagKind::custom("r"),
+                vec!["wss://read-only.example".to_string(), "read".to_string()],
+            ),
+            Tag::custom(
+                TagKind::custom("r"),
+                vec!["wss://write.example".to_string()],
+            ),
+            Tag::custom(
+                TagKind::custom("r"),
+                vec!["https://not-a-relay.example".to_string()],
+            ),
+        ],
+    )
+    .custom_created_at(Timestamp::from_secs(20))
+    .sign_with_keys(&keys)
+    .unwrap();
+    let other_list = event_builder!(
+        Kind::Custom(10002),
+        "",
+        [Tag::custom(
+            TagKind::custom("r"),
+            vec!["wss://foreign.example".to_string()],
+        )],
+    )
+    .custom_created_at(Timestamp::from_secs(30))
+    .sign_with_keys(&other)
+    .unwrap();
+
+    let write_relays =
+        extract_nip65_write_relays(&[old_list, new_list, other_list], keys.public_key());
+    assert_eq!(
+        write_relays,
+        vec![
+            "wss://grasp.example".to_string(),
+            "wss://write.example/".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn test_merge_relay_urls_omits_local_loopback_when_public_relays_configured() {
+    let public_and_local = vec![
+        "ws://127.0.0.1:8080/ws".to_string(),
+        "wss://nos.lol".to_string(),
+    ];
+    assert_eq!(
+        merge_relay_urls(&[], &public_and_local),
+        vec!["wss://nos.lol".to_string()]
+    );
+
+    let local_only = vec!["ws://127.0.0.1:18080".to_string()];
+    assert_eq!(
+        merge_relay_urls(&[], &local_only),
+        vec!["ws://127.0.0.1:18080".to_string()]
+    );
+}
+
+#[test]
 fn test_list_git_repo_announcements_filters_dedupes_and_sorts() {
     let keys = Keys::generate();
     let alpha_old = event_builder!(
