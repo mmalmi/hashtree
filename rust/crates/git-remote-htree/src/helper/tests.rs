@@ -4192,3 +4192,56 @@ fn test_nostr_and_grasp_remote_matching_distinguishes_self_from_foreign_repos() 
         "demo",
     ));
 }
+
+#[test]
+fn public_readback_checks_every_block_on_one_writer() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = TempDir::new().unwrap();
+    let _home = HomeGuard::set(home.path());
+    for batch in [false, true] {
+        let writer = CountingBlossomServer::new();
+        let other = CountingBlossomServer::new();
+        if batch {
+            writer.enable_hashtree_extensions();
+        }
+        let mut config = Config::default();
+        config.nostr.relays.clear();
+        config.blossom.read_servers = vec![other.base_url().into()];
+        config.blossom.write_servers = vec![writer.base_url().into()];
+        let helper = create_signed_test_helper(config);
+        let mut required = HashSet::new();
+        for n in 0..35 {
+            let bytes = vec![n; 16];
+            writer.insert_blob(bytes.clone());
+            other.insert_blob(bytes.clone());
+            required.insert(hashtree_core::sha256(&bytes));
+        }
+        let verify = || {
+            block_on_result(super::push::verify_archive_readback(
+                helper.nostr.blossom(),
+                writer.base_url(),
+                &required,
+                2,
+            ))
+        };
+        verify().unwrap();
+        if batch {
+            assert_eq!(writer.get_batch_download_request_count(), 2);
+            assert_eq!(writer.get_request_count(), 0);
+        } else {
+            assert_eq!(writer.get_request_count(), 35);
+        }
+        let key = hex::encode(hashtree_core::sha256(&[19; 16]));
+        writer.state.lock().unwrap().blobs.remove(&key);
+        assert!(
+            verify().is_err(),
+            "an unrelated reader must never fill a hole"
+        );
+        writer.state.lock().unwrap().blobs.insert(key, vec![42; 16]);
+        assert!(verify().is_err(), "bad bytes must block publication");
+        assert_eq!(
+            other.get_request_count() + other.get_batch_download_request_count(),
+            0
+        );
+    }
+}

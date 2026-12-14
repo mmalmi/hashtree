@@ -803,6 +803,71 @@ fn untracked_owner_list_error(server: &str, uploaded: usize, total: usize) -> St
     }
 }
 
+// A public writer may serve the entire tree without indexing any claims for
+// this author. Check actual bytes on that one writer, never the reader pool.
+// This proves present availability only. Private/link pushes stay strict.
+fn allow_public_readback(private: bool, link: bool) -> bool {
+    !private
+        && !link
+        && Command::new("git")
+            .args([
+                "config",
+                "--local",
+                "--bool",
+                "--get",
+                "htree.verifyReadback",
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success() && o.stdout == b"true\n")
+}
+
+pub(super) async fn verify_archive_readback(
+    blossom: &hashtree_blossom::BlossomClient,
+    server: &str,
+    hashes: &HashSet<[u8; 32]>,
+    concurrency: usize,
+) -> Result<()> {
+    use futures::{stream, StreamExt, TryStreamExt};
+    let reader = blossom.clone().with_read_servers(vec![server.to_owned()]);
+    let required = hashes.iter().copied().collect::<Vec<_>>();
+    let mut batch = true;
+    for chunk in required.chunks(32) {
+        let mut missing: HashSet<_> = chunk.iter().copied().collect();
+        if batch {
+            let ids = chunk.iter().map(hex::encode).collect::<Vec<_>>();
+            match reader.download_batch_from_server(server, &ids).await? {
+                Some(items) => {
+                    for (hash, data) in items {
+                        anyhow::ensure!(
+                            hashtree_core::sha256(&data) == hash && missing.remove(&hash),
+                            "unexpected or corrupt Git archive block"
+                        );
+                    }
+                }
+                None => batch = false,
+            }
+        }
+        // Plain BUD-01 writers and size-limited batches use bounded GETs.
+        stream::iter(missing.into_iter())
+            .map(|hash| {
+                let reader = &reader;
+                async move {
+                    let key = hex::encode(hash);
+                    reader
+                        .download(&key)
+                        .await
+                        .with_context(|| format!("Git archive block {key} failed readback"))?;
+                    Ok::<_, anyhow::Error>(())
+                }
+            })
+            .buffer_unordered(concurrency.clamp(1, 8))
+            .try_collect::<()>()
+            .await?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn upload_archive_to_writer(
     store: &super::cached_store::CachedStore,
     hashes: &HashSet<[u8; 32]>,
@@ -812,12 +877,15 @@ async fn upload_archive_to_writer(
     counters: &UploadCounters,
     concurrency: usize,
     force_upload: bool,
+    readback: bool,
 ) -> Result<()> {
     let plan = blossom.plan_owner_uploads(server, hashes).await?;
     let mut batch_supported = true;
     let mut window = Vec::new();
     let mut bytes = 0usize;
-    let mut probe_checked = false;
+    // Only skip the strict early abort when the repository has opted
+    // into full readback for an otherwise untracked public writer.
+    let mut probe_checked = readback;
     let mut uploaded_so_far = 0usize;
 
     const UPLOAD_READ_CHUNK: usize = 256;
@@ -1034,6 +1102,11 @@ async fn upload_archive_to_writer(
     let missing = blossom.unconfirmed_owners_on_server(server, hashes).await?;
     if !missing.is_empty() {
         if had_zero_confirmed_before && missing.len() == hashes.len() {
+            if readback {
+                verify_archive_readback(blossom, server, hashes, concurrency).await?;
+                eprintln!("  Verified all {} public Git blocks by readback. The writer did not confirm retention.", hashes.len());
+                return Ok(());
+            }
             anyhow::bail!(
                 "{}",
                 untracked_owner_list_error(server, hashes.len(), hashes.len())
@@ -4729,6 +4802,7 @@ impl RemoteHelper {
                         .eq_ignore_ascii_case(&self.pubkey),
                 "no matching signing identity for this repository"
             );
+            let readback = allow_public_readback(self.is_private, self.url_secret.is_some());
             for server in &configured {
                 let writer = blossom
                     .clone()
@@ -4751,6 +4825,7 @@ impl RemoteHelper {
                     &counters,
                     concurrency,
                     self.config.blossom.force_upload,
+                    readback,
                 )
                 .await;
                 progress.finish().await;

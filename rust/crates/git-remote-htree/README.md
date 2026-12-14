@@ -76,6 +76,15 @@ paces groups of new claims at that boundary. A writer with older or concurrent
 records hidden by that limit can still refuse verification. A failed retention
 check leaves the previously announced refs in place.
 
+For a public repository on a writer that serves content without recording
+any ownership claims for this publisher, run
+`git config --local htree.verifyReadback true`. The helper then permits a push
+after downloading and hash-checking every reachable block on a single writer.
+This can transfer an entire repository and proves current availability only.
+The writer can evict cached blocks. Keep another copy of the source.
+Private and link-visible pushes still require retention. Partial ownership,
+failed uploads, unreadable blocks and corrupt responses still stop the push.
+
 Each pusher should use their own identity-specific remote instead of sharing one private key. If multiple people push with the same key and their local refs are not in sync, a later push can overwrite refs published by someone else.
 
 Unresolved names such as `git clone htree://iris-chat` or

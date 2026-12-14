@@ -85,7 +85,7 @@ write_servers = ["{}"]
 }
 
 #[test]
-fn cache_only_writer_cannot_advertise_git_root() {
+fn cache_only_writer_requires_verified_public_readback_opt_in() {
     if skip_if_no_binary() {
         return;
     }
@@ -127,6 +127,23 @@ fn cache_only_writer_cannot_advertise_git_root() {
             && stderr.contains("blossom.write_servers"),
         "expected actionable untracked-key explanation in stderr: {stderr}"
     );
+
+    // Opting in is a local decision. The public writer must still serve every byte.
+    let configured = Command::new("git")
+        .args(["config", "--local", "htree.verifyReadback", "true"])
+        .current_dir(repo.path())
+        .envs(writer.env())
+        .status()
+        .unwrap();
+    assert!(configured.success());
+    let result = command_output_with_timeout(&mut push, Duration::from_secs(50)).unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "public readback failed: {stderr}");
+    assert!(
+        stderr.contains("by readback"),
+        "missing retention warning: {stderr}"
+    );
+    assert!(relay.stored_events().iter().any(|e| e["kind"] == 30064));
 }
 
 #[test]
