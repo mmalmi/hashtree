@@ -32,6 +32,8 @@ export interface WorkerP2PProvider {
   fetch: P2PFetchHandler;
   /** Omit when fetch owns discovery and accepts an undefined peer ID. */
   listPeerIds?: P2PPeerListHandler;
+  /** True when `fetch(hash, undefined, htl, signal)` owns adaptive routing (e.g. P2PBlobRouter) while keeping `listPeerIds` for stats. */
+  aggregateRouting?: boolean;
 }
 
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -60,6 +62,7 @@ export class HashtreeWorkerClient {
   private pendingRootWatchUpdates = new Map<string, CID | null>();
   private p2pFetchHandler: P2PFetchHandler | null = null;
   private p2pPeerListHandler: P2PPeerListHandler | null = null;
+  private p2pAggregateRouting = false;
   private activeP2PFetches = new Map<string, AbortController>();
 
   constructor(workerFactory: WorkerFactory, config: WorkerConfig = {}) {
@@ -77,6 +80,7 @@ export class HashtreeWorkerClient {
 
     const providerEnabledAtInit = this.p2pFetchHandler !== null;
     const peerListSupportedAtInit = this.p2pPeerListHandler !== null;
+    const aggregateRoutingAtInit = this.p2pAggregateRouting;
     this.initPromise = new Promise<void>((resolve, reject) => {
       if (!this.worker) {
         reject(new Error('Failed to create worker'));
@@ -94,7 +98,8 @@ export class HashtreeWorkerClient {
           if (message.type === 'ready') {
             this.workerReady = true;
             if ((this.p2pFetchHandler !== null) !== providerEnabledAtInit
-              || (this.p2pPeerListHandler !== null) !== peerListSupportedAtInit) {
+              || (this.p2pPeerListHandler !== null) !== peerListSupportedAtInit
+              || this.p2pAggregateRouting !== aggregateRoutingAtInit) {
               this.notifyP2PProviderState();
             }
             resolve();
@@ -112,6 +117,7 @@ export class HashtreeWorkerClient {
         config: this.config,
         p2pProviderEnabled: providerEnabledAtInit,
         p2pPeerListSupported: peerListSupportedAtInit,
+        p2pAggregateRouting: aggregateRoutingAtInit,
       } as WorkerRequest);
     });
 
@@ -730,6 +736,7 @@ export class HashtreeWorkerClient {
       ? (hashHex, peerId, htl, signal) => provider.fetch(hashHex, peerId, htl, signal)
       : null;
     this.p2pPeerListHandler = provider?.listPeerIds?.bind(provider) ?? null;
+    this.p2pAggregateRouting = provider ? (provider.aggregateRouting === true || provider.listPeerIds === undefined) : false;
     this.notifyP2PProviderState();
   }
 
@@ -740,6 +747,7 @@ export class HashtreeWorkerClient {
       id: generateRequestId(),
       enabled: this.p2pFetchHandler !== null,
       peerListSupported: this.p2pPeerListHandler !== null,
+      aggregateRouting: this.p2pAggregateRouting,
     } as WorkerRequest);
   }
 

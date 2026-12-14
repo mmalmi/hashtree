@@ -66,6 +66,7 @@ export class RelayWorkerClient {
   private activeP2PFetches = new Map<string, AbortController>();
   private p2pProviderEnabledAtInit = false;
   private p2pPeerListSupportedAtInit = false;
+  private p2pAggregateRoutingAtInit = false;
   private initPromise: Promise<void> | null = null;
   private initPending:
     | {
@@ -76,8 +77,9 @@ export class RelayWorkerClient {
     | null = null;
   private pendingRequests = new Map<string, PendingRequest>();
   private eventListeners = new Map<string, RuntimeSubscriptionHandlers>();
-  private sourceBridge: { id: string; close(): void } | null = null;
-  private sourceRevision = 0;
+  private sourceBridges = new Map<string, { id: string; close(): void }>();
+  private sourceRevisions = new Map<string, number>();
+  private defaultNostrSourceId: string | null = null;
   private treeRootListeners = new Set<(update: TreeRootUpdate) => void>();
   private blossomBandwidthListeners = new Set<(stats: BlossomBandwidthStats) => void>();
 
@@ -97,6 +99,9 @@ export class RelayWorkerClient {
 
     this.p2pProviderEnabledAtInit = this.p2pProvider !== null;
     this.p2pPeerListSupportedAtInit = this.p2pProvider?.listPeerIds !== undefined;
+    this.p2pAggregateRoutingAtInit = this.p2pProvider
+      ? (this.p2pProvider.aggregateRouting === true || this.p2pProvider.listPeerIds === undefined)
+      : false;
     this.initPromise = new Promise<void>((resolve, reject) => {
       if (!this.worker) {
         reject(new Error('Failed to create worker'));
@@ -121,6 +126,7 @@ export class RelayWorkerClient {
         config: this.config,
         p2pProviderEnabled: this.p2pProviderEnabledAtInit,
         p2pPeerListSupported: this.p2pPeerListSupportedAtInit,
+        p2pAggregateRouting: this.p2pAggregateRoutingAtInit,
       } as RelayWorkerRequest);
     });
 
@@ -142,8 +148,12 @@ export class RelayWorkerClient {
 
       if (message.type === 'ready') {
         this.workerReady = true;
+        const aggregateRouting = this.p2pProvider
+          ? (this.p2pProvider.aggregateRouting === true || this.p2pProvider.listPeerIds === undefined)
+          : false;
         if ((this.p2pProvider !== null) !== this.p2pProviderEnabledAtInit
-          || (this.p2pProvider?.listPeerIds !== undefined) !== this.p2pPeerListSupportedAtInit) {
+          || (this.p2pProvider?.listPeerIds !== undefined) !== this.p2pPeerListSupportedAtInit
+          || aggregateRouting !== this.p2pAggregateRoutingAtInit) {
           this.notifyP2PProviderState();
         }
         if (this.initPending) {
@@ -533,23 +543,49 @@ export class RelayWorkerClient {
     if (response.type !== 'void' || response.error) throw new Error('error' in response && response.error || 'Event import failed');
   }
 
-  /** Attach pubsub on the same FIPS node already used by the blob provider. */
+  /** Attach or detach the default external Nostr source (e.g. FIPS pubsub). */
   async setNostrSource(source: RuntimeSource | null): Promise<void> {
-    const revision = ++this.sourceRevision;
+    const previousId = this.defaultNostrSourceId;
+    if (source === null) {
+      this.defaultNostrSourceId = null;
+      if (previousId) await this.setNamedNostrSource(previousId, null);
+      return;
+    }
+    this.defaultNostrSourceId = source.id;
+    if (previousId && previousId !== source.id) {
+      await this.setNamedNostrSource(previousId, null);
+    }
+    await this.setNamedNostrSource(source.id, source);
+  }
+
+  /** Attach or detach a named external Nostr source alongside other attached sources (e.g. `fips`, `hashtree-index`). */
+  async setNamedNostrSource(sourceId: string, source: RuntimeSource | null): Promise<void> {
+    const revision = (this.sourceRevisions.get(sourceId) ?? 0) + 1;
+    this.sourceRevisions.set(sourceId, revision);
     await this.init();
-    if (revision !== this.sourceRevision) return;
-    const previous = this.sourceBridge;
-    this.sourceBridge = null;
+    if (this.sourceRevisions.get(sourceId) !== revision) return;
+    const previous = this.sourceBridges.get(sourceId);
+    this.sourceBridges.delete(sourceId);
     if (previous) {
       previous.close();
       await this.request({ type: 'detachNostrSource', sourceId: previous.id });
     }
-    if (!source || revision !== this.sourceRevision) return;
+    if (!source || this.sourceRevisions.get(sourceId) !== revision) return;
     const channel = new MessageChannel();
     const close = serveNostrSource(channel.port1, source);
-    this.sourceBridge = { id: source.id, close };
-    try { await this.request({ type: 'attachNostrSource', sourceId: source.id, port: channel.port2, publishAcceptance: source.publishAcceptance }, REQUEST_TIMEOUT_MS, [channel.port2]); }
-    catch (error) { close(); if (this.sourceBridge?.close === close) this.sourceBridge = null; throw error; }
+    const bridge = { id: sourceId, close };
+    this.sourceBridges.set(sourceId, bridge);
+    try {
+      await this.request(
+        { type: 'attachNostrSource', sourceId, port: channel.port2, publishAcceptance: source.publishAcceptance },
+        REQUEST_TIMEOUT_MS,
+        [channel.port2],
+      );
+    } catch (error) {
+      close();
+      if (this.sourceBridges.get(sourceId) === bridge) this.sourceBridges.delete(sourceId);
+      throw error;
+    }
   }
 
   setP2PProvider(provider: WorkerP2PProvider | null): void {
@@ -560,11 +596,15 @@ export class RelayWorkerClient {
 
   private notifyP2PProviderState(): void {
     if (!this.workerReady) return;
+    const aggregateRouting = this.p2pProvider
+      ? (this.p2pProvider.aggregateRouting === true || this.p2pProvider.listPeerIds === undefined)
+      : false;
     this.worker?.postMessage({
       type: 'setP2PProviderState',
       id: this.nextRequestId('p2p_provider_state'),
       enabled: this.p2pProvider !== null,
       peerListSupported: this.p2pProvider?.listPeerIds !== undefined,
+      aggregateRouting,
     } satisfies RelayWorkerRequest);
   }
 
@@ -636,9 +676,10 @@ export class RelayWorkerClient {
   }
 
   async close(): Promise<void> {
-    ++this.sourceRevision;
-    this.sourceBridge?.close();
-    this.sourceBridge = null;
+    for (const [id, rev] of this.sourceRevisions) this.sourceRevisions.set(id, rev + 1);
+    for (const bridge of this.sourceBridges.values()) bridge.close();
+    this.sourceBridges.clear();
+    this.defaultNostrSourceId = null;
     this.eventListeners.clear();
     try {
       const res = await this.request({ type: 'close' });

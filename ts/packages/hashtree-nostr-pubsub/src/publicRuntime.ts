@@ -60,7 +60,25 @@ export function createNostrRuntime({
   return runtime;
 }
 
+const PRIVATE_OR_DISCOVERY_KINDS = new Set([4, 13, 14, 1059, 1060, 37195]);
+const ROOT_KINDS = new Set([HASHTREE_ROOT_KIND, 30078]);
+const INDEX_NAMES = new Set([INDEX_NAME, SEARCH_INDEX_NAME]);
+
+function isRecursiveIndexRootFilter(filter: Filter): boolean {
+  if (!filter.kinds?.length || !filter.kinds.every((kind) => ROOT_KINDS.has(kind))) return false;
+  const dValues = filter['#d'];
+  const lValues = filter['#l'];
+  if (dValues?.some((value) => INDEX_NAMES.has(value) || value.startsWith(`${INDEX_NAME}/`) || value.startsWith(`${SEARCH_INDEX_NAME}/`))) {
+    return true;
+  }
+  return Boolean(lValues?.some((value) => value === INDEX_NAME || value === SEARCH_INDEX_LABEL));
+}
+
 function supportsIndexFilter(filter: Filter): boolean {
+  if (isRecursiveIndexRootFilter(filter)) return false;
+  if (filter.kinds?.some((kind) => PRIVATE_OR_DISCOVERY_KINDS.has(kind) || (kind >= 20000 && kind < 30000))) {
+    return false;
+  }
   try {
     validateHashtreeNostrFilters([filter], { allowSearch: true });
     return true;
@@ -98,7 +116,7 @@ class PublicIndexRoots {
           if (this.filters.length === 1 && this.latest.get(this.defaultPartition)?.entry) resolve();
         },
         onEose: () => resolve(),
-      }, { sources: [], isolated: true, localEcho: false, deadline: Date.now() + ROOT_DEADLINE_MS, settle });
+      }, { isolated: true, localEcho: false, deadline: Date.now() + ROOT_DEADLINE_MS, settle });
     }).catch(error => {
       this.ready = undefined;
       throw error;

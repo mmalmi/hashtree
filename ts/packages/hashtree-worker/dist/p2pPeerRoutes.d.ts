@@ -12,9 +12,10 @@ export declare class P2PPeerRoutes implements BlobRoute {
     private inflight;
     private generation;
     private peerListSupported;
+    private aggregateRouting;
     constructor(bridge: P2PBridge, cacheMs?: number);
     isAvailable: () => boolean;
-    setEnabled(enabled: boolean, peerListSupported?: boolean): void;
+    setEnabled(enabled: boolean, peerListSupported?: boolean, aggregateRouting?: boolean): void;
     read(request: BlobRequest, context?: BlobRouteContext): Promise<BlobReply>;
     peerList(): Promise<string[]>;
     private syncPeerRoutes;

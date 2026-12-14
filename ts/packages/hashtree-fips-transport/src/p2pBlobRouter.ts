@@ -35,6 +35,8 @@ export interface P2PBlobRouterOptions {
     htl: number,
     signal?: AbortSignal,
   ) => Promise<Uint8Array | null>;
+  /** Optional authorized local blob reader used by inbound `serveBlob` before forwarding. */
+  readLocalBlob?: (hash: Hash, peerId: string, signal: AbortSignal) => Promise<Uint8Array | null>;
   cacheMaxBytes?: number;
   maxForwardConcurrency?: number;
   maxHtl?: number;
@@ -57,6 +59,7 @@ export interface P2PBlobRouterOptions {
  */
 export class P2PBlobRouter {
   private readonly localStore: Store;
+  private readonly readLocalBlob?: P2PBlobRouterOptions['readLocalBlob'];
   private readonly getConnectedPeerIds: () => readonly string[] | Promise<readonly string[]>;
   private readonly fetchFromPeer: P2PBlobRouterOptions['fetchFromPeer'];
   private readonly cacheMaxBytes: number;
@@ -80,6 +83,7 @@ export class P2PBlobRouter {
 
   constructor(options: P2PBlobRouterOptions) {
     this.localStore = options.localStore;
+    this.readLocalBlob = options.readLocalBlob;
     this.getConnectedPeerIds = options.getConnectedPeerIds;
     this.fetchFromPeer = options.fetchFromPeer;
     this.cacheMaxBytes = options.cacheMaxBytes ?? DEFAULT_CACHE_MAX_BYTES;
@@ -157,7 +161,9 @@ export class P2PBlobRouter {
     incomingHtl: number,
   ): Promise<Uint8Array | null> {
     if (this.closed || signal.aborted) return null;
-    const local = await this.getLocal(hash);
+    const local = this.readLocalBlob
+      ? await this.readLocalBlob(hash, fromPeerId, signal)
+      : await this.getLocal(hash);
     if (local) return local;
 
     const hashHex = toHex(hash);

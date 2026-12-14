@@ -16,6 +16,7 @@ export class P2PPeerRoutes {
     inflight = null;
     generation = 0;
     peerListSupported = true;
+    aggregateRouting = false;
     constructor(bridge, cacheMs = DEFAULT_PEER_LIST_CACHE_MS) {
         this.bridge = bridge;
         this.cacheMs = cacheMs;
@@ -28,8 +29,9 @@ export class P2PPeerRoutes {
         });
     }
     isAvailable = () => this.bridge.isEnabled();
-    setEnabled(enabled, peerListSupported = true) {
+    setEnabled(enabled, peerListSupported = true, aggregateRouting = !peerListSupported) {
         this.peerListSupported = peerListSupported;
+        this.aggregateRouting = aggregateRouting;
         this.generation += 1;
         this.peerIds = [];
         this.peerRoutes.clear();
@@ -41,8 +43,9 @@ export class P2PPeerRoutes {
     async read(request, context) {
         if (context?.signal?.aborted)
             throw new Error('P2P blob request was cancelled');
-        if (!this.peerListSupported)
+        if (this.aggregateRouting || !this.peerListSupported) {
             return this.bridge.fetch(request, undefined, context?.signal);
+        }
         const peerIds = await this.peerList();
         if (context?.signal?.aborted)
             throw new Error('P2P blob request was cancelled');

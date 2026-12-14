@@ -25,6 +25,7 @@ const SCORE_DECAY = 0.85;
  */
 export class P2PBlobRouter {
     localStore;
+    readLocalBlob;
     getConnectedPeerIds;
     fetchFromPeer;
     cacheMaxBytes;
@@ -45,6 +46,7 @@ export class P2PBlobRouter {
     cachedStore;
     constructor(options) {
         this.localStore = options.localStore;
+        this.readLocalBlob = options.readLocalBlob;
         this.getConnectedPeerIds = options.getConnectedPeerIds;
         this.fetchFromPeer = options.fetchFromPeer;
         this.cacheMaxBytes = options.cacheMaxBytes ?? DEFAULT_CACHE_MAX_BYTES;
@@ -105,7 +107,9 @@ export class P2PBlobRouter {
     async serveBlob(hash, fromPeerId, signal, incomingHtl) {
         if (this.closed || signal.aborted)
             return null;
-        const local = await this.getLocal(hash);
+        const local = this.readLocalBlob
+            ? await this.readLocalBlob(hash, fromPeerId, signal)
+            : await this.getLocal(hash);
         if (local)
             return local;
         const hashHex = toHex(hash);

@@ -37,7 +37,6 @@ const MAX_SERVER_CONNECTIONS: usize = 8;
 pub(crate) const MAX_OUTBOUND_GETS: usize = 4;
 const MAX_STORE_LOADS: usize = 4;
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(10);
-const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CONNECT_RETRY_DELAY_MS: u64 = 50;
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_millis(5_500);
 const MAX_IDLE_CONNS_PER_PEER: usize = MAX_OUTBOUND_GETS;
@@ -568,7 +567,7 @@ impl TcpBlobActor {
     async fn run(mut self) -> Result<(), TcpBlobTransportError> {
         loop {
             let now_ms = self.now_ms();
-            let poll_interval = tcp_blob_poll_interval(self.has_application_work());
+            let wakeup_delay = self.next_wakeup_delay(now_ms);
             tokio::select! {
                 received = self.tcp.receive(now_ms) => {
                     received.map_err(transport_error)?;
@@ -582,8 +581,15 @@ impl TcpBlobActor {
                 completed = self.store_loads.join_next_with_id(), if !self.store_loads.is_empty() => {
                     self.handle_store_load_completion(completed, now_ms).await;
                 }
-                _ = tokio::time::sleep(poll_interval) => {
-                    self.tcp.poll(now_ms).await.map_err(transport_error)?;
+                _ = async {
+                    if let Some(delay) = wakeup_delay {
+                        tokio::time::sleep(delay).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    let poll_now = self.now_ms();
+                    self.tcp.poll(poll_now).await.map_err(transport_error)?;
                 }
             }
 
@@ -608,6 +614,20 @@ impl TcpBlobActor {
             || !self.active_gets.is_empty()
             || !self.servers.is_empty()
             || !self.store_loads.is_empty()
+    }
+
+    fn next_wakeup_delay(&self, now_ms: u64) -> Option<Duration> {
+        let tcp_due = self.tcp.next_poll_at(now_ms);
+        let idle_reap_due = self
+            .idle_connections
+            .values()
+            .flatten()
+            .map(|idle| idle.expires_at_ms)
+            .min();
+        let app_due = self
+            .has_application_work()
+            .then(|| now_ms.saturating_add(ACTIVE_POLL_INTERVAL.as_millis() as u64));
+        tcp_blob_next_wakeup_delay(now_ms, tcp_due, idle_reap_due, app_due)
     }
 
     fn deadline_ms(&self, now_ms: u64) -> u64 {
@@ -1099,12 +1119,17 @@ impl TcpBlobActor {
     }
 }
 
-fn tcp_blob_poll_interval(has_application_work: bool) -> Duration {
-    if has_application_work {
-        ACTIVE_POLL_INTERVAL
-    } else {
-        IDLE_POLL_INTERVAL
-    }
+fn tcp_blob_next_wakeup_delay(
+    now_ms: u64,
+    tcp_due_ms: Option<u64>,
+    idle_reap_due_ms: Option<u64>,
+    app_due_ms: Option<u64>,
+) -> Option<Duration> {
+    [tcp_due_ms, idle_reap_due_ms, app_due_ms]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|due_ms| Duration::from_millis(due_ms.saturating_sub(now_ms)))
 }
 
 enum ClientDrive {

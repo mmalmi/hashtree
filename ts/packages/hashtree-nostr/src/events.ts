@@ -202,6 +202,28 @@ function selectNostrEventQueryPlan(
     return { type: 'ids', prefixes: [] };
   }
 
+  const dTagValues = query.tags.size === 1 ? query.tags.get('d') : undefined;
+  if (
+    dTagValues
+    && dTagValues.length > 0
+    && !hasUntil
+    && query.authors.length > 0
+    && query.kinds.length > 0
+    && manifest?.parameterizedReplaceable
+    && query.kinds.every(isParameterizedReplaceableKind)
+  ) {
+    return {
+      type: 'replaceable',
+      indexName: MANIFEST_PARAMETERIZED_REPLACEABLE,
+      prefixes: [],
+      keys: query.authors.flatMap((author) =>
+        query.kinds.flatMap((kind) =>
+          dTagValues.map((dTag) => parameterizedReplaceableKey(author, kind, dTag)),
+        ),
+      ),
+    };
+  }
+
   if (query.tags.size === 1 && manifest?.byTag) {
     const firstTag = query.tags.entries().next().value;
     if (firstTag) {
@@ -578,7 +600,12 @@ export class NostrEventStore {
     }
 
     if (plan.type === 'replaceable') {
-      return this.queryPointKeys(manifest.replaceable, plan.keys ?? [], normalizedQuery, options);
+      return this.queryPointKeys(
+        manifestIndexRoot(manifest, plan.indexName!),
+        plan.keys ?? [],
+        normalizedQuery,
+        options,
+      );
     }
 
     const indexRoot = manifestIndexRoot(manifest, plan.indexName!);

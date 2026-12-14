@@ -16,12 +16,14 @@ export declare class RelayWorkerClient {
     private activeP2PFetches;
     private p2pProviderEnabledAtInit;
     private p2pPeerListSupportedAtInit;
+    private p2pAggregateRoutingAtInit;
     private initPromise;
     private initPending;
     private pendingRequests;
     private eventListeners;
-    private sourceBridge;
-    private sourceRevision;
+    private sourceBridges;
+    private sourceRevisions;
+    private defaultNostrSourceId;
     private treeRootListeners;
     private blossomBandwidthListeners;
     constructor(workerFactory: WorkerFactory, config: RelayWorkerClientConfig);
@@ -50,8 +52,10 @@ export declare class RelayWorkerClient {
     publishEvent(event: RelayWorkerSignedEvent): Promise<RuntimePublishResult>;
     /** Seed the retained event cache without publishing or signing anything. */
     ingestEvents(events: RelayWorkerSignedEvent[]): Promise<void>;
-    /** Attach pubsub on the same FIPS node already used by the blob provider. */
+    /** Attach or detach the default external Nostr source (e.g. FIPS pubsub). */
     setNostrSource(source: RuntimeSource | null): Promise<void>;
+    /** Attach or detach a named external Nostr source alongside other attached sources (e.g. `fips`, `hashtree-index`). */
+    setNamedNostrSource(sourceId: string, source: RuntimeSource | null): Promise<void>;
     setP2PProvider(provider: WorkerP2PProvider | null): void;
     private notifyP2PProviderState;
     setBlossomServers(servers: BlossomServerConfig[]): Promise<void>;

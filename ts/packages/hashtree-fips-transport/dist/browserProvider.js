@@ -56,7 +56,7 @@ async function createBrowserProvider(options, { relays, webSocketTransport }) {
         maxConnections: options.maxConnections ?? 8,
         connectTimeoutMs: options.connectTimeoutMs ?? 30_000,
         relayConnectTimeoutMs: options.relayConnectTimeoutMs ?? 8_000,
-        iceGatherTimeoutMs: options.iceGatherTimeoutMs ?? 10_000,
+        iceGatherTimeoutMs: options.iceGatherTimeoutMs ?? 2_500,
         allowIncomingPeer: options.allowIncomingPeer,
         logger: options.logger,
     });
@@ -78,6 +78,7 @@ async function createBrowserProvider(options, { relays, webSocketTransport }) {
     }
     const router = new P2PBlobRouter({
         localStore: options.localStore,
+        readLocalBlob: options.readLocalBlob,
         getConnectedPeerIds: () => provider.listPeerIds(),
         fetchFromPeer: (hashHex, peerId, htl, signal) => provider.fetch(hashHex, peerId, htl, signal),
         skipLocalCacheWrite: options.skipLocalCacheWrite,
@@ -138,6 +139,7 @@ async function createBrowserProvider(options, { relays, webSocketTransport }) {
             ? router.fetch(hashHex, peerId, htl, signal)
             : provider.fetch(hashHex, peerId, htl, signal)),
         listPeerIds: () => provider.listPeerIds(),
+        aggregateRouting: useBuiltinRouter,
         node,
         localPeerId: toHex(identity.publicKey),
         router,
@@ -183,7 +185,7 @@ export async function createBrowserHashtreeNostrProvider(options) {
     // carriers are chosen. This provider supplies its own retained discovery.
     const transports = resolveBrowserTransports(options, true);
     const identity = options.identity ?? await identityFromSecretKey(readSecretKey(options.deviceSecretKey));
-    const announcements = await openBrowserAnnouncements(toHex(identity.publicKey), options.discoveryApp ?? DEFAULT_FIPS_DISCOVERY_APP, options.relays, undefined, error => options.onNostrError?.(error, { operation: 'receive' }));
+    const announcements = await openBrowserAnnouncements(toHex(identity.publicKey), options.discoveryApp ?? DEFAULT_FIPS_DISCOVERY_APP, options.relays, options.retainedEventReader, error => options.onNostrError?.(error, { operation: 'receive' }));
     let provider;
     try {
         provider = await createBrowserProvider({ ...options, identity, deviceSecretKey: undefined,

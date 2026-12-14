@@ -62,6 +62,7 @@ export type WorkerRequest = {
     config: WorkerConfig;
     p2pProviderEnabled?: boolean;
     p2pPeerListSupported?: boolean;
+    p2pAggregateRouting?: boolean;
 } | {
     type: 'close';
     id: string;
@@ -70,6 +71,7 @@ export type WorkerRequest = {
     id: string;
     enabled: boolean;
     peerListSupported?: boolean;
+    aggregateRouting?: boolean;
 } | {
     type: 'setIdentity';
     id: string;

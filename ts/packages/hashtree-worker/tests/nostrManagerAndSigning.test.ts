@@ -124,7 +124,7 @@ describe('worker NostrManager (RelayPool)', () => {
       expect(stats[0]).toEqual({
         url: relayUrl,
         connected: true,
-        eventsReceived: 2, // 2 EVENT frames received on wire (1 invalid dropped, 1 valid delivered)
+        eventsReceived: 1, // 1 valid verified EVENT delivered (invalid signature dropped)
         eventsSent: 1,
       });
     } finally {

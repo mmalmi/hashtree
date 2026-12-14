@@ -4,6 +4,8 @@ export interface P2PBlobRouterOptions {
     localStore: Store;
     getConnectedPeerIds: () => readonly string[] | Promise<readonly string[]>;
     fetchFromPeer: (hashHex: string, peerId: string, htl: number, signal?: AbortSignal) => Promise<Uint8Array | null>;
+    /** Optional authorized local blob reader used by inbound `serveBlob` before forwarding. */
+    readLocalBlob?: (hash: Hash, peerId: string, signal: AbortSignal) => Promise<Uint8Array | null>;
     cacheMaxBytes?: number;
     maxForwardConcurrency?: number;
     maxHtl?: number;
@@ -25,6 +27,7 @@ export interface P2PBlobRouterOptions {
  */
 export declare class P2PBlobRouter {
     private readonly localStore;
+    private readonly readLocalBlob?;
     private readonly getConnectedPeerIds;
     private readonly fetchFromPeer;
     private readonly cacheMaxBytes;

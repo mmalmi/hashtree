@@ -332,6 +332,8 @@ function startConnectivityProbeLoop() {
         clearInterval(probeInterval);
         probeInterval = null;
     }
+    if (!blossom || blossom.getServers().length === 0)
+        return;
     probeInterval = setInterval(() => {
         void emitConnectivityUpdate();
     }, probeIntervalMs);
@@ -340,8 +342,8 @@ function nextRootWatchId() {
     rootWatchCounter += 1;
     return `root_${Date.now()}_${rootWatchCounter}`;
 }
-function setP2PProviderEnabled(enabled, peerListSupported = true) {
-    p2pPeerRoutes.setEnabled(enabled, peerListSupported);
+function setP2PProviderEnabled(enabled, peerListSupported = true, aggregateRouting = !peerListSupported) {
+    p2pPeerRoutes.setEnabled(enabled, peerListSupported, aggregateRouting);
 }
 function toBlobSource(sourceId) {
     return sourceId === 'idb'
@@ -948,9 +950,9 @@ function registerMediaPort(port) {
         });
     };
 }
-async function init(config, hasP2PProvider = false, peerListSupported = true) {
+async function init(config, hasP2PProvider = false, peerListSupported = true, aggregateRouting = !peerListSupported) {
     resetState();
-    p2pPeerRoutes.setEnabled(hasP2PProvider, peerListSupported);
+    p2pPeerRoutes.setEnabled(hasP2PProvider, peerListSupported, aggregateRouting);
     const storeName = config.storeName || DEFAULT_STORE_NAME;
     const maxBytes = config.storageMaxBytes || DEFAULT_STORAGE_MAX_BYTES;
     probeIntervalMs = config.connectivityProbeIntervalMs || DEFAULT_CONNECTIVITY_PROBE_INTERVAL_MS;
@@ -1179,12 +1181,16 @@ function respondBlobStored(id, fileCid, upload) {
 async function handleRequest(req, nostrSubscribe) {
     switch (req.type) {
         case 'init': {
-            await init(req.config, req.p2pProviderEnabled === true, req.p2pPeerListSupported !== false);
+            const peerListSupported = req.p2pPeerListSupported !== false;
+            const aggregateRouting = req.p2pAggregateRouting ?? !peerListSupported;
+            await init(req.config, req.p2pProviderEnabled === true, peerListSupported, aggregateRouting);
             respond({ type: 'ready', id: req.id });
             return;
         }
         case 'setP2PProviderState': {
-            setP2PProviderEnabled(req.enabled, req.peerListSupported !== false);
+            const peerListSupported = req.peerListSupported !== false;
+            const aggregateRouting = req.aggregateRouting ?? !peerListSupported;
+            setP2PProviderEnabled(req.enabled, peerListSupported, aggregateRouting);
             respond({ type: 'void', id: req.id });
             return;
         }
@@ -1363,6 +1369,7 @@ async function handleRequest(req, nostrSubscribe) {
                 return;
             }
             blossom.setServers(req.servers);
+            startConnectivityProbeLoop();
             respond({ type: 'void', id: req.id });
             void emitConnectivityUpdate();
             return;

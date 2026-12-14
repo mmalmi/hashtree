@@ -12,15 +12,25 @@ use tokio::sync::Notify;
 use tokio::time::timeout;
 
 #[test]
-fn tcp_blob_poll_interval_backs_off_without_application_work() {
-    assert_eq!(tcp_blob_poll_interval(false), IDLE_POLL_INTERVAL);
-    assert!(IDLE_POLL_INTERVAL >= Duration::from_millis(250));
+fn tcp_blob_wakeup_sleeps_indefinitely_without_work_or_deadlines() {
+    assert_eq!(tcp_blob_next_wakeup_delay(1_000, None, None, None), None);
+    assert_eq!(
+        tcp_blob_next_wakeup_delay(1_000, Some(1_400), Some(31_000), None),
+        Some(Duration::from_millis(400)),
+    );
+    assert_eq!(
+        tcp_blob_next_wakeup_delay(2_000, Some(1_500), None, None),
+        Some(Duration::ZERO),
+    );
 }
 
 #[test]
-fn tcp_blob_poll_interval_stays_responsive_during_application_work() {
-    assert_eq!(tcp_blob_poll_interval(true), ACTIVE_POLL_INTERVAL);
+fn tcp_blob_wakeup_stays_responsive_during_application_work() {
     assert_eq!(ACTIVE_POLL_INTERVAL, Duration::from_millis(10));
+    assert_eq!(
+        tcp_blob_next_wakeup_delay(1_000, Some(1_400), Some(31_000), Some(1_010)),
+        Some(ACTIVE_POLL_INTERVAL),
+    );
 }
 
 #[test]

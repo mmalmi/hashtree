@@ -99,9 +99,9 @@ export interface RootResolveOptions {
 }
 
 export type WorkerRequest =
-  | { type: 'init'; id: string; config: WorkerConfig; p2pProviderEnabled?: boolean; p2pPeerListSupported?: boolean }
+  | { type: 'init'; id: string; config: WorkerConfig; p2pProviderEnabled?: boolean; p2pPeerListSupported?: boolean; p2pAggregateRouting?: boolean }
   | { type: 'close'; id: string }
-  | { type: 'setP2PProviderState'; id: string; enabled: boolean; peerListSupported?: boolean }
+  | { type: 'setP2PProviderState'; id: string; enabled: boolean; peerListSupported?: boolean; aggregateRouting?: boolean }
   | { type: 'putFile'; id: string; data: Uint8Array; upload?: boolean }
   | { type: 'putBlob'; id: string; data: Uint8Array; mimeType?: string; upload?: boolean }
   | { type: 'putBlock'; id: string; data: Uint8Array; hashHex?: string; mimeType?: string; upload?: boolean; peerShare?: boolean }

@@ -36,6 +36,8 @@ interface BrowserHashtreeFipsProviderBaseOptions {
   /** Application-owned discovery routing, including durable local announcements. */
   discoveryProvider?: WebRtcTransportConfig['discoveryProvider'];
   localStore: Store;
+  /** Optional inbound-only local blob reader used inside P2PBlobRouter before bounded forwarding. */
+  readLocalBlob?: (hash: Hash, peerId: string, signal: AbortSignal) => Promise<Uint8Array | null>;
   /** Serve authorized incoming requests without changing outgoing local-cache reads. */
   /** Inbound only. HTL 0 permits local content only; do not forward upstream. */
   serveBlob?: (hash: Hash, peerId: string, signal: AbortSignal, htl: number) => Promise<Uint8Array | null>;
@@ -69,6 +71,8 @@ export type BrowserHashtreeFipsProviderOptions = BrowserHashtreeFipsProviderBase
 );
 
 export interface BrowserHashtreeFipsProvider extends HashtreeWorkerP2PProvider {
+  /** True when `fetch(hash, undefined, htl, signal)` owns adaptive hint-first P2PBlobRouter routing. */
+  readonly aggregateRouting: boolean;
   readonly node: FipsNode;
   readonly localPeerId: string;
   readonly router: P2PBlobRouter;
@@ -129,7 +133,7 @@ async function createBrowserProvider(
     maxConnections: options.maxConnections ?? 8,
     connectTimeoutMs: options.connectTimeoutMs ?? 30_000,
     relayConnectTimeoutMs: options.relayConnectTimeoutMs ?? 8_000,
-    iceGatherTimeoutMs: options.iceGatherTimeoutMs ?? 10_000,
+    iceGatherTimeoutMs: options.iceGatherTimeoutMs ?? 2_500,
     allowIncomingPeer: options.allowIncomingPeer,
     logger: options.logger,
   });
@@ -150,6 +154,7 @@ async function createBrowserProvider(
   }
   const router = new P2PBlobRouter({
     localStore: options.localStore,
+    readLocalBlob: options.readLocalBlob,
     getConnectedPeerIds: () => provider.listPeerIds(),
     fetchFromPeer: (hashHex, peerId, htl, signal) => provider.fetch(hashHex, peerId, htl, signal),
     skipLocalCacheWrite: options.skipLocalCacheWrite,
@@ -210,6 +215,7 @@ async function createBrowserProvider(
         : provider.fetch(hashHex, peerId, htl, signal)
     ),
     listPeerIds: () => provider.listPeerIds(),
+    aggregateRouting: useBuiltinRouter,
     node,
     localPeerId: toHex(identity.publicKey),
     router,
@@ -252,7 +258,7 @@ function normalizeWebSocketSeedUrls(seedUrls: readonly string[]): string[] {
 }
 
 export type BrowserHashtreeNostrProviderOptions = BrowserHashtreeFipsProviderOptions & { discoveryProvider?: never } & Pick<
-  FipsNostrPubsubClientOptions, 'allowedKinds' | 'limits'
+  FipsNostrPubsubClientOptions, 'allowedKinds' | 'limits' | 'retainedEventReader'
 > & {
   onNostrError?: FipsNostrPubsubClientOptions['onError'];
   /** Restrict event interests and retained history to application-admitted identities. */
@@ -273,7 +279,7 @@ export async function createBrowserHashtreeNostrProvider(
   const transports = resolveBrowserTransports(options, true);
   const identity = options.identity ?? await identityFromSecretKey(readSecretKey(options.deviceSecretKey));
   const announcements = await openBrowserAnnouncements(toHex(identity.publicKey),
-    options.discoveryApp ?? DEFAULT_FIPS_DISCOVERY_APP, options.relays, undefined,
+    options.discoveryApp ?? DEFAULT_FIPS_DISCOVERY_APP, options.relays, options.retainedEventReader,
     error => options.onNostrError?.(error, { operation: 'receive' }));
   let provider: BrowserHashtreeFipsProvider;
   try {

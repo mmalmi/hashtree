@@ -491,6 +491,7 @@ function startConnectivityProbeLoop(): void {
     clearInterval(probeInterval);
     probeInterval = null;
   }
+  if (!blossom || blossom.getServers().length === 0) return;
   probeInterval = setInterval(() => {
     void emitConnectivityUpdate();
   }, probeIntervalMs);
@@ -501,8 +502,8 @@ function nextRootWatchId(): string {
   return `root_${Date.now()}_${rootWatchCounter}`;
 }
 
-function setP2PProviderEnabled(enabled: boolean, peerListSupported = true): void {
-  p2pPeerRoutes.setEnabled(enabled, peerListSupported);
+function setP2PProviderEnabled(enabled: boolean, peerListSupported = true, aggregateRouting = !peerListSupported): void {
+  p2pPeerRoutes.setEnabled(enabled, peerListSupported, aggregateRouting);
 }
 
 type LoadedBlobData = {
@@ -1181,9 +1182,9 @@ function registerMediaPort(port: MessagePort): void {
   };
 }
 
-async function init(config: WorkerConfig, hasP2PProvider = false, peerListSupported = true): Promise<void> {
+async function init(config: WorkerConfig, hasP2PProvider = false, peerListSupported = true, aggregateRouting = !peerListSupported): Promise<void> {
   resetState();
-  p2pPeerRoutes.setEnabled(hasP2PProvider, peerListSupported);
+  p2pPeerRoutes.setEnabled(hasP2PProvider, peerListSupported, aggregateRouting);
   const storeName = config.storeName || DEFAULT_STORE_NAME;
   const maxBytes = config.storageMaxBytes || DEFAULT_STORAGE_MAX_BYTES;
   probeIntervalMs = config.connectivityProbeIntervalMs || DEFAULT_CONNECTIVITY_PROBE_INTERVAL_MS;
@@ -1456,13 +1457,17 @@ function respondBlobStored(id: string, fileCid: CID, upload: boolean): void {
 async function handleRequest(req: WorkerRequest, nostrSubscribe?: RootNostrSubscribe): Promise<void> {
   switch (req.type) {
     case 'init': {
-      await init(req.config, req.p2pProviderEnabled === true, req.p2pPeerListSupported !== false);
+      const peerListSupported = req.p2pPeerListSupported !== false;
+      const aggregateRouting = req.p2pAggregateRouting ?? !peerListSupported;
+      await init(req.config, req.p2pProviderEnabled === true, peerListSupported, aggregateRouting);
       respond({ type: 'ready', id: req.id });
       return;
     }
 
     case 'setP2PProviderState': {
-      setP2PProviderEnabled(req.enabled, req.peerListSupported !== false);
+      const peerListSupported = req.peerListSupported !== false;
+      const aggregateRouting = req.aggregateRouting ?? !peerListSupported;
+      setP2PProviderEnabled(req.enabled, peerListSupported, aggregateRouting);
       respond({ type: 'void', id: req.id });
       return;
     }
@@ -1663,6 +1668,7 @@ async function handleRequest(req: WorkerRequest, nostrSubscribe?: RootNostrSubsc
         return;
       }
       blossom.setServers(req.servers);
+      startConnectivityProbeLoop();
       respond({ type: 'void', id: req.id });
       void emitConnectivityUpdate();
       return;

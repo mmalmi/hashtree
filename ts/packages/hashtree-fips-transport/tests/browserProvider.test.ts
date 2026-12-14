@@ -117,6 +117,22 @@ describe('browser Hashtree FIPS provider', () => {
     await provider.stop();
   });
 
+  it('exposes aggregateRouting and keeps P2PBlobRouter + HTL 4 active with readLocalBlob', async () => {
+    vi.stubGlobal('WebSocket', class {});
+    vi.stubGlobal('RTCPeerConnection', class {});
+    const readLocalBlob = vi.fn(async () => null);
+    const provider = await createBrowserHashtreeFipsProvider({
+      relays: ['wss://relay.example'],
+      localStore: new MemoryStore(),
+      identity: identity(),
+      readLocalBlob,
+    });
+    expect(provider.aggregateRouting).toBe(true);
+    expect(fake.webRtcOptions?.iceGatherTimeoutMs).toBe(2_500);
+    expect(fake.providerOptions?.discoveredHtl).toBe(4);
+    await provider.stop();
+  });
+
   it('keeps explicit empty relays when an application supplies discovery', async () => {
     vi.stubGlobal('WebSocket', class {});
     vi.stubGlobal('RTCPeerConnection', class {});

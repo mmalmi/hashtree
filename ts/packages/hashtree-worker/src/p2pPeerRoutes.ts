@@ -23,6 +23,7 @@ export class P2PPeerRoutes implements BlobRoute {
   private inflight: Promise<string[]> | null = null;
   private generation = 0;
   private peerListSupported = true;
+  private aggregateRouting = false;
 
   constructor(
     private readonly bridge: P2PBridge,
@@ -39,8 +40,9 @@ export class P2PPeerRoutes implements BlobRoute {
 
   isAvailable = (): boolean => this.bridge.isEnabled();
 
-  setEnabled(enabled: boolean, peerListSupported = true): void {
+  setEnabled(enabled: boolean, peerListSupported = true, aggregateRouting = !peerListSupported): void {
     this.peerListSupported = peerListSupported;
+    this.aggregateRouting = aggregateRouting;
     this.generation += 1;
     this.peerIds = [];
     this.peerRoutes.clear();
@@ -52,7 +54,9 @@ export class P2PPeerRoutes implements BlobRoute {
 
   async read(request: BlobRequest, context?: BlobRouteContext): Promise<BlobReply> {
     if (context?.signal?.aborted) throw new Error('P2P blob request was cancelled');
-    if (!this.peerListSupported) return this.bridge.fetch(request, undefined, context?.signal);
+    if (this.aggregateRouting || !this.peerListSupported) {
+      return this.bridge.fetch(request, undefined, context?.signal);
+    }
     const peerIds = await this.peerList();
     if (context?.signal?.aborted) throw new Error('P2P blob request was cancelled');
     if (peerIds.length === 0) return BLOB_NO_RESULT;

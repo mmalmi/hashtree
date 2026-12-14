@@ -11,6 +11,8 @@ interface BrowserHashtreeFipsProviderBaseOptions {
     /** Application-owned discovery routing, including durable local announcements. */
     discoveryProvider?: WebRtcTransportConfig['discoveryProvider'];
     localStore: Store;
+    /** Optional inbound-only local blob reader used inside P2PBlobRouter before bounded forwarding. */
+    readLocalBlob?: (hash: Hash, peerId: string, signal: AbortSignal) => Promise<Uint8Array | null>;
     /** Serve authorized incoming requests without changing outgoing local-cache reads. */
     /** Inbound only. HTL 0 permits local content only; do not forward upstream. */
     serveBlob?: (hash: Hash, peerId: string, signal: AbortSignal, htl: number) => Promise<Uint8Array | null>;
@@ -45,6 +47,8 @@ export type BrowserHashtreeFipsProviderOptions = BrowserHashtreeFipsProviderBase
     deviceSecretKey: Uint8Array | string;
 });
 export interface BrowserHashtreeFipsProvider extends HashtreeWorkerP2PProvider {
+    /** True when `fetch(hash, undefined, htl, signal)` owns adaptive hint-first P2PBlobRouter routing. */
+    readonly aggregateRouting: boolean;
     readonly node: FipsNode;
     readonly localPeerId: string;
     readonly router: P2PBlobRouter;
@@ -62,7 +66,7 @@ export declare function supportsBrowserHashtreeFips(): boolean;
 export declare function createBrowserHashtreeFipsProvider(options: BrowserHashtreeFipsProviderOptions): Promise<BrowserHashtreeFipsProvider>;
 export type BrowserHashtreeNostrProviderOptions = BrowserHashtreeFipsProviderOptions & {
     discoveryProvider?: never;
-} & Pick<FipsNostrPubsubClientOptions, 'allowedKinds' | 'limits'> & {
+} & Pick<FipsNostrPubsubClientOptions, 'allowedKinds' | 'limits' | 'retainedEventReader'> & {
     onNostrError?: FipsNostrPubsubClientOptions['onError'];
     /** Restrict event interests and retained history to application-admitted identities. */
     nostrPeers?: () => readonly string[];

@@ -659,16 +659,22 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
       }
 
       // Lifecycle
-      case 'init':
-        await handleInit(msg.id, msg.config, msg.p2pProviderEnabled === true, msg.p2pPeerListSupported !== false);
+      case 'init': {
+        const peerListSupported = msg.p2pPeerListSupported !== false;
+        const aggregateRouting = msg.p2pAggregateRouting ?? !peerListSupported;
+        await handleInit(msg.id, msg.config, msg.p2pProviderEnabled === true, peerListSupported, aggregateRouting);
         break;
+      }
       case 'close':
         await handleClose(msg.id);
         break;
-      case 'setP2PProviderState':
-        p2pPeerRoutes.setEnabled(msg.enabled, msg.peerListSupported !== false);
+      case 'setP2PProviderState': {
+        const peerListSupported = msg.peerListSupported !== false;
+        const aggregateRouting = msg.aggregateRouting ?? !peerListSupported;
+        p2pPeerRoutes.setEnabled(msg.enabled, peerListSupported, aggregateRouting);
         respond({ type: 'void', id: msg.id });
         break;
+      }
       case 'setIdentity':
         await handleSetIdentity(msg.id, msg.pubkey, msg.nsec);
         break;
@@ -913,7 +919,7 @@ function respondWithTransfer(msg: WorkerResponse, transfer: Transferable[]) {
 // Lifecycle Handlers
 // ============================================================================
 
-async function handleInit(id: string, cfg: WorkerConfig, hasP2PProvider: boolean, peerListSupported = true) {
+async function handleInit(id: string, cfg: WorkerConfig, hasP2PProvider: boolean, peerListSupported = true, aggregateRouting = !peerListSupported) {
   const lifecycle = ++graphLifecycleGeneration;
   const current = () => lifecycle === graphLifecycleGeneration && _config === cfg;
   try {
@@ -921,7 +927,7 @@ async function handleInit(id: string, cfg: WorkerConfig, hasP2PProvider: boolean
     cancelGraphBootstrap();
     graphBootstrapEligible = false;
     _config = cfg;
-    p2pPeerRoutes.setEnabled(hasP2PProvider, peerListSupported);
+    p2pPeerRoutes.setEnabled(hasP2PProvider, peerListSupported, aggregateRouting);
     blossomBandwidthTracker.reset();
     emitBlossomBandwidthSnapshot();
 

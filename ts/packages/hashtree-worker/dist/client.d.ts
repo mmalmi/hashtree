@@ -7,6 +7,8 @@ export interface WorkerP2PProvider {
     fetch: P2PFetchHandler;
     /** Omit when fetch owns discovery and accepts an undefined peer ID. */
     listPeerIds?: P2PPeerListHandler;
+    /** True when `fetch(hash, undefined, htl, signal)` owns adaptive routing (e.g. P2PBlobRouter) while keeping `listPeerIds` for stats. */
+    aggregateRouting?: boolean;
 }
 export declare class HashtreeWorkerClient {
     private readonly workerFactory;
@@ -25,6 +27,7 @@ export declare class HashtreeWorkerClient {
     private pendingRootWatchUpdates;
     private p2pFetchHandler;
     private p2pPeerListHandler;
+    private p2pAggregateRouting;
     private activeP2PFetches;
     constructor(workerFactory: WorkerFactory, config?: WorkerConfig);
     init(): Promise<void>;

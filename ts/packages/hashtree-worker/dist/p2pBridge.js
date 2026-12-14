@@ -52,7 +52,16 @@ export class P2PBridge {
             }
             if (this.fetchTimeoutMs && this.fetchTimeoutMs > 0) {
                 pending.timeout = setTimeout(() => {
+                    const hadPending = this.fetches.has(requestId);
                     this.rejectFetch(requestId, new Error(`P2P blob request timed out after ${this.fetchTimeoutMs}ms`));
+                    if (sent && hadPending) {
+                        try {
+                            this.respond({ type: 'p2pFetchCancel', requestId });
+                        }
+                        catch {
+                            // Ignore cancel notification errors on closed channels.
+                        }
+                    }
                 }, this.fetchTimeoutMs);
             }
             this.fetches.set(requestId, pending);
