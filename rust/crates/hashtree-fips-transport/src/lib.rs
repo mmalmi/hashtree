@@ -22,7 +22,7 @@ pub use fips_core::config::WebSocketConfig;
 pub use fips_core::{FipsEndpoint, PeerIdentity};
 pub use provider_route::{FipsBlobRoute, FipsBlobRouteError};
 pub use tcp_blob::{
-    InboundBlobPolicy, TcpBlobPeerRoute, TcpBlobTransport, TcpBlobTransportConfig,
-    TcpBlobTransportError, WeakTcpBlobPeerRoute, TCP_BLOB_CAPABILITY, TCP_BLOB_MAX_BYTES,
-    TCP_BLOB_SERVICE_PORT,
+    current_inbound_blob_peer, InboundBlobPolicy, TcpBlobPeerRoute, TcpBlobTransport,
+    TcpBlobTransportConfig, TcpBlobTransportError, VerifiedDownloadCallback, WeakTcpBlobPeerRoute,
+    TCP_BLOB_CAPABILITY, TCP_BLOB_MAX_BYTES, TCP_BLOB_SERVICE_PORT,
 };

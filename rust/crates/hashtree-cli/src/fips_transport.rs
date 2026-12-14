@@ -5,9 +5,11 @@
 
 mod blob_resolver;
 mod durable_cache;
+pub mod peer_budget;
 mod retained_provider;
 pub(crate) use blob_resolver::{read_daemon_blob, BlockingStoreRoute};
 use blob_resolver::{DaemonInboundBlobRoute, NoFreeBlobs};
+pub use peer_budget::{PeerBudgetSnapshot, PeerResourceBudget, PeerTier};
 pub use retained_provider::DaemonNostrProvider;
 
 use crate::config::{Config, NostrEventTransport};
@@ -57,6 +59,7 @@ pub struct DaemonFipsHandle {
     pub discovery_scope: String,
     pub pubsub_client: Option<Arc<FipsPubsubClient>>,
     pub blob_resolver: Arc<DaemonBlobResolver>,
+    pub peer_budget: Arc<PeerResourceBudget>,
     blob_transport: Mutex<Option<Arc<DaemonBlobTransport>>>,
 }
 
@@ -140,7 +143,10 @@ pub async fn start_daemon_fips_transport(
     // discovered WebRTC adverts so connectivity does not depend on the remote
     // side winning the offer race.
     options.webrtc_auto_connect = options.enable_webrtc && !peer_configs.is_empty();
-    options.webrtc_max_connections = hashtree_fips_transport::DEFAULT_FIPS_WEBRTC_MAX_CONNECTIONS;
+    options.webrtc_max_connections = config
+        .server
+        .fips_webrtc_max_connections
+        .clamp(1, hashtree_fips_transport::DEFAULT_FIPS_WEBRTC_MAX_CONNECTIONS);
     options.open_discovery_max_pending = config.server.fips_open_discovery_max_pending;
     options.packet_channel_capacity = 1024;
     let endpoint = if let Some(raw) = config.server.fips_local_rendezvous_addr.as_deref() {
@@ -208,12 +214,14 @@ pub async fn start_daemon_fips_transport(
             .await
             .context("Failed to configure FIPS peers")?;
     }
+    let peer_budget = Arc::new(PeerResourceBudget::new(config.server.peer_budget.clone()));
     let (blob_resolver, blob_transport) = bind_daemon_blob_resolver(
         &endpoint,
         store.store_arc(),
         &peer_configs,
         request_timeout,
         !config.paid_retrieval.paying_only(),
+        Arc::clone(&peer_budget),
     )
     .await?;
 
@@ -223,6 +231,7 @@ pub async fn start_daemon_fips_transport(
         discovery_scope: endpoint.discovery_scope,
         pubsub_client,
         blob_resolver,
+        peer_budget,
         blob_transport: Mutex::new(Some(blob_transport)),
     }))
 }
@@ -240,6 +249,7 @@ async fn bind_daemon_blob_resolver(
     peers: &[FipsPeerConfig],
     request_timeout: Duration,
     serve_free_blobs: bool,
+    peer_budget: Arc<PeerResourceBudget>,
 ) -> Result<(Arc<DaemonBlobResolver>, Arc<DaemonBlobTransport>)> {
     let mut routes = vec![BlobRouteEntry::new(
         "configured-store",
@@ -265,16 +275,28 @@ async fn bind_daemon_blob_resolver(
     // A paying-only provider keeps the service bound for its own reads and
     // answers every peer with no result.
     let inbound_route: Arc<dyn BlobRoute> = match serve_free_blobs {
-        true => Arc::new(DaemonInboundBlobRoute(resolver.clone())),
+        true => Arc::new(DaemonInboundBlobRoute::new(
+            resolver.clone(),
+            Arc::clone(&peer_budget),
+        )),
         false => Arc::new(NoFreeBlobs),
     };
+    let reciprocity_budget = Arc::clone(&peer_budget);
+    let on_verified_download: Option<hashtree_fips_transport::VerifiedDownloadCallback> =
+        peer_budget.is_enabled().then(|| {
+            Arc::new(move |peer: PeerIdentity, bytes: usize| {
+                reciprocity_budget.record_verified_download(peer, bytes);
+            }) as hashtree_fips_transport::VerifiedDownloadCallback
+        });
     let transport = Arc::new(
-        TcpBlobTransport::bind_advertised_route_with_config(
+        TcpBlobTransport::bind_advertised_route_with_observer(
             endpoint.native_endpoint.clone(),
             store.clone(),
             inbound_route,
             blob_transport_config(request_timeout),
             DAEMON_SAME_HOST_PROVIDER_PRIORITY,
+            Arc::new(|_| true),
+            on_verified_download,
         )
         .await
         .context("Failed to advertise htree's blob resolver")?,
@@ -371,30 +393,47 @@ pub async fn start_daemon_nostr_provider(
     let router = match config.nostr.event_transport {
         NostrEventTransport::Relay => {
             let relays = config.nostr.active_relays();
-            if relays.is_empty() {
+            let fips_client = fips_handle.and_then(|handle| handle.pubsub_client.clone());
+            if relays.is_empty() && fips_client.is_none() {
                 return Ok(None);
             }
-            let route = SourceRoute::relay(relays.join(","))
-                .with_dataset("configured-relays")
-                .context("Failed to configure Nostr relay route")?;
-            let event_bus = Arc::new(
-                nostr_pubsub_relay::RelayEventBus::new(
-                    relays.clone(),
-                    Duration::from_millis(config.server.fips_request_timeout_ms.max(1)),
-                )
-                .await
-                .context("Failed to start Nostr relay event provider")?,
-            );
+            let mut router = router;
+            if let Some(client) = fips_client {
+                let route = SourceRoute::fips_peer_default("connected-fips-mesh")
+                    .with_dataset("fips-mesh")
+                    .context("Failed to configure FIPS Nostr route")?;
+                router = router
+                    .with_query_source(RouterQuerySource::new(route.clone(), Arc::clone(&client)))
+                    .with_publish_source(RouterPublishSource::new(
+                        route.clone(),
+                        Arc::clone(&client),
+                    ))
+                    .with_live_source(RouterLiveSource::new(route, client));
+            }
+            if !relays.is_empty() {
+                let route = SourceRoute::relay(relays.join(","))
+                    .with_dataset("configured-relays")
+                    .context("Failed to configure Nostr relay route")?;
+                let event_bus = Arc::new(
+                    nostr_pubsub_relay::RelayEventBus::new(
+                        relays.clone(),
+                        Duration::from_millis(config.server.fips_request_timeout_ms.max(1)),
+                    )
+                    .await
+                    .context("Failed to start Nostr relay event provider")?,
+                );
+                router = router
+                    .with_query_source(RouterQuerySource::new(
+                        route.clone(),
+                        Arc::clone(&event_bus),
+                    ))
+                    .with_publish_source(RouterPublishSource::new(
+                        route.clone(),
+                        Arc::clone(&event_bus),
+                    ))
+                    .with_live_source(RouterLiveSource::new(route, event_bus));
+            }
             router
-                .with_query_source(RouterQuerySource::new(
-                    route.clone(),
-                    Arc::clone(&event_bus),
-                ))
-                .with_publish_source(RouterPublishSource::new(
-                    route.clone(),
-                    Arc::clone(&event_bus),
-                ))
-                .with_live_source(RouterLiveSource::new(route, event_bus))
         }
         NostrEventTransport::FipsLocalOnly => {
             let client = fips_handle
@@ -490,17 +529,23 @@ fn spawn_daemon_nostr_pubsub_ingest(
     cache: Arc<DaemonNostrCache>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let mut idle_wait = Duration::from_millis(500);
+        const MAX_IDLE_WAIT: Duration = Duration::from_secs(5);
+        const PEER_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
         loop {
             let subscribed_peers = connected_fips_peer_ids(&endpoint).await;
             if subscribed_peers.is_empty() {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::time::sleep(idle_wait).await;
+                idle_wait = (idle_wait * 2).min(MAX_IDLE_WAIT);
                 continue;
             }
+            idle_wait = Duration::from_millis(500);
             let mut subscription = match client.subscribe(vec![Filter::new()]).await {
                 Ok(subscription) => subscription,
                 Err(err) => {
                     tracing::debug!("waiting to subscribe to FIPS Nostr peers: {err}");
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tokio::time::sleep(idle_wait).await;
+                    idle_wait = (idle_wait * 2).min(MAX_IDLE_WAIT);
                     continue;
                 }
             };
@@ -534,7 +579,7 @@ fn spawn_daemon_nostr_pubsub_ingest(
                             ),
                         }
                     }
-                    () = tokio::time::sleep(Duration::from_millis(500)) => {
+                    () = tokio::time::sleep(PEER_RECHECK_INTERVAL) => {
                         if connected_fips_peer_ids(&endpoint).await != subscribed_peers {
                             break;
                         }
@@ -664,7 +709,7 @@ mod tests {
     #[cfg(feature = "experimental-decentralized-pubsub")]
     use nostr::{EventBuilder, Kind, Tag};
     #[cfg(feature = "experimental-decentralized-pubsub")]
-    use nostr_pubsub::{PubsubProviderMode, QueryOptions};
+    use nostr_pubsub::{PubsubProvider, PubsubProviderMode, QueryOptions};
     use sha2::{Digest, Sha256};
     use tokio::time::timeout;
 
@@ -1090,12 +1135,14 @@ fips_trusted_raters = ["invalid-key"]"#,
         let data = b"served directly from htree StorageRouter".to_vec();
         let hash = Sha256::digest(&data).into();
         store.store_arc().put(hash, data.clone()).await.unwrap();
+        let peer_budget = Arc::new(PeerResourceBudget::new(Default::default()));
         let (blob_resolver, provider) = bind_daemon_blob_resolver(
             &provider_endpoint,
             store.store_arc(),
             &[],
             Duration::from_secs(1),
             true,
+            Arc::clone(&peer_budget),
         )
         .await
         .expect("bind htree provider");
@@ -1105,6 +1152,7 @@ fips_trusted_raters = ["invalid-key"]"#,
             discovery_scope: provider_endpoint.discovery_scope.clone(),
             pubsub_client: None,
             blob_resolver,
+            peer_budget,
             blob_transport: Mutex::new(Some(provider)),
         };
 
@@ -1227,6 +1275,7 @@ fips_trusted_raters = ["invalid-key"]"#,
             &[upstream_peer],
             Duration::from_secs(2),
             true,
+            Arc::new(PeerResourceBudget::new(Default::default())),
         )
         .await
         .unwrap();

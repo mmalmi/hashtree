@@ -343,11 +343,59 @@ async fn run_upstream_nostr_subscription(
     }
 }
 
+async fn run_upstream_nostr_provider_query(
+    state: AppState,
+    client_id: u64,
+    subscription_id: SubscriptionId,
+    filters: Vec<NostrFilter>,
+    mut close_rx: watch::Receiver<bool>,
+) {
+    const MAX_PROVIDER_FILTERS: usize = 8;
+    const DEFAULT_PROVIDER_LIMIT: usize = 200;
+
+    for filter in filters.iter().take(MAX_PROVIDER_FILTERS) {
+        if *close_rx.borrow() {
+            break;
+        }
+        let limit = filter
+            .limit
+            .unwrap_or(DEFAULT_PROVIDER_LIMIT)
+            .min(DEFAULT_PROVIDER_LIMIT);
+        let query = tokio::select! {
+            _ = close_rx.changed() => {
+                if *close_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            query = super::nostr_query::query_events_for_local_request(&state, filter, limit) => query,
+        };
+        if *close_rx.borrow() {
+            break;
+        }
+        for event in query.upstream_events {
+            forward_upstream_nostr_message(
+                &state,
+                client_id,
+                &subscription_id,
+                &filters,
+                NostrRelayMessage::event(subscription_id.clone(), event),
+            )
+            .await;
+        }
+    }
+
+    if !*close_rx.borrow() {
+        mark_upstream_nostr_relay_complete(&state, client_id, &subscription_id).await;
+    }
+}
+
 async fn start_upstream_nostr_subscription(
     state: &AppState,
     client_id: u64,
     subscription_id: SubscriptionId,
     filters: Vec<NostrFilter>,
+    local_event_ids: HashSet<String>,
 ) -> usize {
     let debug_upstream = tracing::enabled!(
         target: "hashtree_cli::server::ws_relay::upstream",
@@ -355,14 +403,7 @@ async fn start_upstream_nostr_subscription(
     );
     let memory_before = debug_upstream.then(process_memory_snapshot);
     close_upstream_nostr_subscription(state, client_id, &subscription_id).await;
-    if state.nostr_relay_urls.is_empty() || filters.is_empty() {
-        tracing::debug!(
-            "upstream nostr relay skipped: client_id={} subscription_id={} relays={} filters={}",
-            client_id,
-            subscription_id,
-            state.nostr_relay_urls.len(),
-            filters.len(),
-        );
+    if filters.is_empty() {
         return 0;
     }
 
@@ -375,9 +416,11 @@ async fn start_upstream_nostr_subscription(
         }
         relay_urls.push(relay.to_string());
     }
-    if relay_urls.is_empty() {
+    let include_provider = state.nostr_provider.is_some();
+    let total_sources = relay_urls.len() + usize::from(include_provider);
+    if total_sources == 0 {
         tracing::debug!(
-            "upstream nostr relay skipped after normalization: client_id={} subscription_id={}",
+            "upstream nostr relay skipped: client_id={} subscription_id={} relays=0 provider=false",
             client_id,
             subscription_id,
         );
@@ -385,10 +428,11 @@ async fn start_upstream_nostr_subscription(
     }
 
     tracing::debug!(
-        "upstream nostr relay start: client_id={} subscription_id={} relays={}",
+        "upstream nostr start: client_id={} subscription_id={} relays={} provider={}",
         client_id,
         subscription_id,
         relay_urls.len(),
+        include_provider,
     );
 
     let key = (client_id, subscription_id.to_string());
@@ -397,21 +441,30 @@ async fn start_upstream_nostr_subscription(
         .upstream_seen_events
         .lock()
         .await
-        .insert(key.clone(), HashSet::new());
+        .insert(key.clone(), local_event_ids);
     state
         .ws_relay
         .upstream_pending_eose
         .lock()
         .await
-        .insert(key.clone(), relay_urls.len());
+        .insert(key.clone(), total_sources);
 
     let (close_tx, close_rx) = watch::channel(false);
-    let mut tasks = Vec::new();
+    let mut tasks = Vec::with_capacity(total_sources);
     for relay_url in &relay_urls {
         tasks.push(tokio::spawn(run_upstream_nostr_subscription(
             state.clone(),
             client_id,
             relay_url.clone(),
+            subscription_id.clone(),
+            filters.clone(),
+            close_rx.clone(),
+        )));
+    }
+    if include_provider {
+        tasks.push(tokio::spawn(run_upstream_nostr_provider_query(
+            state.clone(),
+            client_id,
             subscription_id.clone(),
             filters.clone(),
             close_rx.clone(),
@@ -425,6 +478,7 @@ async fn start_upstream_nostr_subscription(
             client_id,
             subscription_id = %subscription_id,
             relays = relay_urls.len(),
+            provider = include_provider,
             tasks = tasks.len(),
             filters = filters.len(),
             filter = %filter_summary,
@@ -440,7 +494,7 @@ async fn start_upstream_nostr_subscription(
         .lock()
         .await
         .insert(key, UpstreamNostrSubscription { close_tx, tasks });
-    relay_urls.len()
+    total_sources
 }
 
 async fn handle_message(client_id: u64, msg: Message, state: &AppState) {
@@ -481,21 +535,18 @@ async fn handle_message(client_id: u64, msg: Message, state: &AppState) {
                                         }
                                     };
 
+                                    let local_event_ids = local_events
+                                        .iter()
+                                        .map(|event| event.id.to_hex())
+                                        .collect::<HashSet<_>>();
                                     let upstream_relays = start_upstream_nostr_subscription(
                                         state,
                                         client_id,
                                         subscription_id.clone(),
                                         filters,
+                                        local_event_ids,
                                     )
                                     .await;
-                                    if upstream_relays > 0 {
-                                        let key = (client_id, subscription_id.to_string());
-                                        let mut seen_events =
-                                            state.ws_relay.upstream_seen_events.lock().await;
-                                        seen_events.entry(key).or_default().extend(
-                                            local_events.iter().map(|event| event.id.to_hex()),
-                                        );
-                                    }
                                     for event in local_events {
                                         send_nostr(
                                             state,
@@ -515,6 +566,34 @@ async fn handle_message(client_id: u64, msg: Message, state: &AppState) {
                                             NostrRelayMessage::eose(subscription_id),
                                         )
                                         .await;
+                                    }
+                                }
+                                NostrClientMessage::Event(event) => {
+                                    let event_owned = event.into_owned();
+                                    let verified =
+                                        nostr_pubsub::VerifiedEvent::try_from(event_owned.clone())
+                                            .ok();
+                                    relay
+                                        .handle_client_message(
+                                            client_id,
+                                            NostrClientMessage::event(event_owned),
+                                        )
+                                        .await;
+                                    if let (Some(verified), Some(provider)) =
+                                        (verified, state.nostr_provider.clone())
+                                    {
+                                        tokio::spawn(async move {
+                                            let source = nostr_pubsub::EventSource::local_index(
+                                                "ws-relay",
+                                            );
+                                            if let Err(error) =
+                                                provider.publish(verified, source).await
+                                            {
+                                                tracing::debug!(
+                                                    "upstream nostr provider publish from /ws failed: {error}"
+                                                );
+                                            }
+                                        });
                                     }
                                 }
                                 NostrClientMessage::Close(subscription_id) => {
@@ -769,6 +848,7 @@ mod tests {
             hash_get_enabled: true,
             fips_endpoint: None,
             fips_blob_resolver: None,
+            fips_peer_budget: None,
             paid_retrieval: None,
             paid_reads: None,
             fetch_from_fips_peers: true,
@@ -1062,6 +1142,7 @@ mod tests {
             client_id,
             subscription_id.clone(),
             vec![filter.clone()],
+            HashSet::new(),
         )
         .await;
 
@@ -1469,6 +1550,153 @@ mod tests {
                 assert_eq!(message, "rate limited");
             }
             other => anyhow::bail!("expected OK=false publish ack, got {:?}", other),
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn websocket_req_and_publish_use_nostr_provider_without_external_relays() -> Result<()> {
+        use nostr_pubsub::{EventBus, EventSource, InMemoryEventBus, NostrPubsubRouter, PubsubPolicy};
+        use nostr_pubsub::{
+            EventPolicyContext, PolicyDecision, RouterLiveSource, RouterPublishSource,
+            RouterQuerySource, SourcePolicyContext, SourceRoute, VerifiedEvent,
+        };
+
+        struct AllowAll;
+        #[async_trait::async_trait]
+        impl PubsubPolicy for AllowAll {
+            async fn check_event(
+                &self,
+                _context: EventPolicyContext<'_>,
+            ) -> nostr_pubsub::Result<PolicyDecision> {
+                Ok(PolicyDecision::allow_with_priority(0))
+            }
+            async fn check_source(
+                &self,
+                _context: SourcePolicyContext<'_>,
+            ) -> nostr_pubsub::Result<PolicyDecision> {
+                Ok(PolicyDecision::allow_with_priority(0))
+            }
+        }
+
+        let tmp = TempDir::new()?;
+        let graph_store: Arc<dyn crate::socialgraph::SocialGraphBackend> = Arc::new(
+            crate::socialgraph::open_social_graph_store_at_path(
+                &tmp.path().join("socialgraph"),
+                None,
+            )?,
+        );
+        let relay = Arc::new(NostrRelay::new(
+            graph_store,
+            tmp.path().to_path_buf(),
+            HashSet::new(),
+            None,
+            NostrRelayConfig::default(),
+        )?);
+        let bus = Arc::new(InMemoryEventBus::new());
+        let author = Keys::generate();
+        let seeded = EventBuilder::new(Kind::TextNote, "from-serverless-peer")
+            .sign_with_keys(&author)?;
+        bus.publish(
+            VerifiedEvent::try_from(seeded.clone()).unwrap(),
+            EventSource::peer("peer-a"),
+        )
+        .await?;
+
+        let route = SourceRoute::fips_peer_default("test-mesh").with_dataset("mesh")?;
+        let router = Arc::new(
+            NostrPubsubRouter::new(Arc::new(AllowAll))
+                .with_query_source(RouterQuerySource::new(route.clone(), Arc::clone(&bus)))
+                .with_publish_source(RouterPublishSource::new(route.clone(), Arc::clone(&bus)))
+                .with_live_source(RouterLiveSource::new(route, Arc::clone(&bus))),
+        );
+
+        let mut state = test_app_state(&tmp, relay, String::new())?;
+        state.nostr_relay_urls = Arc::new(Vec::new());
+        state.nostr_provider = Some(router);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let app = axum::Router::new().route(
+            "/ws",
+            axum::routing::get({
+                let state = state.clone();
+                move |ws: WebSocketUpgrade| {
+                    let state = state.clone();
+                    async move { ws_data_with_client_pubkey(state, ws, None) }
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (mut socket, _) = connect_async(format!("ws://{addr}/ws")).await?;
+        let sub = SubscriptionId::new("mesh-sub");
+        let filter = Filter::new()
+            .authors(vec![author.public_key()])
+            .kinds(vec![Kind::TextNote]);
+        socket
+            .send(TungsteniteMessage::Text(
+                NostrClientMessage::req(sub.clone(), vec![filter]).as_json(),
+            ))
+            .await?;
+
+        let mut received = Vec::new();
+        loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(3), socket.next())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("ws closed before EOSE"))??;
+            let TungsteniteMessage::Text(text) = frame else {
+                continue;
+            };
+            match NostrRelayMessage::from_json(text.as_str())? {
+                NostrRelayMessage::Event {
+                    subscription_id,
+                    event,
+                } if subscription_id.as_ref() == &sub => received.push(event.into_owned()),
+                NostrRelayMessage::EndOfStoredEvents(subscription_id)
+                    if subscription_id.as_ref() == &sub =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            received.iter().any(|event| event.id == seeded.id),
+            "expected seeded provider event before EOSE, got {received:?}"
+        );
+
+        // Publish a new event over /ws and confirm it reaches the underlying provider.
+        let published = EventBuilder::new(Kind::TextNote, "published-over-ws")
+            .sign_with_keys(&author)?;
+        socket
+            .send(TungsteniteMessage::Text(
+                NostrClientMessage::event(published.clone()).as_json(),
+            ))
+            .await?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let report = bus
+                .query(
+                    vec![Filter::new().id(published.id)],
+                    nostr_pubsub::QueryOptions { limit: Some(1) },
+                )
+                .await?;
+            if report
+                .events
+                .iter()
+                .any(|entry| entry.event.as_event().id == published.id)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "published /ws event did not reach nostr_provider"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
 
         Ok(())

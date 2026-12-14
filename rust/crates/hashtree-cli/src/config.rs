@@ -146,6 +146,9 @@ pub struct ServerConfig {
     /// Enable FIPS WebRTC endpoint transport.
     #[serde(default = "default_enable_fips_webrtc")]
     pub enable_fips_webrtc: bool,
+    /// Maximum concurrent FIPS WebRTC peer links (clamped to 1..=8).
+    #[serde(default = "default_fips_webrtc_max_connections")]
+    pub fips_webrtc_max_connections: usize,
     /// Host-local Ethernet interfaces for FIPS endpoint transport.
     #[serde(default)]
     pub fips_ethernet_interfaces: Vec<String>,
@@ -155,6 +158,11 @@ pub struct ServerConfig {
     /// How long one FIPS blob request waits for a valid response.
     #[serde(default = "default_fips_request_timeout_ms")]
     pub fips_request_timeout_ms: u64,
+    /// Per-peer resource allocation policy for inbound FIPS blob serving.
+    /// Limits background usage for strangers while allocating more to mutually
+    /// helpful and paying/credited peers.
+    #[serde(default)]
+    pub peer_budget: PeerResourcePolicyConfig,
     /// Allow anyone with valid Nostr auth to write (default: true)
     /// When false, only social graph members can write
     #[serde(default = "default_public_writes")]
@@ -166,6 +174,69 @@ pub struct ServerConfig {
     /// Allow public access to social graph snapshot endpoint (default: false)
     #[serde(default = "default_socialgraph_snapshot_public")]
     pub socialgraph_snapshot_public: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeerResourcePolicyConfig {
+    /// Enforce bounded background limits on inbound free FIPS blob serving.
+    pub enabled: bool,
+    /// Max free upload rate to a non-helpful stranger peer (bytes/sec; 0 = unlimited).
+    pub baseline_upload_bytes_per_sec: u64,
+    /// Max token-bucket burst for a stranger peer (bytes).
+    pub baseline_burst_bytes: u64,
+    /// Max concurrent inbound blob reads per stranger peer.
+    pub baseline_max_concurrent: usize,
+    /// Whether strangers may trigger multihop forwarding (false = local cache only).
+    pub baseline_allow_forwarding: bool,
+    /// Aggregate free background upload cap across all stranger peers (bytes/sec; 0 = unlimited).
+    pub global_baseline_upload_bytes_per_sec: u64,
+    /// Max upload rate for mutually helpful peers (bytes/sec; 0 = unlimited).
+    pub helpful_upload_bytes_per_sec: u64,
+    /// Max token-bucket burst for mutually helpful peers (bytes).
+    pub helpful_burst_bytes: u64,
+    /// Max concurrent inbound blob reads per mutually helpful peer.
+    pub helpful_max_concurrent: usize,
+    /// Whether mutually helpful peers may use multihop forwarding.
+    pub helpful_allow_forwarding: bool,
+    /// Verified bytes a peer must deliver to us before entering the helpful tier.
+    pub helpful_min_received_bytes: u64,
+    /// Peer stays helpful while `served <= received * reciprocity_multiplier + helpful_grace_bytes`.
+    pub reciprocity_multiplier: u64,
+    /// Extra grace bytes above the exact reciprocity multiple.
+    pub helpful_grace_bytes: u64,
+    /// Max upload rate for paying/credited peers (bytes/sec; 0 = unlimited).
+    pub paying_upload_bytes_per_sec: u64,
+    /// Max token-bucket burst for paying/credited peers (bytes).
+    pub paying_burst_bytes: u64,
+    /// Max concurrent inbound blob reads per paying/credited peer.
+    pub paying_max_concurrent: usize,
+    /// Whether paying/credited peers may use multihop forwarding.
+    pub paying_allow_forwarding: bool,
+}
+
+impl Default for PeerResourcePolicyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            baseline_upload_bytes_per_sec: 128 * 1024,
+            baseline_burst_bytes: 512 * 1024,
+            baseline_max_concurrent: 1,
+            baseline_allow_forwarding: false,
+            global_baseline_upload_bytes_per_sec: 256 * 1024,
+            helpful_upload_bytes_per_sec: 2 * 1024 * 1024,
+            helpful_burst_bytes: 4 * 1024 * 1024,
+            helpful_max_concurrent: 4,
+            helpful_allow_forwarding: true,
+            helpful_min_received_bytes: 64 * 1024,
+            reciprocity_multiplier: 4,
+            helpful_grace_bytes: 2 * 1024 * 1024,
+            paying_upload_bytes_per_sec: 8 * 1024 * 1024,
+            paying_burst_bytes: 16 * 1024 * 1024,
+            paying_max_concurrent: 8,
+            paying_allow_forwarding: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -764,6 +835,10 @@ fn default_enable_fips_webrtc() -> bool {
     cfg!(feature = "fips-webrtc")
 }
 
+fn default_fips_webrtc_max_connections() -> usize {
+    hashtree_fips_transport::DEFAULT_FIPS_WEBRTC_MAX_CONNECTIONS
+}
+
 fn default_fetch_from_fips_peers() -> bool {
     true
 }
@@ -806,9 +881,11 @@ impl Default for ServerConfig {
             fips_udp_public: false,
             fips_udp_external_addr: None,
             enable_fips_webrtc: default_enable_fips_webrtc(),
+            fips_webrtc_max_connections: default_fips_webrtc_max_connections(),
             fips_ethernet_interfaces: Vec::new(),
             fetch_from_fips_peers: default_fetch_from_fips_peers(),
             fips_request_timeout_ms: default_fips_request_timeout_ms(),
+            peer_budget: PeerResourcePolicyConfig::default(),
             public_writes: default_public_writes(),
             public_plaintext_reads: default_public_plaintext_reads(),
             socialgraph_snapshot_public: default_socialgraph_snapshot_public(),

@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
+use super::peer_budget::{PeerResourceBudget, UploadAdmission};
 use hashtree_core::{BlobReply, BlobRequest, BlobRoute, BlobRouteContext, StoreError};
+use hashtree_fips_transport::current_inbound_blob_peer;
 use hashtree_network::{BlobRouteCost, BlobRouter};
 
 // StorageRouter can synchronously fall back to S3. Use the existing bounded
@@ -19,12 +21,73 @@ impl BlobRoute for BlockingStoreRoute {
 
 /// Serves a peer's request from the daemon's router. A peer's request never
 /// reaches a paid route: the daemon does not buy blobs for others.
-pub(super) struct DaemonInboundBlobRoute(pub(super) Arc<BlobRouter>);
+/// When `peer_budget` is enabled, enforces bounded background concurrency,
+/// forwarding, and upload rates per peer tier (baseline vs mutually helpful vs paying).
+pub(super) struct DaemonInboundBlobRoute {
+    router: Arc<BlobRouter>,
+    peer_budget: Arc<PeerResourceBudget>,
+}
+
+impl DaemonInboundBlobRoute {
+    pub(super) fn new(router: Arc<BlobRouter>, peer_budget: Arc<PeerResourceBudget>) -> Self {
+        Self {
+            router,
+            peer_budget,
+        }
+    }
+
+    async fn serve(
+        &self,
+        mut request: BlobRequest,
+        context: Option<BlobRouteContext>,
+    ) -> Result<BlobReply, StoreError> {
+        let inbound_peer = self
+            .peer_budget
+            .is_enabled()
+            .then(current_inbound_blob_peer)
+            .flatten();
+        let permit = match inbound_peer {
+            Some(peer) => {
+                let Some(permit) = self.peer_budget.try_acquire_inbound(peer) else {
+                    return Ok(BlobReply::NoResult);
+                };
+                if !permit.allow_forwarding() && request.htl > 0 {
+                    request.htl = 0;
+                    self.peer_budget.note_forwarding_clamped();
+                }
+                Some((peer, permit))
+            }
+            None => None,
+        };
+
+        let reply = read_daemon_blob(&self.router, request, context).await?;
+        let BlobReply::Data(data) = reply else {
+            return Ok(reply);
+        };
+
+        if let Some((peer, permit)) = permit {
+            match self
+                .peer_budget
+                .consume_upload_budget(peer, permit.tier(), data.len())
+            {
+                UploadAdmission::Allow => {}
+                UploadAdmission::Delay(wait) => {
+                    tokio::time::sleep(wait).await;
+                }
+                UploadAdmission::DropOverBudget => {
+                    return Ok(BlobReply::NoResult);
+                }
+            }
+        }
+
+        Ok(BlobReply::Data(data))
+    }
+}
 
 #[async_trait::async_trait]
 impl BlobRoute for DaemonInboundBlobRoute {
     async fn route(&self, request: BlobRequest) -> Result<BlobReply, StoreError> {
-        read_daemon_blob(&self.0, request, None).await
+        self.serve(request, None).await
     }
 
     async fn route_with_context(
@@ -32,7 +95,7 @@ impl BlobRoute for DaemonInboundBlobRoute {
         request: BlobRequest,
         context: BlobRouteContext,
     ) -> Result<BlobReply, StoreError> {
-        read_daemon_blob(&self.0, request, Some(context)).await
+        self.serve(request, Some(context)).await
     }
 }
 
@@ -160,7 +223,12 @@ mod tests {
         );
         let request = BlobRequest { hash, htl: 3 };
 
-        let for_a_peer = DaemonInboundBlobRoute(router.clone()).route(request).await;
+        let for_a_peer = DaemonInboundBlobRoute::new(
+            router.clone(),
+            Arc::new(PeerResourceBudget::new(Default::default())),
+        )
+        .route(request)
+        .await;
         assert_eq!(for_a_peer.unwrap(), BlobReply::NoResult);
         assert_eq!(
             NoFreeBlobs.route(request).await.unwrap(),
@@ -194,7 +262,10 @@ mod tests {
             )
             .unwrap(),
         );
-        let route = DaemonInboundBlobRoute(router);
+        let route = DaemonInboundBlobRoute::new(
+            router,
+            Arc::new(PeerResourceBudget::new(Default::default())),
+        );
         let result = route
             .route_with_context(
                 BlobRequest {

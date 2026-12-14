@@ -260,6 +260,7 @@ fn test_app_state(store: Arc<HashtreeStore>, upstream_blossom: Vec<String>) -> A
         hash_get_enabled: true,
         fips_endpoint: None,
         fips_blob_resolver: None,
+        fips_peer_budget: None,
         paid_retrieval: None,
         paid_reads: None,
         fetch_from_fips_peers: true,

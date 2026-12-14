@@ -732,6 +732,14 @@ pub async fn start_embedded(opts: EmbeddedDaemonOptions) -> Result<EmbeddedDaemo
             return Err(error);
         }
     };
+    if let (Some(handle), Some(paid)) = (fips_handle.as_ref(), paid_retrieval.as_ref()) {
+        let paid = Arc::clone(paid);
+        handle
+            .peer_budget
+            .set_paying_peer_checker(Some(Arc::new(move |peer| {
+                paid.is_paying_or_credited_peer(peer)
+            })));
+    }
     let nostr_cache = crate::fips_transport::new_daemon_nostr_cache(store.store_arc());
     let nostr_provider = crate::fips_transport::start_daemon_nostr_provider(
         &config,
@@ -790,7 +798,8 @@ pub async fn start_embedded(opts: EmbeddedDaemonOptions) -> Result<EmbeddedDaemo
     if let Some(ref fips_handle) = fips_handle {
         server = server
             .with_fips_endpoint(fips_handle.endpoint.clone())
-            .with_fips_blob_resolver(fips_handle.blob_resolver.clone());
+            .with_fips_blob_resolver(fips_handle.blob_resolver.clone())
+            .with_fips_peer_budget(fips_handle.peer_budget.clone());
     }
     if let Some(paid) = &paid_retrieval {
         server = server.with_paid_retrieval(paid.clone());
@@ -881,7 +890,10 @@ pub async fn start_embedded(opts: EmbeddedDaemonOptions) -> Result<EmbeddedDaemo
 }
 
 fn embedded_nostr_enabled_after_relay_override(config: &Config) -> bool {
-    config.nostr.decentralized_pubsub || !config.nostr.relays.is_empty()
+    config.nostr.decentralized_pubsub
+        || config.nostr.event_transport == crate::config::NostrEventTransport::FipsLocalOnly
+        || config.nostr.fips_pubsub_max_inbound_routed_peers > 0
+        || !config.nostr.relays.is_empty()
 }
 
 #[cfg(test)]

@@ -49,6 +49,14 @@ tokio::task_local! {
     pub(crate) static INBOUND_BLOB_PEER: (BlobRequest, PeerIdentity);
 }
 
+/// Authenticated peer currently requesting an inbound blob on this task, if any.
+pub fn current_inbound_blob_peer() -> Option<PeerIdentity> {
+    INBOUND_BLOB_PEER.try_with(|(_, peer)| *peer).ok()
+}
+
+/// Callback invoked after an outbound blob reply from `peer` passes SHA-256 verification.
+pub type VerifiedDownloadCallback = Arc<dyn Fn(PeerIdentity, usize) + Send + Sync>;
+
 /// Hash-verified Hashtree blobs carried by one bounded TCP/FIPS actor.
 ///
 /// Each [`Self::get`] targets one explicit peer and caches verified remote
@@ -58,6 +66,7 @@ tokio::task_local! {
 pub struct TcpBlobTransport<S: Store + ?Sized + 'static = MemoryStore> {
     store: Arc<S>,
     pub(crate) recent_requesters: Arc<RecentRequesters>,
+    on_verified_download: Option<VerifiedDownloadCallback>,
     commands: mpsc::Sender<Command>,
     task: Option<JoinHandle<Result<(), TcpBlobTransportError>>>,
 }
@@ -153,6 +162,7 @@ impl<S: Store + ?Sized + 'static> TcpBlobTransport<S> {
             transport_config,
             None,
             allow_all_inbound(),
+            None,
         )
         .await
     }
@@ -182,6 +192,7 @@ impl<S: Store + ?Sized + 'static> TcpBlobTransport<S> {
             transport_config,
             None,
             allow_all_inbound(),
+            None,
         )
         .await
     }
@@ -202,6 +213,7 @@ impl<S: Store + ?Sized + 'static> TcpBlobTransport<S> {
             transport_config,
             None,
             inbound_policy,
+            None,
         )
         .await
     }
@@ -220,6 +232,7 @@ impl<S: Store + ?Sized + 'static> TcpBlobTransport<S> {
             transport_config,
             None,
             deny_all_inbound(),
+            None,
         )
         .await
     }
@@ -239,6 +252,7 @@ impl<S: Store + ?Sized + 'static> TcpBlobTransport<S> {
             transport_config,
             Some(priority),
             allow_all_inbound(),
+            None,
         )
         .await
     }
@@ -258,6 +272,7 @@ impl<S: Store + ?Sized + 'static> TcpBlobTransport<S> {
             transport_config,
             Some(priority),
             allow_all_inbound(),
+            None,
         )
         .await
     }
@@ -279,6 +294,30 @@ impl<S: Store + ?Sized + 'static> TcpBlobTransport<S> {
             transport_config,
             Some(priority),
             inbound_policy,
+            None,
+        )
+        .await
+    }
+
+    /// Bind and advertise a route-backed service with optional inbound admission
+    /// and a callback invoked whenever an outbound blob from a peer passes SHA-256 verification.
+    pub async fn bind_advertised_route_with_observer(
+        endpoint: Arc<FipsEndpoint>,
+        store: Arc<S>,
+        route: Arc<dyn BlobRoute>,
+        transport_config: TcpBlobTransportConfig,
+        priority: i16,
+        inbound_policy: InboundBlobPolicy,
+        on_verified_download: Option<VerifiedDownloadCallback>,
+    ) -> Result<Self, TcpBlobTransportError> {
+        Self::bind_internal(
+            endpoint,
+            store,
+            route,
+            transport_config,
+            Some(priority),
+            inbound_policy,
+            on_verified_download,
         )
         .await
     }
@@ -290,6 +329,7 @@ impl<S: Store + ?Sized + 'static> TcpBlobTransport<S> {
         transport_config: TcpBlobTransportConfig,
         advertise_priority: Option<i16>,
         inbound_policy: InboundBlobPolicy,
+        on_verified_download: Option<VerifiedDownloadCallback>,
     ) -> Result<Self, TcpBlobTransportError> {
         if transport_config.idle_timeout.is_zero() {
             return Err(TcpBlobTransportError::InvalidConfig(
@@ -337,6 +377,7 @@ impl<S: Store + ?Sized + 'static> TcpBlobTransport<S> {
         Ok(Self {
             store,
             recent_requesters,
+            on_verified_download,
             commands,
             task: Some(task),
         })
@@ -410,6 +451,9 @@ impl<S: Store + ?Sized + 'static> TcpBlobTransport<S> {
         if let BlobReply::Data(ref data) = reply {
             if !verify_hash(data, &request.hash) {
                 return Err(TcpBlobTransportError::HashMismatch);
+            }
+            if let Some(observer) = &self.on_verified_download {
+                observer(peer, data.len());
             }
         }
         Ok(reply)

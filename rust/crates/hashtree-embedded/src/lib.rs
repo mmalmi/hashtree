@@ -62,7 +62,21 @@ struct BrowserSettings {
     enable_fips: Option<bool>,
     enable_fips_udp: Option<bool>,
     enable_fips_webrtc: Option<bool>,
+    enable_fips_lan_discovery: Option<bool>,
+    fips_relays: Option<Vec<String>>,
+    fips_websocket_seed_urls: Option<Vec<String>>,
+    fips_peers: Option<Vec<hashtree_cli::config::ConfiguredFipsPeer>>,
+    fips_open_discovery_max_pending: Option<usize>,
+    fips_webrtc_max_connections: Option<usize>,
+    fips_local_rendezvous_addr: Option<String>,
+    fips_request_timeout_ms: Option<u64>,
     fetch_from_fips_peers: Option<bool>,
+    decentralized_pubsub: Option<bool>,
+    nostr_event_transport: Option<hashtree_cli::config::NostrEventTransport>,
+    fips_pubsub_peers: Option<Vec<String>>,
+    fips_pubsub_max_inbound_routed_peers: Option<usize>,
+    peer_budget: Option<hashtree_cli::config::PeerResourcePolicyConfig>,
+    paid_retrieval: Option<hashtree_cli::paid_retrieval::PaidRetrievalConfig>,
     social_graph_crawl_depth: Option<u32>,
     sync_enabled: Option<bool>,
     sync_own: Option<bool>,
@@ -213,7 +227,6 @@ fn browser_config(data_dir: &Path, config_dir: &Path) -> Config {
 
     if let Some(nostr_relays) = settings.nostr_relays {
         config.nostr.relays = normalize_server_list(nostr_relays);
-        config.nostr.enabled = !config.nostr.relays.is_empty();
     }
 
     config.nostr.public_root_read_relays = settings.public_root_read_relays;
@@ -238,9 +251,58 @@ fn browser_config(data_dir: &Path, config_dir: &Path) -> Config {
     if let Some(enable_fips_webrtc) = settings.enable_fips_webrtc {
         config.server.enable_fips_webrtc = enable_fips_webrtc;
     }
+    if let Some(enable_fips_lan_discovery) = settings.enable_fips_lan_discovery {
+        config.server.enable_fips_lan_discovery = enable_fips_lan_discovery;
+    }
+    if let Some(fips_relays) = settings.fips_relays {
+        config.server.fips_relays = Some(normalize_server_list(fips_relays));
+    }
+    if let Some(fips_websocket_seed_urls) = settings.fips_websocket_seed_urls {
+        config.server.fips_websocket_seed_urls =
+            Some(normalize_server_list(fips_websocket_seed_urls));
+    }
+    if let Some(fips_peers) = settings.fips_peers {
+        config.server.fips_peers = fips_peers;
+    }
+    if let Some(max_pending) = settings.fips_open_discovery_max_pending {
+        config.server.fips_open_discovery_max_pending = max_pending;
+    }
+    if let Some(max_conns) = settings.fips_webrtc_max_connections {
+        config.server.fips_webrtc_max_connections = max_conns.max(1);
+    }
+    if let Some(addr) = settings.fips_local_rendezvous_addr {
+        let trimmed = addr.trim().to_string();
+        config.server.fips_local_rendezvous_addr = (!trimmed.is_empty()).then_some(trimmed);
+    }
+    if let Some(timeout_ms) = settings.fips_request_timeout_ms {
+        config.server.fips_request_timeout_ms = timeout_ms.max(1);
+    }
     if let Some(fetch_from_fips_peers) = settings.fetch_from_fips_peers {
         config.server.fetch_from_fips_peers = fetch_from_fips_peers;
     }
+    if let Some(decentralized_pubsub) = settings.decentralized_pubsub {
+        config.nostr.decentralized_pubsub = decentralized_pubsub;
+    }
+    if let Some(event_transport) = settings.nostr_event_transport {
+        config.nostr.event_transport = event_transport;
+    }
+    if let Some(peers) = settings.fips_pubsub_peers {
+        config.nostr.fips_pubsub_peers = normalize_server_list(peers);
+    }
+    if let Some(max_inbound) = settings.fips_pubsub_max_inbound_routed_peers {
+        config.nostr.fips_pubsub_max_inbound_routed_peers = max_inbound;
+    }
+    if let Some(peer_budget) = settings.peer_budget {
+        config.server.peer_budget = peer_budget;
+    }
+    if let Some(paid_retrieval) = settings.paid_retrieval {
+        config.paid_retrieval = paid_retrieval;
+    }
+    config.nostr.enabled = !config.nostr.relays.is_empty()
+        || config.nostr.decentralized_pubsub
+        || config.nostr.event_transport
+            == hashtree_cli::config::NostrEventTransport::FipsLocalOnly
+        || config.nostr.fips_pubsub_max_inbound_routed_peers > 0;
     if let Some(social_graph_crawl_depth) = settings.social_graph_crawl_depth {
         config.nostr.social_graph_crawl_depth = social_graph_crawl_depth;
     }
@@ -291,7 +353,21 @@ fn default_browser_settings() -> BrowserSettings {
         enable_fips: None,
         enable_fips_udp: None,
         enable_fips_webrtc: None,
+        enable_fips_lan_discovery: None,
+        fips_relays: None,
+        fips_websocket_seed_urls: None,
+        fips_peers: None,
+        fips_open_discovery_max_pending: None,
+        fips_webrtc_max_connections: None,
+        fips_local_rendezvous_addr: None,
+        fips_request_timeout_ms: None,
         fetch_from_fips_peers: None,
+        decentralized_pubsub: None,
+        nostr_event_transport: None,
+        fips_pubsub_peers: None,
+        fips_pubsub_max_inbound_routed_peers: None,
+        peer_budget: None,
+        paid_retrieval: None,
         social_graph_crawl_depth: None,
         sync_enabled: Some(false),
         sync_own: Some(true),
@@ -800,6 +876,176 @@ mod tests {
         assert_eq!(
             reloaded_status.self_npub, initial_status.self_npub,
             "reload should keep the same browser-owned identity"
+        );
+    }
+
+    #[test]
+    fn host_runtime_supports_serverless_p2p_blobs_and_peer_budget() {
+        let temp_a = TempDir::new().expect("temp dir a");
+        let temp_b = TempDir::new().expect("temp dir b");
+        let rendezvous_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("reserve rendezvous port")
+            .local_addr()
+            .expect("local addr")
+            .port();
+        let rendezvous_addr = format!("127.0.0.1:{rendezvous_port}");
+
+        let owner_keys = Keys::generate();
+        let owner_npub = owner_keys
+            .public_key()
+            .to_bech32()
+            .expect("encode owner npub");
+        let write_serverless_settings = |root: &Path| {
+            let cfg_dir = root.join("config");
+            std::fs::create_dir_all(&cfg_dir).expect("create config dir");
+            std::fs::write(
+                cfg_dir.join("browser_settings.json"),
+                serde_json::to_vec_pretty(&json!({
+                    "nostrRelays": [],
+                    "blossomReadServers": [],
+                    "blossomWriteServers": [],
+                    "allowedNpubs": [owner_npub.clone()],
+                    "enableFips": true,
+                    "enableFipsUdp": false,
+                    "enableFipsWebrtc": false,
+                    "enableFipsLanDiscovery": false,
+                    "fipsRelays": [],
+                    "fipsWebsocketSeedUrls": [],
+                    "fipsLocalRendezvousAddr": rendezvous_addr,
+                    "fetchFromFipsPeers": true,
+                    "decentralizedPubsub": true,
+                    "nostrEventTransport": "fips-local-only",
+                    "fipsPubsubMaxInboundRoutedPeers": 8,
+                    "peerBudget": {
+                        "enabled": true,
+                        "baseline_upload_bytes_per_sec": 1048576,
+                        "baseline_burst_bytes": 2097152,
+                        "baseline_max_concurrent": 2,
+                        "baseline_allow_forwarding": false,
+                        "global_baseline_upload_bytes_per_sec": 2097152,
+                        "helpful_min_received_bytes": 16
+                    },
+                    "socialGraphCrawlDepth": 0
+                }))
+                .expect("serialize settings"),
+            )
+            .expect("write settings");
+        };
+
+        write_serverless_settings(temp_a.path());
+        write_serverless_settings(temp_b.path());
+
+        let runtime_a =
+            HostDaemonRuntime::start(HostDaemonOptions::new(temp_a.path())).expect("start a");
+        let runtime_b =
+            HostDaemonRuntime::start(HostDaemonOptions::new(temp_b.path())).expect("start b");
+        let status_a = runtime_a.status();
+        let status_b = runtime_b.status();
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("http client");
+
+        // Wait for serverless local-rendezvous FIPS convergence between A and B.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let payload: serde_json::Value = client
+                .get(format!("{}/api/status", status_b.base_url))
+                .send()
+                .expect("status b")
+                .json()
+                .expect("json status b");
+            assert_eq!(payload["upstream"]["nostr_relays"].as_u64(), Some(0));
+            assert_eq!(payload["upstream"]["blossom_servers"].as_u64(), Some(0));
+            assert_eq!(payload["fips"]["enabled"].as_bool(), Some(true));
+            assert_eq!(
+                payload["fips"]["peer_budget"]["enabled"].as_bool(),
+                Some(true)
+            );
+            if payload["fips"]["connected_peers"].as_u64().unwrap_or(0) >= 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "embedded daemons failed to connect over serverless FIPS: {payload}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+
+        // Upload a CHK-like high-entropy blob into A via signed Blossom PUT /upload
+        // (same path authorized local git.iris.to uses).
+        let mut blob = vec![0u8; 4096];
+        for (i, byte) in blob.iter_mut().enumerate() {
+            *byte = ((i * 73 + 19) ^ (i >> 3)) as u8;
+        }
+        let hash = hashtree_core::sha256(&blob);
+        let hash_hex = hashtree_core::to_hex(&hash);
+        let put_resp = client
+            .put(format!("{}/upload", status_a.base_url))
+            .header("Authorization", create_blossom_auth(&owner_keys, "upload"))
+            .header("Content-Type", "application/octet-stream")
+            .body(blob.clone())
+            .send()
+            .expect("put blob to a");
+        assert!(
+            put_resp.status().is_success(),
+            "put failed: {}",
+            put_resp.status()
+        );
+
+        // Fetch the blob from B with 0 Blossom servers and 0 relays -> must arrive over serverless FIPS.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let fetched = loop {
+            let resp = client
+                .get(format!("{}/{hash_hex}", status_b.base_url))
+                .send()
+                .expect("get blob from b");
+            if resp.status().is_success() {
+                break resp.bytes().expect("blob bytes").to_vec();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "blob not fetched over serverless FIPS: {}",
+                resp.status()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        assert_eq!(fetched, blob);
+
+        // Verify B recorded verified received bytes from A (mutually helpful reciprocity tracking)
+        // and A recorded served bytes under its peer_budget.
+        let status_b_after: serde_json::Value = client
+            .get(format!("{}/api/status", status_b.base_url))
+            .send()
+            .expect("status b after")
+            .json()
+            .expect("json b after");
+        let status_a_after: serde_json::Value = client
+            .get(format!("{}/api/status", status_a.base_url))
+            .send()
+            .expect("status a after")
+            .json()
+            .expect("json a after");
+        assert!(
+            status_b_after["fips"]["peer_budget"]["total_verified_received_bytes"]
+                .as_u64()
+                .unwrap_or(0)
+                >= blob.len() as u64,
+            "B should credit A for verified received bytes: {status_b_after}"
+        );
+        assert!(
+            status_b_after["fips"]["peer_budget"]["helpful_peers"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1,
+            "A should promote to helpful peer on B: {status_b_after}"
+        );
+        assert!(
+            status_a_after["fips"]["peer_budget"]["total_served_bytes"]
+                .as_u64()
+                .unwrap_or(0)
+                >= blob.len() as u64,
+            "A should account served bytes under peer_budget: {status_a_after}"
         );
     }
 }

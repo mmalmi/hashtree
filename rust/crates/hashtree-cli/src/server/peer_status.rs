@@ -75,6 +75,20 @@ pub(super) async fn daemon_status(
                 })
             })
             .collect::<Vec<_>>();
+        let peer_budget = state.fips_peer_budget.as_deref().map(|budget| {
+            let snap = budget.snapshot();
+            json!({
+                "enabled": snap.enabled,
+                "tracked_peers": snap.tracked_peers,
+                "helpful_peers": snap.helpful_peers,
+                "paying_peers": snap.paying_peers,
+                "total_verified_received_bytes": snap.total_verified_received_bytes,
+                "total_served_bytes": snap.total_served_bytes,
+                "baseline_throttled": snap.baseline_throttled,
+                "concurrency_rejected": snap.concurrency_rejected,
+                "forwarding_clamped": snap.forwarding_clamped,
+            })
+        });
         json!({
             "enabled": true,
             "fetch_from_peers": state.fetch_from_fips_peers,
@@ -83,6 +97,7 @@ pub(super) async fn daemon_status(
             "connected_peers": connected_peers,
             "peers": peers,
             "peer_statuses": peer_statuses,
+            "peer_budget": peer_budget,
         })
     } else {
         json!({

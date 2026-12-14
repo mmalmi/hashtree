@@ -253,6 +253,7 @@ impl HashtreeServer {
                 hash_get_enabled: true,
                 fips_endpoint: None,
                 fips_blob_resolver: None,
+                fips_peer_budget: None,
                 paid_retrieval: None,
                 paid_reads: None,
                 fetch_from_fips_peers: true,
@@ -363,6 +364,14 @@ impl HashtreeServer {
         resolver: Arc<crate::fips_transport::DaemonBlobResolver>,
     ) -> Self {
         self.state.fips_blob_resolver = Some(resolver);
+        self
+    }
+
+    pub fn with_fips_peer_budget(
+        mut self,
+        budget: Arc<crate::fips_transport::PeerResourceBudget>,
+    ) -> Self {
+        self.state.fips_peer_budget = Some(budget);
         self
     }
 

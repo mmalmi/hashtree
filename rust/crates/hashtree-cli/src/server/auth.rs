@@ -257,6 +257,8 @@ pub struct AppState {
     pub fips_endpoint: Option<Arc<hashtree_fips_transport::FipsEndpoint>>,
     /// Canonical Hashtree resolver whose peer routes run over fips-tcp.
     pub fips_blob_resolver: Option<Arc<DaemonBlobResolver>>,
+    /// Per-peer resource budget controlling background stranger vs helpful/paying serving.
+    pub fips_peer_budget: Option<Arc<crate::fips_transport::PeerResourceBudget>>,
     /// Running paid retrieval, when it is configured.
     pub paid_retrieval: Option<Arc<crate::paid_retrieval::DaemonPaidRetrieval>>,
     /// The paid providers a read that arrives over HTTP may buy from, once

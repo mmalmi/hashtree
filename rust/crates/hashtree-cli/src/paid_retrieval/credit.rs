@@ -204,6 +204,7 @@ impl Netting {
 
 pub(super) struct RunningCredit {
     pub(super) router: Option<Arc<BlobRouter>>,
+    journal: Arc<Mutex<AccountStore>>,
     service: tokio::sync::Mutex<Option<FipsPaidBlobService>>,
     _exchange: Arc<CreditLink>,
     settlement_task: tokio::task::JoinHandle<()>,
@@ -211,6 +212,22 @@ pub(super) struct RunningCredit {
 }
 
 impl RunningCredit {
+    pub(super) fn is_credited_peer(&self, peer: &PeerIdentity) -> bool {
+        let peer_hex = peer.pubkey().to_string();
+        let Ok(db) = self.journal.try_lock() else {
+            return false;
+        };
+        let account = db.book();
+        let seller = account.seller();
+        (seller.trial_policy().is_none() && seller.accepts(&peer_hex))
+            || account
+                .available_claims()
+                .any(|(agreement, _)| agreement.payer == peer_hex)
+            || account
+                .available_debts()
+                .any(|(agreement, _)| agreement.provider == peer_hex)
+    }
+
     pub(super) async fn start(
         cfg: &CreditConfig,
         data_dir: &Path,
@@ -226,7 +243,7 @@ impl RunningCredit {
             journal: journal.clone(),
             key: signing_key(keys)?,
         };
-        let exchange = bind_exchange(cfg, fips, keys, journal).await?;
+        let exchange = bind_exchange(cfg, fips, keys, journal.clone()).await?;
         let local: Arc<dyn Store> = store.store_arc();
         let seller = cfg
             .sell_sat
@@ -309,6 +326,7 @@ impl RunningCredit {
         });
         Ok(Self {
             router,
+            journal,
             service: tokio::sync::Mutex::new(service),
             _exchange: exchange,
             auto_cashout_task,

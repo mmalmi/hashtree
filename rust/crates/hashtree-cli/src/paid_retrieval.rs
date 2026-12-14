@@ -30,7 +30,7 @@ use hashtree_buckets::{BucketManager, ReadEndpoint};
 use hashtree_core::{BlobReply, BlobRequest, BlobRoute, Store, StoreBlobRoute, StoreError};
 use hashtree_network::{BlobRouteCost, BlobRouteEntry, BlobRouter, BlobRouterConfig};
 use hashtree_paid_retrieval::{
-    DurableCashuReceiver, DurableCashuWallet, FileAccountStore, FileLedgerStore,
+    account_for_peer, DurableCashuReceiver, DurableCashuWallet, FileAccountStore, FileLedgerStore,
     FipsPaidBlobService, FipsPaidConfig, LimitedWallet, PaidBlobProvider, PaidBlobRoute,
     PaidBlobTransport, PaymentReceiver, RetrievalWallet, SpendingLimit,
 };
@@ -166,6 +166,28 @@ impl DaemonPaidRetrieval {
             Some(data) => BlobReply::Data(data),
             None => BlobReply::NoResult,
         })
+    }
+
+    /// Whether `peer` currently has an active paid Cashu account or trusted
+    /// peer-credit relationship with this daemon.
+    pub fn is_paying_or_credited_peer(&self, peer: &hashtree_fips_transport::PeerIdentity) -> bool {
+        if let Some(selling) = &self.selling {
+            let account = account_for_peer(&peer.pubkey().to_string());
+            if selling
+                .provider
+                .accounts()
+                .into_iter()
+                .any(|entry| entry.account == account && (entry.paid_msat > 0 || entry.balance_msat() > 0))
+            {
+                return true;
+            }
+        }
+        if let Some(credit) = &self.credit {
+            if credit.is_credited_peer(peer) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Resend every unacknowledged payment and try unresolved tokens again,

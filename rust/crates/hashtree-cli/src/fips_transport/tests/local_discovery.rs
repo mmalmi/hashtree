@@ -22,6 +22,7 @@ async fn daemon_blob_resolver_discovers_other_daemons_through_pure_anchor() {
         &[],
         Duration::from_secs(5),
         true,
+        Arc::new(PeerResourceBudget::new(Default::default())),
     )
     .await
     .unwrap();
@@ -31,6 +32,7 @@ async fn daemon_blob_resolver_discovers_other_daemons_through_pure_anchor() {
         &[],
         Duration::from_secs(5),
         true,
+        Arc::new(PeerResourceBudget::new(Default::default())),
     )
     .await
     .unwrap();
