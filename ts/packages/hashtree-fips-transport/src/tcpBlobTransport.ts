@@ -1,5 +1,10 @@
 import { UploadRateLimiter } from './uploadRateLimiter.js';
 import {
+  PeerResourceBudget,
+  type PayingPeerChecker,
+  type PeerResourcePolicy,
+} from './peerResourceBudget.js';
+import {
   TCP_BLOB_V2_VERSION,
   TcpBlobV2ClientPool,
   V2UnsupportedError,
@@ -13,29 +18,47 @@ import {
   type FipsDatagramEndpoint,
   type FipsServiceContext,
 } from '@fips/tcp';
+import { sha256, type Hash, type Store } from '@hashtree/core';
 import {
-  BLOB_DEFAULT_HTL,
-  BLOB_MAX_HTL,
-  sha256,
-  type Hash,
-  type Store,
-} from '@hashtree/core';
+  bytesEqual,
+  checkHtl,
+  combineSignals,
+  decodeTcpBlobRequest,
+  decodeTcpBlobResponseHeader,
+  encodeTcpBlobRequest,
+  encodeTcpBlobResponseHeader,
+  HEADER_BYTES,
+  normalizePeerKey,
+  randomIsnSeed,
+  REQUEST_BYTES,
+  sleep,
+  TCP_BLOB_DEFAULT_HTL,
+  TCP_BLOB_MAGIC,
+  TCP_BLOB_MAX_BYTES,
+  TCP_BLOB_MAX_HTL,
+  TCP_BLOB_SERVICE_PORT,
+  TCP_BLOB_VERSION,
+  withAbort,
+  type TcpBlobResponseHeader,
+} from './tcpBlobWire.js';
 
-export const TCP_BLOB_SERVICE_PORT = 39_018;
-export const TCP_BLOB_MAGIC = 0x48;
-export const TCP_BLOB_VERSION = 1;
-export const TCP_BLOB_DEFAULT_HTL = BLOB_DEFAULT_HTL;
-export const TCP_BLOB_MAX_HTL = BLOB_MAX_HTL;
-const GET = 1;
-const MISSING = 0;
-const FOUND = 1;
-const HEADER_BYTES = 7;
-const REQUEST_BYTES = 36;
+export {
+  decodeTcpBlobRequest,
+  decodeTcpBlobResponseHeader,
+  encodeTcpBlobRequest,
+  encodeTcpBlobResponseHeader,
+  TCP_BLOB_DEFAULT_HTL,
+  TCP_BLOB_MAGIC,
+  TCP_BLOB_MAX_BYTES,
+  TCP_BLOB_MAX_HTL,
+  TCP_BLOB_SERVICE_PORT,
+  TCP_BLOB_VERSION,
+  type TcpBlobResponseHeader,
+};
 const IO_CHUNK_BYTES = 64 * 1024;
 const POLL_INTERVAL_MS = 25;
 const CORRUPT_PEER_COOLDOWN_MS = 30_000;
 const MAX_COOLED_PEERS = 256;
-export const TCP_BLOB_MAX_BYTES = 16 * 1024 * 1024;
 
 export class PeerBlobHashMismatch extends Error {
   constructor() { super('TCP/FIPS blob hash mismatch'); }
@@ -50,6 +73,12 @@ export interface TcpBlobTransportOptions {
   timeoutMs?: number;
   /** Global inbound response bandwidth; null or zero leaves uploads unlimited. */
   getUploadLimitBytesPerSecond?: () => number | null;
+  /** Tiered per-peer background limits (baseline vs mutually helpful vs paying peers). */
+  peerResourcePolicy?: boolean | PeerResourcePolicy;
+  /** Shared PeerResourceBudget instance (overrides peerResourcePolicy if supplied). */
+  peerResourceBudget?: PeerResourceBudget;
+  /** Identify paying/credited peers eligible for elevated upload/concurrency/forwarding budgets. */
+  isPayingPeer?: PayingPeerChecker;
   /** Authorize the authenticated FIPS identity before serving a blob request. */
   allowIncomingPeer?: (peerId: string) => boolean | Promise<boolean>;
   /** Skip localStore.get() on outgoing get() when the caller already checked local cache. */
@@ -79,11 +108,20 @@ export class TcpBlobTransport {
   private readonly serving = new Set<AbortController>();
   private readonly corruptPeers = new Map<string, number>();
   private readonly uploadRateLimiter: UploadRateLimiter;
+  readonly peerResourceBudget: PeerResourceBudget;
   private readonly v2Pool: TcpBlobV2ClientPool;
 
   constructor(private readonly options: TcpBlobTransportOptions) {
     this.timeoutMs = options.timeoutMs ?? 5_500;
     this.uploadRateLimiter = new UploadRateLimiter({ bytesPerSecond: options.getUploadLimitBytesPerSecond?.() });
+    this.peerResourceBudget = options.peerResourceBudget ?? new PeerResourceBudget({
+      policy: options.peerResourcePolicy,
+      defaultEnabled: false,
+      isPayingPeer: options.isPayingPeer,
+    });
+    if (options.peerResourceBudget && options.isPayingPeer) {
+      this.peerResourceBudget.setPayingPeerChecker(options.isPayingPeer);
+    }
     const notifying = new NotifyingEndpoint(options.endpoint, (peer) => this.onPeerActivity(peer));
     // Cap receiveBuffer at 256 KiB: Chromium's WebRTC RTCDataChannel / dcsctp
     // unreliable buffer drops bursts above ~256 KiB and triggers TCP Reno RTO
@@ -268,6 +306,9 @@ export class TcpBlobTransport {
           : this.options.localStore.get(hash),
         signal,
       ),
+      acquireInboundPeer: (peerId, signal) => this.peerResourceBudget.acquireInbound(peerId, signal),
+      noteForwardingClamped: () => this.peerResourceBudget.noteForwardingClamped(),
+      recordVerifiedDownload: (peerKey, bytes) => this.peerResourceBudget.recordVerifiedDownload(peerKey, bytes),
       cacheFetchedBlob: async (hash, data, signal) => {
         if (this.options.skipLocalCacheWrite) return;
         await this.whileOpen(() => this.options.localStore.put(hash, data.slice()).catch(() => false), signal);
@@ -342,6 +383,7 @@ export class TcpBlobTransport {
       const streamIdleMs = Math.max(idleTimeoutMs, this.timeoutMs);
       const data = await this.readExact(connection, response.size, Date.now() + streamIdleMs, signal, peerKey, streamIdleMs);
       if (!bytesEqual(await this.whileOpen(() => sha256(data), signal), hash)) throw new PeerBlobHashMismatch();
+      this.peerResourceBudget.recordVerifiedDownload(peerKey, data.byteLength);
       if (!this.options.skipLocalCacheWrite) {
         await this.whileOpen(() => this.options.localStore.put(hash, data.slice()).catch(() => false), signal);
       }
@@ -478,9 +520,24 @@ export class TcpBlobTransport {
         const { hash, htl } = decodeTcpBlobRequest(request);
         if (this.closed) controller.abort(new Error('TCP/FIPS transport is closed'));
         controller.signal.throwIfAborted();
-        const data = await withAbort(this.options.serveBlob
-          ? this.options.serveBlob(hash, peerId, controller.signal, htl)
-          : this.options.localStore.get(hash), controller.signal);
+        const permit = await this.peerResourceBudget.acquireInbound(peerId, controller.signal);
+        if (!permit) {
+          await this.tcp.abort(connection).catch(() => undefined);
+          return;
+        }
+        let data: Uint8Array | null;
+        try {
+          let effectiveHtl = htl;
+          if (!permit.allowForwarding && effectiveHtl > 0) {
+            effectiveHtl = 0;
+            this.peerResourceBudget.noteForwardingClamped();
+          }
+          data = await withAbort(this.options.serveBlob
+            ? this.options.serveBlob(hash, peerId, controller.signal, effectiveHtl)
+            : this.options.localStore.get(hash), controller.signal);
+        } finally {
+          permit.release();
+        }
         clearTimeout(timeout);
         if (data && !bytesEqual(await sha256(data), hash)) throw new Error('local blob hash mismatch');
         const header = encodeTcpBlobResponseHeader(Boolean(data), data?.byteLength ?? 0);
@@ -572,6 +629,39 @@ export class TcpBlobTransport {
     throw new Error('TCP/FIPS connect timed out');
   }
 
+  private reserveUploadChunk(
+    response: boolean,
+    peerKey: string,
+    remaining: number,
+  ): {
+    allowed: true;
+    size: number;
+    reservedGlobal: boolean;
+    budgetTier: 'baseline' | 'helpful' | 'paying' | null;
+  } | { allowed: false; delayMs: number } {
+    const limited = response && this.options.getUploadLimitBytesPerSecond !== undefined;
+    if (limited) this.uploadRateLimiter.setBytesPerSecond(this.options.getUploadLimitBytesPerSecond!());
+    const capacity = limited ? this.uploadRateLimiter.getBytesPerSecond() : null;
+    const budgetEnabled = response && this.peerResourceBudget.enabled && peerKey.length > 0;
+    const budgetChunkCap = budgetEnabled ? this.peerResourceBudget.maxChunkBytesFor(peerKey) : null;
+    const chunkCap = Math.min(IO_CHUNK_BYTES, capacity || IO_CHUNK_BYTES, budgetChunkCap || IO_CHUNK_BYTES);
+    const size = Math.min(chunkCap, remaining);
+    if (limited) {
+      const reservation = this.uploadRateLimiter.reserve(size);
+      if (!reservation.allowed) return { allowed: false, delayMs: reservation.delayMs };
+    }
+    let budgetTier: 'baseline' | 'helpful' | 'paying' | null = null;
+    if (budgetEnabled) {
+      const reservation = this.peerResourceBudget.reserveUpload(peerKey, size);
+      if (!reservation.allowed) {
+        if (limited) this.uploadRateLimiter.refund(size);
+        return { allowed: false, delayMs: reservation.delayMs };
+      }
+      budgetTier = reservation.tier;
+    }
+    return { allowed: true, size, reservedGlobal: limited, budgetTier };
+  }
+
   private async writeAll(
     connection: ConnectionId,
     data: Uint8Array,
@@ -589,24 +679,20 @@ export class TcpBlobTransport {
     while (offset < data.byteLength && Date.now() < currentDeadline) {
       this.lifetime.signal.throwIfAborted();
       signal?.throwIfAborted();
-      const limited = response && this.options.getUploadLimitBytesPerSecond !== undefined;
-      if (limited) this.uploadRateLimiter.setBytesPerSecond(this.options.getUploadLimitBytesPerSecond!());
-      const capacity = limited ? this.uploadRateLimiter.getBytesPerSecond() : null;
-      const end = Math.min(offset + Math.min(IO_CHUNK_BYTES, capacity || IO_CHUNK_BYTES), data.byteLength);
-      const size = end - offset;
-      if (limited) {
-        const reservation = this.uploadRateLimiter.reserve(size);
-        if (!reservation.allowed) {
-          await sleep(Math.min(reservation.delayMs, POLL_INTERVAL_MS, Math.max(1, currentDeadline - Date.now())), this.lifetime.signal, signal);
-          continue;
-        }
+      const reservation = this.reserveUploadChunk(response, peerKey, data.byteLength - offset);
+      if (!reservation.allowed) {
+        await sleep(Math.min(reservation.delayMs, POLL_INTERVAL_MS, Math.max(1, currentDeadline - Date.now())), this.lifetime.signal, signal);
+        continue;
       }
+      const { size, reservedGlobal, budgetTier } = reservation;
       const seq = this.peerActivitySeq.get(peerKey) ?? 0;
       let accepted = 0;
       try {
-        accepted = await this.whileOpen(() => this.tcp.write(connection, data.subarray(offset, end)), signal);
+        accepted = await this.whileOpen(() => this.tcp.write(connection, data.subarray(offset, offset + size)), signal);
       } finally {
-        if (limited) this.uploadRateLimiter.refund(size - accepted);
+        const unused = size - accepted;
+        if (reservedGlobal) this.uploadRateLimiter.refund(unused);
+        if (budgetTier !== null) this.peerResourceBudget.refundUpload(peerKey, budgetTier, unused);
       }
       offset += accepted;
       if (accepted > 0 && idleTimeoutMs !== undefined) {
@@ -659,123 +745,10 @@ export class TcpBlobTransport {
   }
 }
 
-export function encodeTcpBlobRequest(hash: Uint8Array, htl = TCP_BLOB_DEFAULT_HTL): Uint8Array {
-  if (hash.byteLength !== 32) throw new Error('TCP/FIPS blob hash must be 32 bytes');
-  checkHtl(htl);
-  const request = new Uint8Array(REQUEST_BYTES);
-  request.set([TCP_BLOB_MAGIC, TCP_BLOB_VERSION, GET, htl]);
-  request.set(hash, 4);
-  return request;
-}
-
-export function decodeTcpBlobRequest(request: Uint8Array): { hash: Hash; htl: number } {
-  if (
-    request.byteLength !== REQUEST_BYTES
-    || request[0] !== TCP_BLOB_MAGIC
-    || request[1] !== TCP_BLOB_VERSION
-    || request[2] !== GET
-  ) {
-    throw new Error('invalid TCP/FIPS blob request');
-  }
-  const htl = request[3];
-  checkHtl(htl);
-  return { hash: request.slice(4) as Hash, htl };
-}
-
-export function encodeTcpBlobResponseHeader(found: boolean, size: number): Uint8Array {
-  if (!Number.isInteger(size) || size < 0 || size > TCP_BLOB_MAX_BYTES) {
-    throw new Error('TCP/FIPS blob response size is invalid');
-  }
-  if (!found && size !== 0) throw new Error('missing TCP/FIPS blob response has non-zero size');
-  const header = new Uint8Array(HEADER_BYTES);
-  header.set([TCP_BLOB_MAGIC, TCP_BLOB_VERSION, found ? FOUND : MISSING]);
-  new DataView(header.buffer).setUint32(3, size);
-  return header;
-}
-
-export interface TcpBlobResponseHeader {
-  found: boolean;
-  size: number;
-}
-
-export function decodeTcpBlobResponseHeader(header: Uint8Array): TcpBlobResponseHeader {
-  if (
-    header.byteLength !== HEADER_BYTES
-    || header[0] !== TCP_BLOB_MAGIC
-    || header[1] !== TCP_BLOB_VERSION
-  ) {
-    throw new Error('invalid TCP/FIPS blob response');
-  }
-  const status = header[2];
-  const size = new DataView(header.buffer, header.byteOffset + 3, 4).getUint32(0);
-  if (status === MISSING) {
-    if (size !== 0) throw new Error('missing TCP/FIPS blob response has non-zero size');
-    return { found: false, size };
-  }
-  if (status !== FOUND) throw new Error('unsupported TCP/FIPS blob response status');
-  if (size > TCP_BLOB_MAX_BYTES) throw new Error('TCP/FIPS blob exceeds size limit');
-  return { found: true, size };
-}
-
 function isRetryablePeerFailure(error: unknown): boolean {
   return error !== undefined
     && !(error instanceof PeerBlobHashMismatch)
     && !(error instanceof AggregateError);
-}
-
-function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
-  if (left.byteLength !== right.byteLength) return false;
-  return left.every((byte, index) => byte === right[index]);
-}
-
-function checkHtl(htl: number): void {
-  if (!Number.isInteger(htl) || htl < 0 || htl > TCP_BLOB_MAX_HTL) {
-    throw new Error('TCP/FIPS blob HTL is invalid');
-  }
-}
-
-function sleep(ms: number, signal: AbortSignal, secondary?: AbortSignal): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    signal.throwIfAborted();
-    secondary?.throwIfAborted();
-    const cleanup = () => {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', abort);
-      secondary?.removeEventListener('abort', abort);
-    };
-    const abort = () => {
-      cleanup();
-      reject(signal.aborted ? signal.reason : secondary!.reason);
-    };
-    const timer = setTimeout(() => {
-      cleanup();
-      resolve();
-    }, ms);
-    signal.addEventListener('abort', abort, { once: true });
-    secondary?.addEventListener('abort', abort, { once: true });
-  });
-}
-
-function withAbort<T>(pending: Promise<T>, signal: AbortSignal, secondary?: AbortSignal): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    if (signal.aborted) { reject(signal.reason); return; }
-    if (secondary?.aborted) { reject(secondary.reason); return; }
-    const cleanup = () => {
-      signal.removeEventListener('abort', onPrimary);
-      secondary?.removeEventListener('abort', onSecondary);
-    };
-    const onPrimary = () => { cleanup(); reject(signal.reason); };
-    const onSecondary = () => { cleanup(); reject(secondary!.reason); };
-    signal.addEventListener('abort', onPrimary, { once: true });
-    secondary?.addEventListener('abort', onSecondary, { once: true });
-    pending.then((value) => {
-      cleanup();
-      resolve(value);
-    }, (error) => {
-      cleanup();
-      reject(error);
-    });
-  });
 }
 
 class NotifyingEndpoint implements FipsDatagramEndpoint {
@@ -802,38 +775,4 @@ class NotifyingEndpoint implements FipsDatagramEndpoint {
   sendDatagram(args: Parameters<FipsDatagramEndpoint['sendDatagram']>[0]): Promise<void> {
     return this.inner.sendDatagram(args);
   }
-}
-
-function normalizePeerKey(peer: string): string {
-  const trimmed = peer.trim().toLowerCase();
-  if (trimmed.length === 66 && (trimmed.startsWith('02') || trimmed.startsWith('03'))) {
-    return trimmed.slice(2);
-  }
-  return trimmed;
-}
-
-function randomIsnSeed(): bigint {
-  if (typeof globalThis.crypto?.getRandomValues === 'function') {
-    const bytes = new Uint32Array(2);
-    globalThis.crypto.getRandomValues(bytes);
-    const seed = (BigInt(bytes[0]!) << 32n) | BigInt(bytes[1]!);
-    if (seed > 0n) return seed;
-  }
-  const fallback = (BigInt(Date.now()) << 16n) | BigInt(Math.floor(Math.random() * 0xffff) + 1);
-  return fallback > 0n ? fallback : 1n;
-}
-
-function combineSignals(primary: AbortSignal, secondary: AbortSignal): AbortSignal {
-  if (typeof AbortSignal.any === 'function') return AbortSignal.any([primary, secondary]);
-  const controller = new AbortController();
-  const forward = (source: AbortSignal) => {
-    if (!controller.signal.aborted) controller.abort(source.reason);
-  };
-  if (primary.aborted) forward(primary);
-  else if (secondary.aborted) forward(secondary);
-  else {
-    primary.addEventListener('abort', () => forward(primary), { once: true });
-    secondary.addEventListener('abort', () => forward(secondary), { once: true });
-  }
-  return controller.signal;
 }

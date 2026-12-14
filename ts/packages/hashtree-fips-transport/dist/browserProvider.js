@@ -6,6 +6,7 @@ import { openBrowserAnnouncements } from './browserAnnouncements.js';
 import { WebSocketTransport } from '@fips/transport-websocket';
 import { DEFAULT_FIPS_DISCOVERY_APP, DEFAULT_FIPS_WEBSOCKET_SEED_URLS, } from './constants.js';
 import { DEFAULT_P2P_BLOB_HTL, P2PBlobRouter } from './p2pBlobRouter.js';
+import { PeerResourceBudget, } from './peerResourceBudget.js';
 import { createFipsWorkerP2PProvider, } from './workerProvider.js';
 export { openBrowserAnnouncements } from './browserAnnouncements.js';
 const ROOT_HINT_KINDS = [30064, 30078];
@@ -76,12 +77,21 @@ async function createBrowserProvider(options, { relays, webSocketTransport }) {
         }
         return [...peers.values()];
     }
+    const peerResourceBudget = options.peerResourceBudget ?? new PeerResourceBudget({
+        policy: options.peerResourcePolicy,
+        defaultEnabled: true,
+        isPayingPeer: options.isPayingPeer,
+    });
+    if (options.peerResourceBudget && options.isPayingPeer) {
+        peerResourceBudget.setPayingPeerChecker(options.isPayingPeer);
+    }
     const router = new P2PBlobRouter({
         localStore: options.localStore,
         readLocalBlob: options.readLocalBlob,
         getConnectedPeerIds: () => provider.listPeerIds(),
         fetchFromPeer: (hashHex, peerId, htl, signal) => provider.fetch(hashHex, peerId, htl, signal),
         skipLocalCacheWrite: options.skipLocalCacheWrite,
+        peerResourceBudget,
     });
     const useBuiltinRouter = options.serveBlob === undefined;
     const provider = createFipsWorkerP2PProvider({
@@ -89,6 +99,7 @@ async function createBrowserProvider(options, { relays, webSocketTransport }) {
         localStore: useBuiltinRouter ? router.cachedStore : options.localStore,
         serveBlob: options.serveBlob ?? ((hash, peerId, signal, htl) => router.serveBlob(hash, peerId, signal, htl)),
         getUploadLimitBytesPerSecond: options.getUploadLimitBytesPerSecond,
+        peerResourceBudget,
         requestTimeoutMs: options.requestTimeoutMs,
         providerRoutes: options.providerRoutes,
         discoveredHtl: options.discoveredHtl ?? (useBuiltinRouter ? DEFAULT_P2P_BLOB_HTL : 0),
@@ -143,6 +154,7 @@ async function createBrowserProvider(options, { relays, webSocketTransport }) {
         node,
         localPeerId: toHex(identity.publicKey),
         router,
+        peerResourceBudget,
         observePeerHint: (peerId) => router.observePeerHint(peerId),
         listConnectedPeerIds,
         webRtcTransport,

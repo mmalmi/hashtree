@@ -16,6 +16,11 @@ import {
 } from './constants.js';
 import { DEFAULT_P2P_BLOB_HTL, P2PBlobRouter } from './p2pBlobRouter.js';
 import {
+  PeerResourceBudget,
+  type PayingPeerChecker,
+  type PeerResourcePolicy,
+} from './peerResourceBudget.js';
+import {
   createFipsWorkerP2PProvider,
   type FipsBlobRouteSource,
   type HashtreeWorkerP2PProvider,
@@ -51,6 +56,12 @@ interface BrowserHashtreeFipsProviderBaseOptions {
   iceGatherTimeoutMs?: number;
   requestTimeoutMs?: number;
   getUploadLimitBytesPerSecond?: () => number | null;
+  /** Tiered per-peer background limits (enabled by default in browsers; pass false to disable). */
+  peerResourcePolicy?: boolean | PeerResourcePolicy;
+  /** Shared PeerResourceBudget instance (overrides peerResourcePolicy if supplied). */
+  peerResourceBudget?: PeerResourceBudget;
+  /** Identify paying/credited peers eligible for elevated upload/concurrency/forwarding budgets. */
+  isPayingPeer?: PayingPeerChecker;
   /** Authenticated capability routes or explicitly configured remote Hashtree peers. */
   providerRoutes?: FipsBlobRouteSource;
   /** HTL assigned to discovered WebRTC peers; defaults to 4 when using the built-in blob router. */
@@ -76,6 +87,7 @@ export interface BrowserHashtreeFipsProvider extends HashtreeWorkerP2PProvider {
   readonly node: FipsNode;
   readonly localPeerId: string;
   readonly router: P2PBlobRouter;
+  readonly peerResourceBudget: PeerResourceBudget;
   observePeerHint(peerId: string | undefined): void;
   listConnectedPeerIds(): string[];
   readonly webRtcTransport: WebRtcTransport;
@@ -152,12 +164,21 @@ async function createBrowserProvider(
     }
     return [...peers.values()];
   }
+  const peerResourceBudget = options.peerResourceBudget ?? new PeerResourceBudget({
+    policy: options.peerResourcePolicy,
+    defaultEnabled: true,
+    isPayingPeer: options.isPayingPeer,
+  });
+  if (options.peerResourceBudget && options.isPayingPeer) {
+    peerResourceBudget.setPayingPeerChecker(options.isPayingPeer);
+  }
   const router = new P2PBlobRouter({
     localStore: options.localStore,
     readLocalBlob: options.readLocalBlob,
     getConnectedPeerIds: () => provider.listPeerIds(),
     fetchFromPeer: (hashHex, peerId, htl, signal) => provider.fetch(hashHex, peerId, htl, signal),
     skipLocalCacheWrite: options.skipLocalCacheWrite,
+    peerResourceBudget,
   });
   const useBuiltinRouter = options.serveBlob === undefined;
   const provider = createFipsWorkerP2PProvider({
@@ -165,6 +186,7 @@ async function createBrowserProvider(
     localStore: useBuiltinRouter ? router.cachedStore : options.localStore,
     serveBlob: options.serveBlob ?? ((hash, peerId, signal, htl) => router.serveBlob(hash, peerId, signal, htl)),
     getUploadLimitBytesPerSecond: options.getUploadLimitBytesPerSecond,
+    peerResourceBudget,
     requestTimeoutMs: options.requestTimeoutMs,
     providerRoutes: options.providerRoutes,
     discoveredHtl: options.discoveredHtl ?? (useBuiltinRouter ? DEFAULT_P2P_BLOB_HTL : 0),
@@ -219,6 +241,7 @@ async function createBrowserProvider(
     node,
     localPeerId: toHex(identity.publicKey),
     router,
+    peerResourceBudget,
     observePeerHint: (peerId) => router.observePeerHint(peerId),
     listConnectedPeerIds,
     webRtcTransport,

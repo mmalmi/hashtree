@@ -1,5 +1,7 @@
 import { type ConnectionId, type FipsTcpEndpoint, State } from '@fips/tcp';
 import { sha256, type Hash } from '@hashtree/core';
+import type { InboundPeerPermit } from './peerResourceBudget.js';
+import { bytesEqual } from './tcpBlobWire.js';
 
 export const TCP_BLOB_V2_VERSION = 2;
 const V2_CMD_GET = 1;
@@ -52,6 +54,9 @@ export interface TcpBlobIoHost {
     idleTimeoutMs?: number,
   ): Promise<Uint8Array>;
   serveBlob(hash: Hash, peerId: string, signal: AbortSignal, htl: number): Promise<Uint8Array | null>;
+  acquireInboundPeer?(peerId: string, signal?: AbortSignal): Promise<InboundPeerPermit | null>;
+  noteForwardingClamped?(): void;
+  recordVerifiedDownload?(peerKey: string, bytes: number): void;
   cacheFetchedBlob(hash: Hash, data: Uint8Array, signal?: AbortSignal): Promise<void>;
   normalizePeerKey(peer: string): string;
 }
@@ -87,14 +92,6 @@ function encodeV2ResponseHeader(type: number, flags: number, reqId: number, len:
   view.setUint32(4, reqId >>> 0);
   view.setUint32(8, len >>> 0);
   return header;
-}
-
-function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
-  if (left.byteLength !== right.byteLength) return false;
-  for (let i = 0; i < left.byteLength; i += 1) {
-    if (left[i] !== right[i]) return false;
-  }
-  return true;
 }
 
 interface PendingV2Request {
@@ -452,6 +449,7 @@ class V2ClientSession {
         req.reject(mismatch);
         return;
       }
+      this.host.recordVerifiedDownload?.(this.peerKey, data.byteLength);
       await this.host.cacheFetchedBlob(req.hash, data, req.signal);
       req.resolve(data);
     } catch (error) {
@@ -786,8 +784,22 @@ class V2ServerSession {
     }, Math.max(this.host.defaultTimeoutMs, 10_000));
     this.activeRequests.set(reqId, reqController);
     this.syncActiveState();
+    let permit: InboundPeerPermit | null = null;
     try {
-      const data = await this.host.serveBlob(hash, this.peerId, reqController.signal, htl);
+      if (this.host.acquireInboundPeer) {
+        permit = await this.host.acquireInboundPeer(this.peerId, reqController.signal);
+        if (reqController.signal.aborted || signal.aborted) return;
+        if (!permit) {
+          this.enqueueJob({ reqId, kind: 'error' });
+          return;
+        }
+      }
+      let effectiveHtl = htl;
+      if (permit && !permit.allowForwarding && effectiveHtl > 0) {
+        effectiveHtl = 0;
+        this.host.noteForwardingClamped?.();
+      }
+      const data = await this.host.serveBlob(hash, this.peerId, reqController.signal, effectiveHtl);
       if (reqController.signal.aborted || signal.aborted) return;
       if (data === null) {
         this.enqueueJob({ reqId, kind: 'missing' });
@@ -804,6 +816,7 @@ class V2ServerSession {
         this.enqueueJob({ reqId, kind: 'error' });
       }
     } finally {
+      permit?.release();
       clearTimeout(reqTimeout);
       signal.removeEventListener('abort', onSessionAbort);
       this.activeRequests.delete(reqId);

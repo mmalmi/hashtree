@@ -4,6 +4,7 @@ import { FipsNode, type FipsIdentity, type Logger } from '@fips/core';
 import { WebRtcTransport, type WebRtcTransportConfig } from '@fips/transport-webrtc';
 import { WebSocketTransport } from '@fips/transport-websocket';
 import { P2PBlobRouter } from './p2pBlobRouter.js';
+import { PeerResourceBudget, type PayingPeerChecker, type PeerResourcePolicy } from './peerResourceBudget.js';
 import { type FipsBlobRouteSource, type HashtreeWorkerP2PProvider } from './workerProvider.js';
 export { openBrowserAnnouncements } from './browserAnnouncements.js';
 interface BrowserHashtreeFipsProviderBaseOptions {
@@ -26,6 +27,12 @@ interface BrowserHashtreeFipsProviderBaseOptions {
     iceGatherTimeoutMs?: number;
     requestTimeoutMs?: number;
     getUploadLimitBytesPerSecond?: () => number | null;
+    /** Tiered per-peer background limits (enabled by default in browsers; pass false to disable). */
+    peerResourcePolicy?: boolean | PeerResourcePolicy;
+    /** Shared PeerResourceBudget instance (overrides peerResourcePolicy if supplied). */
+    peerResourceBudget?: PeerResourceBudget;
+    /** Identify paying/credited peers eligible for elevated upload/concurrency/forwarding budgets. */
+    isPayingPeer?: PayingPeerChecker;
     /** Authenticated capability routes or explicitly configured remote Hashtree peers. */
     providerRoutes?: FipsBlobRouteSource;
     /** HTL assigned to discovered WebRTC peers; defaults to 4 when using the built-in blob router. */
@@ -52,6 +59,7 @@ export interface BrowserHashtreeFipsProvider extends HashtreeWorkerP2PProvider {
     readonly node: FipsNode;
     readonly localPeerId: string;
     readonly router: P2PBlobRouter;
+    readonly peerResourceBudget: PeerResourceBudget;
     observePeerHint(peerId: string | undefined): void;
     listConnectedPeerIds(): string[];
     readonly webRtcTransport: WebRtcTransport;

@@ -1,4 +1,5 @@
 import { type Hash, type Store } from '@hashtree/core';
+import type { PeerResourceBudget } from './peerResourceBudget.js';
 export declare const DEFAULT_P2P_BLOB_HTL = 4;
 export interface P2PBlobRouterOptions {
     localStore: Store;
@@ -11,6 +12,8 @@ export interface P2PBlobRouterOptions {
     maxHtl?: number;
     /** Skip localStore.put() on local fetches when the caller already persists verified blobs. */
     skipLocalCacheWrite?: boolean;
+    /** Optional tiered per-peer resource budget for forwarding admission & queue priority. */
+    peerResourceBudget?: PeerResourceBudget;
 }
 /**
  * Adaptive, cycle-free P2P blob router for FIPS/WebRTC mesh delivery.
@@ -34,6 +37,7 @@ export declare class P2PBlobRouter {
     private readonly maxForwardConcurrency;
     private readonly maxHtl;
     private readonly skipLocalCacheWrite;
+    private readonly peerResourceBudget?;
     private readonly cache;
     private cacheBytes;
     private readonly peerScores;

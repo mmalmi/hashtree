@@ -1,5 +1,6 @@
 import { State } from '@fips/tcp';
 import { sha256 } from '@hashtree/core';
+import { bytesEqual } from './tcpBlobWire.js';
 export const TCP_BLOB_V2_VERSION = 2;
 const V2_CMD_GET = 1;
 const V2_CMD_CANCEL = 2;
@@ -48,15 +49,6 @@ function encodeV2ResponseHeader(type, flags, reqId, len) {
     view.setUint32(4, reqId >>> 0);
     view.setUint32(8, len >>> 0);
     return header;
-}
-function bytesEqual(left, right) {
-    if (left.byteLength !== right.byteLength)
-        return false;
-    for (let i = 0; i < left.byteLength; i += 1) {
-        if (left[i] !== right[i])
-            return false;
-    }
-    return true;
 }
 /** One persistent multiplexed v2 client connection to a single peer. */
 class V2ClientSession {
@@ -375,6 +367,7 @@ class V2ClientSession {
                 req.reject(mismatch);
                 return;
             }
+            this.host.recordVerifiedDownload?.(this.peerKey, data.byteLength);
             await this.host.cacheFetchedBlob(req.hash, data, req.signal);
             req.resolve(data);
         }
@@ -692,8 +685,23 @@ class V2ServerSession {
         }, Math.max(this.host.defaultTimeoutMs, 10_000));
         this.activeRequests.set(reqId, reqController);
         this.syncActiveState();
+        let permit = null;
         try {
-            const data = await this.host.serveBlob(hash, this.peerId, reqController.signal, htl);
+            if (this.host.acquireInboundPeer) {
+                permit = await this.host.acquireInboundPeer(this.peerId, reqController.signal);
+                if (reqController.signal.aborted || signal.aborted)
+                    return;
+                if (!permit) {
+                    this.enqueueJob({ reqId, kind: 'error' });
+                    return;
+                }
+            }
+            let effectiveHtl = htl;
+            if (permit && !permit.allowForwarding && effectiveHtl > 0) {
+                effectiveHtl = 0;
+                this.host.noteForwardingClamped?.();
+            }
+            const data = await this.host.serveBlob(hash, this.peerId, reqController.signal, effectiveHtl);
             if (reqController.signal.aborted || signal.aborted)
                 return;
             if (data === null) {
@@ -714,6 +722,7 @@ class V2ServerSession {
             }
         }
         finally {
+            permit?.release();
             clearTimeout(reqTimeout);
             signal.removeEventListener('abort', onSessionAbort);
             this.activeRequests.delete(reqId);

@@ -1,4 +1,5 @@
 import { fromHex, toHex, type Hash, type Store } from '@hashtree/core';
+import type { PeerResourceBudget } from './peerResourceBudget.js';
 
 export const DEFAULT_P2P_BLOB_HTL = 4;
 const DEFAULT_CACHE_MAX_BYTES = 16 * 1024 * 1024;
@@ -42,6 +43,8 @@ export interface P2PBlobRouterOptions {
   maxHtl?: number;
   /** Skip localStore.put() on local fetches when the caller already persists verified blobs. */
   skipLocalCacheWrite?: boolean;
+  /** Optional tiered per-peer resource budget for forwarding admission & queue priority. */
+  peerResourceBudget?: PeerResourceBudget;
 }
 
 /**
@@ -66,13 +69,14 @@ export class P2PBlobRouter {
   private readonly maxForwardConcurrency: number;
   private readonly maxHtl: number;
   private readonly skipLocalCacheWrite: boolean;
+  private readonly peerResourceBudget?: PeerResourceBudget;
 
   private readonly cache = new Map<string, Uint8Array>();
   private cacheBytes = 0;
   private readonly peerScores = new Map<string, PeerScore>();
   private readonly forwardPeers = new Map<string, number>();
   private readonly inFlight = new Map<string, InFlightFetch>();
-  private readonly forwardWaiters: Array<() => void> = [];
+  private readonly forwardWaiters: Array<{ priority: number; wake: () => void; evict: () => void }> = [];
   private latestHintPeer: string | null = null;
   private latestHintAt = 0;
   private hintConsecutiveMisses = 0;
@@ -90,6 +94,7 @@ export class P2PBlobRouter {
     this.maxForwardConcurrency = options.maxForwardConcurrency ?? DEFAULT_MAX_FORWARD_CONCURRENCY;
     this.maxHtl = options.maxHtl ?? DEFAULT_P2P_BLOB_HTL;
     this.skipLocalCacheWrite = options.skipLocalCacheWrite === true;
+    this.peerResourceBudget = options.peerResourceBudget;
 
     this.cachedStore = {
       put: async (hash, data) => {
@@ -186,7 +191,12 @@ export class P2PBlobRouter {
       return null;
     }
 
-    const acquired = await this.acquireForwardSlot(signal);
+    if (this.peerResourceBudget?.enabled && !this.peerResourceBudget.allowForwardingForPeer(caller)) {
+      this.peerResourceBudget.noteForwardingClamped();
+      return null;
+    }
+
+    const acquired = await this.acquireForwardSlot(signal, caller);
     if (!acquired || signal.aborted || this.closed) {
       return null;
     }
@@ -211,7 +221,7 @@ export class P2PBlobRouter {
       if (!entry.abort.signal.aborted) entry.abort.abort(reason);
     }
     while (this.forwardWaiters.length > 0) {
-      this.forwardWaiters.shift()?.();
+      this.forwardWaiters.shift()?.evict();
     }
     this.cache.clear();
     this.cacheBytes = 0;
@@ -222,38 +232,57 @@ export class P2PBlobRouter {
     this.hintConsecutiveMisses = 0;
   }
 
-  private acquireForwardSlot(signal: AbortSignal): Promise<boolean> {
+  private acquireForwardSlot(signal: AbortSignal, callerPeerId?: string): Promise<boolean> {
     if (this.closed || signal.aborted) return Promise.resolve(false);
     if (this.activeForwards < this.maxForwardConcurrency) {
       this.activeForwards += 1;
       return Promise.resolve(true);
     }
+    const priority = callerPeerId ? (this.peerResourceBudget?.priorityForPeer(callerPeerId) ?? 0) : 0;
     if (this.forwardWaiters.length >= MAX_QUEUED_FORWARDS) {
-      return Promise.resolve(false);
+      // Allow a higher-tier peer (helpful/paying) to preempt the tail lower-tier waiter.
+      const tail = this.forwardWaiters[this.forwardWaiters.length - 1];
+      if (!tail || priority <= tail.priority) {
+        return Promise.resolve(false);
+      }
+      this.forwardWaiters.pop()?.evict();
     }
     return new Promise<boolean>((resolve) => {
       let settled = false;
-      const onAbort = () => {
-        if (settled) return;
-        settled = true;
-        const idx = this.forwardWaiters.indexOf(wake);
-        if (idx >= 0) this.forwardWaiters.splice(idx, 1);
-        resolve(false);
-      };
-      const wake = () => {
+      const evict = () => {
         if (settled) return;
         settled = true;
         signal.removeEventListener('abort', onAbort);
-        if (this.closed || signal.aborted) {
-          this.drainForwardWaiters();
-          resolve(false);
-          return;
-        }
-        this.activeForwards += 1;
-        resolve(true);
+        resolve(false);
+      };
+      const waiter = {
+        priority,
+        evict,
+        wake: () => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          if (this.closed || signal.aborted) {
+            this.drainForwardWaiters();
+            resolve(false);
+            return;
+          }
+          this.activeForwards += 1;
+          resolve(true);
+        },
+      };
+      const onAbort = () => {
+        if (settled) return;
+        const idx = this.forwardWaiters.indexOf(waiter);
+        if (idx >= 0) this.forwardWaiters.splice(idx, 1);
+        evict();
       };
       signal.addEventListener('abort', onAbort, { once: true });
-      this.forwardWaiters.push(wake);
+      let insertAt = this.forwardWaiters.length;
+      while (insertAt > 0 && this.forwardWaiters[insertAt - 1]!.priority < priority) {
+        insertAt -= 1;
+      }
+      this.forwardWaiters.splice(insertAt, 0, waiter);
     });
   }
 
@@ -265,7 +294,7 @@ export class P2PBlobRouter {
   private drainForwardWaiters(): void {
     while (!this.closed && this.activeForwards < this.maxForwardConcurrency && this.forwardWaiters.length > 0) {
       const next = this.forwardWaiters.shift();
-      next?.();
+      next?.wake();
     }
   }
 

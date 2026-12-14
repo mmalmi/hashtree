@@ -32,6 +32,7 @@ export class P2PBlobRouter {
     maxForwardConcurrency;
     maxHtl;
     skipLocalCacheWrite;
+    peerResourceBudget;
     cache = new Map();
     cacheBytes = 0;
     peerScores = new Map();
@@ -53,6 +54,7 @@ export class P2PBlobRouter {
         this.maxForwardConcurrency = options.maxForwardConcurrency ?? DEFAULT_MAX_FORWARD_CONCURRENCY;
         this.maxHtl = options.maxHtl ?? DEFAULT_P2P_BLOB_HTL;
         this.skipLocalCacheWrite = options.skipLocalCacheWrite === true;
+        this.peerResourceBudget = options.peerResourceBudget;
         this.cachedStore = {
             put: async (hash, data) => {
                 const key = toHex(hash);
@@ -131,7 +133,11 @@ export class P2PBlobRouter {
         if (incomingHtl <= 0 || signal.aborted || this.closed) {
             return null;
         }
-        const acquired = await this.acquireForwardSlot(signal);
+        if (this.peerResourceBudget?.enabled && !this.peerResourceBudget.allowForwardingForPeer(caller)) {
+            this.peerResourceBudget.noteForwardingClamped();
+            return null;
+        }
+        const acquired = await this.acquireForwardSlot(signal, caller);
         if (!acquired || signal.aborted || this.closed) {
             return null;
         }
@@ -158,7 +164,7 @@ export class P2PBlobRouter {
                 entry.abort.abort(reason);
         }
         while (this.forwardWaiters.length > 0) {
-            this.forwardWaiters.shift()?.();
+            this.forwardWaiters.shift()?.evict();
         }
         this.cache.clear();
         this.cacheBytes = 0;
@@ -168,42 +174,62 @@ export class P2PBlobRouter {
         this.latestHintPeer = null;
         this.hintConsecutiveMisses = 0;
     }
-    acquireForwardSlot(signal) {
+    acquireForwardSlot(signal, callerPeerId) {
         if (this.closed || signal.aborted)
             return Promise.resolve(false);
         if (this.activeForwards < this.maxForwardConcurrency) {
             this.activeForwards += 1;
             return Promise.resolve(true);
         }
+        const priority = callerPeerId ? (this.peerResourceBudget?.priorityForPeer(callerPeerId) ?? 0) : 0;
         if (this.forwardWaiters.length >= MAX_QUEUED_FORWARDS) {
-            return Promise.resolve(false);
+            // Allow a higher-tier peer (helpful/paying) to preempt the tail lower-tier waiter.
+            const tail = this.forwardWaiters[this.forwardWaiters.length - 1];
+            if (!tail || priority <= tail.priority) {
+                return Promise.resolve(false);
+            }
+            this.forwardWaiters.pop()?.evict();
         }
         return new Promise((resolve) => {
             let settled = false;
-            const onAbort = () => {
-                if (settled)
-                    return;
-                settled = true;
-                const idx = this.forwardWaiters.indexOf(wake);
-                if (idx >= 0)
-                    this.forwardWaiters.splice(idx, 1);
-                resolve(false);
-            };
-            const wake = () => {
+            const evict = () => {
                 if (settled)
                     return;
                 settled = true;
                 signal.removeEventListener('abort', onAbort);
-                if (this.closed || signal.aborted) {
-                    this.drainForwardWaiters();
-                    resolve(false);
+                resolve(false);
+            };
+            const waiter = {
+                priority,
+                evict,
+                wake: () => {
+                    if (settled)
+                        return;
+                    settled = true;
+                    signal.removeEventListener('abort', onAbort);
+                    if (this.closed || signal.aborted) {
+                        this.drainForwardWaiters();
+                        resolve(false);
+                        return;
+                    }
+                    this.activeForwards += 1;
+                    resolve(true);
+                },
+            };
+            const onAbort = () => {
+                if (settled)
                     return;
-                }
-                this.activeForwards += 1;
-                resolve(true);
+                const idx = this.forwardWaiters.indexOf(waiter);
+                if (idx >= 0)
+                    this.forwardWaiters.splice(idx, 1);
+                evict();
             };
             signal.addEventListener('abort', onAbort, { once: true });
-            this.forwardWaiters.push(wake);
+            let insertAt = this.forwardWaiters.length;
+            while (insertAt > 0 && this.forwardWaiters[insertAt - 1].priority < priority) {
+                insertAt -= 1;
+            }
+            this.forwardWaiters.splice(insertAt, 0, waiter);
         });
     }
     releaseForwardSlot() {
@@ -213,7 +239,7 @@ export class P2PBlobRouter {
     drainForwardWaiters() {
         while (!this.closed && this.activeForwards < this.maxForwardConcurrency && this.forwardWaiters.length > 0) {
             const next = this.forwardWaiters.shift();
-            next?.();
+            next?.wake();
         }
     }
     getCached(key) {

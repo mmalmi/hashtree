@@ -1,5 +1,6 @@
 import { fromHex, type Hash, type Store } from '@hashtree/core';
 import type { FipsDatagramEndpoint } from '@fips/tcp';
+import type { PayingPeerChecker, PeerResourceBudget, PeerResourcePolicy } from './peerResourceBudget.js';
 import {
   TCP_BLOB_DEFAULT_HTL,
   TCP_BLOB_MAX_HTL,
@@ -42,6 +43,9 @@ export interface FipsWorkerP2PProviderOptions {
   serveBlob?: (hash: Hash, peerId: string, signal: AbortSignal, htl: number) => Promise<Uint8Array | null>;
   requestTimeoutMs?: number;
   getUploadLimitBytesPerSecond?: () => number | null;
+  peerResourcePolicy?: boolean | PeerResourcePolicy;
+  peerResourceBudget?: PeerResourceBudget;
+  isPayingPeer?: PayingPeerChecker;
   /** Authenticated capability routes or explicitly configured Hashtree peers. */
   providerRoutes?: FipsBlobRouteSource;
   /** Authenticated adjacent identities to probe before admitting as blob providers. */
@@ -81,6 +85,9 @@ export class FipsWorkerP2PProvider implements HashtreeWorkerP2PProvider {
       localStore: options.localStore,
       serveBlob: options.serveBlob,
       getUploadLimitBytesPerSecond: options.getUploadLimitBytesPerSecond,
+      peerResourcePolicy: options.peerResourcePolicy,
+      peerResourceBudget: options.peerResourceBudget,
+      isPayingPeer: options.isPayingPeer,
       timeoutMs: options.requestTimeoutMs,
       allowIncomingPeer: options.allowIncomingPeer,
       skipLocalLookup: options.skipLocalLookup,

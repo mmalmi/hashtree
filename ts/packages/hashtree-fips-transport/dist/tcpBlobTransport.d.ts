@@ -1,11 +1,8 @@
+import { PeerResourceBudget, type PayingPeerChecker, type PeerResourcePolicy } from './peerResourceBudget.js';
 import { type FipsDatagramEndpoint } from '@fips/tcp';
 import { type Hash, type Store } from '@hashtree/core';
-export declare const TCP_BLOB_SERVICE_PORT = 39018;
-export declare const TCP_BLOB_MAGIC = 72;
-export declare const TCP_BLOB_VERSION = 1;
-export declare const TCP_BLOB_DEFAULT_HTL = 10;
-export declare const TCP_BLOB_MAX_HTL = 10;
-export declare const TCP_BLOB_MAX_BYTES: number;
+import { decodeTcpBlobRequest, decodeTcpBlobResponseHeader, encodeTcpBlobRequest, encodeTcpBlobResponseHeader, TCP_BLOB_DEFAULT_HTL, TCP_BLOB_MAGIC, TCP_BLOB_MAX_BYTES, TCP_BLOB_MAX_HTL, TCP_BLOB_SERVICE_PORT, TCP_BLOB_VERSION, type TcpBlobResponseHeader } from './tcpBlobWire.js';
+export { decodeTcpBlobRequest, decodeTcpBlobResponseHeader, encodeTcpBlobRequest, encodeTcpBlobResponseHeader, TCP_BLOB_DEFAULT_HTL, TCP_BLOB_MAGIC, TCP_BLOB_MAX_BYTES, TCP_BLOB_MAX_HTL, TCP_BLOB_SERVICE_PORT, TCP_BLOB_VERSION, type TcpBlobResponseHeader, };
 export declare class PeerBlobHashMismatch extends Error {
     constructor();
 }
@@ -18,6 +15,12 @@ export interface TcpBlobTransportOptions {
     timeoutMs?: number;
     /** Global inbound response bandwidth; null or zero leaves uploads unlimited. */
     getUploadLimitBytesPerSecond?: () => number | null;
+    /** Tiered per-peer background limits (baseline vs mutually helpful vs paying peers). */
+    peerResourcePolicy?: boolean | PeerResourcePolicy;
+    /** Shared PeerResourceBudget instance (overrides peerResourcePolicy if supplied). */
+    peerResourceBudget?: PeerResourceBudget;
+    /** Identify paying/credited peers eligible for elevated upload/concurrency/forwarding budgets. */
+    isPayingPeer?: PayingPeerChecker;
     /** Authorize the authenticated FIPS identity before serving a blob request. */
     allowIncomingPeer?: (peerId: string) => boolean | Promise<boolean>;
     /** Skip localStore.get() on outgoing get() when the caller already checked local cache. */
@@ -46,6 +49,7 @@ export declare class TcpBlobTransport {
     private readonly serving;
     private readonly corruptPeers;
     private readonly uploadRateLimiter;
+    readonly peerResourceBudget: PeerResourceBudget;
     private readonly v2Pool;
     constructor(options: TcpBlobTransportOptions);
     get(hash: Hash, peerIds: readonly string[], htl?: number, signal?: AbortSignal): Promise<Uint8Array | null>;
@@ -71,18 +75,8 @@ export declare class TcpBlobTransport {
     private verifiedGet;
     private waitForPeerActivity;
     private waitEstablished;
+    private reserveUploadChunk;
     private writeAll;
     private readExact;
 }
-export declare function encodeTcpBlobRequest(hash: Uint8Array, htl?: number): Uint8Array;
-export declare function decodeTcpBlobRequest(request: Uint8Array): {
-    hash: Hash;
-    htl: number;
-};
-export declare function encodeTcpBlobResponseHeader(found: boolean, size: number): Uint8Array;
-export interface TcpBlobResponseHeader {
-    found: boolean;
-    size: number;
-}
-export declare function decodeTcpBlobResponseHeader(header: Uint8Array): TcpBlobResponseHeader;
 //# sourceMappingURL=tcpBlobTransport.d.ts.map

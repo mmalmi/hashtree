@@ -1,5 +1,6 @@
 import { type Hash, type Store } from '@hashtree/core';
 import type { FipsDatagramEndpoint } from '@fips/tcp';
+import type { PayingPeerChecker, PeerResourceBudget, PeerResourcePolicy } from './peerResourceBudget.js';
 import { TcpBlobTransport } from './tcpBlobTransport.js';
 export declare const HASHTREE_BLOB_CAPABILITY = "hashtree.blob/1";
 export interface FipsBlobRoute {
@@ -28,6 +29,9 @@ export interface FipsWorkerP2PProviderOptions {
     serveBlob?: (hash: Hash, peerId: string, signal: AbortSignal, htl: number) => Promise<Uint8Array | null>;
     requestTimeoutMs?: number;
     getUploadLimitBytesPerSecond?: () => number | null;
+    peerResourcePolicy?: boolean | PeerResourcePolicy;
+    peerResourceBudget?: PeerResourceBudget;
+    isPayingPeer?: PayingPeerChecker;
     /** Authenticated capability routes or explicitly configured Hashtree peers. */
     providerRoutes?: FipsBlobRouteSource;
     /** Authenticated adjacent identities to probe before admitting as blob providers. */

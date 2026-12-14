@@ -7,4 +7,17 @@ export {
   P2PBlobRouter,
   type P2PBlobRouterOptions,
 } from './p2pBlobRouter.js';
+export {
+  DEFAULT_BROWSER_PEER_RESOURCE_POLICY,
+  PeerResourceBudget,
+  resolvePeerResourcePolicy,
+  type InboundPeerPermit,
+  type PayingPeerChecker,
+  type PeerResourceBudgetOptions,
+  type PeerResourceBudgetSnapshot,
+  type PeerResourcePolicy,
+  type PeerResourceTier,
+  type PeerUploadReservation,
+  type ResolvedPeerResourcePolicy,
+} from './peerResourceBudget.js';
 export { TcpBlobTransport, type TcpBlobTransportOptions } from './tcpBlobTransport.js';

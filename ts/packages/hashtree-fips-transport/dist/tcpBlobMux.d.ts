@@ -1,5 +1,6 @@
 import { type ConnectionId, type FipsTcpEndpoint } from '@fips/tcp';
 import { type Hash } from '@hashtree/core';
+import type { InboundPeerPermit } from './peerResourceBudget.js';
 export declare const TCP_BLOB_V2_VERSION = 2;
 export declare const V2_MAX_CHUNK_BYTES: number;
 export declare class V2UnsupportedError extends Error {
@@ -20,6 +21,9 @@ export interface TcpBlobIoHost {
     writeAll(connection: ConnectionId, data: Uint8Array, deadline: number, response?: boolean, signal?: AbortSignal, peerKey?: string, idleTimeoutMs?: number): Promise<void>;
     readExact(connection: ConnectionId, size: number, deadline: number, signal?: AbortSignal, peerKey?: string, idleTimeoutMs?: number): Promise<Uint8Array>;
     serveBlob(hash: Hash, peerId: string, signal: AbortSignal, htl: number): Promise<Uint8Array | null>;
+    acquireInboundPeer?(peerId: string, signal?: AbortSignal): Promise<InboundPeerPermit | null>;
+    noteForwardingClamped?(): void;
+    recordVerifiedDownload?(peerKey: string, bytes: number): void;
     cacheFetchedBlob(hash: Hash, data: Uint8Array, signal?: AbortSignal): Promise<void>;
     normalizePeerKey(peer: string): string;
 }
