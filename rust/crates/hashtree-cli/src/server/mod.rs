@@ -2,6 +2,7 @@ mod auth;
 mod blob_read;
 pub(crate) use blob_read::run_blob_read;
 pub mod blossom;
+mod frame_policy;
 mod handlers;
 mod inflight;
 mod ingest_filter;
@@ -2194,6 +2195,165 @@ mod tests {
             b"fips event provider site"
         );
         assert_eq!(provider.queries.load(Ordering::Relaxed), 1);
+        handle.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn iris_frame_policy_enforces_same_publisher_port_and_denies_root() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let store = Arc::new(HashtreeStore::new(temp_dir.path().join("db"))?);
+        let tree = HashTree::new(HashTreeConfig::new(store.store_arc()).public());
+
+        let (index_cid, _) = tree.put(b"<!doctype html><title>Wallet</title>").await?;
+        let (bridge_cid, _) = tree.put(b"<!doctype html><title>Bridge</title>").await?;
+        let (embed_cid, _) = tree.put(b"<!doctype html><title>Embed</title>").await?;
+        let (asset_cid, _) = tree.put(b"console.log('bridge');").await?;
+        let (policy_cid, _) = tree
+            .put(
+                br#"{
+                  "version": 1,
+                  "default": "none",
+                  "paths": {
+                    "/bridge.html": { "samePublisherApps": ["torrents", "social"] },
+                    "/embed.html": { "samePublisherApps": ["torrents"] }
+                  }
+                }"#,
+            )
+            .await?;
+        let assets_dir = tree
+            .put_directory(vec![
+                DirEntry::from_cid("bridge.js", &asset_cid).with_link_type(LinkType::File)
+            ])
+            .await?;
+        let root_cid = tree
+            .put_directory(vec![
+                DirEntry::from_cid("index.html", &index_cid).with_link_type(LinkType::File),
+                DirEntry::from_cid("bridge.html", &bridge_cid).with_link_type(LinkType::File),
+                DirEntry::from_cid("embed.html", &embed_cid).with_link_type(LinkType::File),
+                DirEntry::from_cid("iris-frame-policy.json", &policy_cid)
+                    .with_link_type(LinkType::File),
+                DirEntry::from_cid("assets", &assets_dir).with_link_type(LinkType::Dir),
+            ])
+            .await?;
+
+        let nhash = nhash_encode(&root_cid.hash)?;
+        let npub = Keys::generate().public_key().to_bech32()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = HashtreeServer::new(Arc::clone(&store), "127.0.0.1:0".to_string())
+            .with_public_plaintext_reads(true)
+            .with_cached_tree_roots(vec![(format!("{npub}/wallet"), root_cid)]);
+        let handle =
+            tokio::spawn(async move { server.run_with_listener(listener).await.map(|_| ()) });
+
+        let client = reqwest::Client::new();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let wallet_host = format!("wallet.{npub}.iris.localhost:{port}");
+
+        // Root / and /index.html deny framing completely.
+        for path in ["/", "/index.html"] {
+            let res = client
+                .get(format!("{base_url}{path}"))
+                .header("Host", &wallet_host)
+                .header("Accept", "text/html")
+                .send()
+                .await?;
+            assert_eq!(res.status(), reqwest::StatusCode::OK);
+            assert_eq!(
+                res.headers()
+                    .get("content-security-policy")
+                    .and_then(|v| v.to_str().ok()),
+                Some("frame-ancestors 'none'")
+            );
+            assert_eq!(
+                res.headers()
+                    .get("x-frame-options")
+                    .and_then(|v| v.to_str().ok()),
+                Some("DENY")
+            );
+            assert_eq!(
+                res.headers()
+                    .get("cross-origin-opener-policy")
+                    .and_then(|v| v.to_str().ok()),
+                Some("same-origin")
+            );
+        }
+
+        // /bridge.html allows exact same publisher + exact port whitelisted apps only.
+        let bridge_res = client
+            .get(format!("{base_url}/bridge.html"))
+            .header("Host", &wallet_host)
+            .send()
+            .await?;
+        assert_eq!(bridge_res.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            bridge_res
+                .headers()
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some(
+                format!(
+                    "frame-ancestors http://torrents.{npub}.iris.localhost:{port} http://social.{npub}.iris.localhost:{port}"
+                )
+                .as_str()
+            )
+        );
+        assert!(bridge_res.headers().get("x-frame-options").is_none());
+        assert_eq!(
+            bridge_res
+                .headers()
+                .get("cross-origin-resource-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("cross-origin")
+        );
+
+        // /embed.html allows its configured subset.
+        let embed_res = client
+            .get(format!("{base_url}/embed.html"))
+            .header("Host", &wallet_host)
+            .send()
+            .await?;
+        assert_eq!(embed_res.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            embed_res
+                .headers()
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("frame-ancestors http://torrents.{npub}.iris.localhost:{port}").as_str())
+        );
+
+        // Non-HTML JS assets do not receive frame-ancestors overrides.
+        let asset_res = client
+            .get(format!("{base_url}/assets/bridge.js"))
+            .header("Host", &wallet_host)
+            .send()
+            .await?;
+        assert_eq!(asset_res.status(), reqwest::StatusCode::OK);
+        assert!(asset_res.headers().get("content-security-policy").is_none());
+
+        // Immutable nhash host has no publisher npub -> fails closed to frame-ancestors 'none'.
+        let imm_res = client
+            .get(format!("{base_url}/bridge.html"))
+            .header("Host", format!("{nhash}.iris.localhost:{port}"))
+            .send()
+            .await?;
+        assert_eq!(imm_res.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            imm_res
+                .headers()
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("frame-ancestors 'none'")
+        );
+        assert_eq!(
+            imm_res
+                .headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+
         handle.abort();
         Ok(())
     }

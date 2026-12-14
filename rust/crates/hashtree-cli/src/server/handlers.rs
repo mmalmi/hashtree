@@ -1,4 +1,9 @@
 use super::auth::AppState;
+use super::frame_policy::{
+    apply_frame_policy_headers, is_html_document_response, parse_virtual_iris_localhost_host,
+    resolve_frame_policy, ResolvedFramePolicy, VirtualIrisLocalhostHost,
+    IRIS_FRAME_POLICY_FILENAME, MAX_IRIS_FRAME_POLICY_BYTES,
+};
 use super::local_access::is_direct_loopback;
 use super::mime::get_mime_type;
 use super::nostr_query::query_events_for_local_request;
@@ -1023,7 +1028,11 @@ async fn serve_tree_root_response(state: &AppState, request: TreeRootRequest) ->
     if is_dir {
         match resolve_directory_target(state, &tree, &cid, effective_path.clone()).await {
             Ok(Some(DirectoryTarget::File { cid: entry, path })) => {
-                return serve_cid_with_range(
+                let virtual_host = headers
+                    .get(header::HOST)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(parse_virtual_iris_localhost_host);
+                let mut response = serve_cid_with_range(
                     state,
                     CidRangeRequest {
                         cid: &entry,
@@ -1033,6 +1042,23 @@ async fn serve_tree_root_response(state: &AppState, request: TreeRootRequest) ->
                     },
                 )
                 .await;
+                if let Some(virtual_host) = virtual_host {
+                    if (response.status().is_success()
+                        || response.status() == StatusCode::NOT_MODIFIED)
+                        && is_html_document_response(response.headers(), &path)
+                    {
+                        apply_tree_frame_policy_if_present(
+                            state,
+                            &tree,
+                            &cid,
+                            &path,
+                            &virtual_host,
+                            response.headers_mut(),
+                        )
+                        .await;
+                    }
+                }
+                return response;
             }
             Ok(Some(DirectoryTarget::DirectoryListing { cid: listing_cid })) => {
                 return list_directory_json(
@@ -1076,6 +1102,41 @@ async fn serve_tree_root_response(state: &AppState, request: TreeRootRequest) ->
         },
     )
     .await
+}
+
+async fn apply_tree_frame_policy_if_present<S: Store>(
+    state: &AppState,
+    tree: &HashTree<S>,
+    root_cid: &Cid,
+    served_path: &str,
+    virtual_host: &VirtualIrisLocalhostHost,
+    response_headers: &mut axum::http::HeaderMap,
+) {
+    let Ok(Some(DirectoryTarget::File {
+        cid: policy_cid, ..
+    })) = resolve_directory_target(
+        state,
+        tree,
+        root_cid,
+        Some(IRIS_FRAME_POLICY_FILENAME.to_string()),
+    )
+    .await
+    else {
+        return;
+    };
+    let resolved = match read_file_range_cid_with_fetch(
+        state,
+        tree,
+        &policy_cid,
+        0,
+        Some((MAX_IRIS_FRAME_POLICY_BYTES + 1) as u64),
+    )
+    .await
+    {
+        Ok(Some(bytes)) => resolve_frame_policy(&bytes, served_path, virtual_host),
+        _ => ResolvedFramePolicy::Deny,
+    };
+    apply_frame_policy_headers(response_headers, &resolved);
 }
 
 async fn htree_npub_impl(state: &AppState, request: MutableTreeRequest) -> Response<Body> {
