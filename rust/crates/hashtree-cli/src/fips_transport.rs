@@ -656,6 +656,8 @@ fn normalized_discovery_scope(scope: &str) -> String {
 mod tests {
     mod local_discovery;
     mod public_provider;
+    #[cfg(feature = "fips-webrtc")]
+    mod webrtc_multihop;
 
     use super::*;
     use hashtree_core::Store;

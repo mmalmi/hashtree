@@ -225,8 +225,7 @@ fn fips_endpoint_config_with_local_rendezvous(
     config.node.discovery.lan.scope = options
         .enable_lan_discovery
         .then(|| discovery_scope.to_string());
-    let external_discovery =
-        options.enable_udp || options.enable_webrtc || !options.relays.is_empty();
+    let external_discovery = options.enable_udp || !options.relays.is_empty();
     config.node.discovery.nostr.enabled = external_discovery;
     config.node.discovery.nostr.advertise = external_discovery;
     config.node.discovery.nostr.policy = if options.open_discovery_max_pending == 0 {
@@ -297,7 +296,7 @@ fn fips_endpoint_config_with_local_rendezvous(
     #[cfg(feature = "webrtc-endpoint")]
     if options.enable_webrtc {
         config.transports.webrtc = TransportInstances::Single(fips_core::WebRtcConfig {
-            advertise_on_nostr: Some(true),
+            advertise_on_nostr: Some(external_discovery),
             auto_connect: Some(options.webrtc_auto_connect),
             accept_connections: Some(true),
             max_connections: Some(options.webrtc_max_connections.max(1)),
@@ -406,5 +405,26 @@ mod tests {
             .expect("configured WebSocket transport")
             .1;
         assert_eq!(websocket.seed_urls, vec!["wss://seed.example/fips"]);
+    }
+
+    #[test]
+    fn relay_free_udp_free_webrtc_endpoint_disables_nostr_nat_discovery() {
+        let mut options = FipsEndpointOptions::new(
+            "nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqd3c4k5",
+        );
+        options.relays.clear();
+        options.enable_udp = false;
+        options.enable_webrtc = true;
+        options.enable_lan_discovery = false;
+        options.websocket = Some(WebSocketConfig {
+            seed_urls: vec!["ws://127.0.0.1:12345/fips".to_string()],
+            ..Default::default()
+        });
+
+        let config =
+            fips_endpoint_config_with_local_rendezvous(options, DEFAULT_FIPS_DISCOVERY_SCOPE, None);
+
+        assert!(!config.node.discovery.nostr.enabled);
+        assert!(!config.node.discovery.nostr.advertise);
     }
 }

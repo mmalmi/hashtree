@@ -72,6 +72,15 @@ pub(super) async fn resolve_root_offline(
     link_key: Option<hashtree_core::ObjectKey>,
 ) -> Option<ResolvedRoot> {
     let cache_key = tree_root_cache_key(pubkey, treename, link_key);
+    if state.nostr_event_transport == Some(crate::config::NostrEventTransport::FipsLocalOnly) {
+        if let Some(resolved) =
+            resolve_root_without_cache(state, pubkey, treename, link_key).await
+        {
+            return Some(resolved);
+        }
+        return get_cached_tree_root(state, &cache_key)
+            .map(|cached| resolved_cached_tree_root(cached, link_key, "cache"));
+    }
     if let Some(cached) = get_cached_tree_root(state, &cache_key) {
         return Some(resolved_cached_tree_root(cached, link_key, "cache"));
     }
