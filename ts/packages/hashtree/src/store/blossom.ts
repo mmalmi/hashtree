@@ -5,7 +5,16 @@
 
 import { StoreWithMeta, Hash, toHex, hashEquals } from '../types.js';
 import { sha256 } from '../hash.js';
-import { markVerifiedBlobData } from '../blob-route.js';
+import {
+  BLOB_MAX_BYTES,
+  BLOB_NO_RESULT,
+  blobData,
+  markVerifiedBlobData,
+  type BlobReply,
+  type BlobRequest,
+  type BlobRoute,
+  type BlobRouteContext,
+} from '../blob-route.js';
 
 /**
  * Blossom server configuration
@@ -170,7 +179,11 @@ function cancelResponseBody(response: Response): void {
   void response.body?.cancel?.().catch(() => {});
 }
 
-async function readResponseBytesBounded(response: Response, maxBytes: number): Promise<Uint8Array> {
+async function readResponseBytesBounded(
+  response: Response,
+  maxBytes: number,
+  onChunk?: (bytes: number) => void,
+): Promise<Uint8Array> {
   const headerLength = response.headers?.get?.('content-length');
   let expectedLength = -1;
   if (headerLength !== null && headerLength !== undefined && headerLength !== '') {
@@ -201,6 +214,7 @@ async function readResponseBytesBounded(response: Response, maxBytes: number): P
           await reader.cancel().catch(() => {});
           throw new Error(`Blossom response exceeds maximum size of ${maxBytes} bytes`);
         }
+        onChunk?.(value.byteLength);
         if (firstChunk === null && buffer === null && chunks === null) {
           firstChunk = value;
         } else if (buffer !== null) {
@@ -249,6 +263,9 @@ async function readResponseBytesBounded(response: Response, maxBytes: number): P
   const bytes = new Uint8Array(await response.arrayBuffer());
   if (bytes.length > maxBytes) {
     throw new Error(`Blossom response exceeds maximum size of ${maxBytes} bytes`);
+  }
+  if (bytes.byteLength > 0) {
+    onChunk?.(bytes.byteLength);
   }
   return bytes;
 }
@@ -1550,5 +1567,232 @@ export class BlossomStore implements StoreWithMeta {
 
     cancelResponseBody(response);
     return true;
+  }
+}
+
+export interface BlossomBlobRouteOptions {
+  /** Optional stable route ID (defaults to `blossom:${normalizedUrl}`). */
+  id?: string;
+  /** Optional route group ID (defaults to `'blossom'`). */
+  groupId?: string;
+  /** Optional fallback tier (defaults to 0). */
+  tier?: number;
+  /** Path suffixes to try in order on HTTP 404 (defaults to `['.bin', '']`). */
+  suffixes?: readonly string[];
+  /** Optional per-request timeout cap in milliseconds. */
+  timeoutMs?: number;
+  /** Retry an HTTP 404 once with `cache: 'reload'` to bypass stale negative caches. */
+  retry404Reload?: boolean;
+  /** Fetch redirect policy (defaults to `'error'`). */
+  redirect?: RequestRedirect;
+  /** Fetch referrer policy (defaults to `'no-referrer'`). */
+  referrerPolicy?: ReferrerPolicy;
+  /** Optional custom fetch implementation (defaults to `globalThis.fetch`). */
+  fetch?: typeof fetch;
+  /** Optional logger callback for read outcomes. */
+  logger?: BlossomLogger;
+}
+
+function normalizeBlossomServerUrl(serverUrl: string): string {
+  const trimmed = serverUrl.trim().replace(/\/+$/, '');
+  if (!trimmed) {
+    throw new Error('Blossom server URL must not be empty');
+  }
+  const parsed = new URL(trimmed);
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error(`Unsupported Blossom server protocol: ${parsed.protocol}`);
+  }
+  return parsed.toString().replace(/\/+$/, '');
+}
+
+/**
+ * Single-server Blossom read route for use directly inside `BlobRouter`.
+ * Enforces streaming byte bounds, hardened fetch defaults, 404 suffix fallback,
+ * and one-shot SHA-256 verification before handing bytes to the router.
+ */
+export class BlossomBlobRoute implements BlobRoute {
+  readonly id: string;
+  readonly groupId: string;
+  readonly tier: number;
+  readonly serverUrl: string;
+  private readonly suffixes: readonly string[];
+  private readonly timeoutMs?: number;
+  private readonly retry404Reload: boolean;
+  private readonly redirect: RequestRedirect;
+  private readonly referrerPolicy: ReferrerPolicy;
+  private readonly fetchImpl?: typeof fetch;
+  private readonly logger?: BlossomLogger;
+
+  constructor(serverUrl: string, options: BlossomBlobRouteOptions = {}) {
+    this.serverUrl = normalizeBlossomServerUrl(serverUrl);
+    this.id = options.id ?? `blossom:${this.serverUrl}`;
+    if (!this.id) throw new Error('Blob route identity must not be empty');
+    this.groupId = options.groupId ?? 'blossom';
+    this.tier = options.tier ?? 0;
+    if (!Number.isSafeInteger(this.tier) || this.tier < 0) {
+      throw new RangeError('Blob route tier must be a non-negative integer');
+    }
+    const suffixes = options.suffixes ?? ['.bin', ''];
+    if (suffixes.length === 0) {
+      throw new RangeError('BlossomBlobRoute suffixes must not be empty');
+    }
+    this.suffixes = [...suffixes];
+    if (options.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs < 1)) {
+      throw new RangeError('BlossomBlobRoute timeoutMs must be at least 1ms');
+    }
+    this.timeoutMs = options.timeoutMs;
+    this.retry404Reload = options.retry404Reload === true;
+    this.redirect = options.redirect ?? 'error';
+    this.referrerPolicy = options.referrerPolicy ?? 'no-referrer';
+    this.fetchImpl = options.fetch;
+    this.logger = options.logger;
+  }
+
+  async read(request: BlobRequest, context?: BlobRouteContext): Promise<BlobReply> {
+    const hashHex = toValidatedHashHex(request.hash);
+    const outerSignal = context?.signal;
+    if (outerSignal?.aborted) {
+      throw outerSignal.reason instanceof Error
+        ? outerSignal.reason
+        : new DOMException('Blossom read aborted', 'AbortError');
+    }
+
+    let maxBytes = BLOB_MAX_BYTES;
+    if (context?.maxBytes !== undefined) {
+      if (!Number.isSafeInteger(context.maxBytes) || context.maxBytes < 0) {
+        throw new RangeError('Blob maxBytes must be a non-negative integer');
+      }
+      maxBytes = Math.min(BLOB_MAX_BYTES, context.maxBytes);
+    }
+
+    let effectiveTimeoutMs: number | undefined = this.timeoutMs;
+    if (context?.deadlineMs !== undefined) {
+      const remainingMs = context.deadlineMs - Date.now();
+      if (remainingMs <= 0) {
+        throw new DOMException('Blossom read deadline expired', 'TimeoutError');
+      }
+      effectiveTimeoutMs = effectiveTimeoutMs !== undefined
+        ? Math.min(effectiveTimeoutMs, remainingMs)
+        : remainingMs;
+    }
+
+    const controller = new AbortController();
+    const onOuterAbort = () => {
+      if (!controller.signal.aborted) {
+        controller.abort(
+          outerSignal?.reason instanceof Error
+            ? outerSignal.reason
+            : new DOMException('Blossom read aborted', 'AbortError'),
+        );
+      }
+    };
+    if (outerSignal) {
+      outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    if (effectiveTimeoutMs !== undefined && Number.isFinite(effectiveTimeoutMs)) {
+      timeoutId = setTimeout(() => {
+        if (!controller.signal.aborted) {
+          controller.abort(
+            new DOMException(`Blossom read timed out after ${effectiveTimeoutMs}ms`, 'TimeoutError'),
+          );
+        }
+      }, effectiveTimeoutMs);
+    }
+
+    const fetchFn = this.fetchImpl ?? globalThis.fetch;
+    try {
+      for (let i = 0; i < this.suffixes.length; i += 1) {
+        const suffix = this.suffixes[i]!;
+        const url = `${this.serverUrl}/${hashHex}${suffix}`;
+        let response = await fetchFn(url, {
+          signal: controller.signal,
+          credentials: 'omit',
+          redirect: this.redirect,
+          referrerPolicy: this.referrerPolicy,
+        });
+        if (response.status === 404 && this.retry404Reload) {
+          cancelResponseBody(response);
+          response = await fetchFn(url, {
+            signal: controller.signal,
+            cache: 'reload',
+            credentials: 'omit',
+            redirect: this.redirect,
+            referrerPolicy: this.referrerPolicy,
+          });
+        }
+        if (response.status === 404) {
+          cancelResponseBody(response);
+          if (i < this.suffixes.length - 1) {
+            continue;
+          }
+          this.logger?.({
+            timestamp: Date.now(),
+            operation: 'get',
+            server: this.serverUrl,
+            hash: hashHex,
+            success: false,
+            error: '404',
+          });
+          return BLOB_NO_RESULT;
+        }
+        if (!response.ok) {
+          cancelResponseBody(response);
+          const error = `Blossom server ${this.serverUrl} returned HTTP ${response.status}`;
+          this.logger?.({
+            timestamp: Date.now(),
+            operation: 'get',
+            server: this.serverUrl,
+            hash: hashHex,
+            success: false,
+            error: `${response.status}`,
+          });
+          throw new Error(error);
+        }
+
+        const data = await readResponseBytesBounded(response, maxBytes, context?.onChunk);
+        const computed = await sha256(data);
+        if (!hashEquals(computed, request.hash)) {
+          this.logger?.({
+            timestamp: Date.now(),
+            operation: 'get',
+            server: this.serverUrl,
+            hash: hashHex,
+            success: false,
+            error: 'Hash mismatch',
+          });
+          throw new Error(`Blossom server ${this.serverUrl} returned data with a hash mismatch`);
+        }
+
+        this.logger?.({
+          timestamp: Date.now(),
+          operation: 'get',
+          server: this.serverUrl,
+          hash: hashHex,
+          success: true,
+          bytes: data.byteLength,
+        });
+        return blobData(markVerifiedBlobData(hashHex, data));
+      }
+      return BLOB_NO_RESULT;
+    } catch (error) {
+      if (!outerSignal?.aborted) {
+        const message = error instanceof Error ? error.message : 'Network error';
+        if (!message.includes(this.serverUrl)) {
+          this.logger?.({
+            timestamp: Date.now(),
+            operation: 'get',
+            server: this.serverUrl,
+            hash: hashHex,
+            success: false,
+            error: message,
+          });
+        }
+      }
+      throw error;
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
+      if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
+    }
   }
 }

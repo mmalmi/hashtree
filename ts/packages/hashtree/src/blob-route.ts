@@ -24,11 +24,23 @@ export interface BlobRouteContext {
   signal: AbortSignal;
   deadlineMs: number;
   attemptBudget: number;
+  /** Optional per-request upper bound on blob byte length (clamped to BLOB_MAX_BYTES). */
+  maxBytes?: number;
+  /** Optional expected blob byte length for size-aware latency/bandwidth routing. */
+  expectedBytes?: number;
+  /** Optional progress callback reporting incremental downloaded byte deltas. */
+  onChunk?: (bytes: number) => void;
 }
 
 export interface BlobRoute {
   id: string;
   groupId?: string;
+  /**
+   * Optional fallback tier (defaults to 0). Lower-tier routes are always tried
+   * before higher-tier routes, and higher-tier routes only launch once every
+   * lower-tier route finishes without data.
+   */
+  tier?: number;
   isAvailable?: () => boolean;
   read(request: BlobRequest, context?: BlobRouteContext): Promise<BlobReply>;
 }
@@ -70,10 +82,18 @@ export async function verifyBlobData(
   data: Uint8Array,
   routeId: string,
   expectedHex?: string,
+  maxBytes?: number,
 ): Promise<Uint8Array> {
-  if (data.byteLength > BLOB_MAX_BYTES) {
+  let limit = BLOB_MAX_BYTES;
+  if (maxBytes !== undefined) {
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+      throw new RangeError('Blob maxBytes must be a non-negative integer');
+    }
+    limit = Math.min(BLOB_MAX_BYTES, maxBytes);
+  }
+  if (data.byteLength > limit) {
     throw new Error(
-      `Blob route ${routeId} returned ${data.byteLength} bytes, exceeding the ${BLOB_MAX_BYTES}-byte limit`,
+      `Blob route ${routeId} returned ${data.byteLength} bytes, exceeding the ${limit}-byte limit`,
     );
   }
   const verified = verifiedBlobHashes.get(data);
@@ -101,6 +121,7 @@ export class StoreBlobRoute implements BlobRoute {
     readonly id: string,
     private readonly store: Store,
     readonly groupId?: string,
+    readonly tier?: number,
   ) {
     if (!id) throw new Error('Blob route identity must not be empty');
   }
@@ -110,12 +131,15 @@ export class StoreBlobRoute implements BlobRoute {
     return this.store === store;
   }
 
-  async read(request: BlobRequest): Promise<BlobReply> {
+  async read(request: BlobRequest, context?: BlobRouteContext): Promise<BlobReply> {
     const data = await this.store.get(request.hash);
     if (data === null) {
       return BLOB_NO_RESULT;
     }
-    const verified = await verifyBlobData(request.hash, data, this.id);
+    const verified = await verifyBlobData(request.hash, data, this.id, undefined, context?.maxBytes);
+    if (verified.byteLength > 0) {
+      context?.onChunk?.(verified.byteLength);
+    }
     return blobData(markVerifiedBlobData(request.hash, verified));
   }
 }

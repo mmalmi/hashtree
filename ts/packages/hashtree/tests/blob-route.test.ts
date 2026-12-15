@@ -1,16 +1,18 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Buffer } from 'node:buffer';
 import {
   BLOB_DEFAULT_HTL,
   BLOB_MAX_BYTES,
   BLOB_MAX_HTL,
   BLOB_NO_RESULT,
+  BlossomBlobRoute,
   MemoryStore,
   StoreBlobRoute,
   blobData,
   blobReplyFromNullable,
   createBlobRequest,
   sha256,
+  toHex,
   type BlobRouteContext,
   type Hash,
 } from '../src/index.js';
@@ -98,5 +100,113 @@ describe('blob route contract', () => {
     const route = new StoreBlobRoute('local', local);
     expect(route.usesStore(local)).toBe(true);
     expect(route.usesStore(other)).toBe(false);
+  });
+
+  it('enforces context.maxBytes and reports onChunk in StoreBlobRoute', async () => {
+    const data = new Uint8Array([1, 2, 3, 4, 5]);
+    const hash = await sha256(data) as Hash;
+    const store = new MemoryStore();
+    await store.put(hash, data);
+    const route = new StoreBlobRoute('local', store);
+    const chunks: number[] = [];
+
+    const reply = await route.read(createBlobRequest(hash), {
+      signal: new AbortController().signal,
+      deadlineMs: Date.now() + 1_000,
+      attemptBudget: 1,
+      maxBytes: 5,
+      onChunk: (bytes) => chunks.push(bytes),
+    });
+    expect(reply).toEqual(blobData(data));
+    expect(chunks).toEqual([5]);
+
+    await expect(route.read(createBlobRequest(hash), {
+      signal: new AbortController().signal,
+      deadlineMs: Date.now() + 1_000,
+      attemptBudget: 1,
+      maxBytes: 4,
+    })).rejects.toThrow(/exceed/i);
+  });
+});
+
+describe('BlossomBlobRoute', () => {
+  it('uses hardened fetch options, falls back from .bin to bare hash on 404, and streams onChunk', async () => {
+    const partA = new Uint8Array([10, 20, 30]);
+    const partB = new Uint8Array([40, 50]);
+    const full = new Uint8Array([10, 20, 30, 40, 50]);
+    const hash = await sha256(full) as Hash;
+    const hex = toHex(hash);
+
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, init });
+      if (url.endsWith('.bin')) {
+        return new Response(null, { status: 404 });
+      }
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(partA);
+          controller.enqueue(partB);
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const route = new BlossomBlobRoute('https://cdn.example.test/', { fetch: fetchMock });
+    expect(route.id).toBe('blossom:https://cdn.example.test');
+    expect(route.groupId).toBe('blossom');
+
+    const chunks: number[] = [];
+    const reply = await route.read(createBlobRequest(hash), {
+      signal: new AbortController().signal,
+      deadlineMs: Date.now() + 2_000,
+      attemptBudget: 1,
+      maxBytes: 16,
+      onChunk: (n) => chunks.push(n),
+    });
+
+    expect(reply).toEqual(blobData(full));
+    expect(chunks).toEqual([3, 2]);
+    expect(calls.map((c) => c.url)).toEqual([
+      `https://cdn.example.test/${hex}.bin`,
+      `https://cdn.example.test/${hex}`,
+    ]);
+    for (const call of calls) {
+      expect(call.init?.redirect).toBe('error');
+      expect(call.init?.credentials).toBe('omit');
+      expect(call.init?.referrerPolicy).toBe('no-referrer');
+    }
+  });
+
+  it('returns BLOB_NO_RESULT when all suffixes return 404 and rejects oversized, corrupt, or 5xx responses', async () => {
+    const data = new Uint8Array([1, 2, 3, 4, 5, 6]);
+    const hash = await sha256(data) as Hash;
+
+    const missRoute = new BlossomBlobRoute('https://miss.example.test', {
+      fetch: vi.fn(async () => new Response(null, { status: 404 })) as unknown as typeof fetch,
+    });
+    await expect(missRoute.read(createBlobRequest(hash))).resolves.toBe(BLOB_NO_RESULT);
+
+    const errRoute = new BlossomBlobRoute('https://err.example.test', {
+      fetch: vi.fn(async () => new Response(null, { status: 503 })) as unknown as typeof fetch,
+    });
+    await expect(errRoute.read(createBlobRequest(hash))).rejects.toThrow(/HTTP 503/);
+
+    const corruptRoute = new BlossomBlobRoute('https://corrupt.example.test', {
+      fetch: vi.fn(async () => new Response(new Uint8Array([9, 9, 9]), { status: 200 })) as unknown as typeof fetch,
+    });
+    await expect(corruptRoute.read(createBlobRequest(hash))).rejects.toThrow(/hash mismatch/i);
+
+    const oversizedRoute = new BlossomBlobRoute('https://big.example.test', {
+      fetch: vi.fn(async () => new Response(data, { status: 200 })) as unknown as typeof fetch,
+    });
+    await expect(oversizedRoute.read(createBlobRequest(hash), {
+      signal: new AbortController().signal,
+      deadlineMs: Date.now() + 2_000,
+      attemptBudget: 1,
+      maxBytes: 4,
+    })).rejects.toThrow(/exceeds maximum size/i);
   });
 });

@@ -86,6 +86,8 @@ export {
 export { MemoryStore, type MemoryStoreOptions } from './store/memory.js';
 export {
   BlossomStore,
+  BlossomBlobRoute,
+  type BlossomBlobRouteOptions,
   type BlossomStoreConfig,
   type BlossomServer,
   type BlossomSigner,

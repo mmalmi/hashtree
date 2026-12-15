@@ -323,9 +323,16 @@ async fn exploration_reaches_new_peers_without_losing_deliveries_to_stalled_link
     println!("exploration: delivery={deliveries}/12 timeouts={timeouts} link_attempts={attempts:?} blob_wire_bytes={bytes}");
     assert_eq!(deliveries, 12);
     assert!(attempts.iter().all(|&count| count > 0));
-    assert!(router
-        .outcomes()
-        .await
-        .values()
-        .all(|route| route.timeout_weight == 0.0 && route.failure_weight == 0.0));
+    assert_eq!(attempts[0], 1);
+    assert_eq!(attempts[1], 1);
+    let outcomes = router.outcomes().await;
+    for (id, outcome) in &outcomes {
+        if id.as_str().ends_with("stalled") {
+            assert!(outcome.timeout_weight > 0.0 && outcome.cooling_down);
+        } else {
+            assert_eq!(outcome.timeout_weight, 0.0);
+            assert_eq!(outcome.failure_weight, 0.0);
+            assert!(!outcome.cooling_down);
+        }
+    }
 }

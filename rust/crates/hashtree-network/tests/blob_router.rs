@@ -458,3 +458,263 @@ async fn route_attempts_and_fanout_stay_bounded() {
     assert_eq!(order.lock().unwrap().len(), 3);
     assert!(max_active.load(Ordering::SeqCst) <= 2);
 }
+
+#[tokio::test]
+async fn misses_are_tracked_and_reliable_routes_beat_chronic_miss_routes() {
+    let data = b"reliable route wins after misses".to_vec();
+    let hash = sha256(&data);
+    let order = Arc::new(StdMutex::new(Vec::new()));
+    let always_miss = Arc::new(ProbeRoute::new(
+        "always-miss",
+        PlannedReply::NoResult,
+        Duration::from_millis(5),
+        Arc::clone(&order),
+    ));
+    let reliable = Arc::new(ProbeRoute::new(
+        "reliable",
+        PlannedReply::Data(data.clone()),
+        Duration::from_millis(1),
+        Arc::clone(&order),
+    ));
+    let router = BlobRouter::new(
+        vec![
+            entry("always-miss", always_miss.clone()),
+            entry("reliable", reliable.clone()),
+        ],
+        None,
+        BlobRouterConfig {
+            hedge_delay: Duration::from_millis(100),
+            ..config()
+        },
+    )
+    .unwrap();
+
+    // First read probes registration-order primary (always-miss), then falls over to reliable.
+    assert_eq!(router.get(&hash, None).await.unwrap(), Some(data.clone()));
+    assert_eq!(&*order.lock().unwrap(), &["always-miss", "reliable"]);
+    let outcomes = router.outcomes().await;
+    assert!(outcomes[&BlobRouteIdentity::from("always-miss")].miss_weight > 0.0);
+
+    // Subsequent read goes straight to reliable without wasting a round trip on always-miss.
+    order.lock().unwrap().clear();
+    assert_eq!(router.get(&hash, None).await.unwrap(), Some(data));
+    assert_eq!(&*order.lock().unwrap(), &["reliable"]);
+}
+
+#[tokio::test]
+async fn hanging_route_beaten_by_hedged_sibling_enters_cooldown() {
+    struct HangingRoute(AtomicUsize);
+    #[async_trait]
+    impl BlobRoute for HangingRoute {
+        async fn route(&self, _request: BlobRequest) -> Result<BlobReply, StoreError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::future::pending().await
+        }
+    }
+
+    let data = b"fast hedged fallback".to_vec();
+    let hash = sha256(&data);
+    let hanging = Arc::new(HangingRoute(AtomicUsize::new(0)));
+    let healthy = Arc::new(ProbeRoute::new(
+        "healthy",
+        PlannedReply::Data(data.clone()),
+        Duration::ZERO,
+        Arc::new(StdMutex::new(Vec::new())),
+    ));
+    let router = BlobRouter::new(
+        vec![
+            entry("hanging", hanging.clone()),
+            entry("healthy", healthy.clone()),
+        ],
+        None,
+        BlobRouterConfig {
+            request_timeout: Duration::from_secs(2),
+            max_in_flight: 2,
+            hedge_delay: Duration::from_millis(20),
+            initial_cooldown: Duration::from_secs(5),
+            max_cooldown: Duration::from_secs(30),
+            ..config()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(router.get(&hash, None).await.unwrap(), Some(data.clone()));
+    assert_eq!(hanging.0.load(Ordering::SeqCst), 1);
+    let outcomes = router.outcomes().await;
+    assert!(outcomes[&BlobRouteIdentity::from("hanging")].cooling_down);
+    assert!(outcomes[&BlobRouteIdentity::from("hanging")].timeout_weight > 0.0);
+
+    for _ in 0..20 {
+        assert_eq!(router.get(&hash, None).await.unwrap(), Some(data.clone()));
+    }
+    assert_eq!(hanging.0.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn adaptive_hedging_avoids_premature_hedge_on_high_rtt_primary() {
+    let data = b"mobile high rtt blob".to_vec();
+    let hash = sha256(&data);
+    let order = Arc::new(StdMutex::new(Vec::new()));
+    let primary = Arc::new(ProbeRoute::new(
+        "primary",
+        PlannedReply::Data(data.clone()),
+        Duration::from_millis(80),
+        Arc::clone(&order),
+    ));
+    let backup = Arc::new(ProbeRoute::new(
+        "backup",
+        PlannedReply::Data(data.clone()),
+        Duration::from_millis(120),
+        Arc::clone(&order),
+    ));
+    let router = BlobRouter::new(
+        vec![
+            entry("primary", primary.clone()),
+            entry("backup", backup.clone()),
+        ],
+        None,
+        BlobRouterConfig {
+            request_timeout: Duration::from_secs(2),
+            max_in_flight: 2,
+            hedge_delay: Duration::from_millis(25),
+            ..config()
+        },
+    )
+    .unwrap();
+
+    // Train both routes so primary is preferred and its ~80ms RTT is learned.
+    for _ in 0..3 {
+        router
+            .get(&hash, Some(&[BlobRouteIdentity::from("primary")]))
+            .await
+            .unwrap();
+    }
+    router
+        .get(&hash, Some(&[BlobRouteIdentity::from("backup")]))
+        .await
+        .unwrap();
+
+    // Even though configured hedge_delay is 25ms (< 80ms), adaptive hedging waits past ~80ms.
+    order.lock().unwrap().clear();
+    assert_eq!(router.get(&hash, None).await.unwrap(), Some(data));
+    assert_eq!(&*order.lock().unwrap(), &["primary"]);
+}
+
+#[tokio::test]
+async fn size_aware_linear_model_picks_low_rtt_for_small_and_high_bw_for_large() {
+    struct SizedRoute {
+        id: &'static str,
+        small_hash: hashtree_core::Hash,
+        small_data: Vec<u8>,
+        large_data: Vec<u8>,
+        small_delay: Duration,
+        large_delay: Duration,
+        order: Arc<StdMutex<Vec<&'static str>>>,
+    }
+
+    #[async_trait]
+    impl BlobRoute for SizedRoute {
+        async fn route(&self, request: BlobRequest) -> Result<BlobReply, StoreError> {
+            self.order.lock().unwrap().push(self.id);
+            let is_small = request.hash == self.small_hash;
+            let delay = if is_small {
+                self.small_delay
+            } else {
+                self.large_delay
+            };
+            tokio::time::sleep(delay).await;
+            Ok(BlobReply::Data(if is_small {
+                self.small_data.clone()
+            } else {
+                self.large_data.clone()
+            }))
+        }
+    }
+
+    let small_data = vec![7u8; 4 * 1024];
+    let small_hash = sha256(&small_data);
+    let large_data = vec![9u8; 512 * 1024];
+    let large_hash = sha256(&large_data);
+    let order = Arc::new(StdMutex::new(Vec::new()));
+
+    let p2p_capped = Arc::new(SizedRoute {
+        id: "p2p-capped",
+        small_hash,
+        small_data: small_data.clone(),
+        large_data: large_data.clone(),
+        small_delay: Duration::from_millis(5),
+        large_delay: Duration::from_millis(160),
+        order: Arc::clone(&order),
+    });
+    let cdn_fast = Arc::new(SizedRoute {
+        id: "cdn-fast",
+        small_hash,
+        small_data: small_data.clone(),
+        large_data: large_data.clone(),
+        small_delay: Duration::from_millis(35),
+        large_delay: Duration::from_millis(45),
+        order: Arc::clone(&order),
+    });
+
+    let router = BlobRouter::new(
+        vec![entry("p2p-capped", p2p_capped), entry("cdn-fast", cdn_fast)],
+        None,
+        BlobRouterConfig {
+            request_timeout: Duration::from_secs(2),
+            max_in_flight: 1,
+            hedge_delay: Duration::from_millis(500),
+            ..config()
+        },
+    )
+    .unwrap();
+
+    for id in ["p2p-capped", "cdn-fast"] {
+        router
+            .get_with_size_hint(
+                &small_hash,
+                Some(&[BlobRouteIdentity::from(id)]),
+                Some(small_data.len()),
+            )
+            .await
+            .unwrap();
+        router
+            .get_with_size_hint(
+                &large_hash,
+                Some(&[BlobRouteIdentity::from(id)]),
+                Some(large_data.len()),
+            )
+            .await
+            .unwrap();
+    }
+
+    let snap = router.outcomes_for_size(Some(large_data.len())).await;
+    assert!(
+        snap[&BlobRouteIdentity::from("p2p-capped")]
+            .ms_per_mib
+            .unwrap()
+            > snap[&BlobRouteIdentity::from("cdn-fast")]
+                .ms_per_mib
+                .unwrap()
+                * 4.0
+    );
+
+    order.lock().unwrap().clear();
+    assert_eq!(
+        router
+            .get_with_size_hint(&small_hash, None, Some(small_data.len()))
+            .await
+            .unwrap(),
+        Some(small_data)
+    );
+    assert_eq!(&*order.lock().unwrap(), &["p2p-capped"]);
+
+    order.lock().unwrap().clear();
+    assert_eq!(
+        router
+            .get_with_size_hint(&large_hash, None, Some(large_data.len()))
+            .await
+            .unwrap(),
+        Some(large_data)
+    );
+    assert_eq!(&*order.lock().unwrap(), &["cdn-fast"]);
+}

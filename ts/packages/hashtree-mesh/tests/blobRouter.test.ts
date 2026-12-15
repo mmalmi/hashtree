@@ -301,4 +301,234 @@ describe('BlobRouter', () => {
       .resolves.toEqual({ data: DATA, routeId: 'remote' });
     expect(putSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('tracks misses and prefers reliable routes over repeatedly missing routes', async () => {
+    const calls: string[] = [];
+    const router = new BlobRouter([
+      route('always-miss', async () => {
+        calls.push('always-miss');
+        return BLOB_NO_RESULT;
+      }),
+      route('reliable', async () => {
+        calls.push('reliable');
+        return blobData(DATA);
+      }),
+    ], { hedgeDelayMs: 100 });
+
+    // First read probes always-miss (registration order), misses, then hits reliable.
+    await expect(router.get(HASH)).resolves.toEqual(DATA);
+    expect(calls).toEqual(['always-miss', 'reliable']);
+    expect(router.outcomes()['always-miss']?.missWeight).toBeGreaterThan(0);
+
+    // Next reads prefer reliable directly without probing always-miss first.
+    calls.length = 0;
+    await expect(router.get(HASH)).resolves.toEqual(DATA);
+    expect(calls).toEqual(['reliable']);
+  });
+
+  it('adapts hedge delay to observed route RTT (avoids premature hedging on high-RTT routes)', async () => {
+    vi.useFakeTimers();
+    const calls: string[] = [];
+    let primaryDelay = 200;
+    const router = new BlobRouter([
+      route('high-rtt', () => new Promise<BlobReply>((resolve) => {
+        calls.push('high-rtt');
+        setTimeout(() => resolve(blobData(DATA)), primaryDelay);
+      })),
+      route('backup', () => new Promise<BlobReply>((resolve) => {
+        calls.push('backup');
+        setTimeout(() => resolve(blobData(DATA)), 250);
+      })),
+    ], { hedgeDelayMs: 75, maxInFlight: 2, requestTimeoutMs: 5_000 });
+
+    // Warm high-rtt directly so the router learns ~200ms RTT.
+    for (let i = 0; i < 3; i += 1) {
+      const p = router.getDetailed(HASH, { allowedRouteIds: ['high-rtt'] });
+      await vi.advanceTimersByTimeAsync(200);
+      await expect(p).resolves.toEqual({ data: DATA, routeId: 'high-rtt' });
+    }
+    // Warm backup at 250ms so both have observations and high-rtt wins ranking.
+    const warmBackup = router.getDetailed(HASH, { allowedRouteIds: ['backup'] });
+    await vi.advanceTimersByTimeAsync(250);
+    await expect(warmBackup).resolves.toEqual({ data: DATA, routeId: 'backup' });
+
+    // Now on a normal 200ms read, adaptive hedging waits past 75ms (tail guard > 200ms) so backup is NOT wasted!
+    calls.length = 0;
+    const normal = router.getDetailed(HASH);
+    await vi.advanceTimersByTimeAsync(200);
+    await expect(normal).resolves.toEqual({ data: DATA, routeId: 'high-rtt' });
+    expect(calls).toEqual(['high-rtt']);
+
+    // When primary stalls past its adaptive tail guard (~296ms), backup hedges in cleanly.
+    calls.length = 0;
+    primaryDelay = 4_000;
+    const stalled = router.getDetailed(HASH);
+    await vi.advanceTimersByTimeAsync(600);
+    await expect(stalled).resolves.toEqual({ data: DATA, routeId: 'backup' });
+    expect(calls).toEqual(['high-rtt', 'backup']);
+  });
+
+  it('learns linear RTT + bandwidth per route to pick low-RTT peers for small blobs and high-BW CDNs for large blobs', async () => {
+    vi.useFakeTimers();
+    const smallData = new Uint8Array(4 * 1024).fill(7);
+    const smallHash = await sha256(smallData) as Hash;
+    const largeData = new Uint8Array(1024 * 1024).fill(9);
+    const largeHash = await sha256(largeData) as Hash;
+
+    const calls: string[] = [];
+    const makeSizedRoute = (id: string, rttMs: number, msPerMib: number): BlobRoute => ({
+      id,
+      read: (req) => new Promise<BlobReply>((resolve) => {
+        calls.push(id);
+        const isLarge = req.hash === largeHash;
+        const payload = isLarge ? largeData : smallData;
+        const delay = rttMs + (isLarge ? msPerMib : 0);
+        setTimeout(() => resolve(blobData(payload)), delay);
+      }),
+    });
+
+    const router = new BlobRouter([
+      makeSizedRoute('p2p-capped', 10, 2_000),
+      makeSizedRoute('cdn-fast', 60, 50),
+    ], { hedgeDelayMs: 500, maxInFlight: 2, requestTimeoutMs: 10_000 });
+
+    // Train both routes on small and large blobs.
+    for (const id of ['p2p-capped', 'cdn-fast']) {
+      const pSmall = router.getDetailed(smallHash, { allowedRouteIds: [id], expectedBytes: smallData.byteLength });
+      await vi.advanceTimersByTimeAsync(100);
+      await pSmall;
+
+      const pLarge = router.getDetailed(largeHash, { allowedRouteIds: [id], expectedBytes: largeData.byteLength });
+      await vi.advanceTimersByTimeAsync(2_500);
+      await pLarge;
+    }
+
+    const snap = router.outcomes(largeData.byteLength);
+    expect((snap['p2p-capped']?.msPerMib ?? 0)).toBeGreaterThan((snap['cdn-fast']?.msPerMib ?? 0) * 5);
+
+    // Small blob should pick low-RTT p2p-capped first.
+    calls.length = 0;
+    const smallRes = router.getDetailed(smallHash, { expectedBytes: smallData.byteLength });
+    await vi.advanceTimersByTimeAsync(50);
+    await expect(smallRes).resolves.toEqual({ data: smallData, routeId: 'p2p-capped' });
+    expect(calls).toEqual(['p2p-capped']);
+
+    // Large 1 MiB blob should pick high-bandwidth cdn-fast first.
+    calls.length = 0;
+    const largeRes = router.getDetailed(largeHash, { expectedBytes: largeData.byteLength });
+    await vi.advanceTimersByTimeAsync(200);
+    await expect(largeRes).resolves.toEqual({ data: largeData, routeId: 'cdn-fast' });
+    expect(calls).toEqual(['cdn-fast']);
+  });
+
+  it('strictly waits for lower-tier routes to finish before launching higher-tier fallback routes', async () => {
+    vi.useFakeTimers();
+    const events: string[] = [];
+    const tier0SlowMiss: BlobRoute = {
+      id: 'tier0-miss',
+      tier: 0,
+      read: () => new Promise<BlobReply>((resolve) => {
+        events.push('tier0-start');
+        setTimeout(() => {
+          events.push('tier0-end');
+          resolve(BLOB_NO_RESULT);
+        }, 40);
+      }),
+    };
+    const tier1Fallback: BlobRoute = {
+      id: 'tier1-fallback',
+      tier: 1,
+      read: async () => {
+        events.push('tier1-start');
+        return blobData(DATA);
+      },
+    };
+
+    const router = new BlobRouter([tier1Fallback, tier0SlowMiss], {
+      hedgeDelayMs: 0,
+      maxInFlight: 4,
+      requestTimeoutMs: 1_000,
+    });
+
+    // Even when tier1 is listed first and preferred, tier0 must finish first.
+    const pending = router.getDetailed(HASH, { preferredRouteIds: ['tier1-fallback'] });
+    await vi.advanceTimersByTimeAsync(50);
+    await expect(pending).resolves.toEqual({ data: DATA, routeId: 'tier1-fallback' });
+    expect(events).toEqual(['tier0-start', 'tier0-end', 'tier1-start']);
+  });
+
+  it('deduplicates streaming onChunk progress across hedged routes and enforces maxBytes', async () => {
+    vi.useFakeTimers();
+    const payload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+    const payloadHash = await sha256(payload) as Hash;
+
+    const slowStreamer: BlobRoute = {
+      id: 'slow',
+      read: (_req, ctx) => new Promise<BlobReply>((resolve) => {
+        setTimeout(() => ctx?.onChunk?.(4), 10);
+        setTimeout(() => resolve(blobData(payload)), 200);
+      }),
+    };
+    const fastStreamer: BlobRoute = {
+      id: 'fast',
+      read: (_req, ctx) => new Promise<BlobReply>((resolve) => {
+        setTimeout(() => ctx?.onChunk?.(3), 5);
+        setTimeout(() => ctx?.onChunk?.(5), 15);
+        setTimeout(() => resolve(blobData(payload)), 20);
+      }),
+    };
+
+    const router = new BlobRouter([slowStreamer, fastStreamer], {
+      hedgeDelayMs: 25,
+      maxInFlight: 2,
+      requestTimeoutMs: 1_000,
+    });
+
+    const deltas: number[] = [];
+    const pending = router.getDetailed(payloadHash, {
+      maxBytes: 8,
+      onChunk: (n) => deltas.push(n),
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    await expect(pending).resolves.toEqual({ data: payload, routeId: 'fast' });
+    // slow reports 4 -> fast reports 3 (ignored, <=4), then +5 (total 8 -> advance +4). Sum is exact payload length!
+    expect(deltas.reduce((a, b) => a + b, 0)).toBe(8);
+
+    // maxBytes violation rejects corrupt/oversized route.
+    const oversized = router.getDetailed(payloadHash, { maxBytes: 4 });
+    const rejected = expect(oversized).rejects.toThrow(/exceed/i);
+    await vi.advanceTimersByTimeAsync(500);
+    await rejected;
+  });
+
+  it('honors explicit explorationInterval on non-cooling-down routes while skipping cooling-down routes', async () => {
+    const calls: string[] = [];
+    const router = new BlobRouter([
+      route('fast', async () => { calls.push('fast'); return blobData(DATA); }),
+      route('slower', () => new Promise<BlobReply>((resolve) => {
+        calls.push('slower');
+        setTimeout(() => resolve(blobData(DATA)), 15);
+      })),
+      route('broken', async () => {
+        calls.push('broken');
+        throw new Error('down');
+      }),
+    ], {
+      explorationInterval: 5,
+      hedgeDelayMs: 100,
+      initialCooldownMs: 10_000,
+    });
+
+    await router.get(HASH, ['fast']);
+    await router.get(HASH, ['slower']);
+    await expect(router.getDetailed(HASH, { allowedRouteIds: ['broken'] })).rejects.toThrow(/down/);
+    // Search #4 runs normally and picks 'fast', making 'slower' the stalest non-cooling-down route.
+    calls.length = 0;
+    await expect(router.get(HASH)).resolves.toEqual(DATA);
+    expect(calls).toEqual(['fast']);
+    // Search #5 hits explorationInterval=5 -> promotes 'slower' (oldest non-cooling-down), skips 'broken'!
+    calls.length = 0;
+    await expect(router.get(HASH)).resolves.toEqual(DATA);
+    expect(calls).toEqual(['slower']);
+  });
 });
