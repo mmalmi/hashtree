@@ -133,6 +133,7 @@ impl MultiExitNetStack {
             }
             let st = leg.stack.tunnel().stats();
             out.connected |= st.connected;
+            out.exit_count = out.exit_count.saturating_add(1);
             out.tx_bytes = out.tx_bytes.saturating_add(st.tx_bytes);
             out.rx_bytes = out.rx_bytes.saturating_add(st.rx_bytes);
             out.tx_packets = out.tx_packets.saturating_add(st.tx_packets);
@@ -788,6 +789,7 @@ impl ExitSessionPool {
             .collect();
 
         let mut primary_offer: Option<PaidExitOffer> = None;
+        let mut tried_sellers: HashSet<String> = HashSet::new();
         let mut transport_failures = 0usize;
         let mut unfunded_mints: HashSet<String> = HashSet::new();
         let mut attempt_errors: Vec<String> = Vec::new();
@@ -812,6 +814,12 @@ impl ExitSessionPool {
                 break;
             }
 
+            tried_sellers.insert(offer.seller_pubkey.clone());
+            let leg_cap = split_leg_cap(
+                per_leg_cap,
+                funder.available_balance_sat(offer).await,
+                target_legs,
+            );
             let leg_id_preview = format!("{}:{}", offer.seller_pubkey, offer.offer_id);
             let rollover_cb = Self::make_rollover_callback(
                 Arc::downgrade(&pool),
@@ -823,7 +831,7 @@ impl ExitSessionPool {
             );
             let open_opts = OpenExitTunnelOptions {
                 fips_ws_seeds: options.fips_ws_seeds.clone(),
-                max_capacity_sat: per_leg_cap,
+                max_capacity_sat: leg_cap,
                 reclaim_store: options.reclaim_store.clone(),
                 on_near_capacity: Some(rollover_cb),
             };
@@ -872,29 +880,16 @@ impl ExitSessionPool {
 
         // Background open secondary leg(s) (preferring distinct country from primary).
         if target_legs > 1 {
-            let remaining: Vec<PaidExitOffer> = ranked
-                .into_iter()
-                .filter(|o| o.seller_pubkey != primary.seller_pubkey)
-                .collect();
+            let remaining =
+                select_secondary_candidates(ranked, &primary, &tried_sellers, &preferred_norm);
             let weak_pool = Arc::downgrade(&pool);
             let bg_funder = funder.clone();
             let bg_opts = options.clone();
-            let primary_country = primary.country.clone();
             let handle = tokio::spawn(async move {
                 let mut opened = 1usize;
                 let mut failures = 0usize;
-                let mut candidates = remaining;
-                // Prefer distinct country first.
-                candidates.sort_by_key(|o| {
-                    let same = primary_country.is_some() && o.country == primary_country;
-                    if same {
-                        1u8
-                    } else {
-                        0u8
-                    }
-                });
 
-                for offer in candidates {
+                for offer in remaining {
                     if opened >= target_legs || failures >= 4 {
                         break;
                     }
@@ -904,6 +899,12 @@ impl ExitSessionPool {
                     if !pool_arc.stack.is_connected() {
                         break;
                     }
+                    let remaining_legs = target_legs.saturating_sub(opened).max(1);
+                    let leg_cap = split_leg_cap(
+                        per_leg_cap,
+                        bg_funder.available_balance_sat(&offer).await,
+                        remaining_legs,
+                    );
                     let leg_id_preview = format!("{}:{}", offer.seller_pubkey, offer.offer_id);
                     let rollover_cb = Self::make_rollover_callback(
                         Arc::downgrade(&pool_arc),
@@ -915,7 +916,7 @@ impl ExitSessionPool {
                     );
                     let open_opts = OpenExitTunnelOptions {
                         fips_ws_seeds: bg_opts.fips_ws_seeds.clone(),
-                        max_capacity_sat: per_leg_cap,
+                        max_capacity_sat: leg_cap,
                         reclaim_store: bg_opts.reclaim_store.clone(),
                         on_near_capacity: Some(rollover_cb),
                     };
@@ -1000,6 +1001,49 @@ impl ExitSessionPool {
         }
         self.stack.close().await;
     }
+}
+
+fn split_leg_cap(per_leg_cap: u64, available_sat: Option<u64>, remaining_legs: usize) -> u64 {
+    let base = per_leg_cap.max(1);
+    if remaining_legs <= 1 {
+        return base;
+    }
+    match available_sat {
+        Some(avail) if avail > 1 => base.min((avail / (remaining_legs as u64)).max(1)),
+        _ => base,
+    }
+}
+
+fn select_secondary_candidates(
+    ranked: Vec<PaidExitOffer>,
+    primary: &PaidExitOffer,
+    tried_sellers: &HashSet<String>,
+    preferred_norm: &HashSet<String>,
+) -> Vec<PaidExitOffer> {
+    let manual_multi = preferred_norm.len() > 1;
+    let mut candidates: Vec<PaidExitOffer> = ranked
+        .into_iter()
+        .filter(|o| {
+            if o.seller_pubkey == primary.seller_pubkey || tried_sellers.contains(&o.seller_pubkey)
+            {
+                return false;
+            }
+            if manual_multi && !preferred_norm.contains(&o.seller_pubkey) {
+                return false;
+            }
+            true
+        })
+        .collect();
+    // Prefer distinct country from primary exit first for geographic & NAT diversity.
+    candidates.sort_by_key(|o| {
+        let same = primary.country.is_some() && o.country == primary.country;
+        if same {
+            1u8
+        } else {
+            0u8
+        }
+    });
+    candidates
 }
 
 #[cfg(test)]
@@ -1114,6 +1158,7 @@ mod tests {
 
         let stats = pool.aggregated_stats();
         assert_eq!(stats.country.as_deref(), Some("DE + US"));
+        assert_eq!(stats.exit_count, 2);
 
         let sock = pool.create_udp_socket().await.unwrap();
         let dst_a = Ipv4Addr::new(93, 184, 216, 34);
@@ -1142,5 +1187,51 @@ mod tests {
         );
         sock.close().await;
         pool.close().await;
+    }
+
+    #[test]
+    fn split_leg_cap_divides_small_balances_and_filters_manual_secondary_candidates() {
+        assert_eq!(split_leg_cap(8, Some(6), 2), 3);
+        assert_eq!(split_leg_cap(8, Some(20), 2), 8);
+        assert_eq!(split_leg_cap(8, Some(3), 2), 1);
+        assert_eq!(split_leg_cap(8, Some(1), 2), 8);
+        assert_eq!(split_leg_cap(8, None, 2), 8);
+
+        let a = dummy_offer("seller_a", "DE");
+        let b = dummy_offer("seller_b", "DE");
+        let c = dummy_offer("seller_c", "US");
+        let d = dummy_offer("seller_d", "NL");
+
+        // Auto mode skips primary + tried_sellers and sorts distinct country ahead of same country.
+        let tried: HashSet<String> = ["seller_a".into(), "seller_d".into()].into_iter().collect();
+        let auto = select_secondary_candidates(
+            vec![a.clone(), b.clone(), c.clone(), d.clone()],
+            &a,
+            &tried,
+            &HashSet::new(),
+        );
+        assert_eq!(
+            auto.iter()
+                .map(|o| o.seller_pubkey.as_str())
+                .collect::<Vec<_>>(),
+            vec!["seller_c", "seller_b"]
+        );
+
+        // Manual multi-exit mode restricts secondary candidates strictly to preferred_norm.
+        let preferred: HashSet<String> =
+            ["seller_a".into(), "seller_b".into()].into_iter().collect();
+        let manual = select_secondary_candidates(
+            vec![a.clone(), b.clone(), c.clone(), d.clone()],
+            &a,
+            &HashSet::new(),
+            &preferred,
+        );
+        assert_eq!(
+            manual
+                .iter()
+                .map(|o| o.seller_pubkey.as_str())
+                .collect::<Vec<_>>(),
+            vec!["seller_b"]
+        );
     }
 }

@@ -136,6 +136,25 @@ impl CashuFunder for HtreeCashuFunder {
         }))
     }
 
+    async fn available_balance_sat(&self, offer: &PaidExitOffer) -> Option<u64> {
+        let candidates: Vec<&String> = if self.allowed_mints.is_empty() {
+            offer.accepted_mints.iter().collect()
+        } else {
+            offer
+                .accepted_mints
+                .iter()
+                .filter(|m| self.allowed_mints.contains(*m))
+                .collect()
+        };
+        let mut best: u64 = 0;
+        for mint in candidates {
+            if let Ok(b) = self.helper.mint_balance(mint).await {
+                best = best.max(b.balance_sat);
+            }
+        }
+        (best > 0).then_some(best)
+    }
+
     async fn deposit_token(
         &self,
         mint_url: &str,
@@ -577,8 +596,13 @@ async fn teardown_pure_session(
         let st = pool.stats();
         pool.close().await;
         eprintln!(
-            "Closed Nostr VPN exit session (tx {} B, rx {} B, paid {} / {} sat).",
-            st.tx_bytes, st.rx_bytes, st.paid_sat, st.capacity_sat
+            "Closed Nostr VPN exit session ({} exit(s), {}, tx {} B, rx {} B, paid {} / {} sat).",
+            st.exit_count.max(1),
+            st.country.as_deref().unwrap_or("--"),
+            st.tx_bytes,
+            st.rx_bytes,
+            st.paid_sat,
+            st.capacity_sat
         );
         if let Some(sf) = static_funder {
             for change in sf.take_change_tokens() {

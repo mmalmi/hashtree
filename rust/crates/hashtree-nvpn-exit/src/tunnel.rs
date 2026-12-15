@@ -58,6 +58,7 @@ pub struct ExitTunnelStats {
     pub rx_packets: u64,
     pub paid_sat: u64,
     pub capacity_sat: u64,
+    pub exit_count: usize,
 }
 
 /// Abstract IPv4 packet tunnel carrying raw IPv4 datagrams to/from an exit.
@@ -78,6 +79,12 @@ pub trait CashuFunder: Send + Sync {
     /// Request a Cashu token (`cashuA...` or `cashuB...`) on one of `offer.accepted_mints`
     /// covering at least `amount_sat` sats.
     async fn fund_exit_channel(&self, offer: &PaidExitOffer, amount_sat: u64) -> Result<String>;
+
+    /// Optional hint of available balance in sats across mints accepted by `offer`,
+    /// used to split small balances evenly across multi-exit legs.
+    async fn available_balance_sat(&self, _offer: &PaidExitOffer) -> Option<u64> {
+        None
+    }
 
     /// Deposit leftover change or reclaimed Spilman tokens back into the user's wallet.
     async fn deposit_token(&self, _mint_url: &str, _token: &str, _amount_sat: u64) -> Result<()> {
@@ -127,6 +134,16 @@ impl CashuFunder for StaticTokenFunder {
             )));
         }
         Ok(tok)
+    }
+
+    async fn available_balance_sat(&self, offer: &PaidExitOffer) -> Option<u64> {
+        let guard = self.token.lock().unwrap();
+        let tok = guard.as_deref()?;
+        let decoded = crate::spilman::decode_cashu_token(tok).ok()?;
+        if !offer.accepted_mints.contains(&decoded.mint_url) {
+            return None;
+        }
+        Some(decoded.proofs.iter().map(|p| p.amount).sum())
     }
 
     async fn deposit_token(&self, _mint_url: &str, token: &str, _amount_sat: u64) -> Result<()> {
@@ -1039,6 +1056,7 @@ impl IpPacketTunnel for NostrVpnExitTunnel {
             rx_packets: self.rx_packets.load(Ordering::Relaxed),
             paid_sat: self.paid_sat.load(Ordering::Relaxed),
             capacity_sat: self.channel.params.capacity,
+            exit_count: 1,
         }
     }
 
