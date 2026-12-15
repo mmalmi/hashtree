@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Unified Haps release support (`hashtree-updater 0.3.12`, `tauri-plugin-hashtree-updater 0.3.12`):** Support `haps://npub1.../<package>[/<channel>]` references reading signed Haps `kind 32267` (`haps.package-head.v1`) and `kind 30078` (`haps.release.v1` + `haps/release-meta-v1`) releases over `nostr-pubsub` and native public Hashtree DAGs (with legacy CHK `blobs/aa/bb/rest` fallback); materialize unpacked `haps.files.v1` payloads or synthesize `.app.tar.gz`/`.tar.gz`/`.zip` archives without duplicate uploads; add single-window dual-source fallback (`check_with_fallback`, `select_product_update_with_fallback`) and `is_haps_managed_install` / `is_haps_managed_executable` guards.
+
 ## 0.5.30 - 2026-12-15
 
 - **Default pure-Rust Nostr VPN exit BitTorrent engine and paid FIPS sharing (`hashtree-nvpn-exit 0.1.0`, `hashtree-bittorrent 0.2.8`, `hashtree-paid-retrieval 0.1.9`, `hashtree-cli 0.5.30`, `hashtree-embedded 0.4.23`, `hashtree-embedded-ffi 0.3.19`):** Ship a pure-Rust userspace Nostr VPN paid exit client (`kind: 37196` v5 offer discovery, `kind: 7368` rating/country-diverse ranking, Cashu Spilman v2 `SIG_ALL` + NUT-28 P2BK + DLEQ/reclaim ledger, IPv4/UDP/TCP/DNS/HTTP, multi-exit failover/rollover) and pure-Rust BEP 3/5/6/9/10/15/19/47/52 v1/v2/hybrid BitTorrent engine enabled in default `htree` binaries with zero C++ `libtorrent` dependencies (`htree torrent exits|reclaim|inspect|export|get|import|share`, `--via-nvpn`, `--publish`, `--share-paid`, while keeping `htree torrent seed` and `ht_pay` opt-in under `--features bittorrent`); add `htree paid serve` for one-command paid Hashtree FIPS sharing and opt-in `[paid_retrieval.client] discover_fips_peers = true` dynamic paid buying from connected FIPS peers.

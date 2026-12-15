@@ -10,6 +10,7 @@
 //! per-asset hash or signature is required.
 
 mod error;
+mod haps;
 mod install;
 mod manifest;
 #[cfg(feature = "peer-storage")]
@@ -28,9 +29,22 @@ mod updater;
 #[cfg(feature = "peer-storage")]
 pub use peer_storage::{build_update_store, UpdateStore};
 #[cfg(feature = "nostr-pubsub")]
-pub use product::build_secure_pubsub_store_updater;
+pub use product::{
+    build_secure_pubsub_store_updater, select_product_update_unified,
+    select_product_update_with_fallback,
+};
 
 pub use error::UpdateError;
+pub use haps::{
+    build_manifest_from_haps_release, decode_haps_date_version, haps_payload_root,
+    is_haps_managed_executable, is_haps_managed_install, parse_haps_files_manifest,
+    parse_haps_package_head, select_haps_pointer, HapsFilesManifest, HapsPackageFile,
+    HapsPackageHead, HapsPackageSpec, HapsReleaseAsset, HapsReleaseData, HapsReleaseMeta,
+    HapsReleasePointer, HAPS_CID_PATH_PREFIX, HAPS_FILES_PATH_PREFIX, HAPS_MANAGED_ENV,
+    HAPS_PACKAGE_HEAD_KIND, HAPS_RELEASE_KIND, HAPS_RELEASE_META_TAG,
+};
+#[cfg(feature = "nostr-pubsub")]
+pub use haps::{event_resolver_key, is_haps_resolver_key};
 pub use install::{
     install, install_app_bundle, install_appimage, install_binary, install_binary_archive,
     install_file, InstallTarget,
@@ -62,9 +76,11 @@ pub use progress::{DownloadCallback, DownloadEvent};
 pub use pubsub::UpdateEventCache;
 #[cfg(feature = "nostr-pubsub")]
 pub use pubsub_resolver::PubsubRootResolver;
-pub use reference::UpdateRef;
+pub use reference::{UpdateRef, HAPS_TREE_PREFIX};
 pub use target::UpdateTarget;
 pub use update_policy::UpdateAutoCheckPolicy;
+#[cfg(feature = "nostr-pubsub")]
+pub use updater::pick_best_update_check;
 pub use updater::{
     DownloadOptions, DownloadedAsset, HashtreeUpdater, UpdateCheck, UpdateCheckOptions,
 };

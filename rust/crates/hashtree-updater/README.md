@@ -11,13 +11,27 @@ window. Delivery that closes early or lags makes the check inconclusive;
 authenticated roots remain rollback watermarks for later checks. Updater 0.2.88
 requires nostr-pubsub 0.1.16 and supports Hashtree core 0.2.89.
 
-Apps bake a release reference such as:
+Apps can point to either a unified Haps package reference:
+
+```text
+haps://npub1.../nostr-vpn
+```
+
+or a legacy Hashtree release tree reference:
 
 ```text
 htree://npub1.../releases%2Fnostr-vpn/stable/latest
 ```
 
-The first path segment after the `npub` is the mutable hashtree root name. Slashes
+With `haps://<npub>/<package>[/<channel>]` (using `check_unified` or
+`select_product_update_unified` / `select_product_update_with_fallback`), the
+updater resolves signed Haps `kind 32267` (`haps.package-head.v1`) and
+`kind 30078` (`haps.release.v1` + optional `haps/release-meta-v1`) releases
+over `nostr-pubsub` and fetches public native Hashtree blocks directly through
+Blossom and P2P peers (with legacy CHK `blobs/aa/bb/rest` fallback). Pure
+unpacked `haps.files.v1` releases work without uploading duplicate archives.
+
+For legacy `htree://` references, the first path segment after the `npub` is the mutable hashtree root name. Slashes
 inside that root name are percent-encoded, so `releases%2Fnostr-vpn` resolves the
 signed Nostr root `npub1.../releases/nostr-vpn`; the remaining segments are paths
 inside the immutable release tree.

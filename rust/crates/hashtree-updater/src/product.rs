@@ -167,6 +167,117 @@ where
     })
 }
 
+/// Select a product update from either a unified `haps://npub/package` ref or
+/// a legacy `htree://npub/releases%2Frepo/latest` ref over `PubsubRootResolver`.
+#[cfg(feature = "nostr-pubsub")]
+pub async fn select_product_update_unified<S>(
+    updater: HashtreeUpdater<crate::PubsubRootResolver, S>,
+    reference: UpdateRef,
+    current_version: &str,
+    mode: ProductUpdateMode,
+    policy: &ProductAssetPolicy,
+) -> Result<ProductUpdateSelection<crate::PubsubRootResolver, S>, UpdateError>
+where
+    S: Store,
+{
+    let mut check = updater
+        .check_unified(UpdateCheckOptions {
+            reference,
+            current_version: current_version.to_string(),
+            target: UpdateTarget::new(current_archive_target()),
+            ..UpdateCheckOptions::default()
+        })
+        .await?;
+    let asset = preferred_product_asset(&check.manifest, mode, policy).ok_or_else(|| {
+        UpdateError::AssetNotFound(format!(
+            "{} for {}",
+            policy.noun(mode),
+            current_archive_target()
+        ))
+    })?;
+    check.asset = Some(asset.clone());
+    let tag = display_manifest_tag(&check.manifest);
+    let update_available = check.update_available;
+    Ok(ProductUpdateSelection {
+        updater,
+        check,
+        asset,
+        tag,
+        update_available,
+    })
+}
+
+/// Observe `primary` (`haps://...`) and `fallback` (`htree://...`) in a single
+/// pubsub window, picking the newer verified release that has an asset matching
+/// `mode` and `policy` (preferring `primary` on equal versions).
+#[cfg(feature = "nostr-pubsub")]
+pub async fn select_product_update_with_fallback<S>(
+    updater: HashtreeUpdater<crate::PubsubRootResolver, S>,
+    primary: UpdateRef,
+    fallback: UpdateRef,
+    current_version: &str,
+    mode: ProductUpdateMode,
+    policy: &ProductAssetPolicy,
+) -> Result<ProductUpdateSelection<crate::PubsubRootResolver, S>, UpdateError>
+where
+    S: Store,
+{
+    let target = UpdateTarget::new(current_archive_target());
+    let primary_opts = UpdateCheckOptions {
+        reference: primary,
+        current_version: current_version.to_string(),
+        target: target.clone(),
+        ..UpdateCheckOptions::default()
+    };
+    let fallback_opts = UpdateCheckOptions {
+        reference: fallback,
+        current_version: current_version.to_string(),
+        target,
+        ..UpdateCheckOptions::default()
+    };
+    let checks = updater
+        .resolve_candidate_checks(&primary_opts, &fallback_opts)
+        .await?;
+    let mut matched = Vec::new();
+    let mut last_error = None;
+    for (is_primary, result) in checks {
+        match result {
+            Ok(mut check) => {
+                if let Some(asset) = preferred_product_asset(&check.manifest, mode, policy) {
+                    check.asset = Some(asset);
+                    matched.push((is_primary, check));
+                } else {
+                    last_error = Some(UpdateError::AssetNotFound(format!(
+                        "{} for {}",
+                        policy.noun(mode),
+                        current_archive_target()
+                    )));
+                }
+            }
+            Err(err) => last_error = Some(err),
+        }
+    }
+    let check = crate::updater::pick_best_update_check(matched).ok_or_else(|| {
+        last_error.unwrap_or_else(|| {
+            UpdateError::AssetNotFound(format!(
+                "{} for {}",
+                policy.noun(mode),
+                current_archive_target()
+            ))
+        })
+    })?;
+    let asset = check.asset.clone().ok_or(UpdateError::NoSelectedAsset)?;
+    let tag = display_manifest_tag(&check.manifest);
+    let update_available = check.update_available;
+    Ok(ProductUpdateSelection {
+        updater,
+        check,
+        asset,
+        tag,
+        update_available,
+    })
+}
+
 pub fn product_result_from_selection<R, S: Store>(
     current_version: &str,
     selection: &ProductUpdateSelection<R, S>,

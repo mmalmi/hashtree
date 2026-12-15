@@ -2,6 +2,7 @@ use hashtree_resolver::nostr::NostrRootResolver;
 use hashtree_resolver::Event;
 use nostr_pubsub::{EventBus, Filter, MatchEventOptions, QueryOptions, VerifiedEvent};
 
+use crate::haps::{haps_filter_for_key, is_haps_resolver_key, verify_haps_package_head_event};
 use crate::{UpdateError, UpdateRef};
 
 const UPDATE_QUERY_LIMIT: usize = 8;
@@ -24,8 +25,13 @@ impl UpdateEventCache {
     }
 
     pub(crate) fn for_key(resolver_key: String) -> Result<Self, UpdateError> {
+        let filter = if is_haps_resolver_key(&resolver_key) {
+            haps_filter_for_key(&resolver_key)?
+        } else {
+            NostrRootResolver::filter_for_key(&resolver_key)?
+        };
         Ok(Self {
-            filter: NostrRootResolver::filter_for_key(&resolver_key)?,
+            filter,
             resolver_key,
             latest: None,
         })
@@ -41,15 +47,23 @@ impl UpdateEventCache {
         self.latest.as_ref()
     }
 
-    /// Accept a verified event only if it advances this release tree.
+    /// Accept a verified event only if it advances this release tree or Haps package head.
     pub fn ingest(&mut self, event: VerifiedEvent) -> bool {
         if !self
             .filter
             .match_event(event.as_event(), MatchEventOptions::new())
-            || !matches!(
+        {
+            return false;
+        }
+        let valid_payload = if is_haps_resolver_key(&self.resolver_key) {
+            verify_haps_package_head_event(event.as_event(), &self.resolver_key).is_ok()
+        } else {
+            matches!(
                 NostrRootResolver::event_matches_key(&self.resolver_key, event.as_event()),
                 Ok(true)
             )
+        };
+        if !valid_payload
             || self.latest.as_ref().is_some_and(|current| {
                 event.as_event().created_at < current.as_event().created_at
                     || (event.as_event().created_at == current.as_event().created_at

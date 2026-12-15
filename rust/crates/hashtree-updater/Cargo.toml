@@ -1,6 +1,6 @@
 [package]
 name = "hashtree-updater"
-version = "0.3.11"
+version = "0.3.12"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -17,7 +17,7 @@ secure-nostr-blossom = [
   "nostr-pubsub",
 ]
 nostr-pubsub = [
-  "dep:async-trait",
+  "dep:nostr",
   "dep:tokio",
   "dep:nostr-pubsub",
   "hashtree-resolver/nostr",
@@ -25,14 +25,15 @@ nostr-pubsub = [
 peer-storage = ["secure-nostr-blossom", "dep:hashtree-network"]
 
 [dependencies]
-async-trait = { workspace = true, optional = true }
+async-trait = { workspace = true }
 tokio = { workspace = true, optional = true }
+nostr = { workspace = true, optional = true }
 hashtree-blossom = { workspace = true, optional = true }
 hashtree-core = { version = "0.3.8", path = "../hashtree-core" }
 hashtree-resolver.workspace = true
 hashtree-network = { workspace = true, optional = true }
 nostr-pubsub = { workspace = true, optional = true }
-semver.workspace = true
+semver = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true

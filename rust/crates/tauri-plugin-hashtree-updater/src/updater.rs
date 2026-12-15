@@ -125,7 +125,7 @@ impl UpdaterContext {
     pub async fn check(&self) -> Result<Option<CheckedUpdate>> {
         let updater = self.build_updater().await?;
         let options = self.check_options()?;
-        let check = match updater.check(options).await {
+        let check = match updater.check_unified(options).await {
             Ok(check) => check,
             // Treat "nothing published yet" as a quiet "no update" so the UI
             // can show "no releases found" instead of a scary error.
@@ -154,7 +154,7 @@ impl UpdaterContext {
     ) -> Result<CheckedUpdate> {
         let updater = self.build_updater().await?;
         let options = self.check_options()?;
-        let check = updater.check(options).await?;
+        let check = updater.check_unified(options).await?;
         if !check.update_available {
             return Err(Error::Config(format!(
                 "refusing to install non-newer version {} over {}",
