@@ -28,7 +28,7 @@ use crate::{ExitError, Result};
 pub const DEFAULT_AUTO_MULTI_EXITS: usize = 2;
 pub const MAX_MANUAL_MULTI_EXITS: usize = 4;
 const MAX_UDP_DEST_PINS: usize = 1_024;
-const LEG_OPEN_TIMEOUT: Duration = Duration::from_secs(35);
+const LEG_OPEN_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Clone)]
 struct ExitLeg {
@@ -790,7 +790,7 @@ impl ExitSessionPool {
         let mut primary_offer: Option<PaidExitOffer> = None;
         let mut transport_failures = 0usize;
         let mut unfunded_mints: HashSet<String> = HashSet::new();
-        let mut last_err = None;
+        let mut attempt_errors: Vec<String> = Vec::new();
 
         for offer in &ranked {
             if !preferred_norm.is_empty()
@@ -842,25 +842,32 @@ impl ExitSessionPool {
                     for m in &offer.accepted_mints {
                         unfunded_mints.insert(m.clone());
                     }
-                    last_err = Some(ExitError::Funding(msg));
+                    attempt_errors.push(format!("{}: {msg}", offer.seller_npub));
                 }
                 Ok(Err(err)) => {
                     transport_failures += 1;
                     cooldowns.insert(offer.seller_pubkey.clone(), now_ms + LEG_COOLDOWN_MS);
-                    last_err = Some(err);
+                    attempt_errors.push(format!("{}: {err}", offer.seller_npub));
                 }
                 Err(_) => {
                     transport_failures += 1;
                     cooldowns.insert(offer.seller_pubkey.clone(), now_ms + LEG_COOLDOWN_MS);
-                    last_err = Some(ExitError::Timeout("exit tunnel open timed out".into()));
+                    attempt_errors
+                        .push(format!("{}: exit tunnel open timed out", offer.seller_npub));
                 }
             }
         }
 
         let Some(primary) = primary_offer else {
-            return Err(last_err.unwrap_or_else(|| {
-                ExitError::Network("failed to connect to any Nostr VPN exit".into())
-            }));
+            let detail = if attempt_errors.is_empty() {
+                "failed to connect to any Nostr VPN exit".to_string()
+            } else {
+                format!(
+                    "failed to connect to any Nostr VPN exit: {}",
+                    attempt_errors.join("; ")
+                )
+            };
+            return Err(ExitError::Network(detail));
         };
 
         // Background open secondary leg(s) (preferring distinct country from primary).

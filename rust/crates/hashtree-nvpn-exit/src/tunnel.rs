@@ -35,7 +35,8 @@ use crate::{ExitError, Result};
 pub const MESH_TUNNEL_MTU: u16 = 1_150;
 
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_millis(6_500);
-const CONTROL_ACK_TIMEOUT: Duration = Duration::from_millis(5_500);
+const CONTROL_SEND_TIMEOUT: Duration = Duration::from_secs(20);
+const CONTROL_ACK_TIMEOUT: Duration = Duration::from_secs(8);
 const PAYMENT_UPDATE_TIMEOUT: Duration = Duration::from_secs(8);
 const COOPERATIVE_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const SEED_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -86,27 +87,32 @@ pub trait CashuFunder: Send + Sync {
 
 /// Simple static single-token funder for `--cashu-token` CLI usage.
 pub struct StaticTokenFunder {
-    token: AsyncMutex<Option<String>>,
+    token: Mutex<Option<String>>,
     change_tokens: Mutex<Vec<String>>,
 }
 
 impl StaticTokenFunder {
     pub fn new(token: String) -> Self {
         Self {
-            token: AsyncMutex::new(Some(token)),
+            token: Mutex::new(Some(token)),
             change_tokens: Mutex::new(Vec::new()),
         }
     }
 
     pub fn take_change_tokens(&self) -> Vec<String> {
-        std::mem::take(&mut *self.change_tokens.lock().unwrap())
+        let mut out = Vec::new();
+        if let Some(tok) = self.token.lock().unwrap().take() {
+            out.push(tok);
+        }
+        out.extend(std::mem::take(&mut *self.change_tokens.lock().unwrap()));
+        out
     }
 }
 
 #[async_trait]
 impl CashuFunder for StaticTokenFunder {
     async fn fund_exit_channel(&self, offer: &PaidExitOffer, _amount_sat: u64) -> Result<String> {
-        let mut guard = self.token.lock().await;
+        let mut guard = self.token.lock().unwrap();
         let Some(tok) = guard.take() else {
             return Err(ExitError::Funding(
                 "static Cashu token already spent on another exit leg".into(),
@@ -124,7 +130,7 @@ impl CashuFunder for StaticTokenFunder {
     }
 
     async fn deposit_token(&self, _mint_url: &str, token: &str, _amount_sat: u64) -> Result<()> {
-        let mut guard = self.token.lock().await;
+        let mut guard = self.token.lock().unwrap();
         if guard.is_none() {
             *guard = Some(token.to_string());
         } else {
@@ -330,7 +336,6 @@ async fn spawn_control_actor(
             }
 
             let now_ms = start.elapsed().as_millis() as u64;
-            let _ = tcp.receive(now_ms).await;
             let _ = tcp.poll(now_ms).await;
 
             // Accept inbound control streams (e.g. paid_route_payment_ack / session_open_ack).
@@ -420,16 +425,23 @@ async fn spawn_control_actor(
                             }
                         }
                         if !remove && entry.offset == entry.bytes.len() {
-                            let acked = match &entry.marker {
-                                Some(m) => matches!(tcp.marker_status(m), MarkerStatus::Acked),
-                                None => true,
-                            };
-                            if acked {
-                                if let Some(r) = entry.reply.take() {
-                                    let _ = r.send(Ok(()));
+                            match entry.marker.as_ref().map(|m| tcp.marker_status(m)) {
+                                Some(MarkerStatus::Pending) => {}
+                                Some(MarkerStatus::ConnectionGone) => {
+                                    if let Some(r) = entry.reply.take() {
+                                        let _ = r.send(Err(ExitError::Control(
+                                            "FIPS-TCP control stream closed before ACK".into(),
+                                        )));
+                                    }
+                                    remove = true;
                                 }
-                                let _ = tcp.close(id, now_ms).await;
-                                remove = true;
+                                Some(MarkerStatus::Acked) | None => {
+                                    if let Some(r) = entry.reply.take() {
+                                        let _ = r.send(Ok(()));
+                                    }
+                                    let _ = tcp.close(id, now_ms).await;
+                                    remove = true;
+                                }
                             }
                         }
                     } else if state.is_none() {
@@ -756,7 +768,7 @@ impl NostrVpnExitTunnel {
         let mut open_acked = false;
         let mut last_err = None;
         for _ in 0..2 {
-            if let Err(err) = control.send_frame(&open_frame, CONTROL_ACK_TIMEOUT).await {
+            if let Err(err) = control.send_frame(&open_frame, CONTROL_SEND_TIMEOUT).await {
                 last_err = Some(err);
                 continue;
             }
@@ -800,7 +812,7 @@ impl NostrVpnExitTunnel {
         let mut session_acked = false;
         for _ in 0..2 {
             if let Err(err) = control
-                .send_frame(&session_frame, CONTROL_ACK_TIMEOUT)
+                .send_frame(&session_frame, CONTROL_SEND_TIMEOUT)
                 .await
             {
                 last_err = Some(err);

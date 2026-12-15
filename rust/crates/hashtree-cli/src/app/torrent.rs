@@ -480,7 +480,17 @@ async fn open_pure_engine(
             discovery_timeout: Duration::from_secs(6),
             reclaim_store: Some(reclaim_store),
         };
-        let pool = ExitSessionPool::connect(funder, session_opts).await?;
+        let pool = match ExitSessionPool::connect(funder, session_opts).await {
+            Ok(pool) => pool,
+            Err(err) => {
+                if let Some(sf) = &static_ref {
+                    for change in sf.take_change_tokens() {
+                        eprintln!("Unused Cashu token/change (save it!): {change}");
+                    }
+                }
+                return Err(err.into());
+            }
+        };
         let st = pool.stats();
         eprintln!(
             "Connected to Nostr VPN exit {} ({}, {:.1} sat/GB, cap {} sat)",

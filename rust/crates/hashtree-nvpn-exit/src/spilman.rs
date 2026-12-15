@@ -62,13 +62,13 @@ impl CashuProof {
             serde_json::Value::Number(self.amount.into()),
         );
         if let Some(dleq) = &self.dleq {
-            let mut dm = serde_json::Map::new();
-            dm.insert("e".into(), serde_json::Value::String(dleq.e.clone()));
             if let Some(r) = &dleq.r {
+                let mut dm = serde_json::Map::new();
+                dm.insert("e".into(), serde_json::Value::String(dleq.e.clone()));
                 dm.insert("r".into(), serde_json::Value::String(r.clone()));
+                dm.insert("s".into(), serde_json::Value::String(dleq.s.clone()));
+                map.insert("dleq".into(), serde_json::Value::Object(dm));
             }
-            dm.insert("s".into(), serde_json::Value::String(dleq.s.clone()));
-            map.insert("dleq".into(), serde_json::Value::Object(dm));
         }
         map.insert("id".into(), serde_json::Value::String(self.id.clone()));
         map.insert(
@@ -1318,13 +1318,18 @@ fn unblind_proofs(
             ExitError::Mint(format!("missing mint pubkey for amount {}", sig.amount))
         })?;
         let c = unblind_signature(&sig.c_blind, r, mint_pk)?;
+        let dleq = sig.dleq.as_ref().map(|d| CashuDleq {
+            e: d.e.clone(),
+            r: Some(hex::encode(r.secret_bytes())),
+            s: d.s.clone(),
+        });
         proofs.push(CashuProof {
             amount: sig.amount,
             id: sig.id.clone(),
             secret: secret.clone(),
             c,
             witness: None,
-            dleq: sig.dleq.clone(),
+            dleq,
         });
     }
     Ok(proofs)
@@ -1596,13 +1601,18 @@ pub async fn reclaim_spilman_sender_change(record: &SpilmanReclaimRecord) -> Res
         let p2pk_sig = sign_with_tweaked_key_hex(&record.sender_secret_hex, secret_hash, &tweak)?;
         let witness = format!(r#"{{"signatures":["{p2pk_sig}"]}}"#);
 
+        let dleq = sig.dleq.as_ref().map(|d| CashuDleq {
+            e: d.e.clone(),
+            r: Some(hex::encode(det.blinding_scalar.secret_bytes())),
+            s: d.s.clone(),
+        });
         restored_proofs.push(CashuProof {
             amount: sig.amount,
             id: sig.id.clone(),
             secret: det.secret.clone(),
             c: c.clone(),
             witness: Some(witness.clone()),
-            dleq: sig.dleq.clone(),
+            dleq,
         });
         signed_inputs.push(SwapInputProof {
             amount: sig.amount,
@@ -2057,5 +2067,66 @@ mod tests {
         assert_eq!(store.load().unwrap().len(), 1);
         store.remove("ch1").unwrap();
         assert!(store.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unblind_proofs_attaches_blinding_factor_r_to_dleq() {
+        let secp = Secp256k1::new();
+        let mint_sk = SecretKey::from_slice(&[7u8; 32]).unwrap();
+        let mint_pk = PublicKey::from_secret_key(&secp, &mint_sk);
+        let r = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let secret = "test-secret".to_string();
+        let b_blind = blind_message(secret.as_bytes(), &r).unwrap();
+        let b_pt = parse_pubkey(&b_blind).unwrap();
+        let c_blind = b_pt.mul_tweak(&secp, &Scalar::from(mint_sk)).unwrap();
+
+        let mut keys = BTreeMap::new();
+        keys.insert(4, hex::encode(mint_pk.serialize()));
+        let ks = MintKeysetInfo {
+            mint_url: "https://mint.example.com".into(),
+            keyset_id: "00ad268c4d1f5826".into(),
+            unit: "sat".into(),
+            input_fee_ppk: 0,
+            keys,
+            amounts_desc: vec![4],
+            all_keysets: HashMap::new(),
+        };
+        let items = vec![(
+            secret,
+            r,
+            BlindedMessage {
+                amount: 4,
+                id: ks.keyset_id.clone(),
+                b_blind,
+            },
+        )];
+        let sigs = vec![BlindSignature {
+            amount: 4,
+            id: ks.keyset_id.clone(),
+            c_blind: hex::encode(c_blind.serialize()),
+            dleq: Some(CashuDleq {
+                e: "aa".repeat(32),
+                r: None,
+                s: "bb".repeat(32),
+            }),
+        }];
+        let proofs = unblind_proofs(&items, &sigs, &ks).unwrap();
+        assert_eq!(proofs.len(), 1);
+        let dleq = proofs[0].dleq.as_ref().expect("dleq preserved");
+        assert_eq!(
+            dleq.r.as_deref(),
+            Some(hex::encode(r.secret_bytes()).as_str())
+        );
+
+        let canonical = proofs[0].to_canonical_json();
+        assert_eq!(
+            canonical["dleq"]["r"].as_str(),
+            Some(hex::encode(r.secret_bytes()).as_str())
+        );
+
+        // A proof with missing `r` must not emit an invalid partial `dleq` object.
+        let mut partial = proofs[0].clone();
+        partial.dleq.as_mut().unwrap().r = None;
+        assert!(partial.to_canonical_json().get("dleq").is_none());
     }
 }
