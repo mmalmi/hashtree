@@ -754,8 +754,9 @@ impl RemoteHelper {
 
         self.remote_object_format = self.nostr.get_cached_object_format(&self.repo_name);
         if self.remote_object_format.is_none() && !refs.is_empty() {
-            self.remote_object_format =
-                Some(crate::nostr_client::resolve_remote_object_format(None, &refs)?);
+            self.remote_object_format = Some(crate::nostr_client::resolve_remote_object_format(
+                None, &refs,
+            )?);
         }
 
         let mut lines = Vec::new();
@@ -818,10 +819,9 @@ impl RemoteHelper {
 
         if let Some(root_cid) = self.immutable_root.clone() {
             let root_hex = hex::encode(root_cid.hash);
-            let stats = block_on_result(self.fetch_git_objects_to_local_git_async(
-                &root_hex,
-                root_cid.key.as_ref(),
-            ))?;
+            let stats = block_on_result(
+                self.fetch_git_objects_to_local_git_async(&root_hex, root_cid.key.as_ref()),
+            )?;
             info!(
                 "Fetched {} git objects from immutable nhash root ({} new, {} cached)",
                 stats.enumerated, stats.written, stats.cached
@@ -1650,8 +1650,10 @@ impl RemoteHelper {
                 let expected_pack_hash = pack_hash_from_name(&location.pack_name)
                     .ok_or_else(|| anyhow::anyhow!("Invalid git pack name {}", location.pack_name))?
                     .to_ascii_lowercase();
-                let pack_format = ObjectFormat::from_hex_len(expected_pack_hash.len())
-                    .ok_or_else(|| anyhow::anyhow!("Invalid git pack hash {}", location.pack_name))?;
+                let pack_format =
+                    ObjectFormat::from_hex_len(expected_pack_hash.len()).ok_or_else(|| {
+                        anyhow::anyhow!("Invalid git pack hash {}", location.pack_name)
+                    })?;
                 if let Some(expected_format) = self.remote_object_format {
                     if pack_format != expected_format {
                         bail!(

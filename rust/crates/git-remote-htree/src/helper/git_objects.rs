@@ -224,8 +224,9 @@ impl RemoteHelper {
             return Ok(());
         }
 
-        verify_compressed_loose_object(&expected_oid, data)
-            .with_context(|| format!("Refusing to write unverified Git loose object {canonical_oid}"))?;
+        verify_compressed_loose_object(&expected_oid, data).with_context(|| {
+            format!("Refusing to write unverified Git loose object {canonical_oid}")
+        })?;
 
         let tmp_path = obj_dir.join(format!(".tmp-{}-{file_name}", std::process::id()));
         if let Err(err) = std::fs::write(&tmp_path, data) {
@@ -239,7 +240,10 @@ impl RemoteHelper {
             }
             return Err(err).context("Failed to move verified git object into place");
         }
-        debug!("Wrote verified git object {} as loose object", canonical_oid);
+        debug!(
+            "Wrote verified git object {} as loose object",
+            canonical_oid
+        );
         Ok(())
     }
 

@@ -1662,14 +1662,13 @@ impl NostrClient {
 
         let config_format = if let Some(config_link) = config_link {
             let config_hash = hex::encode(config_link.hash);
-            let config_data = match initial_blobs.remove(&config_link.hash) {
-                Some(data) => data,
-                None => self
-                    .blossom
-                    .download(&config_hash)
-                    .await
-                    .with_context(|| format!("Failed to download config {}", &config_hash[..12]))?,
-            };
+            let config_data =
+                match initial_blobs.remove(&config_link.hash) {
+                    Some(data) => data,
+                    None => self.blossom.download(&config_hash).await.with_context(|| {
+                        format!("Failed to download config {}", &config_hash[..12])
+                    })?,
+                };
             let config_text = if let Some(k) = config_link.key.as_ref() {
                 let decrypted = decrypt_object(&config_data, k)
                     .with_context(|| format!("Failed to decrypt config {}", &config_hash[..12]))?;

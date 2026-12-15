@@ -300,8 +300,7 @@ fn browser_config(data_dir: &Path, config_dir: &Path) -> Config {
     }
     config.nostr.enabled = !config.nostr.relays.is_empty()
         || config.nostr.decentralized_pubsub
-        || config.nostr.event_transport
-            == hashtree_cli::config::NostrEventTransport::FipsLocalOnly
+        || config.nostr.event_transport == hashtree_cli::config::NostrEventTransport::FipsLocalOnly
         || config.nostr.fips_pubsub_max_inbound_routed_peers > 0;
     if let Some(social_graph_crawl_depth) = settings.social_graph_crawl_depth {
         config.nostr.social_graph_crawl_depth = social_graph_crawl_depth;

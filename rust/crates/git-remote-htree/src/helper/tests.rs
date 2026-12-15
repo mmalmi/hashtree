@@ -2937,9 +2937,12 @@ fn test_git_pack_install_streams_pack_and_index_files() {
     assert!(git(source_repo.path(), &["init", "-b", "master"])
         .status
         .success());
-    assert!(git(source_repo.path(), &["config", "user.email", "t@example.com"])
-        .status
-        .success());
+    assert!(git(
+        source_repo.path(),
+        &["config", "user.email", "t@example.com"]
+    )
+    .status
+    .success());
     assert!(git(source_repo.path(), &["config", "user.name", "Test"])
         .status
         .success());

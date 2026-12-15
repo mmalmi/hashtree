@@ -366,7 +366,10 @@ async fn git_push_clone_pull_and_nostr_event_index_over_2hop_webrtc_without_rela
                 &repo_a_for_push,
                 &["config", "user.email", "peera@example.invalid"],
             )?;
-            std::fs::write(repo_a_for_push.join("README.md"), "# 2-hop WebRTC Git\nv1\n")?;
+            std::fs::write(
+                repo_a_for_push.join("README.md"),
+                "# 2-hop WebRTC Git\nv1\n",
+            )?;
             run_git_local_only(&home_a_for_push, &repo_a_for_push, &["add", "."])?;
             run_git_local_only(
                 &home_a_for_push,
@@ -414,7 +417,10 @@ async fn git_push_clone_pull_and_nostr_event_index_over_2hop_webrtc_without_rela
         let home_a_for_v2 = home_a_path.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
             std::fs::write(repo_a_for_v2.join("README.md"), "# 2-hop WebRTC Git\nv2\n")?;
-            std::fs::write(repo_a_for_v2.join("update.txt"), "pulled over 2-hop WebRTC\n")?;
+            std::fs::write(
+                repo_a_for_v2.join("update.txt"),
+                "pulled over 2-hop WebRTC\n",
+            )?;
             run_git_local_only(&home_a_for_v2, &repo_a_for_v2, &["add", "."])?;
             run_git_local_only(
                 &home_a_for_v2,
@@ -429,7 +435,11 @@ async fn git_push_clone_pull_and_nostr_event_index_over_2hop_webrtc_without_rela
         let home_c_for_pull = home_c_path.clone();
         let cloned_for_pull = cloned_repo_path.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            run_git_local_only(&home_c_for_pull, &cloned_for_pull, &["pull", "origin", "main"])?;
+            run_git_local_only(
+                &home_c_for_pull,
+                &cloned_for_pull,
+                &["pull", "origin", "main"],
+            )?;
             Ok(())
         })
         .await??;

@@ -235,11 +235,7 @@ impl RouteOutcomes {
         hit_ms + ((1.0 - p_hit) / p_hit) * eff_miss_ms + hard_err_rate * 110.0 + timeout_rate * 25.0
     }
 
-    fn compute_hedge_delay(
-        &self,
-        configured: Duration,
-        expected_bytes: Option<usize>,
-    ) -> Duration {
+    fn compute_hedge_delay(&self, configured: Duration, expected_bytes: Option<usize>) -> Duration {
         if configured.is_zero() || self.successful_latency_ms.is_none() {
             return configured;
         }
@@ -324,7 +320,9 @@ async fn launch_attempt<'a>(
 ) -> Duration {
     let entry = ordered[*attempted].clone();
     *attempted += 1;
-    let hedge_delay = router.compute_hedge_delay(&entry.identity, expected_bytes).await;
+    let hedge_delay = router
+        .compute_hedge_delay(&entry.identity, expected_bytes)
+        .await;
     let started = Instant::now();
     pending_attempts.insert(
         entry.identity.clone(),

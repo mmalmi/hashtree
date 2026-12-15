@@ -94,9 +94,7 @@ impl ObjectFormat {
                         .trim()
                         .trim_matches('"');
                     let format = Self::from_name(value).ok_or_else(|| {
-                        Error::InvalidObjectFormat(format!(
-                            "unsupported Git objectFormat: {value}"
-                        ))
+                        Error::InvalidObjectFormat(format!("unsupported Git objectFormat: {value}"))
                     })?;
                     found = Some(format);
                 }
@@ -638,10 +636,7 @@ mod tests {
             .unwrap(),
             ObjectFormat::Sha256
         );
-        assert!(ObjectFormat::parse_git_config(
-            "[extensions]\n\tobjectformat = blake3\n"
-        )
-        .is_err());
+        assert!(ObjectFormat::parse_git_config("[extensions]\n\tobjectformat = blake3\n").is_err());
     }
 
     #[test]

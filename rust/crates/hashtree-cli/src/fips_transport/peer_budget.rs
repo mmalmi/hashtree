@@ -71,7 +71,9 @@ impl TokenBucket {
     }
 
     fn refill(&mut self, rate_bytes_per_sec: u64, burst_bytes: u64, now: Instant) {
-        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
         if elapsed > 0.0 {
             let cap = burst_bytes.max(rate_bytes_per_sec).max(1) as f64;
             self.tokens = (self.tokens + elapsed * (rate_bytes_per_sec as f64)).min(cap);
@@ -79,7 +81,13 @@ impl TokenBucket {
         }
     }
 
-    fn consume(&mut self, rate_bytes_per_sec: u64, burst_bytes: u64, bytes: usize, now: Instant) -> UploadAdmission {
+    fn consume(
+        &mut self,
+        rate_bytes_per_sec: u64,
+        burst_bytes: u64,
+        bytes: usize,
+        now: Instant,
+    ) -> UploadAdmission {
         if rate_bytes_per_sec == 0 {
             return UploadAdmission::Allow;
         }
@@ -230,10 +238,7 @@ impl PeerResourceBudget {
         }
     }
 
-    pub fn try_acquire_inbound(
-        self: &Arc<Self>,
-        peer: PeerIdentity,
-    ) -> Option<InboundPeerPermit> {
+    pub fn try_acquire_inbound(self: &Arc<Self>, peer: PeerIdentity) -> Option<InboundPeerPermit> {
         let now = Instant::now();
         let is_paying = self.is_paying_peer(&peer);
         let key = peer.pubkey_bytes();
@@ -293,23 +298,22 @@ impl PeerResourceBudget {
             return UploadAdmission::Allow;
         };
         let (rate, burst) = self.rate_and_burst_for(tier);
-        let global_admission = if tier == PeerTier::Baseline
-            && self.policy.global_baseline_upload_bytes_per_sec > 0
-        {
-            let global_burst = self
-                .policy
-                .global_baseline_upload_bytes_per_sec
-                .saturating_mul(2)
-                .max(self.policy.baseline_burst_bytes);
-            state.global_baseline_bucket.consume(
-                self.policy.global_baseline_upload_bytes_per_sec,
-                global_burst,
-                bytes,
-                now,
-            )
-        } else {
-            UploadAdmission::Allow
-        };
+        let global_admission =
+            if tier == PeerTier::Baseline && self.policy.global_baseline_upload_bytes_per_sec > 0 {
+                let global_burst = self
+                    .policy
+                    .global_baseline_upload_bytes_per_sec
+                    .saturating_mul(2)
+                    .max(self.policy.baseline_burst_bytes);
+                state.global_baseline_bucket.consume(
+                    self.policy.global_baseline_upload_bytes_per_sec,
+                    global_burst,
+                    bytes,
+                    now,
+                )
+            } else {
+                UploadAdmission::Allow
+            };
         if global_admission == UploadAdmission::DropOverBudget {
             state.baseline_throttled = state.baseline_throttled.saturating_add(1);
             return UploadAdmission::DropOverBudget;
@@ -520,8 +524,12 @@ mod tests {
         budget.record_verified_download(stranger, 128 * 1024);
         assert_eq!(budget.classify_peer(&stranger), PeerTier::Helpful);
 
-        let h1 = budget.try_acquire_inbound(stranger).expect("helpful slot 1");
-        let h2 = budget.try_acquire_inbound(stranger).expect("helpful slot 2");
+        let h1 = budget
+            .try_acquire_inbound(stranger)
+            .expect("helpful slot 1");
+        let h2 = budget
+            .try_acquire_inbound(stranger)
+            .expect("helpful slot 2");
         assert_eq!(h1.tier(), PeerTier::Helpful);
         assert!(h1.allow_forwarding());
         assert_eq!(

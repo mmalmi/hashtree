@@ -8,7 +8,9 @@ use crate::common;
 use common::{skip_if_no_binary, test_relay::TestRelay, TestEnv, TestServer};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use hashtree_core::{nhash_decode, nhash_encode_full, Cid, HashTree, HashTreeConfig, LinkType, NHashData};
+use hashtree_core::{
+    nhash_decode, nhash_encode_full, Cid, HashTree, HashTreeConfig, LinkType, NHashData,
+};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -73,49 +75,83 @@ fn test_sha256_git_repo_push_clone_pull_and_nhash_pinning() {
 
     // 1. Create a native SHA-256 Git repository.
     let repo = TempDir::new().unwrap();
-    let init = run_git(&["init", "--object-format=sha256", "-b", "main"], repo.path(), &env_vars);
+    let init = run_git(
+        &["init", "--object-format=sha256", "-b", "main"],
+        repo.path(),
+        &env_vars,
+    );
     assert_git_success(&["init", "--object-format=sha256", "-b", "main"], &init);
     assert_git_success(
         &["config", "user.email", "sha256@example.com"],
-        &run_git(&["config", "user.email", "sha256@example.com"], repo.path(), &env_vars),
+        &run_git(
+            &["config", "user.email", "sha256@example.com"],
+            repo.path(),
+            &env_vars,
+        ),
     );
     assert_git_success(
         &["config", "user.name", "SHA256 Tester"],
-        &run_git(&["config", "user.name", "SHA256 Tester"], repo.path(), &env_vars),
+        &run_git(
+            &["config", "user.name", "SHA256 Tester"],
+            repo.path(),
+            &env_vars,
+        ),
     );
 
     std::fs::write(repo.path().join("README.md"), "# SHA-256 repo\n").unwrap();
     std::fs::create_dir_all(repo.path().join("src")).unwrap();
-    std::fs::write(repo.path().join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+    std::fs::write(
+        repo.path().join("src/lib.rs"),
+        "pub fn answer() -> u32 { 42 }\n",
+    )
+    .unwrap();
 
-    assert_git_success(&["add", "."], &run_git(&["add", "."], repo.path(), &env_vars));
+    assert_git_success(
+        &["add", "."],
+        &run_git(&["add", "."], repo.path(), &env_vars),
+    );
     assert_git_success(
         &["commit", "-m", "Initial SHA-256 commit"],
-        &run_git(&["commit", "-m", "Initial SHA-256 commit"], repo.path(), &env_vars),
+        &run_git(
+            &["commit", "-m", "Initial SHA-256 commit"],
+            repo.path(),
+            &env_vars,
+        ),
     );
     assert_git_success(
         &["tag", "-a", "v1.0", "-m", "Release 1.0"],
-        &run_git(&["tag", "-a", "v1.0", "-m", "Release 1.0"], repo.path(), &env_vars),
+        &run_git(
+            &["tag", "-a", "v1.0", "-m", "Release 1.0"],
+            repo.path(),
+            &env_vars,
+        ),
     );
 
-    let commit1 = String::from_utf8(
-        run_git(&["rev-parse", "HEAD"], repo.path(), &env_vars).stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-    assert_eq!(commit1.len(), 64, "SHA-256 commit OID should be 64 hex chars");
+    let commit1 = String::from_utf8(run_git(&["rev-parse", "HEAD"], repo.path(), &env_vars).stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(
+        commit1.len(),
+        64,
+        "SHA-256 commit OID should be 64 hex chars"
+    );
 
     assert_git_success(
         &["remote", "add", "htree", "htree://self/sha256-demo"],
-        &run_git(&["remote", "add", "htree", "htree://self/sha256-demo"], repo.path(), &env_vars),
+        &run_git(
+            &["remote", "add", "htree", "htree://self/sha256-demo"],
+            repo.path(),
+            &env_vars,
+        ),
     );
     let push1 = run_git(&["push", "htree", "main", "v1.0"], repo.path(), &env_vars);
     assert_git_success(&["push", "htree", "main", "v1.0"], &push1);
 
     let push1_stderr = String::from_utf8_lossy(&push1.stderr);
-    let snapshot1_url = extract_snapshot_url(&push1_stderr)
-        .unwrap_or_else(|| panic!("expected Snapshot: htree://nhash1... in push stderr:\n{push1_stderr}"));
+    let snapshot1_url = extract_snapshot_url(&push1_stderr).unwrap_or_else(|| {
+        panic!("expected Snapshot: htree://nhash1... in push stderr:\n{push1_stderr}")
+    });
     assert!(
         snapshot1_url.starts_with("htree://nhash1") && snapshot1_url.ends_with("/sha256-demo"),
         "unexpected snapshot URL: {snapshot1_url}"
@@ -130,24 +166,35 @@ fn test_sha256_git_repo_push_clone_pull_and_nhash_pinning() {
         .collect();
     let clone_parent = TempDir::new().unwrap();
     let clone_url = format!("htree://{}/sha256-demo", env.npub);
-    let clone = run_git(&["clone", &clone_url, "cloned"], clone_parent.path(), &cloner_vars);
+    let clone = run_git(
+        &["clone", &clone_url, "cloned"],
+        clone_parent.path(),
+        &cloner_vars,
+    );
     assert_git_success(&["clone", &clone_url, "cloned"], &clone);
     let cloned_path = clone_parent.path().join("cloned");
 
     let fmt = String::from_utf8(
-        run_git(&["rev-parse", "--show-object-format"], &cloned_path, &cloner_vars).stdout,
+        run_git(
+            &["rev-parse", "--show-object-format"],
+            &cloned_path,
+            &cloner_vars,
+        )
+        .stdout,
     )
     .unwrap()
     .trim()
     .to_string();
-    assert_eq!(fmt, "sha256", "cloned repo must inherit sha256 object format");
+    assert_eq!(
+        fmt, "sha256",
+        "cloned repo must inherit sha256 object format"
+    );
 
-    let cloned_head = String::from_utf8(
-        run_git(&["rev-parse", "HEAD"], &cloned_path, &cloner_vars).stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string();
+    let cloned_head =
+        String::from_utf8(run_git(&["rev-parse", "HEAD"], &cloned_path, &cloner_vars).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
     assert_eq!(cloned_head, commit1);
     assert_eq!(
         std::fs::read_to_string(cloned_path.join("src/lib.rs")).unwrap(),
@@ -159,18 +206,27 @@ fn test_sha256_git_repo_push_clone_pull_and_nhash_pinning() {
     );
 
     // 3. Push a second commit and pull it into the mutable clone.
-    std::fs::write(repo.path().join("src/lib.rs"), "pub fn answer() -> u32 { 43 }\n").unwrap();
-    assert_git_success(&["add", "."], &run_git(&["add", "."], repo.path(), &env_vars));
+    std::fs::write(
+        repo.path().join("src/lib.rs"),
+        "pub fn answer() -> u32 { 43 }\n",
+    )
+    .unwrap();
+    assert_git_success(
+        &["add", "."],
+        &run_git(&["add", "."], repo.path(), &env_vars),
+    );
     assert_git_success(
         &["commit", "-m", "Second SHA-256 commit"],
-        &run_git(&["commit", "-m", "Second SHA-256 commit"], repo.path(), &env_vars),
+        &run_git(
+            &["commit", "-m", "Second SHA-256 commit"],
+            repo.path(),
+            &env_vars,
+        ),
     );
-    let commit2 = String::from_utf8(
-        run_git(&["rev-parse", "HEAD"], repo.path(), &env_vars).stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string();
+    let commit2 = String::from_utf8(run_git(&["rev-parse", "HEAD"], repo.path(), &env_vars).stdout)
+        .unwrap()
+        .trim()
+        .to_string();
     assert_git_success(
         &["push", "htree", "main"],
         &run_git(&["push", "htree", "main"], repo.path(), &env_vars),
@@ -179,12 +235,11 @@ fn test_sha256_git_repo_push_clone_pull_and_nhash_pinning() {
         &["pull", "origin", "main"],
         &run_git(&["pull", "origin", "main"], &cloned_path, &cloner_vars),
     );
-    let pulled_head = String::from_utf8(
-        run_git(&["rev-parse", "HEAD"], &cloned_path, &cloner_vars).stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string();
+    let pulled_head =
+        String::from_utf8(run_git(&["rev-parse", "HEAD"], &cloned_path, &cloner_vars).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
     assert_eq!(pulled_head, commit2);
 
     // 4. Clone the pinned Snapshot 1 nhash URL with NO Nostr relays configured!
@@ -195,25 +250,39 @@ fn test_sha256_git_repo_push_clone_pull_and_nhash_pinning() {
         .map(|(k, v)| (k.to_string(), v))
         .collect();
     let pin_parent = TempDir::new().unwrap();
-    let pin_clone = run_git(&["clone", &snapshot1_url], pin_parent.path(), &relayless_vars);
+    let pin_clone = run_git(
+        &["clone", &snapshot1_url],
+        pin_parent.path(),
+        &relayless_vars,
+    );
     assert_git_success(&["clone", &snapshot1_url], &pin_clone);
 
     let pinned_path = pin_parent.path().join("sha256-demo");
-    assert!(pinned_path.is_dir(), "expected checkout directory sha256-demo");
+    assert!(
+        pinned_path.is_dir(),
+        "expected checkout directory sha256-demo"
+    );
     let pinned_fmt = String::from_utf8(
-        run_git(&["rev-parse", "--show-object-format"], &pinned_path, &relayless_vars).stdout,
+        run_git(
+            &["rev-parse", "--show-object-format"],
+            &pinned_path,
+            &relayless_vars,
+        )
+        .stdout,
     )
     .unwrap()
     .trim()
     .to_string();
     assert_eq!(pinned_fmt, "sha256");
-    let pinned_head = String::from_utf8(
-        run_git(&["rev-parse", "HEAD"], &pinned_path, &relayless_vars).stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-    assert_eq!(pinned_head, commit1, "immutable nhash clone must stay pinned to commit1");
+    let pinned_head =
+        String::from_utf8(run_git(&["rev-parse", "HEAD"], &pinned_path, &relayless_vars).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+    assert_eq!(
+        pinned_head, commit1,
+        "immutable nhash clone must stay pinned to commit1"
+    );
     assert_git_success(
         &["fsck", "--full"],
         &run_git(&["fsck", "--full"], &pinned_path, &relayless_vars),
@@ -221,7 +290,10 @@ fn test_sha256_git_repo_push_clone_pull_and_nhash_pinning() {
 
     // 5. Pushing to an immutable nhash URL must fail cleanly.
     let push_nhash = run_git(&["push", &snapshot1_url, "main"], repo.path(), &env_vars);
-    assert!(!push_nhash.status.success(), "push to immutable nhash must fail");
+    assert!(
+        !push_nhash.status.success(),
+        "push to immutable nhash must fail"
+    );
     let push_nhash_stderr = String::from_utf8_lossy(&push_nhash.stderr);
     assert!(
         push_nhash_stderr.contains("immutable nhash"),
@@ -232,21 +304,40 @@ fn test_sha256_git_repo_push_clone_pull_and_nhash_pinning() {
     let sha1_repo = TempDir::new().unwrap();
     assert_git_success(
         &["init", "--object-format=sha1", "-b", "main"],
-        &run_git(&["init", "--object-format=sha1", "-b", "main"], sha1_repo.path(), &env_vars),
+        &run_git(
+            &["init", "--object-format=sha1", "-b", "main"],
+            sha1_repo.path(),
+            &env_vars,
+        ),
     );
     assert_git_success(
         &["config", "user.email", "sha1@example.com"],
-        &run_git(&["config", "user.email", "sha1@example.com"], sha1_repo.path(), &env_vars),
+        &run_git(
+            &["config", "user.email", "sha1@example.com"],
+            sha1_repo.path(),
+            &env_vars,
+        ),
     );
     assert_git_success(
         &["config", "user.name", "SHA1 Tester"],
-        &run_git(&["config", "user.name", "SHA1 Tester"], sha1_repo.path(), &env_vars),
+        &run_git(
+            &["config", "user.name", "SHA1 Tester"],
+            sha1_repo.path(),
+            &env_vars,
+        ),
     );
     std::fs::write(sha1_repo.path().join("x.txt"), "sha1\n").unwrap();
-    assert_git_success(&["add", "."], &run_git(&["add", "."], sha1_repo.path(), &env_vars));
+    assert_git_success(
+        &["add", "."],
+        &run_git(&["add", "."], sha1_repo.path(), &env_vars),
+    );
     assert_git_success(
         &["commit", "-m", "sha1 commit"],
-        &run_git(&["commit", "-m", "sha1 commit"], sha1_repo.path(), &env_vars),
+        &run_git(
+            &["commit", "-m", "sha1 commit"],
+            sha1_repo.path(),
+            &env_vars,
+        ),
     );
     let cross_push = run_git(
         &["push", "htree://self/sha256-demo", "main"],
@@ -281,30 +372,46 @@ fn test_nhash_incremental_fetch_and_tampered_loose_object_rejection() {
         .collect();
 
     let repo = TempDir::new().unwrap();
-    assert_git_success(&["init", "-b", "main"], &run_git(&["init", "-b", "main"], repo.path(), &env_vars));
+    assert_git_success(
+        &["init", "-b", "main"],
+        &run_git(&["init", "-b", "main"], repo.path(), &env_vars),
+    );
     assert_git_success(
         &["config", "user.email", "t@example.com"],
-        &run_git(&["config", "user.email", "t@example.com"], repo.path(), &env_vars),
+        &run_git(
+            &["config", "user.email", "t@example.com"],
+            repo.path(),
+            &env_vars,
+        ),
     );
     assert_git_success(
         &["config", "user.name", "Tester"],
         &run_git(&["config", "user.name", "Tester"], repo.path(), &env_vars),
     );
     std::fs::write(repo.path().join("hello.txt"), "v1\n").unwrap();
-    assert_git_success(&["add", "."], &run_git(&["add", "."], repo.path(), &env_vars));
-    assert_git_success(&["commit", "-m", "v1"], &run_git(&["commit", "-m", "v1"], repo.path(), &env_vars));
+    assert_git_success(
+        &["add", "."],
+        &run_git(&["add", "."], repo.path(), &env_vars),
+    );
+    assert_git_success(
+        &["commit", "-m", "v1"],
+        &run_git(&["commit", "-m", "v1"], repo.path(), &env_vars),
+    );
     let commit1 = String::from_utf8(run_git(&["rev-parse", "HEAD"], repo.path(), &env_vars).stdout)
         .unwrap()
         .trim()
         .to_string();
-    let blob_oid = String::from_utf8(
-        run_git(&["rev-parse", "HEAD:hello.txt"], repo.path(), &env_vars).stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string();
+    let blob_oid =
+        String::from_utf8(run_git(&["rev-parse", "HEAD:hello.txt"], repo.path(), &env_vars).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
 
-    let push1 = run_git(&["push", "htree://self/nhash-sha1", "main"], repo.path(), &env_vars);
+    let push1 = run_git(
+        &["push", "htree://self/nhash-sha1", "main"],
+        repo.path(),
+        &env_vars,
+    );
     assert_git_success(&["push", "htree://self/nhash-sha1", "main"], &push1);
     let snap1 = extract_snapshot_url(&String::from_utf8_lossy(&push1.stderr)).expect("snapshot 1");
     let snap1_nhash = snap1
@@ -317,13 +424,23 @@ fn test_nhash_incremental_fetch_and_tampered_loose_object_rejection() {
 
     // Push commit 2 and grab snapshot 2.
     std::fs::write(repo.path().join("hello.txt"), "v2\n").unwrap();
-    assert_git_success(&["add", "."], &run_git(&["add", "."], repo.path(), &env_vars));
-    assert_git_success(&["commit", "-m", "v2"], &run_git(&["commit", "-m", "v2"], repo.path(), &env_vars));
+    assert_git_success(
+        &["add", "."],
+        &run_git(&["add", "."], repo.path(), &env_vars),
+    );
+    assert_git_success(
+        &["commit", "-m", "v2"],
+        &run_git(&["commit", "-m", "v2"], repo.path(), &env_vars),
+    );
     let commit2 = String::from_utf8(run_git(&["rev-parse", "HEAD"], repo.path(), &env_vars).stdout)
         .unwrap()
         .trim()
         .to_string();
-    let push2 = run_git(&["push", "htree://self/nhash-sha1", "main"], repo.path(), &env_vars);
+    let push2 = run_git(
+        &["push", "htree://self/nhash-sha1", "main"],
+        repo.path(),
+        &env_vars,
+    );
     assert_git_success(&["push", "htree://self/nhash-sha1", "main"], &push2);
     let snap2 = extract_snapshot_url(&String::from_utf8_lossy(&push2.stderr)).expect("snapshot 2");
 
@@ -338,7 +455,11 @@ fn test_nhash_incremental_fetch_and_tampered_loose_object_rejection() {
     let bare_nhash_url = format!("htree://{snap1_nhash}");
     assert_git_success(
         &["clone", &bare_nhash_url, "repo"],
-        &run_git(&["clone", &bare_nhash_url, "repo"], work.path(), &relayless_vars),
+        &run_git(
+            &["clone", &bare_nhash_url, "repo"],
+            work.path(),
+            &relayless_vars,
+        ),
     );
     let cloned = work.path().join("repo");
     assert_eq!(
@@ -372,7 +493,8 @@ fn test_nhash_incremental_fetch_and_tampered_loose_object_rejection() {
     // Open publisher's local blob store, build tampered root, and upload the new tree blobs to the test server.
     let publisher_blobs = env.home_dir.join(".hashtree").join("data").join("blobs");
     let local_store = std::sync::Arc::new(
-        git_remote_htree::git::storage::LocalStore::new(&publisher_blobs).expect("open local store"),
+        git_remote_htree::git::storage::LocalStore::new(&publisher_blobs)
+            .expect("open local store"),
     );
     let tree = HashTree::new(HashTreeConfig::new(local_store.clone()));
     let rt = tokio::runtime::Builder::new_current_thread()
