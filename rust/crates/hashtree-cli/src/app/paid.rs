@@ -1,6 +1,6 @@
 //! `htree paid`: the client's paid-retrieval accounts, for an operator.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ use hashtree_cli::config::{ensure_keys, Config};
 use hashtree_cli::fips_transport::start_daemon_fips_transport;
 use hashtree_cli::paid_retrieval::{
     clear_block, ensure_accounts_free, format_paid_status, offline_status, settle,
-    PaidRetrievalSettings,
+    start_daemon_with_keys, PaidProviderConfig, PaidRetrievalSettings, PaidTariffConfig,
 };
 use hashtree_cli::HashtreeStore;
 use hashtree_paid_retrieval::CashuWallet;
@@ -38,7 +38,165 @@ pub(crate) async fn run(command: PaidCommands, cli_data_dir: Option<PathBuf>) ->
             Ok(())
         }
         PaidCommands::Settle => run_settle(&config, &data_dir).await,
+        PaidCommands::Serve {
+            paying_only,
+            mint,
+            price_msat,
+            price_per_bytes,
+            min_price_msat,
+            min_topup_sat,
+            grace_msat,
+        } => {
+            run_paid_share_session(
+                &config,
+                &data_dir,
+                PaidShareOptions {
+                    paying_only,
+                    mints: mint,
+                    price_msat,
+                    price_per_bytes,
+                    min_price_msat,
+                    min_topup_sat,
+                    grace_msat,
+                    label: None,
+                },
+            )
+            .await
+        }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PaidShareOptions {
+    pub paying_only: bool,
+    pub mints: Vec<String>,
+    pub price_msat: Option<u64>,
+    pub price_per_bytes: Option<u64>,
+    pub min_price_msat: Option<u64>,
+    pub min_topup_sat: Option<u64>,
+    pub grace_msat: Option<u64>,
+    pub label: Option<String>,
+}
+
+/// Start an embedded FIPS + `hashtree.paid-blob/1` pay-to-retrieve sharing session over
+/// `data_dir` until Ctrl-C, crediting redeemed Cashu tokens into `htree-cashu`.
+pub(crate) async fn run_paid_share_session(
+    base_config: &Config,
+    data_dir: &Path,
+    opts: PaidShareOptions,
+) -> Result<()> {
+    let mut cfg = base_config.clone();
+    cfg.server.enable_fips = true;
+
+    let existing = cfg.paid_retrieval.provider.clone();
+    let existing_tariff = existing.as_ref().and_then(|p| p.tariff.clone());
+    let tariff = Some(PaidTariffConfig {
+        msat: opts
+            .price_msat
+            .or_else(|| existing_tariff.as_ref().and_then(|t| t.msat)),
+        per_bytes: opts
+            .price_per_bytes
+            .or_else(|| existing_tariff.as_ref().and_then(|t| t.per_bytes)),
+        min_msat: opts
+            .min_price_msat
+            .or_else(|| existing_tariff.as_ref().and_then(|t| t.min_msat)),
+    });
+    let mints = if !opts.mints.is_empty() {
+        opts.mints
+    } else if let Some(prev) = existing.as_ref().filter(|p| !p.mints.is_empty()) {
+        prev.mints.clone()
+    } else {
+        cfg.cashu.accepted_mints.clone()
+    };
+    cfg.paid_retrieval.provider = Some(PaidProviderConfig {
+        tariff,
+        mints,
+        min_topup_sat: opts
+            .min_topup_sat
+            .or_else(|| existing.as_ref().map(|p| p.min_topup_sat))
+            .unwrap_or(1),
+        grace_msat: opts
+            .grace_msat
+            .or_else(|| existing.as_ref().map(|p| p.grace_msat))
+            .unwrap_or(0),
+        ledger_dir: existing.as_ref().and_then(|p| p.ledger_dir.clone()),
+        paying_only: opts.paying_only || existing.as_ref().is_some_and(|p| p.paying_only),
+        http: false,
+        lock: existing.as_ref().and_then(|p| p.lock.clone()),
+    });
+
+    let (keys, _) = ensure_keys()?;
+    let store = Arc::new(HashtreeStore::new(data_dir)?);
+    let fips = start_daemon_fips_transport(&cfg, &keys, Arc::clone(&store), Vec::new())
+        .await?
+        .context("Failed to start embedded FIPS endpoint for paid sharing")?;
+
+    let paid = match start_daemon_with_keys(
+        &cfg,
+        data_dir,
+        &cfg.server.bind_address,
+        Some(&fips),
+        &store,
+        Some(&keys),
+    )
+    .await?
+    {
+        Some(paid) => paid,
+        None => {
+            fips.shutdown().await;
+            bail!("Paid retrieval provider could not be initialized");
+        }
+    };
+
+    let status = paid.status();
+    let tariff_json = &status["provider"]["tariff"];
+    let mode = if status["provider"]["paying_only"].as_bool() == Some(true) {
+        "paid-only (hashtree.paid-blob/1)"
+    } else {
+        "free + paid (hashtree.blob/1 + hashtree.paid-blob/1)"
+    };
+    if let Some(label) = &opts.label {
+        eprintln!("Sharing {label} on Hashtree FIPS network ({mode})");
+    } else {
+        eprintln!("Sharing local Hashtree store on FIPS network ({mode})");
+    }
+    eprintln!("FIPS identity: {}", fips.endpoint_npub);
+    eprintln!(
+        "Tariff: {} msat / {} bytes (min {} msat/blob). Press Ctrl-C to stop.",
+        tariff_json["msat"].as_u64().unwrap_or(1),
+        tariff_json["per_bytes"].as_u64().unwrap_or(10_240),
+        tariff_json["min_msat"].as_u64().unwrap_or(10),
+    );
+
+    let mut tick = tokio::time::interval(Duration::from_secs(10));
+    tick.tick().await;
+    let mut last_held = 0i64;
+    let mut last_accounts = 0u64;
+    loop {
+        tokio::select! {
+            sig = tokio::signal::ctrl_c() => {
+                sig?;
+                break;
+            }
+            _ = tick.tick() => {
+                let st = paid.status();
+                let accounts = st["provider"]["accounts"].as_u64().unwrap_or(0);
+                let held_msat = st["provider"]["held_msat"].as_i64().unwrap_or(0);
+                if accounts != last_accounts || held_msat != last_held {
+                    eprintln!(
+                        "Paid sharing status: {accounts} buyer account(s), {:.3} sat held",
+                        held_msat as f64 / 1_000.0
+                    );
+                    last_accounts = accounts;
+                    last_held = held_msat;
+                }
+            }
+        }
+    }
+
+    paid.shutdown().await;
+    fips.shutdown().await;
+    Ok(())
 }
 
 async fn print_status(config: &Config, data_dir: &std::path::Path, addr: &str) -> Result<()> {
@@ -86,11 +244,12 @@ async fn run_settle(config: &Config, data_dir: &std::path::Path) -> Result<()> {
     let helper = CashuHelperClient::discover(data_dir)
         .context("Paid retrieval needs the htree-cashu wallet helper")?;
     let wallet = Arc::new(CashuWallet::new(helper, client.policy.mints.clone()));
-    let over_fips = config
-        .paid_retrieval
-        .client_provider_npubs()
-        .next()
-        .is_some();
+    let over_fips = client.discover_fips_peers
+        || config
+            .paid_retrieval
+            .client_provider_npubs()
+            .next()
+            .is_some();
     let fips = if over_fips {
         // The daemon's identity: over FIPS the account is that identity.
         let (keys, _) = ensure_keys()?;

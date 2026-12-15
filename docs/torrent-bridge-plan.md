@@ -1,10 +1,36 @@
-# Optional BitTorrent adapter
+# BitTorrent adapter & Nostr VPN exit engine
 
-The Rust adapter supports demand-driven reads from BitTorrent v1, v2 and hybrid torrents, and seeding immutable hashtree file or directory snapshots to ordinary BitTorrent clients. It uses libtorrent 2.1 for the peer protocol, piece verification, magnets, DHT, peer exchange and optional trackers.
+Hashtree ships a **pure-Rust BitTorrent v1/v2/hybrid engine over userspace Nostr VPN paid exits** enabled by default (zero C++ dependencies, zero root/TUN), paired with Hashtree's native pay-to-retrieve sharing (`hashtree.paid-blob/1` over FIPS). An optional native `libtorrent` 2.1 adapter remains available behind `--features bittorrent` for direct-socket BitTorrent seeding and BEP 10 `ht_pay`.
 
-## Enable explicitly
+## Default Nostr VPN exit engine (`htree torrent`)
 
-The default CLI features remain `["lmdb"]`. Default builds do not link libtorrent or include the `torrent` command. Building the optional feature does not start any BitTorrent service: `htree start` is unchanged, and every torrent session is explicitly started by a command or library call.
+Default `htree` binaries include pure-Rust BitTorrent inspection, export, range reads, directory/file import into Hashtree, and pay-to-retrieve sharing over the Hashtree FIPS network:
+
+```sh
+# Discover and rank live Nostr VPN paid exit nodes (kind 37196 + kind 7368 ratings)
+htree torrent exits
+
+# Inspect a local .torrent offline, or fetch magnet metadata via Nostr VPN exits
+htree torrent inspect collection.torrent
+htree torrent inspect 'magnet:?xt=urn:btih:...' --via-nvpn
+
+# Download a file/range or import an entire torrent tree into Hashtree via Nostr VPN exits
+htree torrent get 'magnet:?xt=urn:btih:...' 0 --via-nvpn --output file.bin
+htree torrent import 'magnet:?xt=urn:btih:...' --via-nvpn --publish my-release
+
+# Hybrid bridge + pay-to-retrieve sharing on the Hashtree FIPS network (similar to web)
+htree torrent import 'magnet:?xt=urn:btih:...' --via-nvpn --share-paid
+htree torrent share 'magnet:?xt=urn:btih:...' --via-nvpn --paying-only
+
+# Reclaim unspent Cashu Spilman exit channel change into htree-cashu
+htree torrent reclaim
+```
+
+Userspace exit tunnels use ephemeral FIPS identities, `NVPN-FIPS-CTRL` (port 7370), Cashu Spilman channels (`output_version = 2` / protocol `"5"`, funded via `htree-cashu` or `--cashu-token`), multi-exit pooling (`--exits 2` default in auto mode, `--exit <npub>` for explicit sellers), and durable reclaim records under `<data_dir>/nvpn-exit/reclaims.json`.
+
+## Optional native `libtorrent` feature (direct BT seeding & `ht_pay`)
+
+The default CLI features remain `["lmdb", "git-remote-wrapper"]`. Default builds do not link C++ `libtorrent-rasterbar` or include `htree torrent seed`. Building `--features bittorrent` adds native `libtorrent` 2.1 seeding and BEP 10 `ht_pay`, without changing `htree start`.
 
 Install libtorrent-rasterbar **2.1.x**, its development headers, a C++17 compiler and pkg-config. On macOS:
 

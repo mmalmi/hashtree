@@ -202,6 +202,13 @@ impl FipsPaidBlobService {
         }
     }
 
+    /// Cheaply cloneable factory for creating per-peer paid transports dynamically.
+    pub fn transport_factory(&self) -> FipsPaidTransportFactory {
+        FipsPaidTransportFactory {
+            commands: self.commands.clone(),
+        }
+    }
+
     /// Close every connection and release the service port.
     pub async fn shutdown(mut self) -> Result<(), FipsPaidError> {
         let (reply, stopped) = oneshot::channel();
@@ -224,6 +231,22 @@ impl Drop for FipsPaidBlobService {
     fn drop(&mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
+        }
+    }
+}
+
+/// Factory for creating [`FipsPaidTransport`] handles to dynamically discovered FIPS peers.
+#[derive(Clone)]
+pub struct FipsPaidTransportFactory {
+    commands: mpsc::Sender<Command>,
+}
+
+impl FipsPaidTransportFactory {
+    pub fn transport_to(&self, peer: PeerIdentity) -> FipsPaidTransport {
+        FipsPaidTransport {
+            commands: self.commands.clone(),
+            peer,
+            npub: peer.npub().into(),
         }
     }
 }

@@ -1044,3 +1044,86 @@ fn native_configuration_keeps_converter_fees_and_wallet_sweeps_opt_in() {
         (20, 50, 3, 600)
     );
 }
+
+#[tokio::test]
+async fn a_daemon_buys_a_blob_dynamically_from_discovered_fips_peer_without_static_providers() {
+    let rendezvous = rendezvous_addr();
+    let mint = Arc::new(FakeMint::default());
+
+    let provider = TestDaemon::start(
+        rendezvous,
+        "dyn-provider",
+        &format!(
+            r#"[provider]
+mints = ["{MINT}"]
+paying_only = true
+tariff = {{ msat = 1, per_bytes = 1024, min_msat = 1000 }}"#
+        ),
+    )
+    .await;
+    let data = vec![9u8; 2048];
+    let hash = sha256(&data);
+    provider
+        .store
+        .store_arc()
+        .put(hash, data.clone())
+        .await
+        .unwrap();
+    let receiver = FakeReceiver::new(&mint);
+    let selling = provider
+        .start_paid(FakeWallet::funded(&mint, 0), receiver.clone())
+        .await;
+
+    // Client enables `discover_fips_peers = true` with NO static `[[client.providers]]` entries.
+    let client = TestDaemon::start(
+        rendezvous,
+        "dyn-client",
+        &format!(
+            r#"[client]
+discover_fips_peers = true
+spending_limit_sat = 50
+mints = ["{MINT}"]
+topup_sat = 5
+max_prepaid_msat = 20000
+max_loss_msat = 5000
+max_token_fee_sat = 0
+max_redeem_fee_msat = 0
+max_tariff = {{ msat = 1, per_bytes = 1024, min_msat = 1000 }}"#
+        ),
+    )
+    .await;
+    let wallet = FakeWallet::funded(&mint, 100);
+    let buying = client
+        .start_paid(wallet.clone(), FakeReceiver::new(&mint))
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let paid = discovered_paid_providers(&client.fips.endpoint).unwrap();
+            if paid
+                .iter()
+                .any(|peer| peer.npub() == provider.fips.endpoint_npub)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the paid provider was not discovered dynamically");
+
+    assert_eq!(client.read_free(hash).await, BlobReply::NoResult);
+    assert_eq!(buy(&buying, hash).await, BlobReply::Data(data.clone()));
+    assert_eq!(
+        buying.status()["client"]["discover_fips_peers"],
+        serde_json::json!(true)
+    );
+    assert_eq!(wallet.payments(), 1);
+    assert_eq!(wallet.balance(), 95);
+    assert_eq!(receiver.received(), 5);
+
+    buying.shutdown().await;
+    selling.shutdown().await;
+    client.fips.shutdown().await;
+    provider.fips.shutdown().await;
+}

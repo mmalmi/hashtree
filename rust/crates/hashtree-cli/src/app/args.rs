@@ -186,8 +186,7 @@ impl From<StartMode> for hashtree_cli::config::ServerMode {
 
 #[derive(Subcommand)]
 pub(crate) enum Commands {
-    /// Explicit BitTorrent import and snapshot seeding (never started by the daemon)
-    #[cfg(feature = "bittorrent")]
+    /// BitTorrent import/get via Nostr VPN exits, paid Hashtree sharing, and optional libtorrent seeding
     Torrent {
         #[command(subcommand)]
         command: super::torrent_args::TorrentCommand,
@@ -629,6 +628,30 @@ pub(crate) enum PaidCommands {
     },
     /// Resend unacknowledged payments and try unresolved tokens again
     Settle,
+    /// Serve locally stored blobs over FIPS with pay-to-retrieve Cashu earnings (like web)
+    Serve {
+        /// Serve only paying peers (disable free hashtree.blob/1 responses)
+        #[arg(long)]
+        paying_only: bool,
+        /// Accepted Cashu mint URL (repeatable; defaults to configured mints)
+        #[arg(long)]
+        mint: Vec<String>,
+        /// Tariff numerator in msat (defaults to [paid_retrieval.provider] or 1 msat)
+        #[arg(long)]
+        price_msat: Option<u64>,
+        /// Tariff denominator in bytes (defaults to [paid_retrieval.provider] or 10240 bytes)
+        #[arg(long)]
+        price_per_bytes: Option<u64>,
+        /// Minimum price per blob in msat (defaults to [paid_retrieval.provider] or 10 msat)
+        #[arg(long)]
+        min_price_msat: Option<u64>,
+        /// Smallest Cashu top-up accepted, in sat (default: 1)
+        #[arg(long)]
+        min_topup_sat: Option<u64>,
+        /// Grace in msat served before payment to authenticated FIPS peers (default: 0)
+        #[arg(long)]
+        grace_msat: Option<u64>,
+    },
 }
 
 #[derive(Subcommand)]

@@ -16,12 +16,19 @@ if printf '%s\n' "$cli_tree" | grep -F 'hashtree-fuse v' >/dev/null; then
     exit 1
 fi
 
-if printf '%s\n' "$cli_tree" | grep -F 'hashtree-bittorrent v' >/dev/null; then
-    echo "hashtree-cli must not resolve BitTorrent by default" >&2
+cli_torrent_default_features="$(cd "${RUST_DIR}" && cargo tree -p hashtree-cli -e features -i hashtree-bittorrent)"
+cli_torrent_enabled_features="$(cd "${RUST_DIR}" && cargo tree -p hashtree-cli -e features --features bittorrent -i hashtree-bittorrent)"
+
+if printf '%s\n' "$cli_torrent_default_features" | grep -F 'hashtree-bittorrent feature "libtorrent"' >/dev/null; then
+    echo "hashtree-cli must not resolve C++ libtorrent by default" >&2
     exit 1
 fi
-printf '%s\n' "$cli_torrent_tree" | grep -F 'hashtree-bittorrent v' >/dev/null || {
-    echo "hashtree-cli must resolve BitTorrent when explicitly enabled" >&2
+printf '%s\n' "$cli_tree" | grep -F 'hashtree-nvpn-exit v' >/dev/null || {
+    echo "hashtree-cli default build must include pure-Rust hashtree-nvpn-exit" >&2
+    exit 1
+}
+printf '%s\n' "$cli_torrent_enabled_features" | grep -F 'hashtree-bittorrent feature "libtorrent"' >/dev/null || {
+    echo "hashtree-cli must resolve libtorrent when --features bittorrent is enabled" >&2
     exit 1
 }
 

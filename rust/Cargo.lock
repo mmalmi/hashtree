@@ -3777,6 +3777,7 @@ dependencies = [
  "cc",
  "futures",
  "hashtree-core",
+ "hashtree-nvpn-exit",
  "hashtree-paid-retrieval",
  "hex",
  "hkdf 0.13.0",
@@ -3785,10 +3786,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.10.6",
+ "sha2 0.10.9",
  "sha2 0.11.0",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tracing",
+ "url",
  "x25519-dalek",
 ]
 
@@ -3878,6 +3882,7 @@ dependencies = [
  "hashtree-nostr",
  "hashtree-nostr-pubsub",
  "hashtree-nostr-social-graph-heed",
+ "hashtree-nvpn-exit",
  "hashtree-paid-retrieval",
  "hashtree-peer-payments",
  "hashtree-resolver",
@@ -4240,6 +4245,33 @@ dependencies = [
  "nostr-social-graph",
  "tempfile",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "hashtree-nvpn-exit"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "ciborium",
+ "flate2",
+ "hex",
+ "nostr",
+ "nostr-sdk",
+ "nvpn-fips-core",
+ "nvpn-fips-tcp",
+ "nvpn-fips-tcp-endpoint",
+ "rand 0.8.6",
+ "reqwest 0.12.28",
+ "secp256k1 0.29.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]

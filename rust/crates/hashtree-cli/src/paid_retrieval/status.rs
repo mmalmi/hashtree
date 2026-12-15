@@ -41,21 +41,36 @@ fn selling(side: &SellingSide) -> Value {
 }
 
 fn buying(side: &BuyingSide) -> Value {
+    let mut providers: Vec<Value> = side.routes.iter().map(provider).collect();
+    if let Some(dyn_fips) = &side.dynamic_fips {
+        for (npub, route) in dyn_fips.snapshot_routes() {
+            providers.push(provider_fields(&format!("fips:{npub}"), &npub, &route));
+        }
+    }
     json!({
         "spending_limit_sat": side.limit.limit_sat(),
         "spent_sat": side.limit.spent_sat(),
         "remaining_sat": side.limit.remaining_sat(),
         "pays_for_http_reads": side.pays_for_http_reads,
-        "providers": side.routes.iter().map(provider).collect::<Vec<_>>(),
+        "discover_fips_peers": side.dynamic_fips.is_some(),
+        "providers": providers,
     })
 }
 
 fn provider(entry: &ClientRoute) -> Value {
-    let account = entry.route.account_state();
-    let stats = entry.route.stats();
+    provider_fields(&entry.name, &entry.place.label(), &entry.route)
+}
+
+fn provider_fields(
+    name: &str,
+    address: &str,
+    route: &hashtree_paid_retrieval::PaidBlobRoute,
+) -> Value {
+    let account = route.account_state();
+    let stats = route.stats();
     json!({
-        "name": entry.name,
-        "address": entry.place.label(),
+        "name": name,
+        "address": address,
         "balance_msat": account.balance_msat,
         // Counted since the daemon started.
         "paid_sat": stats.paid_sat,

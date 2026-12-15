@@ -53,7 +53,7 @@ pub use client::PaidBlobRoute;
 #[cfg(feature = "fips")]
 pub use fips::{
     discovered_paid_providers, FipsPaidBlobService, FipsPaidConfig, FipsPaidError,
-    FipsPaidTransport, PAID_BLOB_CAPABILITY, PAID_BLOB_SERVICE_PORT,
+    FipsPaidTransport, FipsPaidTransportFactory, PAID_BLOB_CAPABILITY, PAID_BLOB_SERVICE_PORT,
 };
 pub use journal::FileLedgerStore;
 pub use ledger::AccountBalance;

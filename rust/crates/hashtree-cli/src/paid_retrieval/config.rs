@@ -158,6 +158,10 @@ pub struct PaidClientConfig {
     /// that is for whoever can reach it.
     #[serde(default)]
     pub pay_for_remote_reads: bool,
+    /// Also dynamically query connected FIPS peers over `hashtree.paid-blob/1`
+    /// after free routes and explicit `providers` return no data (matching web).
+    #[serde(default)]
+    pub discover_fips_peers: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<PaidProviderPeerConfig>,
 }
@@ -220,6 +224,7 @@ pub struct ClientSettings {
     pub policy: ClientPolicy,
     pub spending_limit_sat: u64,
     pub pay_for_remote_reads: bool,
+    pub discover_fips_peers: bool,
     pub providers: Vec<ProviderPeer>,
     /// Holds the spent total and one account file per provider.
     pub state_dir: PathBuf,
@@ -247,8 +252,8 @@ impl PaidRetrievalSettings {
             None => None,
         };
         let client = match &config.client {
-            // A policy without anyone to buy from registers nothing.
-            Some(client) if !client.providers.is_empty() => {
+            // A policy without anyone to buy from registers nothing unless dynamic FIPS peer discovery is on.
+            Some(client) if !client.providers.is_empty() || client.discover_fips_peers => {
                 Some(client_settings(client, wallet_mints, state_dir)?)
             }
             _ => None,
@@ -408,6 +413,7 @@ fn client_settings(
         policy,
         spending_limit_sat,
         pay_for_remote_reads: client.pay_for_remote_reads,
+        discover_fips_peers: client.discover_fips_peers,
         providers,
         state_dir,
     })

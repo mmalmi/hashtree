@@ -118,10 +118,11 @@ pub async fn settle(
     wallet: Arc<dyn RetrievalWallet>,
 ) -> Result<Vec<(String, Result<(), StoreError>)>> {
     let settings = client_settings(config, data_dir)?;
-    let over_fips = settings
-        .providers
-        .iter()
-        .any(|peer| matches!(peer.place, ProviderPlace::Fips { .. }));
+    let over_fips = settings.discover_fips_peers
+        || settings
+            .providers
+            .iter()
+            .any(|peer| matches!(peer.place, ProviderPlace::Fips { .. }));
     // Refuse before binding anything when the daemon holds the accounts.
     drop(lock_accounts(&settings.state_dir)?);
     let service = match fips {
@@ -134,7 +135,7 @@ pub async fn settle(
     };
     let bind_address = &config.server.bind_address;
     // Settling fetches no blob, so nothing needs a cache.
-    let buying = open_client(settings, bind_address, service.as_ref(), wallet, None)?;
+    let buying = open_client(settings, bind_address, fips, service.as_ref(), wallet, None)?;
     let paid = DaemonPaidRetrieval {
         credit: None,
         service: tokio::sync::Mutex::new(service),

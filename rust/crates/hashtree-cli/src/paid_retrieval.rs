@@ -12,6 +12,7 @@ mod config;
 pub mod credit;
 #[cfg(all(test, feature = "cashu-simulation"))]
 pub(crate) mod durable_tests;
+mod dynamic_fips;
 mod http;
 mod spend_store;
 mod status;
@@ -81,6 +82,7 @@ const MAX_HTTP_EXCHANGES: usize = 16;
 struct BuyingSide {
     limit: Arc<SpendingLimit>,
     routes: Vec<ClientRoute>,
+    dynamic_fips: Option<Arc<dynamic_fips::DynamicFipsPaidRoute>>,
     /// The paid routes only. The daemon's FIPS resolver never sees them, so
     /// a peer's request cannot reach them.
     router: Arc<BlobRouter>,
@@ -173,12 +175,9 @@ impl DaemonPaidRetrieval {
     pub fn is_paying_or_credited_peer(&self, peer: &hashtree_fips_transport::PeerIdentity) -> bool {
         if let Some(selling) = &self.selling {
             let account = account_for_peer(&peer.pubkey().to_string());
-            if selling
-                .provider
-                .accounts()
-                .into_iter()
-                .any(|entry| entry.account == account && (entry.paid_msat > 0 || entry.balance_msat() > 0))
-            {
+            if selling.provider.accounts().into_iter().any(|entry| {
+                entry.account == account && (entry.paid_msat > 0 || entry.balance_msat() > 0)
+            }) {
                 return true;
             }
         }
@@ -196,6 +195,13 @@ impl DaemonPaidRetrieval {
         let mut settled = Vec::new();
         for entry in self.buying.iter().flat_map(|buying| &buying.routes) {
             settled.push((entry.name.clone(), entry.route.settle().await));
+        }
+        if let Some(dyn_fips) = self
+            .buying
+            .as_ref()
+            .and_then(|buying| buying.dynamic_fips.as_ref())
+        {
+            settled.extend(dyn_fips.settle_all().await);
         }
         settled
     }
@@ -386,10 +392,20 @@ pub(crate) async fn start_paid_retrieval_with_buckets(
                 fips_providers.join(", ")
             );
         }
+        if settings
+            .client
+            .as_ref()
+            .is_some_and(|client| client.discover_fips_peers)
+        {
+            bail!("{fips_off}, and paid_retrieval.client.discover_fips_peers requires FIPS");
+        }
     }
     let needs_fips_client = settings.client.iter().any(|client| {
-        let mut providers = client.providers.iter();
-        providers.any(|peer| matches!(peer.place, ProviderPlace::Fips { .. }))
+        client.discover_fips_peers
+            || client
+                .providers
+                .iter()
+                .any(|peer| matches!(peer.place, ProviderPlace::Fips { .. }))
     });
     let selling = match settings.provider {
         Some(provider) => Some(open_provider(provider, store, buckets, receiver)?),
@@ -421,6 +437,7 @@ pub(crate) async fn start_paid_retrieval_with_buckets(
             Some(open_client(
                 client,
                 bind_address,
+                fips,
                 service,
                 wallet,
                 Some(cache),
@@ -544,6 +561,7 @@ fn lock_accounts(state_dir: &Path) -> Result<File> {
 fn open_client(
     settings: ClientSettings,
     bind_address: &str,
+    fips: Option<&DaemonFipsHandle>,
     service: Option<&FipsPaidBlobService>,
     wallet: Arc<dyn RetrievalWallet>,
     cache: Option<Arc<dyn Store>>,
@@ -557,7 +575,11 @@ fn open_client(
     let limit = SpendingLimit::with_store(settings.spending_limit_sat, spent_sat, spend_store);
     let wallet: Arc<dyn RetrievalWallet> = Arc::new(LimitedWallet::new(wallet, limit.clone()));
     let mut routes = Vec::with_capacity(settings.providers.len());
+    let mut explicit_npubs = std::collections::HashSet::new();
     for peer in settings.providers {
+        if let ProviderPlace::Fips { ref npub, .. } = peer.place {
+            explicit_npubs.insert(npub.clone());
+        }
         let account_store = FileAccountStore::new(accounts.join(account_file(&peer.place)));
         let account = account_store
             .load()
@@ -588,13 +610,35 @@ fn open_client(
             route,
         });
     }
-    let entries = routes
+    let mut entries: Vec<BlobRouteEntry> = routes
         .iter()
         .map(|provider| {
             let route = Arc::new(provider.route.clone());
             BlobRouteEntry::paid(format!("paid:{}", provider.name), route)
         })
         .collect();
+    let dynamic_fips = if settings.discover_fips_peers {
+        match (fips, service) {
+            (Some(fips), Some(service)) => {
+                let dyn_route = Arc::new(dynamic_fips::DynamicFipsPaidRoute::new(
+                    Arc::clone(&fips.endpoint),
+                    service.transport_factory(),
+                    wallet.clone(),
+                    settings.policy.clone(),
+                    accounts,
+                    explicit_npubs,
+                ));
+                entries.push(BlobRouteEntry::paid(
+                    "paid:fips-peers",
+                    Arc::clone(&dyn_route) as Arc<dyn BlobRoute>,
+                ));
+                Some(dyn_route)
+            }
+            _ => bail!("discover_fips_peers requires an active FIPS endpoint and paid service"),
+        }
+    } else {
+        None
+    };
     let router_config = BlobRouterConfig {
         request_timeout: settings.policy.request_timeout,
         ..BlobRouterConfig::default()
@@ -605,6 +649,7 @@ fn open_client(
     Ok(BuyingSide {
         limit,
         routes,
+        dynamic_fips,
         router: Arc::new(router),
         pays_for_http_reads: settings.pay_for_remote_reads || binds_loopback(bind_address),
         _lock: lock,

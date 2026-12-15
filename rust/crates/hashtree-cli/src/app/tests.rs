@@ -63,17 +63,110 @@ fn args_to_strings(args: Vec<std::ffi::OsString>) -> Vec<String> {
 
 #[test]
 fn torrent_command_is_strictly_feature_gated() {
+    // Pure-Rust nvpn-exit + BitTorrent commands ship in default `htree`;
+    // only the C++ libtorrent `seed` subcommand remains gated behind `--features bittorrent`.
+    let cmd = Cli::command();
+    let torrent = cmd
+        .find_subcommand("torrent")
+        .expect("torrent subcommand should be available by default");
+    for sub in [
+        "exits", "reclaim", "inspect", "export", "get", "import", "share",
+    ] {
+        assert!(
+            torrent.find_subcommand(sub).is_some(),
+            "missing default torrent subcommand: {sub}"
+        );
+    }
     assert_eq!(
-        Cli::command().find_subcommand("torrent").is_some(),
+        torrent.find_subcommand("seed").is_some(),
         cfg!(feature = "bittorrent")
     );
-    assert_eq!(
-        Cli::command()
-            .render_long_help()
-            .to_string()
-            .contains("torrent      "),
-        cfg!(feature = "bittorrent")
-    );
+}
+
+#[test]
+fn torrent_nvpn_and_paid_share_cli_args_parse_cleanly() {
+    use super::torrent_args::TorrentCommand;
+
+    let cli = Cli::try_parse_from([
+        "htree",
+        "torrent",
+        "import",
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        "--via-nvpn",
+        "--exits",
+        "2",
+        "--exit-capacity-sat",
+        "8",
+        "--share-paid",
+        "--paying-only",
+        "--share-mint",
+        "https://mint.example",
+    ])
+    .unwrap();
+    assert!(!should_spawn_background_update(&cli));
+    let Commands::Torrent {
+        command:
+            TorrentCommand::Import {
+                file,
+                nvpn,
+                share_paid,
+                share,
+                ..
+            },
+    } = cli.command
+    else {
+        panic!("expected torrent import");
+    };
+    assert!(file.is_none());
+    assert!(nvpn.enabled());
+    assert_eq!(nvpn.exits, Some(2));
+    assert_eq!(nvpn.exit_capacity_sat, Some(8));
+    assert!(share_paid);
+    assert!(share.paying_only);
+    assert_eq!(share.share_mint, vec!["https://mint.example"]);
+
+    let share_cli = Cli::try_parse_from([
+        "htree",
+        "torrent",
+        "share",
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        "--via-nvpn",
+        "--publish",
+        "my-release",
+    ])
+    .unwrap();
+    assert!(matches!(
+        share_cli.command,
+        Commands::Torrent {
+            command: TorrentCommand::Share {
+                publish: Some(_),
+                ..
+            }
+        }
+    ));
+
+    let paid_serve = Cli::try_parse_from([
+        "htree",
+        "paid",
+        "serve",
+        "--paying-only",
+        "--mint",
+        "https://mint.example",
+        "--price-msat",
+        "1",
+        "--price-per-bytes",
+        "100000",
+    ])
+    .unwrap();
+    assert!(matches!(
+        paid_serve.command,
+        Commands::Paid {
+            command: super::args::PaidCommands::Serve {
+                paying_only: true,
+                ..
+            }
+        }
+    ));
 }
 
 #[cfg(feature = "bittorrent")]

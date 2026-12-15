@@ -3,8 +3,39 @@ use std::{net::SocketAddr, path::PathBuf};
 
 #[derive(Subcommand)]
 pub(crate) enum TorrentCommand {
-    /// List files in a .torrent without opening network connections
-    Inspect { torrent: PathBuf },
+    /// Discover and rank live Nostr VPN paid exit offers (kind 37196 + kind 7368 ratings)
+    Exits {
+        /// Override Nostr relay URL for exit discovery (repeatable)
+        #[arg(long)]
+        relay: Vec<String>,
+        /// Maximum price in msat/GB for automatic ranking (default: 100000 = 100 sat/GB)
+        #[arg(long, default_value_t = hashtree_nvpn_exit::AUTO_EXIT_MAX_PRICE_MSAT_PER_GB)]
+        max_price_msat_per_gb: u64,
+        /// Discovery query timeout in seconds
+        #[arg(long, default_value_t = 6)]
+        timeout: u64,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reclaim unspent Cashu Spilman exit channel change or refund expired channels
+    Reclaim {
+        /// Minimum seconds after cooperative close before polling mint restore
+        #[arg(long, default_value_t = 5)]
+        min_close_age_secs: u64,
+        /// Print reclaimed cashuA tokens to stdout instead of depositing into htree-cashu
+        #[arg(long)]
+        print_tokens: bool,
+    },
+    /// List files in a .torrent (offline) or inspect a magnet URI via Nostr VPN exits / peers
+    Inspect {
+        /// Local .torrent file path, magnet:? URI, or 40/64-char hex infohash
+        torrent: String,
+        #[command(flatten)]
+        network: NetworkArgs,
+        #[command(flatten)]
+        nvpn: NvpnExitArgs,
+    },
     /// Create torrent metadata from a locally available immutable snapshot
     Export {
         #[command(flatten)]
@@ -12,7 +43,8 @@ pub(crate) enum TorrentCommand {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Seed a locally available immutable snapshot until interrupted
+    /// Seed a locally available immutable snapshot over BitTorrent until interrupted (requires --features bittorrent)
+    #[cfg(feature = "bittorrent")]
     Seed {
         #[command(flatten)]
         snapshot: SnapshotArgs,
@@ -40,19 +72,53 @@ pub(crate) enum TorrentCommand {
         #[command(flatten)]
         network: NetworkArgs,
         #[command(flatten)]
+        nvpn: NvpnExitArgs,
+        #[cfg(feature = "bittorrent")]
+        #[command(flatten)]
         paid: PaidClientArgs,
     },
-    /// Import one file into normal encrypted hashtree storage and pin it
+    /// Import one file (or the entire torrent tree) into Hashtree storage and pin it
     Import {
         source: String,
-        file: String,
+        /// Exact path or file index; omit to import the entire torrent file/directory tree
+        file: Option<String>,
         /// Store imported content publicly, without hashtree encryption
         #[arg(long)]
         unencrypted: bool,
+        /// Publish the imported root under a mutable Nostr name (npub/<name>)
+        #[arg(long)]
+        publish: Option<String>,
+        /// After importing, keep serving blobs on the Hashtree FIPS network with pay-to-retrieve Cashu earnings
+        #[arg(long)]
+        share_paid: bool,
+        #[command(flatten)]
+        share: SharePaidArgs,
         #[command(flatten)]
         network: NetworkArgs,
         #[command(flatten)]
+        nvpn: NvpnExitArgs,
+        #[cfg(feature = "bittorrent")]
+        #[command(flatten)]
         paid: PaidClientArgs,
+    },
+    /// Import a torrent (via nvpn exits or peers) or take an existing nhash and share it on the Hashtree network with pay-to-retrieve earnings
+    Share {
+        /// Magnet URI, .torrent file, or local immutable nhash/hash to share
+        source: String,
+        /// Optional exact path or file index when importing a torrent
+        file: Option<String>,
+        /// Store imported content publicly, without hashtree encryption
+        #[arg(long)]
+        unencrypted: bool,
+        /// Publish the shared root under a mutable Nostr name (npub/<name>)
+        #[arg(long)]
+        publish: Option<String>,
+        #[command(flatten)]
+        share: SharePaidArgs,
+        #[command(flatten)]
+        network: NetworkArgs,
+        #[command(flatten)]
+        nvpn: NvpnExitArgs,
     },
 }
 
@@ -79,7 +145,7 @@ pub(crate) struct SnapshotArgs {
     pub piece_size: usize,
 }
 
-#[derive(Args)]
+#[derive(Args, Clone, Debug)]
 pub(crate) struct NetworkArgs {
     /// TCP/uTP listen address; set a reachable interface for public seeding
     #[arg(long, default_value = "127.0.0.1:0")]
@@ -96,12 +162,16 @@ pub(crate) struct NetworkArgs {
     /// Allow tracker URLs supplied by the torrent or magnet
     #[arg(long)]
     pub trackers: bool,
+    /// Optional HTTP BEP 19 web seed URL (repeatable)
+    #[arg(long)]
+    pub web_seed: Vec<String>,
     /// Maximum bytes retained in the in-memory piece cache
     #[arg(long, default_value_t = 67108864)]
     pub cache_bytes: usize,
     /// Timeout for each range/metadata request, in seconds
     #[arg(long, default_value_t = 60)]
     pub timeout: u64,
+    /// Maximum concurrent peer connections
     #[arg(long, default_value_t = 40)]
     pub connections: u16,
     /// Bytes per second; 0 is unlimited
@@ -113,12 +183,12 @@ pub(crate) struct NetworkArgs {
 }
 
 impl NetworkArgs {
-    pub fn options(self) -> hashtree_bittorrent::NetworkOptions {
+    pub fn options(&self) -> hashtree_bittorrent::NetworkOptions {
         hashtree_bittorrent::NetworkOptions {
             listen: self.listen,
-            peers: self.peer,
+            peers: self.peer.clone(),
             dht: self.dht,
-            bootstrap: self.bootstrap,
+            bootstrap: self.bootstrap.clone(),
             trackers: self.trackers,
             cache_bytes: self.cache_bytes,
             timeout: std::time::Duration::from_secs(self.timeout),
@@ -129,6 +199,69 @@ impl NetworkArgs {
     }
 }
 
+#[derive(Args, Clone, Debug, Default)]
+pub(crate) struct NvpnExitArgs {
+    /// Tunnel BitTorrent peers, trackers, DHT, and HTTP web seeds through Nostr VPN paid exit nodes (userspace FIPS + Cashu Spilman; no root/TUN)
+    #[arg(long)]
+    pub via_nvpn: bool,
+    /// Preferred exit seller npub or hex pubkey (repeatable; implies --via-nvpn)
+    #[arg(long = "exit")]
+    pub exits_preferred: Vec<String>,
+    /// Number of concurrent Nostr VPN exit legs (1..=4; defaults to 2 in auto mode)
+    #[arg(long)]
+    pub exits: Option<usize>,
+    /// Maximum exit price in msat/GB for automatic selection (default: 100000 = 100 sat/GB)
+    #[arg(long, default_value_t = hashtree_nvpn_exit::AUTO_EXIT_MAX_PRICE_MSAT_PER_GB)]
+    pub max_exit_price_msat_per_gb: u64,
+    /// Per-leg Spilman channel capacity cap in sat (default: 8 multi-exit, 16 single-exit)
+    #[arg(long)]
+    pub exit_capacity_sat: Option<u64>,
+    /// Fund exit Spilman channel directly with a Cashu token (cashuA.../cashuB...) instead of htree-cashu
+    #[arg(long)]
+    pub cashu_token: Option<String>,
+    /// Override Nostr relay URL for kind 37196 / 7368 exit discovery (repeatable)
+    #[arg(long = "exit-relay")]
+    pub exit_relays: Vec<String>,
+    /// Override FIPS WebSocket bootstrap seed URL (repeatable)
+    #[arg(long = "fips-seed")]
+    pub fips_seeds: Vec<String>,
+}
+
+impl NvpnExitArgs {
+    pub fn enabled(&self) -> bool {
+        self.via_nvpn
+            || !self.exits_preferred.is_empty()
+            || self.exits.is_some()
+            || self.cashu_token.is_some()
+    }
+}
+
+#[derive(Args, Clone, Debug, Default)]
+pub(crate) struct SharePaidArgs {
+    /// Serve only paying peers over hashtree.paid-blob/1 (disable free hashtree.blob/1 responses)
+    #[arg(long)]
+    pub paying_only: bool,
+    /// Accepted Cashu mint URL for paid retrieval sharing (repeatable; defaults to configured mints)
+    #[arg(long = "share-mint")]
+    pub share_mint: Vec<String>,
+    /// Tariff numerator in msat for paid Hashtree sharing
+    #[arg(long)]
+    pub share_price_msat: Option<u64>,
+    /// Tariff denominator in bytes for paid Hashtree sharing
+    #[arg(long)]
+    pub share_price_per_bytes: Option<u64>,
+    /// Minimum price per blob in msat for paid Hashtree sharing
+    #[arg(long)]
+    pub share_min_price_msat: Option<u64>,
+    /// Smallest Cashu top-up accepted in sat for paid Hashtree sharing
+    #[arg(long)]
+    pub share_min_topup_sat: Option<u64>,
+    /// Grace in msat served before payment to authenticated FIPS peers
+    #[arg(long)]
+    pub share_grace_msat: Option<u64>,
+}
+
+#[cfg(feature = "bittorrent")]
 #[derive(Args, Default)]
 pub(crate) struct PaidSeedArgs {
     /// Enable opt-in BEP 10 ht_pay paid seeding (zero grace for strangers)
@@ -160,6 +293,7 @@ pub(crate) struct PaidSeedArgs {
     pub ledger_dir: Option<PathBuf>,
 }
 
+#[cfg(feature = "bittorrent")]
 #[derive(Args, Default)]
 pub(crate) struct PaidClientArgs {
     /// Enable opt-in BEP 10 ht_pay purchasing when free peers do not supply data

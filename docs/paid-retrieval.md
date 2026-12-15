@@ -758,6 +758,16 @@ url = "https://gw.example"   # reached at https://gw.example/paid-blob
 - **`pay_for_remote_reads`**: off. Money is spent only for this host's own
   reads, never on behalf of a peer. Blobs the HTTP gateway serves stay
   governed by its existing access settings.
+- **`discover_fips_peers`**: off by default. Set `discover_fips_peers = true`
+  under `[paid_retrieval.client]` to also query connected FIPS peers (and
+  same-host advertised `hashtree.paid-blob/1` providers) dynamically after free
+  routes and explicit `providers` return no data, respecting the same
+  `max_tariff`, trusted `mints`, per-peer `FileAccountStore`, and
+  `spending_limit_sat`.
+- **One-command sharing (`htree paid serve` / `htree torrent share`)**: starts
+  an embedded FIPS endpoint serving locally stored blobs over `hashtree.blob/1`
+  (unless `--paying-only`) and `hashtree.paid-blob/1` into `htree-cashu`
+  without editing `config.toml`.
 
 A change takes effect when the daemon is restarted. Both sides use the
 `htree-cashu` helper as their wallet.

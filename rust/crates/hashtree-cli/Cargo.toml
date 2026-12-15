@@ -37,7 +37,8 @@ hashtree-buckets.workspace = true
 hashtree-paid-retrieval = { workspace = true, features = ["cashu", "fips", "peer-credit"] }
 peer-payments = { package = "hashtree-peer-payments", path = "../../vendor/peer-payments", version = "=0.1.2" }
 fips-credit-link = { package = "hashtree-fips-credit-link", path = "../../vendor/fips-credit-link", version = "=0.1.3" }
-hashtree-bittorrent = { version = "0.2.7", path = "../hashtree-bittorrent", optional = true, features = ["libtorrent"] }
+hashtree-bittorrent = { version = "0.2.7", path = "../hashtree-bittorrent" }
+hashtree-nvpn-exit.workspace = true
 hashtree-resolver = { workspace = true, features = ["nostr"] }
 hashtree-updater = { workspace = true, features = ["nostr-pubsub"] }
 hashtree-index.workspace = true
@@ -123,7 +124,7 @@ fuser = { package = "hashtree-fuser", version = "=0.14.0-hashtree.2", path = "..
 # Opt-in synthetic archive I/O diagnostics; only referenced by test modules.
 archive-io-diagnostics = []
 default = ["lmdb", "git-remote-wrapper"]
-bittorrent = ["dep:hashtree-bittorrent"]
+bittorrent = ["hashtree-bittorrent/libtorrent"]
 cashu = ["cashu-service/wallet"]
 cashu-simulation = ["cashu", "cashu-service/simulation"]
 s3 = ["dep:aws-sdk-s3", "dep:aws-config"]
