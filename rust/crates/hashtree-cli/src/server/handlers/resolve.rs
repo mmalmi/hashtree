@@ -73,8 +73,7 @@ pub(super) async fn resolve_root_offline(
 ) -> Option<ResolvedRoot> {
     let cache_key = tree_root_cache_key(pubkey, treename, link_key);
     if state.nostr_event_transport == Some(crate::config::NostrEventTransport::FipsLocalOnly) {
-        if let Some(resolved) =
-            resolve_root_without_cache(state, pubkey, treename, link_key).await
+        if let Some(resolved) = resolve_root_without_cache(state, pubkey, treename, link_key).await
         {
             return Some(resolved);
         }

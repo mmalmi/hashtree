@@ -107,10 +107,7 @@ fn extract_verified_event_index_roots<'a>(
         if latest.get(&partition_id).is_none_or(|(ts, id, _)| {
             event.created_at > *ts || (event.created_at == *ts && event.id < *id)
         }) {
-            latest.insert(
-                partition_id,
-                (event.created_at, event.id, parsed.root_cid),
-            );
+            latest.insert(partition_id, (event.created_at, event.id, parsed.root_cid));
         }
     }
     let mut ordered = latest

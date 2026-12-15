@@ -583,9 +583,8 @@ async fn handle_message(client_id: u64, msg: Message, state: &AppState) {
                                         (verified, state.nostr_provider.clone())
                                     {
                                         tokio::spawn(async move {
-                                            let source = nostr_pubsub::EventSource::local_index(
-                                                "ws-relay",
-                                            );
+                                            let source =
+                                                nostr_pubsub::EventSource::local_index("ws-relay");
                                             if let Err(error) =
                                                 provider.publish(verified, source).await
                                             {
@@ -1557,7 +1556,9 @@ mod tests {
 
     #[tokio::test]
     async fn websocket_req_and_publish_use_nostr_provider_without_external_relays() -> Result<()> {
-        use nostr_pubsub::{EventBus, EventSource, InMemoryEventBus, NostrPubsubRouter, PubsubPolicy};
+        use nostr_pubsub::{
+            EventBus, EventSource, InMemoryEventBus, NostrPubsubRouter, PubsubPolicy,
+        };
         use nostr_pubsub::{
             EventPolicyContext, PolicyDecision, RouterLiveSource, RouterPublishSource,
             RouterQuerySource, SourcePolicyContext, SourceRoute, VerifiedEvent,
@@ -1581,12 +1582,11 @@ mod tests {
         }
 
         let tmp = TempDir::new()?;
-        let graph_store: Arc<dyn crate::socialgraph::SocialGraphBackend> = Arc::new(
-            crate::socialgraph::open_social_graph_store_at_path(
+        let graph_store: Arc<dyn crate::socialgraph::SocialGraphBackend> =
+            Arc::new(crate::socialgraph::open_social_graph_store_at_path(
                 &tmp.path().join("socialgraph"),
                 None,
-            )?,
-        );
+            )?);
         let relay = Arc::new(NostrRelay::new(
             graph_store,
             tmp.path().to_path_buf(),
@@ -1596,8 +1596,8 @@ mod tests {
         )?);
         let bus = Arc::new(InMemoryEventBus::new());
         let author = Keys::generate();
-        let seeded = EventBuilder::new(Kind::TextNote, "from-serverless-peer")
-            .sign_with_keys(&author)?;
+        let seeded =
+            EventBuilder::new(Kind::TextNote, "from-serverless-peer").sign_with_keys(&author)?;
         bus.publish(
             VerifiedEvent::try_from(seeded.clone()).unwrap(),
             EventSource::peer("peer-a"),
@@ -1670,8 +1670,8 @@ mod tests {
         );
 
         // Publish a new event over /ws and confirm it reaches the underlying provider.
-        let published = EventBuilder::new(Kind::TextNote, "published-over-ws")
-            .sign_with_keys(&author)?;
+        let published =
+            EventBuilder::new(Kind::TextNote, "published-over-ws").sign_with_keys(&author)?;
         socket
             .send(TungsteniteMessage::Text(
                 NostrClientMessage::event(published.clone()).as_json(),
