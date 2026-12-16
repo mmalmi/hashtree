@@ -8,7 +8,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -32,6 +33,8 @@ pub const HAPS_RELEASE_META_TAG: &str = "haps/release-meta-v1";
 pub const HAPS_CID_PATH_PREFIX: &str = "haps-cid/";
 pub const HAPS_FILES_PATH_PREFIX: &str = "haps-files/";
 pub const HAPS_MANAGED_ENV: &str = "HAPS_MANAGED_PACKAGE";
+pub const HAPS_BIN_ENV: &str = "HAPS_BIN";
+pub const HAPS_RELEASE_MANIFEST_PREFIX: &str = "haps.release.v1:";
 
 const MAX_HAPS_METADATA: u64 = 8 * 1024 * 1024;
 const MAX_HAPS_BLOCK: usize = 4 * 1024 * 1024;
@@ -132,6 +135,346 @@ pub struct HapsPackageFile {
 /// Detect whether the given executable path resides inside a Haps-managed
 /// versioned package slot (`.../packages/<64-hex>/<name>/<64-hex>/...`) or
 /// whether `HAPS_MANAGED_PACKAGE` is set in the environment.
+/// Metadata derived from an executable running inside a Haps immutable slot:
+/// `<home>/packages/<publisher_hex>/<package>/<release_event_id>/...`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HapsInstallInfo {
+    pub home: PathBuf,
+    pub publisher_hex: String,
+    pub package: String,
+    pub current_release_id: String,
+}
+
+impl HapsInstallInfo {
+    /// Unambiguous `<publisher_hex>/<package>` identifier accepted by `haps update`.
+    #[must_use]
+    pub fn package_identity(&self) -> String {
+        format!("{}/{}", self.publisher_hex, self.package)
+    }
+}
+
+/// Outcome returned by delegating an update to `haps update --json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HapsManagedUpdateResult {
+    pub package: String,
+    pub version: String,
+    pub tag: String,
+    pub release_id: String,
+    pub updated: bool,
+    pub install_dir: PathBuf,
+    pub app_path: Option<PathBuf>,
+    pub command_paths: BTreeMap<String, PathBuf>,
+}
+
+impl HapsManagedUpdateResult {
+    /// Return the updated executable path for a CLI command (or the app bundle path).
+    #[must_use]
+    pub fn command_path(&self, name: Option<&str>) -> Option<&Path> {
+        if let Some(name) = name {
+            if let Some(path) = self.command_paths.get(name) {
+                return Some(path.as_path());
+            }
+        }
+        if self.command_paths.len() == 1 {
+            if let Some(path) = self.command_paths.values().next() {
+                return Some(path.as_path());
+            }
+        }
+        self.app_path.as_deref()
+    }
+}
+
+/// Inspect `path` and return Haps slot metadata if it lives inside
+/// `<home>/packages/<64-hex-publisher>/<package>/<64-hex-release_id>/...`.
+#[must_use]
+pub fn detect_haps_install(path: &Path) -> Option<HapsInstallInfo> {
+    let components: Vec<Component<'_>> = path.components().collect();
+    if components.len() < 6 {
+        return None;
+    }
+    for idx in 1..components.len().saturating_sub(4) {
+        let is_packages = matches!(
+            components[idx],
+            Component::Normal(s) if s.to_str() == Some("packages")
+        );
+        if !is_packages {
+            continue;
+        }
+        let publisher = match components[idx + 1] {
+            Component::Normal(s) => s.to_str()?,
+            _ => continue,
+        };
+        let package = match components[idx + 2] {
+            Component::Normal(s) => s.to_str()?,
+            _ => continue,
+        };
+        let release_id = match components[idx + 3] {
+            Component::Normal(s) => s.to_str()?,
+            _ => continue,
+        };
+        if !is_64_lower_hex(publisher)
+            || !is_safe_haps_name(package)
+            || !is_64_lower_hex(release_id)
+        {
+            continue;
+        }
+        let mut home = PathBuf::new();
+        for comp in &components[..idx] {
+            home.push(comp.as_os_str());
+        }
+        if home.as_os_str().is_empty() {
+            continue;
+        }
+        return Some(HapsInstallInfo {
+            home,
+            publisher_hex: publisher.to_string(),
+            package: package.to_string(),
+            current_release_id: release_id.to_string(),
+        });
+    }
+    None
+}
+
+/// Inspect `std::env::current_exe()` (and its canonical path) to detect
+/// whether this process is running out of a Haps immutable package slot.
+#[must_use]
+pub fn current_haps_install() -> Option<HapsInstallInfo> {
+    let exe = std::env::current_exe().ok()?;
+    detect_haps_install(&exe)
+        .or_else(|| exe.canonicalize().ok().and_then(|p| detect_haps_install(&p)))
+}
+
+/// Extract the signed Haps `kind 30078` release event ID from an `UpdateCheck`,
+/// suitable for passing to `haps update --release <event_id>`.
+#[must_use]
+pub fn haps_release_event_id(check: &crate::UpdateCheck) -> Option<&str> {
+    check
+        .manifest_path
+        .strip_prefix(HAPS_RELEASE_MANIFEST_PREFIX)
+        .filter(|id| is_64_lower_hex(id))
+}
+
+/// Locate the `haps` binary for a given Haps home, searching well-known user
+/// bin locations so GUI apps launched with a minimal `PATH` still find it.
+#[must_use]
+pub fn find_haps_binary(home: &Path) -> PathBuf {
+    if let Some(explicit) = std::env::var_os(HAPS_BIN_ENV).filter(|v| !v.is_empty()) {
+        return PathBuf::from(explicit);
+    }
+    let bin_name = if cfg!(windows) { "haps.exe" } else { "haps" };
+    let mut candidates = vec![home.join("bin").join(bin_name)];
+    if let Some(user_home) = user_home_dir() {
+        candidates.push(user_home.join(".local").join("bin").join(bin_name));
+        candidates.push(user_home.join(".cargo").join("bin").join(bin_name));
+        candidates.push(user_home.join(".haps").join("bin").join(bin_name));
+    }
+    #[cfg(unix)]
+    {
+        candidates.push(PathBuf::from("/opt/homebrew/bin/haps"));
+        candidates.push(PathBuf::from("/usr/local/bin/haps"));
+    }
+    for candidate in candidates {
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(bin_name)
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Apply an update for the currently running Haps-managed executable by
+/// delegating to `haps --home <home> update <publisher>/<pkg> --if-current <id> [--release <id>] --json`.
+///
+/// This preserves Haps' immutable package slots, symlinks, desktop launchers,
+/// rollback receipts, and user trust/audit policies.
+pub fn apply_haps_managed_update(
+    release_id: Option<&str>,
+) -> Result<HapsManagedUpdateResult, UpdateError> {
+    let exe = std::env::current_exe()?;
+    let resolved = if detect_haps_install(&exe).is_some() {
+        exe
+    } else {
+        exe.canonicalize().unwrap_or(exe)
+    };
+    apply_haps_managed_update_for_executable(&resolved, release_id)
+}
+
+/// Same as [`apply_haps_managed_update`], using an explicit executable path.
+pub fn apply_haps_managed_update_for_executable(
+    executable: &Path,
+    release_id: Option<&str>,
+) -> Result<HapsManagedUpdateResult, UpdateError> {
+    let info = detect_haps_install(executable).ok_or_else(|| {
+        UpdateError::Install(format!(
+            "{} is not inside a Haps package slot",
+            executable.display()
+        ))
+    })?;
+    apply_haps_managed_update_for_install(&info, release_id)
+}
+
+/// Delegate an update for an already-detected [`HapsInstallInfo`] to `haps`.
+pub fn apply_haps_managed_update_for_install(
+    info: &HapsInstallInfo,
+    release_id: Option<&str>,
+) -> Result<HapsManagedUpdateResult, UpdateError> {
+    let haps_bin = find_haps_binary(&info.home);
+    let mut cmd = Command::new(&haps_bin);
+    cmd.arg("--home")
+        .arg(&info.home)
+        .arg("update")
+        .arg(info.package_identity())
+        .arg("--if-current")
+        .arg(&info.current_release_id)
+        .arg("--json");
+    if let Some(release_id) = release_id.map(str::trim).filter(|id| is_64_lower_hex(id)) {
+        cmd.arg("--release").arg(release_id);
+    }
+    let output = cmd.stdin(Stdio::null()).output().map_err(|err| {
+        UpdateError::Install(format!(
+            "failed to launch {} for Haps-managed update: {err}",
+            haps_bin.display()
+        ))
+    })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let message = parse_haps_json_error(&stdout)
+            .or_else(|| {
+                let err = stderr.trim();
+                (!err.is_empty()).then(|| err.to_string())
+            })
+            .or_else(|| {
+                let out = stdout.trim();
+                (!out.is_empty()).then(|| out.to_string())
+            })
+            .unwrap_or_else(|| format!("exit status {}", output.status));
+        return Err(UpdateError::Install(format!(
+            "haps update failed: {message}"
+        )));
+    }
+
+    parse_haps_update_output(info, &stdout)
+}
+
+#[derive(Deserialize)]
+struct HapsCliErrorEnvelope {
+    error: Option<HapsCliErrorDetail>,
+}
+
+#[derive(Deserialize)]
+struct HapsCliErrorDetail {
+    message: Option<String>,
+}
+
+fn parse_haps_json_error(stdout: &str) -> Option<String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let envelope: HapsCliErrorEnvelope = serde_json::from_str(trimmed).ok()?;
+    envelope
+        .error
+        .and_then(|err| err.message)
+        .map(|msg| msg.trim().to_string())
+        .filter(|msg| !msg.is_empty())
+}
+
+#[derive(Deserialize)]
+struct HapsCliInstallEnvelope {
+    #[serde(default)]
+    status: String,
+    release: HapsCliReleaseJson,
+    #[serde(default)]
+    install_dir: Option<PathBuf>,
+    #[serde(default)]
+    app_path: Option<PathBuf>,
+    #[serde(default)]
+    command_paths: BTreeMap<String, PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct HapsCliReleaseJson {
+    release_id: String,
+    package: HapsCliPackageJson,
+}
+
+#[derive(Deserialize)]
+struct HapsCliPackageJson {
+    name: String,
+    version: String,
+    #[serde(default)]
+    app: Option<String>,
+    #[serde(default)]
+    commands: BTreeMap<String, String>,
+}
+
+fn parse_haps_update_output(
+    info: &HapsInstallInfo,
+    stdout: &str,
+) -> Result<HapsManagedUpdateResult, UpdateError> {
+    let trimmed = stdout.trim();
+    let parsed: HapsCliInstallEnvelope = serde_json::from_str(trimmed).map_err(|err| {
+        UpdateError::Install(format!("failed to parse `haps update --json` output: {err}"))
+    })?;
+    if !parsed.status.is_empty() && parsed.status != "installed" && parsed.status != "current" {
+        return Err(UpdateError::Install(format!(
+            "unexpected `haps update --json` status: {}",
+            parsed.status
+        )));
+    }
+    let package = parsed.release.package.name;
+    let version = parsed.release.package.version;
+    let release_id = parsed.release.release_id;
+    let tag = if version.starts_with('v') || version.starts_with('V') {
+        version.clone()
+    } else {
+        format!("v{version}")
+    };
+    let install_dir = parsed.install_dir.unwrap_or_else(|| {
+        info.home
+            .join("packages")
+            .join(&info.publisher_hex)
+            .join(&package)
+            .join(&release_id)
+    });
+    let app_path = parsed.app_path.or_else(|| {
+        parsed
+            .release
+            .package
+            .app
+            .as_deref()
+            .filter(|rel| validate_safe_relative_path(rel).is_ok())
+            .map(|rel| install_dir.join(rel))
+    });
+    let mut command_paths = parsed.command_paths;
+    if command_paths.is_empty() {
+        for (cmd_name, rel) in &parsed.release.package.commands {
+            if validate_safe_relative_path(rel).is_ok() {
+                command_paths.insert(cmd_name.clone(), install_dir.join(rel));
+            }
+        }
+    }
+    let updated = release_id != info.current_release_id;
+    Ok(HapsManagedUpdateResult {
+        package,
+        version,
+        tag,
+        release_id,
+        updated,
+        install_dir,
+        app_path,
+        command_paths,
+    })
+}
+
 pub fn is_haps_managed_executable(path: &Path) -> bool {
     if std::env::var(HAPS_MANAGED_ENV)
         .ok()
@@ -140,12 +483,12 @@ pub fn is_haps_managed_executable(path: &Path) -> bool {
     {
         return true;
     }
-    path_looks_like_haps_slot(path)
+    detect_haps_install(path).is_some()
 }
 
 /// Check whether the currently running executable is managed by Haps.
-/// Apps can use this to defer self-updates to `haps update` instead of
-/// overwriting files inside Haps' immutable version slot.
+/// Apps can use this to delegate self-updates via [`apply_haps_managed_update`]
+/// instead of overwriting files inside Haps' immutable version slot.
 pub fn is_haps_managed_install() -> bool {
     if std::env::var(HAPS_MANAGED_ENV)
         .ok()
@@ -154,33 +497,7 @@ pub fn is_haps_managed_install() -> bool {
     {
         return true;
     }
-    std::env::current_exe()
-        .ok()
-        .map(|exe| path_looks_like_haps_slot(&exe))
-        .unwrap_or(false)
-}
-
-pub(crate) fn path_looks_like_haps_slot(path: &Path) -> bool {
-    let parts: Vec<String> = path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => s.to_str().map(str::to_owned),
-            _ => None,
-        })
-        .collect();
-    if parts.len() < 5 {
-        return false;
-    }
-    for window in parts.windows(4) {
-        if window[0] == "packages"
-            && is_64_lower_hex(&window[1])
-            && is_safe_haps_name(&window[2])
-            && is_64_lower_hex(&window[3])
-        {
-            return true;
-        }
-    }
-    false
+    current_haps_install().is_some()
 }
 
 fn is_64_lower_hex(s: &str) -> bool {

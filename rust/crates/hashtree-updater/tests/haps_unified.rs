@@ -677,4 +677,128 @@ async fn dual_source_with_fallback_prefers_haps_and_falls_back_to_legacy_in_one_
     let (selection3, ()) = tokio::join!(select_fut3, send_fut3);
     let selection3 = selection3.expect("haps-only unified selection");
     assert_eq!(selection3.tag, "v0.5.0");
+    assert_eq!(
+        hashtree_updater::haps_release_event_id(&selection3.check),
+        Some(haps_fixture.release_event.id.to_hex().as_str())
+    );
+}
+
+#[test]
+fn detects_haps_install_slots_and_delegates_updates() {
+    use hashtree_updater::{
+        apply_haps_managed_update_for_executable, detect_haps_install, is_haps_managed_executable,
+        HapsInstallInfo,
+    };
+
+    let pubkey = "a".repeat(64);
+    let old_release = "b".repeat(64);
+    let new_release = "c".repeat(64);
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join(".haps");
+    let app_exe = home
+        .join("packages")
+        .join(&pubkey)
+        .join("iris-chat")
+        .join(&old_release)
+        .join("Iris Chat.app")
+        .join("Contents")
+        .join("MacOS")
+        .join("Iris Chat");
+
+    let info = detect_haps_install(&app_exe).expect("detect macOS app slot");
+    assert_eq!(
+        info,
+        HapsInstallInfo {
+            home: home.clone(),
+            publisher_hex: pubkey.clone(),
+            package: "iris-chat".to_string(),
+            current_release_id: old_release.clone(),
+        }
+    );
+    assert_eq!(info.package_identity(), format!("{pubkey}/iris-chat"));
+    assert!(is_haps_managed_executable(&app_exe));
+    assert!(detect_haps_install(std::path::Path::new("/usr/local/bin/idrive")).is_none());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin_dir = home.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let haps_bin = bin_dir.join("haps");
+        let args_log = temp.path().join("args.txt");
+        let new_slot = home
+            .join("packages")
+            .join(&pubkey)
+            .join("iris-chat")
+            .join(&new_release);
+        let new_app = new_slot.join("Iris Chat.app");
+        let new_cmd = new_app.join("Contents/MacOS/Iris Chat");
+
+        // 1. Modern `haps >= 0.1.38` JSON response including install_dir, app_path, command_paths.
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat <<'EOF'\n{{\"status\":\"installed\",\"release\":{{\"release_id\":\"{new_release}\",\"package\":{{\"name\":\"iris-chat\",\"version\":\"2026.12.16+1\",\"app\":\"Iris Chat.app\",\"commands\":{{\"iris-chat\":\"Iris Chat.app/Contents/MacOS/Iris Chat\"}}}}}},\"install_dir\":\"{}\",\"app_path\":\"{}\",\"command_paths\":{{\"iris-chat\":\"{}\"}}}}\nEOF\n",
+            args_log.display(),
+            new_slot.display(),
+            new_app.display(),
+            new_cmd.display(),
+        );
+        std::fs::write(&haps_bin, script).unwrap();
+        std::fs::set_permissions(&haps_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let result =
+            apply_haps_managed_update_for_executable(&app_exe, Some(&new_release)).unwrap();
+        assert_eq!(result.package, "iris-chat");
+        assert_eq!(result.version, "2026.12.16+1");
+        assert_eq!(result.tag, "v2026.12.16+1");
+        assert_eq!(result.release_id, new_release);
+        assert!(result.updated);
+        assert_eq!(result.install_dir, new_slot);
+        assert_eq!(result.app_path.as_deref(), Some(new_app.as_path()));
+        assert_eq!(
+            result.command_path(Some("iris-chat")),
+            Some(new_cmd.as_path())
+        );
+
+        let recorded = std::fs::read_to_string(&args_log).unwrap();
+        let recorded_args: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            recorded_args,
+            vec![
+                "--home",
+                home.to_str().unwrap(),
+                "update",
+                &format!("{pubkey}/iris-chat"),
+                "--if-current",
+                &old_release,
+                "--json",
+                "--release",
+                &new_release,
+            ]
+        );
+
+        // 2. Older `haps <= 0.1.37` JSON without install_dir/app_path derives paths cleanly.
+        let legacy_script = format!(
+            "#!/bin/sh\ncat <<'EOF'\n{{\"status\":\"installed\",\"release\":{{\"release_id\":\"{new_release}\",\"package\":{{\"name\":\"iris-chat\",\"version\":\"2026.12.16+1\",\"app\":\"Iris Chat.app\",\"commands\":{{\"iris-chat\":\"Iris Chat.app/Contents/MacOS/Iris Chat\"}}}}}}}}\nEOF\n"
+        );
+        std::fs::write(&haps_bin, legacy_script).unwrap();
+        let legacy_result = apply_haps_managed_update_for_executable(&app_exe, None).unwrap();
+        assert_eq!(legacy_result.install_dir, new_slot);
+        assert_eq!(legacy_result.app_path.as_deref(), Some(new_app.as_path()));
+        assert_eq!(
+            legacy_result.command_path(Some("iris-chat")),
+            Some(new_cmd.as_path())
+        );
+
+        // 3. Structured JSON error from `haps` is surfaced cleanly.
+        let err_script = "#!/bin/sh\necho '{\"error\":{\"code\":\"operation_failed\",\"message\":\"release requires audit attestation\"}}'\nexit 1\n";
+        std::fs::write(&haps_bin, err_script).unwrap();
+        let err = apply_haps_managed_update_for_executable(&app_exe, Some(&new_release))
+            .expect_err("expected error");
+        assert!(
+            err.to_string().contains("release requires audit attestation"),
+            "unexpected error: {err}"
+        );
+    }
 }

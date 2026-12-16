@@ -36,12 +36,15 @@ pub use product::{
 
 pub use error::UpdateError;
 pub use haps::{
-    build_manifest_from_haps_release, decode_haps_date_version, haps_payload_root,
-    is_haps_managed_executable, is_haps_managed_install, parse_haps_files_manifest,
-    parse_haps_package_head, select_haps_pointer, HapsFilesManifest, HapsPackageFile,
-    HapsPackageHead, HapsPackageSpec, HapsReleaseAsset, HapsReleaseData, HapsReleaseMeta,
-    HapsReleasePointer, HAPS_CID_PATH_PREFIX, HAPS_FILES_PATH_PREFIX, HAPS_MANAGED_ENV,
-    HAPS_PACKAGE_HEAD_KIND, HAPS_RELEASE_KIND, HAPS_RELEASE_META_TAG,
+    apply_haps_managed_update, apply_haps_managed_update_for_executable,
+    apply_haps_managed_update_for_install, build_manifest_from_haps_release, current_haps_install,
+    decode_haps_date_version, detect_haps_install, find_haps_binary, haps_payload_root,
+    haps_release_event_id, is_haps_managed_executable, is_haps_managed_install,
+    parse_haps_files_manifest, parse_haps_package_head, select_haps_pointer, HapsFilesManifest,
+    HapsInstallInfo, HapsManagedUpdateResult, HapsPackageFile, HapsPackageHead, HapsPackageSpec,
+    HapsReleaseAsset, HapsReleaseData, HapsReleaseMeta, HapsReleasePointer, HAPS_BIN_ENV,
+    HAPS_CID_PATH_PREFIX, HAPS_FILES_PATH_PREFIX, HAPS_MANAGED_ENV, HAPS_PACKAGE_HEAD_KIND,
+    HAPS_RELEASE_KIND, HAPS_RELEASE_MANIFEST_PREFIX, HAPS_RELEASE_META_TAG,
 };
 #[cfg(feature = "nostr-pubsub")]
 pub use haps::{event_resolver_key, is_haps_resolver_key};

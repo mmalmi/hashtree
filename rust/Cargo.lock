@@ -4359,7 +4359,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-updater"
-version = "0.3.12"
+version = "0.3.13"
 dependencies = [
  "async-trait",
  "flate2",
@@ -8988,7 +8988,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-hashtree-updater"
-version = "0.3.12"
+version = "0.3.13"
 dependencies = [
  "hashtree-blossom",
  "hashtree-core",

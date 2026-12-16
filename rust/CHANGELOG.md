@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Automatic Haps-managed self-update delegation (`hashtree-updater 0.3.13`, `tauri-plugin-hashtree-updater 0.3.13`):** Add `detect_haps_install`, `current_haps_install`, `haps_release_event_id`, `find_haps_binary`, and `apply_haps_managed_update*` so Haps-installed CLIs and desktop apps detect updates themselves and delegate atomic slot switching directly to `haps --home <home> update <publisher>/<pkg> --if-current <id> [--release <id>] --json` without requiring manual `haps` commands.
 - **Unified Haps release support (`hashtree-updater 0.3.12`, `tauri-plugin-hashtree-updater 0.3.12`):** Support `haps://npub1.../<package>[/<channel>]` references reading signed Haps `kind 32267` (`haps.package-head.v1`) and `kind 30078` (`haps.release.v1` + `haps/release-meta-v1`) releases over `nostr-pubsub` and native public Hashtree DAGs (with legacy CHK `blobs/aa/bb/rest` fallback); materialize unpacked `haps.files.v1` payloads or synthesize `.app.tar.gz`/`.tar.gz`/`.zip` archives without duplicate uploads; add single-window dual-source fallback (`check_with_fallback`, `select_product_update_with_fallback`) and `is_haps_managed_install` / `is_haps_managed_executable` guards.
 
 ## 0.5.30 - 2026-12-15
