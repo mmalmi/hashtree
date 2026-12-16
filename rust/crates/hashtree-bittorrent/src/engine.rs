@@ -120,6 +120,7 @@ struct PeerHandle {
     key: PeerKey,
     tx: mpsc::Sender<Vec<u8>>,
     handshake_done: bool,
+    reserved_v2: bool,
     protocol_v2: bool,
     ut_metadata_id: Option<u8>,
     metadata_size: usize,
@@ -495,6 +496,59 @@ impl PureTorrentEngine {
 
     pub fn metadata(&self) -> Option<PureMetadata> {
         self.inner.state.lock().unwrap().metadata.clone()
+    }
+
+    pub fn raw_info_bytes(&self) -> Option<Vec<u8>> {
+        let st = self.inner.state.lock().unwrap();
+        st.raw_metadata_bytes
+            .clone()
+            .or_else(|| st.metadata.as_ref().map(|m| m.raw_info_bytes.clone()))
+    }
+
+    /// Read boundary sibling bytes `(prefix, suffix)` from the first/last v1 pieces
+    /// overlapping `file_index`, enabling cryptographic SHA-1 verification of a partial
+    /// single-file mirror via an `edge_blob`. Returns empty slices when the file starts
+    /// or ends on a piece boundary (or at torrent end).
+    pub async fn read_v1_file_edge_bytes(&self, file_index: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+        let meta = self.wait_for_metadata(self.inner.options.timeout).await?;
+        let file = meta.file(file_index)?.clone();
+        if file.length == 0 || meta.version == TorrentVersion::V2 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let piece_len = meta.piece_length as u64;
+        let first_piece = (file.offset / piece_len) as usize;
+        let prefix_len = (file.offset % piece_len) as usize;
+        let prefix = if prefix_len > 0 {
+            let p_bytes = self
+                .wait_for_piece(first_piece, self.inner.options.timeout)
+                .await?;
+            if p_bytes.len() < prefix_len {
+                return Err(Error::Engine(
+                    "first boundary piece shorter than prefix".into(),
+                ));
+            }
+            p_bytes[..prefix_len].to_vec()
+        } else {
+            Vec::new()
+        };
+
+        let file_end = file.offset + file.length;
+        let suffix = if file_end < meta.total_length && file_end % piece_len != 0 {
+            let last_piece = ((file_end - 1) / piece_len) as usize;
+            let in_piece_end = (file_end - (last_piece as u64) * piece_len) as usize;
+            let p_bytes = self
+                .wait_for_piece(last_piece, self.inner.options.timeout)
+                .await?;
+            if in_piece_end <= p_bytes.len() {
+                p_bytes[in_piece_end..].to_vec()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        Ok((prefix, suffix))
     }
 
     pub fn stats(&self) -> PureEngineStats {
@@ -1464,15 +1518,20 @@ async fn connect_and_run_peer(inner: Arc<EngineInner>, key: PeerKey) {
             st.next_peer_id += 1;
             let (tx, rx) = mpsc::channel::<Vec<u8>>(128);
             let is_priv = st.metadata.as_ref().is_some_and(|m| m.is_private);
+            let want_v2_hs =
+                inner.info_hash_v2.is_some() || st.metadata.as_ref().is_some_and(|m| m.has_v2());
+            let v2_trunc = inner.info_hash_v2_trunc.or_else(|| {
+                st.metadata.as_ref().and_then(|m| {
+                    m.info_hash_v2.map(|v2| {
+                        let mut out = [0u8; 20];
+                        out.copy_from_slice(&v2[..20]);
+                        out
+                    })
+                })
+            });
             let hash = match key.swarm {
-                SwarmKind::V2 => inner
-                    .info_hash_v2_trunc
-                    .or(inner.info_hash_v1)
-                    .unwrap_or([0u8; 20]),
-                SwarmKind::V1 => inner
-                    .info_hash_v1
-                    .or(inner.info_hash_v2_trunc)
-                    .unwrap_or([0u8; 20]),
+                SwarmKind::V2 => v2_trunc.or(inner.info_hash_v1).unwrap_or([0u8; 20]),
+                SwarmKind::V1 => inner.info_hash_v1.or(v2_trunc).unwrap_or([0u8; 20]),
             };
             st.peers.insert(
                 id,
@@ -1481,6 +1540,7 @@ async fn connect_and_run_peer(inner: Arc<EngineInner>, key: PeerKey) {
                     key,
                     tx,
                     handshake_done: false,
+                    reserved_v2: false,
                     protocol_v2: key.swarm == SwarmKind::V2,
                     ut_metadata_id: None,
                     metadata_size: 0,
@@ -1506,20 +1566,15 @@ async fn connect_and_run_peer(inner: Arc<EngineInner>, key: PeerKey) {
                     closed: false,
                 },
             );
-            Some((id, rx, hash, is_priv))
+            Some((id, rx, hash, is_priv, want_v2_hs, v2_trunc))
         }
     };
-    let Some((peer_id_num, mut out_rx, hs_hash, is_private)) = reg else {
+    let Some((peer_id_num, mut out_rx, hs_hash, is_private, want_v2_hs, v2_trunc)) = reg else {
         stream.close().await;
         return;
     };
 
-    let hs = build_handshake(
-        hs_hash,
-        inner.peer_id,
-        is_private,
-        inner.info_hash_v2.is_some(),
-    );
+    let hs = build_handshake(hs_hash, inner.peer_id, is_private, want_v2_hs);
     if stream.write_all(&hs).await.is_err() {
         cleanup_peer(&inner, peer_id_num, stream).await;
         return;
@@ -1571,26 +1626,30 @@ async fn connect_and_run_peer(inner: Arc<EngineInner>, key: PeerKey) {
             if rx_buf.len() < 68 {
                 continue;
             }
+            let upgraded_to_v2 = v2_trunc.is_some_and(|v2t| rx_buf[28..48] == v2t);
             if rx_buf[0] != 19
                 || &rx_buf[1..20] != b"BitTorrent protocol"
-                || rx_buf[28..48] != hs_hash
+                || (rx_buf[28..48] != hs_hash && !upgraded_to_v2)
             {
                 break;
             }
             let supports_ext = (rx_buf[25] & 0x10) != 0;
             let supports_fast = (rx_buf[27] & 0x04) != 0;
-            let peer_v2 = key.swarm == SwarmKind::V2
-                || (inner.info_hash_v2.is_some() && (rx_buf[27] & 0x10) != 0);
+            let reserved_v2 = (rx_buf[27] & 0x10) != 0;
+            let peer_v2 =
+                key.swarm == SwarmKind::V2 || upgraded_to_v2 || (want_v2_hs && reserved_v2);
             rx_buf.drain(..68);
             hs_parsed = true;
 
             {
                 let mut st = inner.state.lock().unwrap();
                 let is_priv = st.metadata.as_ref().is_some_and(|m| m.is_private);
+                let meta_has_v2 = st.metadata.as_ref().is_some_and(|m| m.has_v2());
                 let raw_meta_len = st.raw_metadata_bytes.as_ref().map(|b| b.len());
                 if let Some(p) = st.peers.get_mut(&peer_id_num) {
                     p.handshake_done = true;
-                    p.protocol_v2 = peer_v2;
+                    p.reserved_v2 = reserved_v2;
+                    p.protocol_v2 = peer_v2 || (meta_has_v2 && reserved_v2);
                     if supports_ext {
                         let mut m = BTreeMap::new();
                         m.insert(b"ut_metadata".to_vec(), BencodeValue::Int(1));
@@ -2130,6 +2189,13 @@ fn handle_ut_metadata_locked(
                     if meta.is_private {
                         let _ = inner.dht_cancel_tx.send(true);
                     }
+                    if meta.has_v2() {
+                        for p in st.peers.values_mut() {
+                            if p.handshake_done && p.reserved_v2 {
+                                p.protocol_v2 = true;
+                            }
+                        }
+                    }
                     st.raw_metadata_bytes = Some(full);
                     st.metadata = Some(meta);
                     st.meta_fetch.pieces.clear();
@@ -2317,6 +2383,26 @@ fn verify_and_complete_piece_locked(
         .into_iter()
         .collect();
 
+    let verify_v1_padded = |meta: &PureMetadata, piece_idx: usize, data: &[u8]| -> Option<bool> {
+        let expected = meta.piece_hashes_v1.as_ref()?.get(piece_idx)?;
+        let v1_len = meta.v1_piece_byte_length(piece_idx);
+        let actual: [u8; 20] = if data.len() < v1_len {
+            let mut h = Sha1::new();
+            h.update(data);
+            let zeros = [0u8; 4096];
+            let mut rem = v1_len - data.len();
+            while rem > 0 {
+                let take = rem.min(zeros.len());
+                h.update(&zeros[..take]);
+                rem -= take;
+            }
+            h.finalize().into()
+        } else {
+            Sha1::digest(data).into()
+        };
+        Some(&actual == expected)
+    };
+
     if meta.version == TorrentVersion::V2 {
         let Some(v2_info) = meta.v2_piece_map.get(&piece_idx).cloned() else {
             return false;
@@ -2337,15 +2423,95 @@ fn verify_and_complete_piece_locked(
             handle_piece_hash_failure_locked(st, piece_idx, &data, &block_sources, &contributors);
             return false;
         }
+    } else if meta.version == TorrentVersion::Hybrid {
+        if let Some(v2_info) = meta.v2_piece_map.get(&piece_idx).cloned() {
+            if let Some(verifier) = meta.v2_verifiers.get(&v2_info.file_index) {
+                if verifier.has_piece_hash(v2_info.rel_piece) {
+                    let v2_slice = data.get(..v2_info.piece_length).unwrap_or(&data);
+                    let pad_ok = data.len() <= v2_info.piece_length
+                        || data[v2_info.piece_length..].iter().all(|&b| b == 0);
+                    let ok = pad_ok
+                        && verifier
+                            .verify_piece(v2_info.rel_piece, v2_slice)
+                            .unwrap_or(false);
+                    if !ok {
+                        handle_piece_hash_failure_locked(
+                            st,
+                            piece_idx,
+                            &data,
+                            &block_sources,
+                            &contributors,
+                        );
+                        return false;
+                    }
+                } else if has_available_v2_hash_peer_locked(st) {
+                    // Treat hybrid as v2 whenever any BEP 52 peer can authenticate Merkle hashes.
+                    st.awaiting_v2_hash.insert(piece_idx, (data, contributors));
+                    request_v2_hashes_for_piece_locked(st, piece_idx);
+                    return false;
+                } else {
+                    // Legacy v1-only swarm fallback: verify SHA-1 with BEP 47 zero padding.
+                    match verify_v1_padded(meta, piece_idx, &data) {
+                        Some(true) => {}
+                        Some(false) => {
+                            handle_piece_hash_failure_locked(
+                                st,
+                                piece_idx,
+                                &data,
+                                &block_sources,
+                                &contributors,
+                            );
+                            return false;
+                        }
+                        None => return false,
+                    }
+                }
+            } else {
+                match verify_v1_padded(meta, piece_idx, &data) {
+                    Some(true) => {}
+                    Some(false) => {
+                        handle_piece_hash_failure_locked(
+                            st,
+                            piece_idx,
+                            &data,
+                            &block_sources,
+                            &contributors,
+                        );
+                        return false;
+                    }
+                    None => return false,
+                }
+            }
+        } else {
+            match verify_v1_padded(meta, piece_idx, &data) {
+                Some(true) => {}
+                Some(false) => {
+                    handle_piece_hash_failure_locked(
+                        st,
+                        piece_idx,
+                        &data,
+                        &block_sources,
+                        &contributors,
+                    );
+                    return false;
+                }
+                None => return false,
+            }
+        }
     } else {
-        let expected = meta.piece_hashes_v1.as_ref().and_then(|v| v.get(piece_idx));
-        let Some(expected) = expected else {
-            return false;
-        };
-        let actual: [u8; 20] = Sha1::digest(&data).into();
-        if &actual != expected {
-            handle_piece_hash_failure_locked(st, piece_idx, &data, &block_sources, &contributors);
-            return false;
+        match verify_v1_padded(meta, piece_idx, &data) {
+            Some(true) => {}
+            Some(false) => {
+                handle_piece_hash_failure_locked(
+                    st,
+                    piece_idx,
+                    &data,
+                    &block_sources,
+                    &contributors,
+                );
+                return false;
+            }
+            None => return false,
         }
     }
 
@@ -2487,6 +2653,12 @@ fn store_verified_piece_locked(
             }
         }
     }
+}
+
+fn has_available_v2_hash_peer_locked(st: &EngineState) -> bool {
+    st.peers.values().any(|p| {
+        !p.closed && p.handshake_done && p.protocol_v2 && !st.hash_reject_peers.contains(&p.id)
+    })
 }
 
 fn request_v2_hashes_for_piece_locked(st: &mut EngineState, piece_idx: usize) {
@@ -2677,10 +2849,35 @@ fn schedule_work(inner: &Arc<EngineInner>) {
             return;
         }
 
-        // For v2 torrents, proactively request BEP 52 hashes for awaited pieces.
-        if meta.version == TorrentVersion::V2 {
-            for &p in &awaited {
-                request_v2_hashes_for_piece_locked(&mut st, p);
+        // For v2 and hybrid torrents, proactively request BEP 52 hashes for awaited/parked pieces.
+        if matches!(meta.version, TorrentVersion::V2 | TorrentVersion::Hybrid) {
+            let parked: Vec<usize> = st.awaiting_v2_hash.keys().copied().collect();
+            if meta.version == TorrentVersion::Hybrid
+                && !parked.is_empty()
+                && !has_available_v2_hash_peer_locked(&st)
+            {
+                // No BEP 52 peers left on a hybrid swarm -> unblock parked pieces via v1 SHA-1 fallback.
+                let mut completed_any = false;
+                for piece_idx in parked {
+                    if let Some((data, contributors)) = st.awaiting_v2_hash.remove(&piece_idx) {
+                        let sources: Vec<Option<u64>> = vec![contributors.first().copied()];
+                        if verify_and_complete_piece_locked(
+                            inner, &mut st, piece_idx, data, sources,
+                        ) {
+                            completed_any = true;
+                        }
+                    }
+                }
+                if completed_any {
+                    inner.piece_notify.notify_waiters();
+                }
+            } else {
+                for &p in &parked {
+                    request_v2_hashes_for_piece_locked(&mut st, p);
+                }
+                for &p in &awaited {
+                    request_v2_hashes_for_piece_locked(&mut st, p);
+                }
             }
         }
 
@@ -3485,6 +3682,72 @@ mod tests {
                 .unwrap(),
             f2_bytes
         );
+        engine.close().await;
+    }
+
+    #[tokio::test]
+    async fn hybrid_multi_file_torrent_verifies_via_bep52_v2_and_handles_pad_boundaries() {
+        let src_store = Arc::new(MemoryStore::new());
+        let src_tree = HashTree::new(HashTreeConfig::new(src_store.clone()).public());
+
+        // Non-piece-aligned first file (20,000 B with 32 KiB pieces -> 12,768 B .pad) + second file (40,000 B)
+        let f1: Vec<u8> = (0..20_000usize)
+            .map(|i| ((i * 11 + 1) & 0xff) as u8)
+            .collect();
+        let f2: Vec<u8> = (0..40_000usize)
+            .map(|i| ((i * 23 + 7) & 0xff) as u8)
+            .collect();
+        let (c1, s1) = src_tree.put_file(&f1).await.unwrap();
+        let (c2, s2) = src_tree.put_file(&f2).await.unwrap();
+        let root = src_tree
+            .put_directory(vec![
+                DirEntry::from_cid("alpha.bin", &c1).with_size(s1),
+                DirEntry::from_cid("beta.bin", &c2).with_size(s2),
+            ])
+            .await
+            .unwrap();
+
+        let snap = Snapshot::new(src_store, root, "hybpack", false)
+            .await
+            .unwrap();
+        let meta = create_torrent_from_snapshot(&snap, PureFormat::Hybrid, 32 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(meta.version, TorrentVersion::Hybrid);
+        // Hybrid piece 0 has unpadded v2 length == 20,000 (not 32,768!)
+        assert_eq!(meta.piece_byte_length(0), 20_000);
+        assert_eq!(meta.v1_piece_byte_length(0), 32_768);
+
+        // Build contiguous padded v1/hybrid payload (f1 + zero pad to 32 KiB + f2)
+        let mut padded_payload = Vec::new();
+        padded_payload.extend_from_slice(&f1);
+        padded_payload.resize(32 * 1024, 0);
+        padded_payload.extend_from_slice(&f2);
+
+        // Open via hybrid magnet (both btih & btmh) and verify BEP 52 hash_request + SHA-256 verification
+        let magnet = meta.magnet();
+        let seeder = spawn_mock_seeder(meta.clone(), padded_payload, false).await;
+        let opts = PureEngineOptions {
+            initial_peers: vec![seeder],
+            allow_private_peers: true,
+            enable_dht: false,
+            enable_trackers: false,
+            use_fallback_trackers: false,
+            timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let engine =
+            PureTorrentEngine::open_magnet(&magnet, DirectNetTransport::loopback(), opts).unwrap();
+        let got_f1 = engine.read_range(0, 0, f1.len()).await.unwrap();
+        let got_f2 = engine.read_range(1, 0, f2.len()).await.unwrap();
+        assert_eq!(got_f1, f1);
+        assert_eq!(got_f2, f2);
+        // Confirm BEP 52 Merkle verifier authenticated piece hashes for multi-piece file 1 via wire hash_request!
+        let live_meta = engine.metadata().unwrap();
+        let v1 = live_meta.v2_verifiers.get(&1).expect("file 1 v2 verifier");
+        assert!(v1.has_piece_hash(0));
+        assert!(v1.has_piece_hash(1));
+        assert!(!v1.verified_internal_nodes().is_empty());
         engine.close().await;
     }
 }

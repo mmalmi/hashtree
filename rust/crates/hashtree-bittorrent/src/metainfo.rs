@@ -132,12 +132,17 @@ impl PureMetadata {
         if piece_index >= self.num_pieces {
             return 0;
         }
-        if self.version == TorrentVersion::V2 {
-            return self
-                .v2_piece_map
-                .get(&piece_index)
-                .map(|p| p.piece_length)
-                .unwrap_or(0);
+        if matches!(self.version, TorrentVersion::V2 | TorrentVersion::Hybrid) {
+            if let Some(p) = self.v2_piece_map.get(&piece_index) {
+                return p.piece_length;
+            }
+        }
+        self.v1_piece_byte_length(piece_index)
+    }
+
+    pub fn v1_piece_byte_length(&self, piece_index: usize) -> usize {
+        if piece_index >= self.num_pieces {
+            return 0;
         }
         let start = (piece_index as u64).saturating_mul(self.piece_length as u64);
         if start >= self.total_length {
@@ -180,6 +185,10 @@ impl PureMetadata {
 
     pub fn has_v2(&self) -> bool {
         self.info_hash_v2.is_some()
+    }
+
+    pub fn is_v2_or_hybrid(&self) -> bool {
+        matches!(self.version, TorrentVersion::V2 | TorrentVersion::Hybrid) && self.has_v2()
     }
 }
 

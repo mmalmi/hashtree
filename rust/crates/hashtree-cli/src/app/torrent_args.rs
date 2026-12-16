@@ -42,6 +42,9 @@ pub(crate) enum TorrentCommand {
         snapshot: SnapshotArgs,
         #[arg(short, long)]
         output: PathBuf,
+        /// Publish an interoperable NIP-35 kind:2003 listing with Hashtree bridge tags to Nostr relays
+        #[arg(long)]
+        announce: bool,
     },
     /// Seed a locally available immutable snapshot over BitTorrent until interrupted (requires --features bittorrent)
     #[cfg(feature = "bittorrent")]
@@ -88,6 +91,9 @@ pub(crate) enum TorrentCommand {
         /// Publish the imported root under a mutable Nostr name (npub/<name>)
         #[arg(long)]
         publish: Option<String>,
+        /// Publish an interoperable NIP-35 kind:2003 mirror hint to configured Nostr relays
+        #[arg(long)]
+        announce: bool,
         /// After importing, keep serving blobs on the Hashtree FIPS network with pay-to-retrieve Cashu earnings
         #[arg(long)]
         share_paid: bool,
@@ -113,6 +119,9 @@ pub(crate) enum TorrentCommand {
         /// Publish the shared root under a mutable Nostr name (npub/<name>)
         #[arg(long)]
         publish: Option<String>,
+        /// Publish an interoperable NIP-35 kind:2003 mirror hint to configured Nostr relays
+        #[arg(long)]
+        announce: bool,
         #[command(flatten)]
         share: SharePaidArgs,
         #[command(flatten)]
@@ -180,6 +189,9 @@ pub(crate) struct NetworkArgs {
     /// Bytes per second; 0 is unlimited
     #[arg(long, default_value_t = 0)]
     pub download_limit: u32,
+    /// Skip Hashtree / FIPS lookup and go directly to BitTorrent peers
+    #[arg(long)]
+    pub no_hashtree: bool,
 }
 
 impl NetworkArgs {

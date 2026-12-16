@@ -42,6 +42,10 @@ use super::{
     torrent_args::{
         NetworkArgs, NvpnExitArgs, SharePaidArgs, SnapshotArgs, TorrentCommand, TorrentFormat,
     },
+    torrent_bridge::{
+        index_bridge_after_import, publish_nip35_announcement, try_hashtree_get,
+        try_hashtree_import, try_hashtree_inspect,
+    },
 };
 
 /// Bridges `hashtree-nvpn-exit::CashuFunder` to `htree-cashu` (`DurableCashuHelperClient`).
@@ -196,6 +200,12 @@ pub(crate) async fn run(data_dir: PathBuf, command: TorrentCommand) -> Result<()
                 print_pure_metadata_json(&metadata)?;
                 return Ok(());
             }
+            if !network.no_hashtree {
+                if let Ok(Some(meta)) = try_hashtree_inspect(&data_dir, &torrent, true).await {
+                    print_pure_metadata_json(&meta)?;
+                    return Ok(());
+                }
+            }
             let (engine, pool, static_funder) =
                 open_pure_engine(&data_dir, &torrent, &network, &nvpn).await?;
             let meta = engine
@@ -206,9 +216,24 @@ pub(crate) async fn run(data_dir: PathBuf, command: TorrentCommand) -> Result<()
             Ok(())
         }
 
-        TorrentCommand::Export { snapshot, output } => {
-            let metadata = prepare_pure_export(&data_dir, snapshot).await?;
+        TorrentCommand::Export {
+            snapshot,
+            output,
+            announce,
+        } => {
+            let allow_plaintext = snapshot.allow_plaintext;
+            let (metadata, store, cid) = prepare_pure_export(&data_dir, snapshot).await?;
             write_new(&output, metadata.torrent_bytes()?)?;
+            if let Ok(indexed) =
+                index_bridge_after_import(store, &metadata, &cid, None, None, allow_plaintext).await
+            {
+                if announce {
+                    match publish_nip35_announcement(&metadata, &cid, None, &indexed).await {
+                        Ok(n) => eprintln!("Published NIP-35 listing to {n} relay(s)."),
+                        Err(err) => eprintln!("Warning: NIP-35 announce failed: {err}"),
+                    }
+                }
+            }
             println!("{}", metadata.magnet());
             Ok(())
         }
@@ -239,6 +264,21 @@ pub(crate) async fn run(data_dir: PathBuf, command: TorrentCommand) -> Result<()
                 )
                 .await;
             }
+            if !network.no_hashtree {
+                if try_hashtree_get(
+                    &data_dir,
+                    &source,
+                    &file,
+                    offset,
+                    length,
+                    output.as_deref(),
+                    true,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
+            }
             run_pure_get(
                 &data_dir, &source, &file, offset, length, output, &network, &nvpn,
             )
@@ -250,6 +290,7 @@ pub(crate) async fn run(data_dir: PathBuf, command: TorrentCommand) -> Result<()
             file,
             unencrypted,
             publish,
+            announce,
             share_paid,
             share,
             network,
@@ -261,6 +302,7 @@ pub(crate) async fn run(data_dir: PathBuf, command: TorrentCommand) -> Result<()
             if !nvpn.enabled()
                 && file.is_some()
                 && publish.is_none()
+                && !announce
                 && !share_paid
                 && should_use_libtorrent(&network, &paid)
             {
@@ -280,6 +322,7 @@ pub(crate) async fn run(data_dir: PathBuf, command: TorrentCommand) -> Result<()
                 file.as_deref(),
                 unencrypted,
                 publish.as_deref(),
+                announce,
                 &network,
                 &nvpn,
             )
@@ -300,6 +343,7 @@ pub(crate) async fn run(data_dir: PathBuf, command: TorrentCommand) -> Result<()
             file,
             unencrypted,
             publish,
+            announce,
             share,
             network,
             nvpn,
@@ -324,6 +368,7 @@ pub(crate) async fn run(data_dir: PathBuf, command: TorrentCommand) -> Result<()
                     file.as_deref(),
                     unencrypted,
                     publish.as_deref(),
+                    announce,
                     &network,
                     &nvpn,
                 )
@@ -665,15 +710,41 @@ async fn run_pure_get(
     res
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_pure_import(
     data_dir: &Path,
     source: &str,
     file: Option<&str>,
     unencrypted: bool,
     publish: Option<&str>,
+    announce: bool,
     network: &NetworkArgs,
     nvpn: &NvpnExitArgs,
 ) -> Result<(Cid, u64)> {
+    if !network.no_hashtree {
+        if let Some((cid, size, meta)) =
+            try_hashtree_import(data_dir, source, file, unencrypted, true).await?
+        {
+            let store = Arc::new(HashtreeStore::new(data_dir)?);
+            pin(&store, &cid)?;
+            let single_idx = file.and_then(|f| pure_file_index(&meta, f).ok());
+            if let Ok(indexed) =
+                index_bridge_after_import(store, &meta, &cid, single_idx, None, !unencrypted).await
+            {
+                if announce {
+                    match publish_nip35_announcement(&meta, &cid, single_idx, &indexed).await {
+                        Ok(n) => eprintln!("Published NIP-35 mirror hint to {n} relay(s)."),
+                        Err(err) => eprintln!("Warning: NIP-35 announce failed: {err}"),
+                    }
+                }
+            }
+            if let Some(ref_name) = publish {
+                publish_root_ref(ref_name, &cid).await?;
+            }
+            return Ok((cid, size));
+        }
+    }
+
     let (engine, pool, static_funder) = open_pure_engine(data_dir, source, network, nvpn).await?;
     let res = async {
         let meta = engine
@@ -684,14 +755,36 @@ async fn run_pure_import(
         if unencrypted {
             config = config.public();
         }
+        let mut single_idx = None;
+        let mut v1_edge_bytes = None;
         let (cid, size) = match file {
             Some(f) => {
                 let index = pure_file_index(&meta, f)?;
-                engine.materialize_file(index, config).await?
+                single_idx = Some(index);
+                let out = engine.materialize_file(index, config).await?;
+                if !meta.is_v2_or_hybrid() {
+                    if let Ok(edges) = engine.read_v1_file_edge_bytes(index).await {
+                        v1_edge_bytes = Some(edges);
+                    }
+                }
+                out
             }
             None => engine.materialize_all(config).await?,
         };
         pin(&store, &cid)?;
+        match index_bridge_after_import(store, &meta, &cid, single_idx, v1_edge_bytes, !unencrypted)
+            .await
+        {
+            Ok(indexed) => {
+                if announce {
+                    match publish_nip35_announcement(&meta, &cid, single_idx, &indexed).await {
+                        Ok(n) => eprintln!("Published NIP-35 mirror hint to {n} relay(s)."),
+                        Err(err) => eprintln!("Warning: NIP-35 announce failed: {err}"),
+                    }
+                }
+            }
+            Err(err) => eprintln!("Warning: bridge blob indexing skipped: {err}"),
+        }
         if let Some(ref_name) = publish {
             publish_root_ref(ref_name, &cid).await?;
         }
@@ -775,16 +868,26 @@ async fn copy_pure(
     Ok(())
 }
 
-async fn prepare_pure_export(data_dir: &Path, args: SnapshotArgs) -> Result<PureMetadata> {
+async fn prepare_pure_export(
+    data_dir: &Path,
+    args: SnapshotArgs,
+) -> Result<(PureMetadata, Arc<HashtreeStore>, Cid)> {
     let cid = immutable_cid(&args.cid)?;
     let store = Arc::new(HashtreeStore::new(data_dir)?);
-    let snapshot = Snapshot::new(store.store_arc(), cid, &args.name, args.allow_plaintext).await?;
+    let snapshot = Snapshot::new(
+        store.store_arc(),
+        cid.clone(),
+        &args.name,
+        args.allow_plaintext,
+    )
+    .await?;
     let format = match args.format {
         TorrentFormat::V1 => PureFormat::V1,
         TorrentFormat::V2 => PureFormat::V2,
         TorrentFormat::Hybrid => PureFormat::Hybrid,
     };
-    Ok(create_torrent_from_snapshot(&snapshot, format, args.piece_size).await?)
+    let meta = create_torrent_from_snapshot(&snapshot, format, args.piece_size).await?;
+    Ok((meta, store, cid))
 }
 
 fn immutable_cid(input: &str) -> Result<Cid> {

@@ -11,11 +11,11 @@ pub const MERKLE_BLOCK_SIZE: usize = 16 * 1024;
 pub const HASH_CHUNK_MAX: usize = 512;
 pub const ZERO_HASH: [u8; 32] = [0u8; 32];
 
-fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
 
-fn sha256_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+pub fn sha256_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(left);
     h.update(right);
@@ -42,6 +42,62 @@ fn next_pow2(n: usize) -> usize {
 fn log2_pow2(n: usize) -> u32 {
     debug_assert!(n.is_power_of_two());
     n.trailing_zeros()
+}
+
+/// Compute Merkle root of `leaves` padded to power-of-two `leaf_count` with `pad_hash`,
+/// optionally recording every non-padding internal node `parent -> (left, right)`.
+pub fn compute_merkle_root_recording(
+    leaves: &[[u8; 32]],
+    leaf_count: usize,
+    pad_hash: [u8; 32],
+    nodes_out: &mut HashMap<[u8; 32], ([u8; 32], [u8; 32])>,
+) -> Result<[u8; 32]> {
+    if !leaf_count.is_power_of_two() || leaves.len() > leaf_count {
+        return Err(Error::Invalid("invalid Merkle leaf_count".into()));
+    }
+    if leaf_count == 1 {
+        return Ok(leaves.first().copied().unwrap_or(pad_hash));
+    }
+    if leaves.is_empty() {
+        let mut cur = pad_hash;
+        let mut width = leaf_count;
+        while width > 1 {
+            cur = sha256_pair(&cur, &cur);
+            width >>= 1;
+        }
+        return Ok(cur);
+    }
+
+    let mut level: Vec<[u8; 32]> = leaves.to_vec();
+    let mut level_width = leaf_count;
+    let mut cur_pad = pad_hash;
+
+    while level_width > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        let pairs = level.len() / 2;
+        for i in 0..pairs {
+            let left = level[i * 2];
+            let right = level[i * 2 + 1];
+            let parent = sha256_pair(&left, &right);
+            if left != cur_pad || right != cur_pad {
+                nodes_out.insert(parent, (left, right));
+            }
+            next.push(parent);
+        }
+        if level.len() % 2 == 1 {
+            let left = *level.last().unwrap();
+            let right = cur_pad;
+            let parent = sha256_pair(&left, &right);
+            if left != cur_pad || right != cur_pad {
+                nodes_out.insert(parent, (left, right));
+            }
+            next.push(parent);
+        }
+        cur_pad = sha256_pair(&cur_pad, &cur_pad);
+        level = next;
+        level_width >>= 1;
+    }
+    Ok(level[0])
 }
 
 /// Compute Merkle root of `leaves` padded to power-of-two `leaf_count` with `pad_hash`.
@@ -157,6 +213,7 @@ pub struct FileMerkleVerifier {
     pub needs_piece_layer: bool,
     pub piece_level_size: usize,
     piece_hashes: HashMap<usize, [u8; 32]>,
+    verified_internal_nodes: HashMap<[u8; 32], ([u8; 32], [u8; 32])>,
 }
 
 impl FileMerkleVerifier {
@@ -203,6 +260,7 @@ impl FileMerkleVerifier {
             needs_piece_layer,
             piece_level_size,
             piece_hashes,
+            verified_internal_nodes: HashMap::new(),
         })
     }
 
@@ -212,6 +270,12 @@ impl FileMerkleVerifier {
 
     pub fn piece_hash(&self, rel_piece: usize) -> Option<[u8; 32]> {
         self.piece_hashes.get(&rel_piece).copied()
+    }
+
+    /// Authenticated 64-byte BEP 52 internal Merkle nodes (`parent_hash -> (left, right)`)
+    /// verified against `pieces_root` (from `.torrent` piece layers or wire uncle proofs).
+    pub fn verified_internal_nodes(&self) -> &HashMap<[u8; 32], ([u8; 32], [u8; 32])> {
+        &self.verified_internal_nodes
     }
 
     /// Authenticate and load a complete `.torrent` `piece layers` entry for this file.
@@ -235,16 +299,19 @@ impl FileMerkleVerifier {
             h.copy_from_slice(chunk);
             hashes.push(h);
         }
-        let computed = compute_merkle_root(
+        let mut new_nodes = HashMap::new();
+        let computed = compute_merkle_root_recording(
             &hashes,
             self.piece_level_size,
             merkle_pad_hash(self.piece_layer),
+            &mut new_nodes,
         )?;
         if computed != self.pieces_root {
             return Err(Error::Invalid(
                 "v2 piece layer does not match pieces root".into(),
             ));
         }
+        self.verified_internal_nodes.extend(new_nodes);
         for (i, h) in hashes.into_iter().enumerate() {
             self.piece_hashes.insert(i, h);
         }
@@ -319,7 +386,13 @@ impl FileMerkleVerifier {
             base_hashes.push(h);
         }
 
-        let mut cur = compute_merkle_root(&base_hashes, count_u, merkle_pad_hash(base))?;
+        let mut new_nodes = HashMap::new();
+        let mut cur = compute_merkle_root_recording(
+            &base_hashes,
+            count_u,
+            merkle_pad_hash(base),
+            &mut new_nodes,
+        )?;
         let mut cur_layer = layers_above_base - sub_root_depth;
         if cur_layer as usize != expected_uncles {
             return Err(Error::Invalid(
@@ -331,11 +404,13 @@ impl FileMerkleVerifier {
             let off = (count_u + u) * 32;
             let mut uncle = [0u8; 32];
             uncle.copy_from_slice(&payload_hashes[off..off + 32]);
-            cur = if (node_pos & 1) == 0 {
-                sha256_pair(&cur, &uncle)
+            let (left, right) = if (node_pos & 1) == 0 {
+                (cur, uncle)
             } else {
-                sha256_pair(&uncle, &cur)
+                (uncle, cur)
             };
+            cur = sha256_pair(&left, &right);
+            new_nodes.insert(cur, (left, right));
             node_pos >>= 1;
             cur_layer -= 1;
         }
@@ -345,6 +420,7 @@ impl FileMerkleVerifier {
             ));
         }
 
+        self.verified_internal_nodes.extend(new_nodes);
         let end = self.file_num_pieces.min(index_u + count_u);
         for (i, h) in base_hashes.into_iter().enumerate().take(end - index_u) {
             self.piece_hashes.insert(index_u + i, h);

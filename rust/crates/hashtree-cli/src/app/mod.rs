@@ -41,6 +41,7 @@ pub(crate) mod socialgraph;
 pub(crate) mod storage_stats;
 mod torrent;
 mod torrent_args;
+mod torrent_bridge;
 #[cfg(feature = "bittorrent")]
 mod torrent_paid;
 pub(crate) mod update;

@@ -3,6 +3,7 @@
 //! BitTorrent seeding and BEP 10 `ht_pay`.
 
 pub mod bencode;
+pub mod bridge;
 mod config;
 pub mod dht;
 pub mod engine;
@@ -10,6 +11,16 @@ pub mod merkle;
 pub mod metainfo;
 mod snapshot;
 
+pub use bridge::{
+    build_nip35_hint_tags, compute_v2_file_root_and_blocks, decode_v1_edge_blob,
+    encode_v1_edge_blob, fetch_verified_v1_info, fetch_verified_v2_info,
+    materialize_v2_all_to_hashtree, materialize_v2_file_to_hashtree, parse_nip35_hint_tags,
+    rank_and_filter_hints, read_v2_file_range, read_verified_v1_file_range, store_v1_info,
+    store_v2_file_blobs, store_v2_file_from_snapshot, store_v2_info, store_v2_merkle_nodes,
+    store_v2_piece_blobs, store_v2_torrent_from_cid, store_v2_torrent_from_snapshot,
+    verify_v1_first_piece, HintTrustSignal, TorrentFileHint, TorrentHint, V1MirrorSource,
+    DEFAULT_MAX_HINT_CANDIDATES, MAX_FILE_HINTS_PER_EVENT, MAX_V1_EDGE_BLOB_BYTES,
+};
 pub use config::{NetworkOptions, MAX_METADATA_BYTES, MAX_READ_BYTES};
 pub use dht::{
     is_routable_ipv4, parse_compact_peers, run_dht_get_peers, DiscoveredPeer,
@@ -20,8 +31,9 @@ pub use engine::{
     FALLBACK_UDP_TRACKERS,
 };
 pub use merkle::{
-    compute_file_v2_hashes, compute_merkle_root, compute_piece_merkle_hash, merkle_pad_hash,
-    FileMerkleVerifier, HashRequestParams, HASH_CHUNK_MAX, MERKLE_BLOCK_SIZE,
+    compute_file_v2_hashes, compute_merkle_root, compute_merkle_root_recording,
+    compute_piece_merkle_hash, merkle_pad_hash, sha256_bytes, sha256_pair, FileMerkleVerifier,
+    HashRequestParams, HASH_CHUNK_MAX, MERKLE_BLOCK_SIZE,
 };
 pub use metainfo::{
     create_torrent_from_snapshot, is_magnet_or_infohash, parse_info_dict, parse_magnet,
