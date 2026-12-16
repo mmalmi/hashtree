@@ -76,11 +76,16 @@ pub struct FipsPaidBlobService {
     task: Option<JoinHandle<Result<(), FipsPaidError>>>,
 }
 
+/// Handler callback for custom authenticated request-reply services sharing
+/// [`FipsPaidBlobService`]'s TCP/FIPS carrier (such as `hashtree.bloom/1`).
+pub type RawFipsHandler = Arc<dyn Fn(PeerIdentity, &[u8]) -> Vec<u8> + Send + Sync>;
+
 #[derive(Clone)]
 enum Provider {
     Cashu(PaidBlobProvider),
     #[cfg(feature = "peer-credit")]
     Credit(crate::credit::CreditBlobProvider),
+    Raw(RawFipsHandler),
 }
 
 impl Provider {
@@ -89,11 +94,22 @@ impl Provider {
             Self::Cashu(service) => service.handle(Some(&peer.npub()), request).await,
             #[cfg(feature = "peer-credit")]
             Self::Credit(service) => service.handle(&peer.pubkey().to_string(), request).await,
+            Self::Raw(handler) => handler(peer, request),
         }
     }
 }
 
 impl FipsPaidBlobService {
+    /// Bind a custom authenticated request-reply service on `port` (e.g.
+    /// `hashtree.bloom/1` on port 39022), reusing the TCP/FIPS carrier.
+    pub async fn raw_service(
+        endpoint: Arc<FipsEndpoint>,
+        port: u16,
+        handler: RawFipsHandler,
+        config: FipsPaidConfig,
+    ) -> Result<Self, FipsPaidError> {
+        Self::bind(endpoint, Some(Provider::Raw(handler)), config, None, port).await
+    }
     /// Bind the private, authenticated peer-credit blob service. It shares
     /// neither the mint tariff nor the same-host discovery advertisement.
     #[cfg(feature = "peer-credit")]

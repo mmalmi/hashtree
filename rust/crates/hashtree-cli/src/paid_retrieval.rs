@@ -170,6 +170,24 @@ impl DaemonPaidRetrieval {
         })
     }
 
+    pub fn provider_metrics(&self) -> Option<hashtree_paid_retrieval::PaidProviderMetricsSnapshot> {
+        self.selling.as_ref().map(|s| s.provider.metrics())
+    }
+
+    pub fn credit_balances_sat(&self) -> (u64, u64) {
+        self.credit
+            .as_ref()
+            .map_or((0, 0), |c| c.balances_sat())
+    }
+
+    pub fn credit_metrics(
+        &self,
+    ) -> Option<hashtree_paid_retrieval::credit::CreditProviderMetricsSnapshot> {
+        self.credit
+            .as_ref()
+            .and_then(|c| c.provider.as_ref().map(|p| p.metrics()))
+    }
+
     /// Whether `peer` currently has an active paid Cashu account or trusted
     /// peer-credit relationship with this daemon.
     pub fn is_paying_or_credited_peer(&self, peer: &hashtree_fips_transport::PeerIdentity) -> bool {
@@ -407,8 +425,17 @@ pub(crate) async fn start_paid_retrieval_with_buckets(
                 .iter()
                 .any(|peer| matches!(peer.place, ProviderPlace::Fips { .. }))
     });
+    let fwd_paid_slot: Arc<std::sync::OnceLock<Arc<BlobRouter>>> =
+        Arc::new(std::sync::OnceLock::new());
     let selling = match settings.provider {
-        Some(provider) => Some(open_provider(provider, store, buckets, receiver)?),
+        Some(provider) => Some(open_provider(
+            provider,
+            store,
+            buckets,
+            receiver,
+            fips,
+            Arc::clone(&fwd_paid_slot),
+        )?),
         None => None,
     };
     let carrier = FipsPaidConfig::default();
@@ -445,6 +472,9 @@ pub(crate) async fn start_paid_retrieval_with_buckets(
         }
         None => None,
     };
+    if let Some(buying) = &buying {
+        let _ = fwd_paid_slot.set(Arc::clone(&buying.router));
+    }
     if let Some(selling) = &selling {
         let tariff = selling.provider.seller().config().tariff;
         tracing::info!(
@@ -475,6 +505,8 @@ fn open_provider(
     store: &Arc<HashtreeStore>,
     buckets: Option<Arc<BucketManager>>,
     receiver: Arc<dyn PaymentReceiver>,
+    fips: Option<&DaemonFipsHandle>,
+    fwd_paid_slot: Arc<std::sync::OnceLock<Arc<BlobRouter>>>,
 ) -> Result<SellingSide> {
     fs::create_dir_all(&settings.ledger_dir).context("Failed to create the paid ledger")?;
     keep_private(&settings.ledger_dir)?;
@@ -503,7 +535,7 @@ fn open_provider(
         }
         probe_store.blob_size(hash).ok().flatten()
     });
-    let provider = PaidBlobProvider::open(
+    let mut provider = PaidBlobProvider::open(
         source.clone(),
         receiver.clone(),
         settings.config.clone(),
@@ -511,6 +543,55 @@ fn open_provider(
     )
     .context("Failed to read the paid ledger")?
     .with_size_probe(size_probe.clone());
+    if settings.forward {
+        struct DeferredPaidUpstream(Arc<std::sync::OnceLock<Arc<BlobRouter>>>);
+        #[async_trait::async_trait]
+        impl BlobRoute for DeferredPaidUpstream {
+            async fn route(&self, request: BlobRequest) -> Result<BlobReply, StoreError> {
+                let Some(router) = self.0.get() else {
+                    return Ok(BlobReply::NoResult);
+                };
+                match router
+                    .get_request_at_cost(request, None, None, BlobRouteCost::Paid)
+                    .await?
+                {
+                    Some(data) => Ok(BlobReply::Data(data)),
+                    None => Ok(BlobReply::NoResult),
+                }
+            }
+        }
+        let free_upstream: Option<Arc<dyn BlobRoute>> = fips.map(|f| {
+            struct FreeResolverRoute(Arc<BlobRouter>);
+            #[async_trait::async_trait]
+            impl BlobRoute for FreeResolverRoute {
+                async fn route(&self, request: BlobRequest) -> Result<BlobReply, StoreError> {
+                    match self.0.get_request(request, None, None).await? {
+                        Some(data) => Ok(BlobReply::Data(data)),
+                        None => Ok(BlobReply::NoResult),
+                    }
+                }
+            }
+            Arc::new(FreeResolverRoute(Arc::clone(&f.blob_resolver))) as Arc<dyn BlobRoute>
+        });
+        let hint_probe: Option<hashtree_paid_retrieval::ForwardHintProbe> = fips.map(|f| {
+            let bloom = Arc::clone(&f.root_bloom);
+            Arc::new(move |hash: &hashtree_core::Hash| bloom.any_neighbor_hints(hash))
+                as hashtree_paid_retrieval::ForwardHintProbe
+        });
+        let fwd = hashtree_paid_retrieval::PaidForwarding {
+            free_upstream,
+            paid_upstream: Arc::new(DeferredPaidUpstream(fwd_paid_slot)),
+            cache: Some(store.store_arc()),
+            hint_probe,
+            policy: hashtree_paid_retrieval::PaidForwardingPolicy {
+                min_buyer_budget_msat: settings.config.tariff.min_msat.max(1),
+                relay_markup_msat: settings.forward_markup_msat,
+                max_htl: settings.forward_max_htl,
+                ..Default::default()
+            },
+        };
+        provider = provider.with_forwarding(fwd);
+    }
     let http_provider = if settings.http {
         let http_ledger_dir = settings.ledger_dir.join("http");
         fs::create_dir_all(&http_ledger_dir).context("Failed to create the HTTP paid ledger")?;
@@ -627,6 +708,7 @@ fn open_client(
                     settings.policy.clone(),
                     accounts,
                     explicit_npubs,
+                    Some(Arc::clone(&fips.root_bloom)),
                 ));
                 entries.push(BlobRouteEntry::paid(
                     "paid:fips-peers",

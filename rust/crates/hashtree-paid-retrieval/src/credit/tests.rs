@@ -182,6 +182,8 @@ async fn wrong_peer_no_inventory_and_excessive_prices_no_obligation() {
         &Request::Quote {
             hash,
             created_at: now().unwrap(),
+            htl: 0,
+            max_sat: None,
         },
     )
     .unwrap();
@@ -263,4 +265,127 @@ async fn measure_purchases_and_cache_hits() {
         .map(|f| f.unwrap().metadata().unwrap().len())
         .sum::<u64>();
     println!("{} purchases, {} bytes, {} frames, journal_bytes={journal_bytes}, fresh={paid:?}, cached={cached:?}",blobs.len(),traffic,p.link.frames.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn multihop_credit_forwarding_quotes_delivers_caches_and_earns_margin() {
+    let dir = tempfile::tempdir().unwrap();
+    let key =
+        |n| Keypair::from_seckey_slice(&secp256k1::Secp256k1::signing_only(), &[n; 32]).unwrap();
+    let k_a = key(11);
+    let k_b = key(12);
+    let k_c = key(13);
+    let pk_a = k_a.x_only_public_key().0.to_string();
+    let pk_b = k_b.x_only_public_key().0.to_string();
+    let pk_c = k_c.x_only_public_key().0.to_string();
+
+    let acc_a = account(&dir, "a", k_a, pk_b.clone());
+    let acc_b = account(&dir, "b", k_b, pk_a.clone());
+    let acc_c = account(&dir, "c", k_c, pk_b.clone());
+
+    let store_a = Arc::new(MemoryStore::new());
+    let store_b = Arc::new(MemoryStore::new());
+    let store_c = Arc::new(MemoryStore::new());
+
+    let payload = b"multihop-credit-payload-verified".to_vec();
+    let hash = sha256(&payload);
+    store_c.put(hash, payload.clone()).await.unwrap();
+
+    // C sells locally at 1 sat.
+    let provider_c = CreditBlobProvider::new(store_c.clone(), acc_c.clone(), 1).unwrap();
+    let link_bc = Arc::new(TestLink {
+        seller: provider_c.clone(),
+        payer: pk_b.clone(),
+        bytes: AtomicUsize::new(0),
+        frames: AtomicUsize::new(0),
+        fault: AtomicUsize::new(0),
+    });
+    let route_bc = Arc::new(
+        CreditBlobRoute::new(acc_b.clone(), pk_c.clone(), link_bc.clone(), 4, store_b.clone())
+            .unwrap(),
+    );
+
+    // B sells locally at 1 sat and forwards misses to C with 1 sat relay margin (total = 2 sat).
+    let mut fwd_b = CreditForwarding::new(vec![route_bc]);
+    fwd_b.margin_sat = 1;
+    let provider_b = CreditBlobProvider::new(store_b.clone(), acc_b.clone(), 1)
+        .unwrap()
+        .with_forwarding(fwd_b);
+    let link_ab = Arc::new(TestLink {
+        seller: provider_b.clone(),
+        payer: pk_a.clone(),
+        bytes: AtomicUsize::new(0),
+        frames: AtomicUsize::new(0),
+        fault: AtomicUsize::new(0),
+    });
+    let route_ab =
+        CreditBlobRoute::new(acc_a.clone(), pk_b.clone(), link_ab.clone(), 4, store_a.clone())
+            .unwrap();
+
+    // HTL 0 cannot reach C through B -> Miss, zero spend anywhere.
+    assert_eq!(
+        route_ab.route(BlobRequest { hash, htl: 0 }).await.unwrap(),
+        BlobReply::NoResult
+    );
+    assert_eq!(link_bc.frames.load(Ordering::Relaxed), 0);
+
+    // Unknown hash with HTL 2 probes C and returns Miss with zero spend anywhere.
+    let missing = sha256(b"does-not-exist");
+    assert_eq!(
+        route_ab
+            .route(BlobRequest {
+                hash: missing,
+                htl: 2
+            })
+            .await
+            .unwrap(),
+        BlobReply::NoResult
+    );
+    assert_eq!(
+        acc_c
+            .journal
+            .lock()
+            .unwrap()
+            .book()
+            .seller()
+            .exposure()
+            .unwrap()
+            .outstanding_sat,
+        0
+    );
+
+    // HTL 2 fetches A -> B -> C: A pays B 2 sat, B pays C 1 sat, B caches verified blob!
+    assert_eq!(
+        route_ab.route(BlobRequest { hash, htl: 2 }).await.unwrap(),
+        BlobReply::Data(payload.clone())
+    );
+    assert_eq!(store_b.get(&hash).await.unwrap(), Some(payload.clone()));
+    assert_eq!(store_a.get(&hash).await.unwrap(), Some(payload.clone()));
+    assert_eq!(
+        acc_b
+            .journal
+            .lock()
+            .unwrap()
+            .book()
+            .seller()
+            .exposure()
+            .unwrap()
+            .outstanding_sat,
+        2
+    );
+    assert_eq!(
+        acc_c
+            .journal
+            .lock()
+            .unwrap()
+            .book()
+            .seller()
+            .exposure()
+            .unwrap()
+            .outstanding_sat,
+        1
+    );
+    assert_eq!(provider_b.metrics().forwarded_hits, 1);
+    assert_eq!(provider_b.metrics().earned_sat_total, 2);
+    assert_eq!(provider_c.metrics().earned_sat_total, 1);
 }

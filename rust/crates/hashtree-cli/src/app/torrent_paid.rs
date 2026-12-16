@@ -373,6 +373,9 @@ mod tests {
             paying_only: true,
             http: false,
             lock: None,
+            forward: false,
+            forward_markup_msat: 0,
+            forward_max_htl: 6,
         });
 
         let mint = Arc::new(FakeMint::default());

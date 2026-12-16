@@ -8,6 +8,7 @@ mod inflight;
 mod ingest_filter;
 mod local_access;
 mod mime;
+pub(crate) mod node_api;
 mod nostr_query;
 mod paid_blob;
 mod peer_status;
@@ -256,6 +257,12 @@ impl HashtreeServer {
                 fips_blob_resolver: None,
                 fips_peer_budget: None,
                 paid_retrieval: None,
+                torrent_seeder: None,
+                node_api_access: node_api::NodeApiAccess::from_env(),
+                ui_static_dir: std::env::var(node_api::ENV_UI_STATIC_DIR)
+                    .ok()
+                    .map(|v| std::path::PathBuf::from(v.trim()))
+                    .filter(|p| !p.as_os_str().is_empty()),
                 paid_reads: None,
                 fetch_from_fips_peers: true,
                 ws_relay: Arc::new(auth::WsRelayState::new()),
@@ -382,6 +389,24 @@ impl HashtreeServer {
     ) -> Self {
         self.state.paid_reads = paid.http_read_router();
         self.state.paid_retrieval = Some(paid);
+        self
+    }
+
+    pub fn with_torrent_seeder(
+        mut self,
+        seeder: Arc<crate::torrent_seeder::DaemonTorrentSeeder>,
+    ) -> Self {
+        self.state.torrent_seeder = Some(seeder);
+        self
+    }
+
+    pub fn with_ui_static_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.state.ui_static_dir = Some(dir);
+        self
+    }
+
+    pub fn with_node_api_access(mut self, access: node_api::NodeApiAccess) -> Self {
+        self.state.node_api_access = access;
         self
     }
 
@@ -670,6 +695,7 @@ impl HashtreeServer {
             .route("/api/pins", get(handlers::list_pins))
             .route("/api/stats", get(handlers::storage_stats))
             .merge(local_access::routes(state.socialgraph_snapshot_public))
+            .merge(node_api::routes(state.clone()))
             .route("/api/socialgraph", get(handlers::socialgraph_stats))
             .route(
                 "/api/socialgraph/distance/:pubkey",

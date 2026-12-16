@@ -50,3 +50,7 @@ tempfile.workspace = true
 [[test]]
 name = "e2e_fips"
 required-features = ["fips"]
+
+[[test]]
+name = "large_network_sim"
+required-features = ["peer-credit", "test-support"]

@@ -7,10 +7,12 @@ mod blob_resolver;
 mod durable_cache;
 pub mod peer_budget;
 mod retained_provider;
+pub mod root_bloom_service;
 pub(crate) use blob_resolver::{read_daemon_blob, BlockingStoreRoute};
 use blob_resolver::{DaemonInboundBlobRoute, NoFreeBlobs};
 pub use peer_budget::{PeerBudgetSnapshot, PeerResourceBudget, PeerTier};
 pub use retained_provider::DaemonNostrProvider;
+pub use root_bloom_service::DaemonRootBloomService;
 
 use crate::config::{Config, NostrEventTransport};
 #[cfg(feature = "experimental-decentralized-pubsub")]
@@ -60,11 +62,24 @@ pub struct DaemonFipsHandle {
     pub pubsub_client: Option<Arc<FipsPubsubClient>>,
     pub blob_resolver: Arc<DaemonBlobResolver>,
     pub peer_budget: Arc<PeerResourceBudget>,
+    pub root_bloom: Arc<hashtree_network::RootBloomTable>,
+    bloom_service: tokio::sync::Mutex<Option<DaemonRootBloomService>>,
     blob_transport: Mutex<Option<Arc<DaemonBlobTransport>>>,
 }
 
 impl DaemonFipsHandle {
+    pub fn notify_bloom_changed(&self) {
+        if let Ok(guard) = self.bloom_service.try_lock() {
+            if let Some(svc) = guard.as_ref() {
+                svc.notify_changed();
+            }
+        }
+    }
+
     pub async fn shutdown(&self) {
+        if let Some(svc) = self.bloom_service.lock().await.take() {
+            svc.shutdown().await;
+        }
         if let Ok(mut transport) = self.blob_transport.lock() {
             transport.take();
         }
@@ -225,6 +240,20 @@ pub async fn start_daemon_fips_transport(
     )
     .await?;
 
+    let root_bloom = Arc::new(hashtree_network::RootBloomTable::default());
+    let bloom_service = match DaemonRootBloomService::start_with_table(
+        endpoint.native_endpoint.clone(),
+        Arc::clone(&root_bloom),
+    )
+    .await
+    {
+        Ok(svc) => Some(svc),
+        Err(err) => {
+            tracing::warn!("Root Bloom steering service unavailable: {err}");
+            None
+        }
+    };
+
     Ok(Some(DaemonFipsHandle {
         endpoint: endpoint.native_endpoint,
         endpoint_npub: endpoint.local_peer_id,
@@ -232,6 +261,8 @@ pub async fn start_daemon_fips_transport(
         pubsub_client,
         blob_resolver,
         peer_budget,
+        root_bloom,
+        bloom_service: tokio::sync::Mutex::new(bloom_service),
         blob_transport: Mutex::new(Some(blob_transport)),
     }))
 }
@@ -1153,6 +1184,8 @@ fips_trusted_raters = ["invalid-key"]"#,
             pubsub_client: None,
             blob_resolver,
             peer_budget,
+            root_bloom: Arc::new(hashtree_network::RootBloomTable::default()),
+            bloom_service: tokio::sync::Mutex::new(None),
             blob_transport: Mutex::new(Some(provider)),
         };
 

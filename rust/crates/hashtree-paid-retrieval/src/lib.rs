@@ -53,7 +53,8 @@ pub use client::PaidBlobRoute;
 #[cfg(feature = "fips")]
 pub use fips::{
     discovered_paid_providers, FipsPaidBlobService, FipsPaidConfig, FipsPaidError,
-    FipsPaidTransport, FipsPaidTransportFactory, PAID_BLOB_CAPABILITY, PAID_BLOB_SERVICE_PORT,
+    FipsPaidTransport, FipsPaidTransportFactory, RawFipsHandler, PAID_BLOB_CAPABILITY,
+    PAID_BLOB_SERVICE_PORT,
 };
 pub use journal::FileLedgerStore;
 pub use ledger::AccountBalance;
@@ -63,7 +64,10 @@ pub use message::{
     METHOD_CASHU, PROTOCOL,
 };
 pub use price::{BytePrice, Tariff};
-pub use provider::{BlobSizeProbe, PaidBlobProvider};
+pub use provider::{
+    BlobSizeProbe, ForwardHintProbe, PaidBlobProvider, PaidForwarding, PaidForwardingPolicy,
+    PaidProviderMetrics, PaidProviderMetricsSnapshot,
+};
 pub use seller::{
     account_for_peer, PaidSeller, PaymentReceiver, ProviderConfig, ReceiveError, Sale,
 };

@@ -296,6 +296,38 @@ impl PaidSeller {
         )
     }
 
+    /// Funds currently available for `account` (`max(0, balance + grace)`).
+    pub fn available_msat(&self, account: &AccountId, peer: Option<&str>) -> u64 {
+        self.inner.books.ledger().available_msat(account, peer)
+    }
+
+    /// Build a quote reflecting `account`'s current balance/grace and this
+    /// seller's terms for a unit of `size` bytes at `price_msat`.
+    pub fn quote_for(
+        &self,
+        account: &AccountId,
+        peer: Option<&str>,
+        content: ContentHash,
+        size: u64,
+        price_msat: u64,
+    ) -> Quote {
+        let config = &self.inner.config;
+        let ledger = self.inner.books.ledger();
+        Quote {
+            hash: content,
+            size,
+            price_msat,
+            balance_msat: ledger.balance(account),
+            grace_msat: ledger.grace_for_peer(account, peer),
+            tariff: config.tariff,
+            mints: config.mints.clone(),
+            methods: vec![METHOD_CASHU.to_owned()],
+            min_topup_sat: config.min_topup_sat,
+            lock: config.lock,
+            credit: None,
+        }
+    }
+
     /// Charge `account` for one unit of `size` bytes named by `content`, or
     /// say what it would take. Call it before sending the unit and send only
     /// on [`Sale::Charged`]. `peer` is the transport-authenticated identity of
@@ -308,8 +340,22 @@ impl PaidSeller {
         size: u64,
         max_msat: u64,
     ) -> Sale {
+        let price_msat = self.inner.config.tariff.price_msat(size);
+        self.charge_price(account, peer, content, size, price_msat, max_msat)
+    }
+
+    /// Like [`PaidSeller::charge`], with an explicit `price_msat` (e.g. tariff
+    /// plus a relay forwarding markup).
+    pub fn charge_price(
+        &self,
+        account: &AccountId,
+        peer: Option<&str>,
+        content: ContentHash,
+        size: u64,
+        price_msat: u64,
+        max_msat: u64,
+    ) -> Sale {
         let config = &self.inner.config;
-        let price_msat = config.tariff.price_msat(size);
         let charge = self.inner.books.ledger().charge(
             account,
             peer,

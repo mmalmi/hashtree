@@ -124,6 +124,13 @@ pub async fn serve_root_or_virtual_host(
 ) -> impl IntoResponse {
     let is_localhost = is_direct_loopback(connect_info.0.ip(), &headers);
     let Some(virtual_root) = request_virtual_tree_root(&headers, is_localhost) else {
+        if let Some(ui_dir) = &state.ui_static_dir {
+            if let Some(resp) =
+                super::node_api::serve_ui_static(ui_dir, "/", method == Method::HEAD)
+            {
+                return resp;
+            }
+        }
         return serve_root().await.into_response();
     };
 
@@ -551,6 +558,13 @@ pub async fn serve_virtual_host_fallback(
 ) -> impl IntoResponse {
     let is_localhost = is_direct_loopback(connect_info.0.ip(), &headers);
     let Some(virtual_root) = request_virtual_tree_root(&headers, is_localhost) else {
+        if let Some(ui_dir) = &state.ui_static_dir {
+            if let Some(resp) =
+                super::node_api::serve_ui_static(ui_dir, uri.path(), method == Method::HEAD)
+            {
+                return resp;
+            }
+        }
         return not_found_response("Not found");
     };
 

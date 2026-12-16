@@ -27,6 +27,12 @@ pub struct CreditConfig {
     pub paying_only: bool,
     /// Operator-owned JSON LinkPolicy. Defaults to no forwarding or wallet payouts.
     pub exchange_policy_file: Option<PathBuf>,
+    /// Enable credit-gated multihop HTL forwarding for local misses (`htl > 0`).
+    pub forward: bool,
+    /// Relay spread in sat added on top of upstream peer-credit cost when forwarding.
+    pub forward_margin_sat: u64,
+    /// Upper bound on incoming HTL accepted for credit forwarding (`1..=10`).
+    pub forward_max_htl: u8,
 }
 
 impl CreditConfig {
@@ -204,6 +210,7 @@ impl Netting {
 
 pub(super) struct RunningCredit {
     pub(super) router: Option<Arc<BlobRouter>>,
+    pub(super) provider: Option<CreditBlobProvider>,
     journal: Arc<Mutex<AccountStore>>,
     service: tokio::sync::Mutex<Option<FipsPaidBlobService>>,
     _exchange: Arc<CreditLink>,
@@ -212,6 +219,15 @@ pub(super) struct RunningCredit {
 }
 
 impl RunningCredit {
+    pub(super) fn balances_sat(&self) -> (u64, u64) {
+        let Ok(db) = self.journal.try_lock() else {
+            return (0, 0);
+        };
+        let claims: u64 = db.book().available_claims().map(|(_, amt)| amt).sum();
+        let debts: u64 = db.book().available_debts().map(|(_, amt)| amt).sum();
+        (claims, debts)
+    }
+
     pub(super) fn is_credited_peer(&self, peer: &PeerIdentity) -> bool {
         let peer_hex = peer.pubkey().to_string();
         let Ok(db) = self.journal.try_lock() else {
@@ -245,15 +261,95 @@ impl RunningCredit {
         };
         let exchange = bind_exchange(cfg, fips, keys, journal.clone()).await?;
         let local: Arc<dyn Store> = store.store_arc();
+        let fwd_routes_slot: Arc<
+            std::sync::OnceLock<(
+                Vec<Arc<dyn hashtree_paid_retrieval::credit::CreditForwardRoute>>,
+                Vec<String>,
+            )>,
+        > = Arc::new(std::sync::OnceLock::new());
         let seller = cfg
             .sell_sat
-            .map(|price| CreditBlobProvider::new(local.clone(), account.clone(), price))
+            .map(|price| {
+                let mut provider = CreditBlobProvider::new(local.clone(), account.clone(), price)?;
+                if cfg.forward && !cfg.providers.is_empty() {
+                    let slot = Arc::clone(&fwd_routes_slot);
+                    let bloom = Arc::clone(&fips.root_bloom);
+                    let margin = cfg.forward_margin_sat;
+                    let max_htl = if cfg.forward_max_htl == 0 {
+                        6
+                    } else {
+                        cfg.forward_max_htl.clamp(1, 10)
+                    };
+                    struct DeferredCreditSlot {
+                        slot: Arc<
+                            std::sync::OnceLock<(
+                                Vec<Arc<dyn hashtree_paid_retrieval::credit::CreditForwardRoute>>,
+                                Vec<String>,
+                            )>,
+                        >,
+                        index: usize,
+                    }
+                    #[async_trait::async_trait]
+                    impl hashtree_paid_retrieval::credit::CreditForwardRoute for DeferredCreditSlot {
+                        async fn quote_upstream(
+                            &self,
+                            hash: hashtree_core::Hash,
+                            htl: u8,
+                            max_sat: u64,
+                        ) -> std::result::Result<Option<u64>, StoreError> {
+                            let Some((routes, _)) = self.slot.get() else {
+                                return Ok(None);
+                            };
+                            let Some(route) = routes.get(self.index) else {
+                                return Ok(None);
+                            };
+                            route.quote_upstream(hash, htl, max_sat).await
+                        }
+                        async fn fetch_upstream(
+                            &self,
+                            hash: hashtree_core::Hash,
+                            htl: u8,
+                            max_sat: u64,
+                        ) -> std::result::Result<BlobReply, StoreError> {
+                            let Some((routes, _)) = self.slot.get() else {
+                                return Ok(BlobReply::NoResult);
+                            };
+                            let Some(route) = routes.get(self.index) else {
+                                return Ok(BlobReply::NoResult);
+                            };
+                            route.fetch_upstream(hash, htl, max_sat).await
+                        }
+                    }
+                    let placeholders: Vec<
+                        Arc<dyn hashtree_paid_retrieval::credit::CreditForwardRoute>,
+                    > = (0..cfg.providers.len())
+                        .map(|index| {
+                            Arc::new(DeferredCreditSlot {
+                                slot: Arc::clone(&slot),
+                                index,
+                            }) as Arc<dyn hashtree_paid_retrieval::credit::CreditForwardRoute>
+                        })
+                        .collect();
+                    let mut fwd =
+                        hashtree_paid_retrieval::credit::CreditForwarding::new(placeholders);
+                    fwd.margin_sat = margin;
+                    fwd.max_htl = max_htl;
+                    fwd.order_routes = Some(Arc::new(move |hash, _len| {
+                        let Some((_, npubs)) = slot.get() else {
+                            return Vec::new();
+                        };
+                        bloom.rank_indices(hash, npubs)
+                    }));
+                    provider = provider.with_forwarding(fwd);
+                }
+                Ok::<_, StoreError>(provider)
+            })
             .transpose()?;
         let service = if seller.is_some() || !cfg.providers.is_empty() {
             Some(
                 FipsPaidBlobService::credit(
                     fips.endpoint.clone(),
-                    seller,
+                    seller.clone(),
                     FipsPaidConfig::default(),
                 )
                 .await?,
@@ -263,9 +359,12 @@ impl RunningCredit {
         };
         let mut entries = Vec::new();
         let mut routes = Vec::new();
+        let mut fwd_routes: Vec<Arc<dyn hashtree_paid_retrieval::credit::CreditForwardRoute>> =
+            Vec::new();
+        let mut fwd_npubs: Vec<String> = Vec::new();
         if !cfg.providers.is_empty() {
             anyhow::ensure!(
-                super::binds_loopback(bind),
+                super::binds_loopback(bind) || cfg.forward,
                 "Credit buying requires a loopback read listener"
             );
             let max = cfg
@@ -288,8 +387,11 @@ impl RunningCredit {
                     format!("credit:{npub}"),
                     route.clone(),
                 ));
+                fwd_routes.push(route.clone());
+                fwd_npubs.push(peer.npub());
                 routes.push(route);
             }
+            let _ = fwd_routes_slot.set((fwd_routes, fwd_npubs));
             if let Some(cashu) = fallback {
                 entries.push(BlobRouteEntry::paid("cashu", cashu));
             }
@@ -326,6 +428,7 @@ impl RunningCredit {
         });
         Ok(Self {
             router,
+            provider: seller,
             journal,
             service: tokio::sync::Mutex::new(service),
             _exchange: exchange,

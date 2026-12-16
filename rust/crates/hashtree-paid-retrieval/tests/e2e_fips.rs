@@ -459,3 +459,398 @@ async fn private_credit_over_fips_nets_against_vpn_service() {
     ae.shutdown().await.unwrap();
     be.shutdown().await.unwrap();
 }
+
+async fn udp_chain_endpoint(
+    product_scope: &str,
+    key: Option<&fips_core::identity::Identity>,
+) -> (Arc<FipsEndpoint>, String) {
+    let mut config = Config::new();
+    config.node.discovery.nostr.enabled = false;
+    config.node.discovery.lan.enabled = false;
+    config.node.routing.mode = RoutingMode::ReplyLearned;
+    config.transports.udp = TransportInstances::Single(UdpConfig {
+        bind_addr: Some("127.0.0.1:0".to_string()),
+        advertise_on_nostr: Some(false),
+        public: Some(false),
+        ..UdpConfig::default()
+    });
+    let builder = FipsEndpoint::builder();
+    let builder = match key {
+        Some(key) => builder.identity_nsec(fips_core::identity::encode_nsec(
+            &key.keypair().secret_key(),
+        )),
+        None => builder,
+    };
+    let ep = Arc::new(
+        builder
+            .config(config)
+            .discovery_scope(product_scope)
+            .without_system_tun()
+            .bind()
+            .await
+            .unwrap(),
+    );
+    let addrs = ep.bound_udp_listen_addrs().await.unwrap();
+    (ep, addrs[0].to_string())
+}
+
+async fn set_chain_peers(ep: &FipsEndpoint, peers: &[(&FipsEndpoint, &str)]) {
+    let cfgs: Vec<fips_core::config::PeerConfig> = peers
+        .iter()
+        .map(|(target, addr)| fips_core::config::PeerConfig {
+            npub: target.npub().to_owned(),
+            addresses: vec![fips_core::config::PeerAddress::new("udp", (*addr).to_owned())],
+            ..Default::default()
+        })
+        .collect();
+    ep.update_peers(cfgs).await.unwrap();
+}
+
+async fn wait_peer_connected(from: &FipsEndpoint, target: &FipsEndpoint) -> PeerIdentity {
+    let target_npub = target.npub().to_owned();
+    timeout(CONVERGENCE_TIMEOUT, async {
+        loop {
+            let peers = from.peers().await.unwrap();
+            if peers.iter().any(|p| p.npub == target_npub && p.connected) {
+                break PeerIdentity::from_npub(&target_npub).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("peer did not connect")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_node_cashu_multihop_over_fips_forwards_caches_and_survives_origin_stop() {
+    use hashtree_core::{BlobReply, BlobRequest, BlobRoute, StoreBlobRoute};
+    use hashtree_paid_retrieval::{
+        PaidBlobProvider, PaidForwarding, PaidForwardingPolicy, ProviderConfig,
+    };
+
+    let scope = format!("cashu-multihop-{}", std::process::id());
+    let (ep_a, addr_a) = udp_chain_endpoint(&scope, None).await;
+    let (ep_b, addr_b) = udp_chain_endpoint(&scope, None).await;
+    let (ep_c, addr_c) = udp_chain_endpoint(&scope, None).await;
+    set_chain_peers(&ep_a, &[(&ep_b, &addr_b)]).await;
+    set_chain_peers(&ep_b, &[(&ep_a, &addr_a), (&ep_c, &addr_c)]).await;
+    set_chain_peers(&ep_c, &[(&ep_b, &addr_b)]).await;
+
+    let mint = Arc::new(FakeMint::default());
+    let store_b = Arc::new(MemoryStore::new());
+    let store_c = Arc::new(MemoryStore::new());
+    let payload = b"live-fips-three-node-cashu-multihop-blob".to_vec();
+    let hash = hashtree_core::sha256(&payload);
+    store_c.put(hash, payload.clone()).await.unwrap();
+
+    // Node C: origin seedbox serving local store only.
+    let prov_c = PaidBlobProvider::new(
+        Arc::new(StoreBlobRoute::new(store_c.clone())),
+        FakeReceiver::new(&mint),
+        ProviderConfig::new(TARIFF, vec![MINT.to_owned()]),
+    );
+    let svc_c = FipsPaidBlobService::serve(ep_c.clone(), prov_c.clone(), FipsPaidConfig::default())
+        .await
+        .unwrap();
+    let peer_c = wait_peer_connected(&ep_b, &ep_c).await;
+
+    // Node B: relay with Cashu wallet to buy from C, forwarding local misses (`htl > 0`) and caching.
+    let wallet_b = Arc::new(LimitedWallet::new(
+        FakeWallet::funded(&mint, 100),
+        SpendingLimit::new(100),
+    ));
+    let mut policy = ClientPolicy::default();
+    policy.mints = vec![MINT.to_owned()];
+    policy.max_tariff = TARIFF;
+    policy.topup_sat = 2;
+
+    // We need B's service bound so B can open a transport to C AND serve A on the same service.
+    let mut cfg_b = ProviderConfig::new(TARIFF, vec![MINT.to_owned()]);
+    cfg_b.grace_msat = 0;
+
+    // Bind B client-first or use a separate forwarder route via B's service factory:
+    // Use an Arc<OnceLock<PaidBlobRoute>> so B's PaidBlobProvider forwards over B's own FipsPaidBlobService!
+    let bc_route_slot: Arc<std::sync::OnceLock<Arc<PaidBlobRoute>>> =
+        Arc::new(std::sync::OnceLock::new());
+    struct DeferredRoute(Arc<std::sync::OnceLock<Arc<PaidBlobRoute>>>);
+    #[async_trait::async_trait]
+    impl BlobRoute for DeferredRoute {
+        async fn route(
+            &self,
+            request: BlobRequest,
+        ) -> Result<BlobReply, hashtree_core::StoreError> {
+            let route = self
+                .0
+                .get()
+                .ok_or_else(|| hashtree_core::StoreError::Other("unwired".into()))?;
+            route.route(request).await
+        }
+    }
+
+    let fwd_b = PaidForwarding {
+        free_upstream: None,
+        paid_upstream: Arc::new(DeferredRoute(bc_route_slot.clone())),
+        cache: Some(store_b.clone()),
+        hint_probe: None,
+        policy: PaidForwardingPolicy {
+            min_buyer_budget_msat: TARIFF.min_msat,
+            relay_markup_msat: 0,
+            max_htl: 4,
+            max_concurrent_forwards: 8,
+            max_per_peer_forwards: 4,
+            quote_unfunded_on_hint: true,
+        },
+    };
+    let prov_b = PaidBlobProvider::new(
+        Arc::new(StoreBlobRoute::new(store_b.clone())),
+        FakeReceiver::new(&mint),
+        cfg_b,
+    )
+    .with_forwarding(fwd_b);
+    let svc_b = FipsPaidBlobService::serve(ep_b.clone(), prov_b.clone(), FipsPaidConfig::default())
+        .await
+        .unwrap();
+    let route_bc = Arc::new(PaidBlobRoute::new(
+        "b->c",
+        Arc::new(svc_b.transport_to(peer_c)),
+        wallet_b,
+        policy.clone(),
+    ));
+    let _ = bc_route_slot.set(route_bc);
+
+    // Node A: buyer connected ONLY to B over real FIPS UDP+TCP.
+    let peer_b = wait_peer_connected(&ep_a, &ep_b).await;
+    let svc_a = FipsPaidBlobService::client(ep_a.clone(), FipsPaidConfig::default())
+        .await
+        .unwrap();
+    let wallet_a = Arc::new(LimitedWallet::new(
+        FakeWallet::funded(&mint, 100),
+        SpendingLimit::new(100),
+    ));
+    let route_ab = PaidBlobRoute::new(
+        "a->b",
+        Arc::new(svc_a.transport_to(peer_b)),
+        wallet_a,
+        policy,
+    );
+
+    // 1. HTL=0 cannot forward past B -> NoResult, zero spend.
+    assert_eq!(
+        timeout(
+            Duration::from_secs(15),
+            route_ab.route(BlobRequest { hash, htl: 0 })
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        BlobReply::NoResult
+    );
+    assert_eq!(route_ab.account_state().charged_msat, 0);
+
+    // 2. HTL=2 traverses A -> B -> C over real FIPS! B pays C, caches locally, charges A!
+    assert_eq!(
+        timeout(
+            Duration::from_secs(15),
+            route_ab.route(BlobRequest { hash, htl: 2 })
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        BlobReply::Data(payload.clone())
+    );
+    assert_eq!(store_b.get(&hash).await.unwrap(), Some(payload.clone()));
+    assert_eq!(prov_b.metrics().forwarded_hits, 1);
+    assert_eq!(prov_c.metrics().served_blobs, 1);
+    assert!(prov_b.metrics().charged_msat_total > 0);
+    assert!(prov_c.metrics().charged_msat_total > 0);
+
+    // 3. Shut down origin seedbox C! B must STILL serve the cached blob at HTL=0!
+    svc_c.shutdown().await.unwrap();
+    ep_c.shutdown().await.unwrap();
+    assert_eq!(
+        timeout(
+            Duration::from_secs(15),
+            route_ab.route(BlobRequest { hash, htl: 0 })
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        BlobReply::Data(payload)
+    );
+
+    svc_a.shutdown().await.unwrap();
+    svc_b.shutdown().await.unwrap();
+    ep_a.shutdown().await.unwrap();
+    ep_b.shutdown().await.unwrap();
+}
+
+#[cfg(feature = "peer-credit")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_node_peer_credit_multihop_over_fips_quotes_forwards_and_caches() {
+    use hashtree_core::{BlobReply, BlobRequest, BlobRoute};
+    use hashtree_paid_retrieval::credit::{
+        CreditAccount, CreditBlobProvider, CreditBlobRoute, CreditForwarding, CreditJournal,
+        CreditKey,
+    };
+    use peer_payments::{Account, Book, Buyer, Limits, SpendingLimits};
+    use std::sync::Mutex;
+
+    let scope = format!("credit-multihop-{}", std::process::id());
+    let dir = tempfile::tempdir().unwrap();
+    let id_a = fips_core::identity::Identity::generate();
+    let id_b = fips_core::identity::Identity::generate();
+    let id_c = fips_core::identity::Identity::generate();
+    let (ep_a, addr_a) = udp_chain_endpoint(&scope, Some(&id_a)).await;
+    let (ep_b, addr_b) = udp_chain_endpoint(&scope, Some(&id_b)).await;
+    let (ep_c, addr_c) = udp_chain_endpoint(&scope, Some(&id_c)).await;
+    set_chain_peers(&ep_a, &[(&ep_b, &addr_b)]).await;
+    set_chain_peers(&ep_b, &[(&ep_a, &addr_a), (&ep_c, &addr_c)]).await;
+    set_chain_peers(&ep_c, &[(&ep_b, &addr_b)]).await;
+
+    let to_key = |id: &fips_core::identity::Identity| {
+        CreditKey::from_seckey_slice(
+            &secp256k1::Secp256k1::signing_only(),
+            &id.keypair().secret_bytes(),
+        )
+        .unwrap()
+    };
+    let make_acc = |name: &str, id: &fips_core::identity::Identity, peers: Vec<String>| {
+        let owner = id.pubkey().to_string();
+        let book = Account::new(
+            Book::new(&owner, Limits::default(), peers).unwrap(),
+            Buyer::new(&owner, SpendingLimits::default()).unwrap(),
+        )
+        .unwrap();
+        let j = Arc::new(Mutex::new(
+            CreditJournal::create(dir.path().join(name), book).unwrap(),
+        ));
+        CreditAccount::new(j, to_key(id)).unwrap()
+    };
+
+    let acc_a = make_acc("a.sqlite", &id_a, vec![id_b.pubkey().to_string()]);
+    let acc_b = make_acc(
+        "b.sqlite",
+        &id_b,
+        vec![id_a.pubkey().to_string(), id_c.pubkey().to_string()],
+    );
+    let acc_c = make_acc("c.sqlite", &id_c, vec![id_b.pubkey().to_string()]);
+
+    let store_a = Arc::new(MemoryStore::new());
+    let store_b = Arc::new(MemoryStore::new());
+    let store_c = Arc::new(MemoryStore::new());
+    let payload = b"live-fips-three-node-credit-multihop".to_vec();
+    let hash = hashtree_core::sha256(&payload);
+    store_c.put(hash, payload.clone()).await.unwrap();
+
+    // Node C serves locally at 1 sat.
+    let prov_c = CreditBlobProvider::new(store_c.clone(), acc_c.clone(), 1).unwrap();
+    let svc_c = FipsPaidBlobService::credit(ep_c.clone(), Some(prov_c.clone()), FipsPaidConfig::default())
+        .await
+        .unwrap();
+
+    let peer_c = wait_peer_connected(&ep_b, &ep_c).await;
+
+    // Bind B's credit service, wiring B -> C forwarding with 1 sat margin (total = 2 sat).
+    let bc_slot: Arc<std::sync::OnceLock<Arc<CreditBlobRoute>>> = Arc::new(std::sync::OnceLock::new());
+    struct DeferredCredit(Arc<std::sync::OnceLock<Arc<CreditBlobRoute>>>);
+    #[async_trait::async_trait]
+    impl hashtree_paid_retrieval::credit::CreditForwardRoute for DeferredCredit {
+        async fn quote_upstream(
+            &self,
+            hash: Hash,
+            htl: u8,
+            max_sat: u64,
+        ) -> Result<Option<u64>, hashtree_core::StoreError> {
+            self.0
+                .get()
+                .ok_or_else(|| hashtree_core::StoreError::Other("unwired".into()))?
+                .quote_upstream(hash, htl, max_sat)
+                .await
+        }
+        async fn fetch_upstream(
+            &self,
+            hash: Hash,
+            htl: u8,
+            max_sat: u64,
+        ) -> Result<BlobReply, hashtree_core::StoreError> {
+            self.0
+                .get()
+                .ok_or_else(|| hashtree_core::StoreError::Other("unwired".into()))?
+                .fetch_upstream(hash, htl, max_sat)
+                .await
+        }
+    }
+    let mut fwd_b = CreditForwarding::new(vec![Arc::new(DeferredCredit(bc_slot.clone()))]);
+    fwd_b.margin_sat = 1;
+    let prov_b = CreditBlobProvider::new(store_b.clone(), acc_b.clone(), 1)
+        .unwrap()
+        .with_forwarding(fwd_b);
+    let svc_b = FipsPaidBlobService::credit(ep_b.clone(), Some(prov_b.clone()), FipsPaidConfig::default())
+        .await
+        .unwrap();
+    let route_bc = Arc::new(
+        CreditBlobRoute::new(
+            acc_b.clone(),
+            peer_c.pubkey().to_string(),
+            Arc::new(svc_b.transport_to(peer_c)),
+            4,
+            store_b.clone(),
+        )
+        .unwrap(),
+    );
+    let _ = bc_slot.set(route_bc);
+
+    let peer_b = wait_peer_connected(&ep_a, &ep_b).await;
+    let svc_a = FipsPaidBlobService::credit(ep_a.clone(), None, FipsPaidConfig::default())
+        .await
+        .unwrap();
+    let route_ab = CreditBlobRoute::new(
+        acc_a.clone(),
+        peer_b.pubkey().to_string(),
+        Arc::new(svc_a.transport_to(peer_b)),
+        4,
+        store_a.clone(),
+    )
+    .unwrap();
+
+    // Missing hash costs 0 sat across A, B, C.
+    let missing = hashtree_core::sha256(b"fips-credit-missing");
+    assert_eq!(
+        timeout(
+            Duration::from_secs(15),
+            route_ab.route(BlobRequest { hash: missing, htl: 2 })
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        BlobReply::NoResult
+    );
+    assert_eq!(acc_a.balance_sat().unwrap(), (0, 0));
+    assert_eq!(acc_b.balance_sat().unwrap(), (0, 0));
+    assert_eq!(acc_c.balance_sat().unwrap(), (0, 0));
+
+    // Real multihop fetch A -> B -> C over FIPS TCP port 39021!
+    assert_eq!(
+        timeout(
+            Duration::from_secs(15),
+            route_ab.route(BlobRequest { hash, htl: 2 })
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        BlobReply::Data(payload.clone())
+    );
+    assert_eq!(store_b.get(&hash).await.unwrap(), Some(payload));
+    // Exact double-entry accounting: A owes B 2 sat, B claims 2 sat & owes C 1 sat, C claims 1 sat!
+    assert_eq!(acc_a.balance_sat().unwrap(), (0, 2));
+    assert_eq!(acc_b.balance_sat().unwrap(), (2, 1));
+    assert_eq!(acc_c.balance_sat().unwrap(), (1, 0));
+    assert_eq!(prov_b.metrics().forwarded_hits, 1);
+
+    svc_a.shutdown().await.unwrap();
+    svc_b.shutdown().await.unwrap();
+    svc_c.shutdown().await.unwrap();
+    ep_a.shutdown().await.unwrap();
+    ep_b.shutdown().await.unwrap();
+    ep_c.shutdown().await.unwrap();
+}

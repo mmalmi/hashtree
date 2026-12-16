@@ -804,6 +804,39 @@ pub async fn start_embedded(opts: EmbeddedDaemonOptions) -> Result<EmbeddedDaemo
     if let Some(paid) = &paid_retrieval {
         server = server.with_paid_retrieval(paid.clone());
     }
+    let forwarding_enabled = config
+        .paid_retrieval
+        .provider
+        .as_ref()
+        .is_some_and(|p| p.forward)
+        || config
+            .paid_retrieval
+            .credit
+            .as_ref()
+            .is_some_and(|c| c.forward);
+    if !store.is_pool_audit_read_only() {
+        match crate::torrent_seeder::DaemonTorrentSeeder::open(
+            &opts.data_dir,
+            &config.torrent_seeder,
+            Arc::clone(&store),
+            fips_handle.clone(),
+            paid_retrieval.clone(),
+            forwarding_enabled,
+            config.paid_retrieval.paying_only(),
+        ) {
+            Ok(seeder) => {
+                if config.torrent_seeder.enabled || !seeder.fs_seeds().watch_dirs().is_empty() {
+                    seeder
+                        .start_background(config.torrent_seeder.scan_interval_secs)
+                        .await;
+                }
+                server = server.with_torrent_seeder(seeder);
+            }
+            Err(err) => {
+                tracing::warn!("Torrent seeder initialization skipped: {err}");
+            }
+        }
+    }
     if let Some(buckets) = &buckets {
         server = server.with_buckets(Arc::clone(buckets));
         if let Some(offer) = config.storage.leases.clone() {

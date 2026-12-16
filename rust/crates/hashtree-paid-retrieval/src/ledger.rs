@@ -164,6 +164,20 @@ impl Ledger {
         self.accounts.get(account).map_or(0, Account::balance)
     }
 
+    pub(crate) fn grace_for_peer(&self, account: &AccountId, peer: Option<&str>) -> u64 {
+        self.grace_for(account, peer)
+    }
+
+    /// Funds currently available to cover a charge (`max(0, balance + grace)`).
+    pub(crate) fn available_msat(&self, account: &AccountId, peer: Option<&str>) -> u64 {
+        let total = i128::from(self.balance(account)) + i128::from(self.grace_for(account, peer));
+        if total <= 0 {
+            0
+        } else {
+            u64::try_from(total).unwrap_or(u64::MAX)
+        }
+    }
+
     /// Grace is granted to one account per authenticated peer.
     fn grace_for(&self, account: &AccountId, peer: Option<&str>) -> u64 {
         let Some(peer) = peer else { return 0 };

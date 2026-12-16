@@ -7,6 +7,7 @@
 
 mod blob_router;
 mod mesh_forwarding_route;
+mod root_bloom;
 mod routed_store;
 
 pub use blob_router::{
@@ -14,4 +15,10 @@ pub use blob_router::{
     BlobRouterConfig,
 };
 pub use mesh_forwarding_route::MeshForwardingRoute;
+pub use root_bloom::{
+    RootBloomError, RootBloomFilter, RootBloomTable, DEFAULT_MAX_MERGE_HOPS, DEFAULT_MAX_NEIGHBORS,
+    DEFAULT_NEIGHBOR_TTL, DEFAULT_ROOT_BLOOM_BITS, DEFAULT_ROOT_BLOOM_K, MAX_MERGED_FILL_RATIO,
+    MAX_ROOT_BLOOM_BITS, MAX_ROOT_BLOOM_K, MIN_ROOT_BLOOM_BITS, ROOT_BLOOM_CAPABILITY,
+    ROOT_BLOOM_HEADER_BYTES, ROOT_BLOOM_MAGIC, ROOT_BLOOM_SERVICE_PORT,
+};
 pub use routed_store::RoutedStore;

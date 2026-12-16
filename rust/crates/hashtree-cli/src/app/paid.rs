@@ -123,6 +123,11 @@ pub(crate) async fn run_paid_share_session(
         paying_only: opts.paying_only || existing.as_ref().is_some_and(|p| p.paying_only),
         http: false,
         lock: existing.as_ref().and_then(|p| p.lock.clone()),
+        forward: existing.as_ref().is_some_and(|p| p.forward),
+        forward_markup_msat: existing
+            .as_ref()
+            .map_or(0, |p| p.forward_markup_msat),
+        forward_max_htl: existing.as_ref().map_or(6, |p| p.forward_max_htl),
     });
 
     let (keys, _) = ensure_keys()?;

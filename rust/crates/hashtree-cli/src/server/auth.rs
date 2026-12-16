@@ -261,6 +261,12 @@ pub struct AppState {
     pub fips_peer_budget: Option<Arc<crate::fips_transport::PeerResourceBudget>>,
     /// Running paid retrieval, when it is configured.
     pub paid_retrieval: Option<Arc<crate::paid_retrieval::DaemonPaidRetrieval>>,
+    /// Daemon-managed torrent seedbox (zero-copy watch dirs + Node API).
+    pub torrent_seeder: Option<Arc<crate::torrent_seeder::DaemonTorrentSeeder>>,
+    /// Access policy for `/api/node/*` and `/api/umbrel/widget`.
+    pub node_api_access: super::node_api::NodeApiAccess,
+    /// Optional static web UI directory (e.g. bundled `iris-torrents` dist for Umbrel/Docker).
+    pub ui_static_dir: Option<std::path::PathBuf>,
     /// The paid providers a read that arrives over HTTP may buy from, once
     /// every free source has finished without the blob. `None`: never.
     pub paid_reads: Option<Arc<hashtree_network::BlobRouter>>,

@@ -1982,6 +1982,8 @@ enum S3SyncMessage {
 pub struct StorageRouter {
     /// Primary local store (always used)
     local: Arc<LocalStore>,
+    /// Optional zero-copy filesystem seed overlay for serving uncopied torrent folders.
+    fs_seed: std::sync::RwLock<Option<Arc<crate::fs_seed::FsSeedStore>>>,
     /// Monotonic counter incremented whenever any blob is deleted through this router.
     delete_generation: std::sync::atomic::AtomicU64,
     /// Optional S3 client for backup
@@ -2062,6 +2064,7 @@ impl StorageRouter {
     pub fn new(local: Arc<LocalStore>) -> Self {
         Self {
             local,
+            fs_seed: std::sync::RwLock::new(None),
             delete_generation: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "s3")]
             s3_client: None,
@@ -2233,6 +2236,7 @@ impl StorageRouter {
 
         Ok(Self {
             local,
+            fs_seed: std::sync::RwLock::new(None),
             delete_generation: std::sync::atomic::AtomicU64::new(0),
             s3_client: Some(s3_client),
             s3_bucket: Some(bucket),
@@ -2336,11 +2340,25 @@ impl StorageRouter {
             .map(|report| report.inserted)
     }
 
-    /// Get data - tries LMDB first, falls back to S3
+    /// Attach or replace a zero-copy filesystem seed overlay on this router.
+    pub fn set_fs_seed_store(&self, store: Option<Arc<crate::fs_seed::FsSeedStore>>) {
+        *self.fs_seed.write().unwrap_or_else(|p| p.into_inner()) = store;
+    }
+
+    fn fs_seed_arc(&self) -> Option<Arc<crate::fs_seed::FsSeedStore>> {
+        self.fs_seed.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Get data - tries LMDB first, then zero-copy fs-seed overlay, then S3
     pub fn get_sync(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
         // Try local first
         if let Some(data) = self.local.get_sync(hash)? {
             return Ok(Some(data));
+        }
+        if let Some(fs_seed) = self.fs_seed_arc() {
+            if let Some(data) = fs_seed.get_sync(hash) {
+                return Ok(Some(data));
+            }
         }
 
         // Fall back to S3 if configured
@@ -2438,11 +2456,27 @@ impl StorageRouter {
         start: u64,
         end_inclusive: u64,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        self.local.get_range_sync(hash, start, end_inclusive)
+        if let Some(data) = self.local.get_range_sync(hash, start, end_inclusive)? {
+            return Ok(Some(data));
+        }
+        if let Some(fs_seed) = self.fs_seed_arc() {
+            if let Some(data) = fs_seed.get_range_sync(hash, start, end_inclusive) {
+                return Ok(Some(data));
+            }
+        }
+        Ok(None)
     }
 
     pub fn blob_size_sync(&self, hash: &Hash) -> Result<Option<u64>, StoreError> {
-        self.local.blob_size_sync(hash)
+        if let Some(size) = self.local.blob_size_sync(hash)? {
+            return Ok(Some(size));
+        }
+        if let Some(fs_seed) = self.fs_seed_arc() {
+            if let Some(size) = fs_seed.blob_size_sync(hash) {
+                return Ok(Some(size));
+            }
+        }
+        Ok(None)
     }
 
     pub fn verify_blobs_sync(&self, hashes: &[Hash]) -> Result<Vec<VerifiedLocalBlob>, StoreError> {
@@ -2489,6 +2523,15 @@ impl StorageRouter {
     pub fn get_many_sync(&self, hashes: &[Hash]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
         #[cfg_attr(not(feature = "s3"), allow(unused_mut))]
         let mut results = self.local.get_many_sync(hashes)?;
+        if let Some(fs_seed) = self.fs_seed_arc() {
+            for (hash, slot) in hashes.iter().zip(results.iter_mut()) {
+                if slot.is_none() {
+                    if let Some(data) = fs_seed.get_sync(hash) {
+                        *slot = Some(data);
+                    }
+                }
+            }
+        }
         #[cfg(feature = "s3")]
         if let (Some(ref client), Some(ref bucket)) = (&self.s3_client, &self.s3_bucket) {
             let mut missing_by_hash: std::collections::HashMap<Hash, Vec<usize>> =
@@ -2636,6 +2679,11 @@ impl StorageRouter {
         // Check local first
         if self.local.exists(hash)? {
             return Ok(true);
+        }
+        if let Some(fs_seed) = self.fs_seed_arc() {
+            if fs_seed.has_sync(hash) {
+                return Ok(true);
+            }
         }
 
         // Check S3 if configured
@@ -3437,6 +3485,11 @@ impl HashtreeStore {
     /// All writes through this go to both LMDB and S3
     pub fn store_arc(&self) -> Arc<StorageRouter> {
         Arc::clone(&self.router)
+    }
+
+    /// Attach or detach a zero-copy filesystem seed store for serving uncopied torrent directories.
+    pub fn set_fs_seed_store(&self, store: Option<Arc<crate::fs_seed::FsSeedStore>>) {
+        self.router.set_fs_seed_store(store);
     }
 
     pub fn force_sync(&self) -> Result<()> {

@@ -129,6 +129,40 @@ pub(crate) enum TorrentCommand {
         #[command(flatten)]
         nvpn: NvpnExitArgs,
     },
+    /// Zero-copy index an existing downloads/seedbox directory (qBittorrent/Transmission/rTorrent) for seeding without copying bytes into LMDB
+    Watch {
+        /// Directory or file path to index zero-copy and register as a watch directory
+        path: PathBuf,
+        /// Only index once without registering as a persistent watch directory
+        #[arg(long)]
+        once: bool,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or manage zero-copy seeded torrents in the local htree seedbox index
+    Seedbox {
+        #[command(subcommand)]
+        action: SeedboxCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum SeedboxCommand {
+    /// List all zero-copy and manual seeded torrents
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Scan all configured watch directories now
+    Scan {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a torrent entry from the seedbox index (never deletes user files on disk)
+    Remove {
+        id: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]

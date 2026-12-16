@@ -120,6 +120,19 @@ pub struct PaidProviderConfig {
     /// in every quote. Unlocked tokens are accepted as well. Unset: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock: Option<String>,
+    /// Enable budget-gated multihop HTL forwarding for local misses (`htl > 0`).
+    #[serde(default)]
+    pub forward: bool,
+    /// Optional relay markup in msat added when serving upstream-forwarded blobs.
+    #[serde(default)]
+    pub forward_markup_msat: u64,
+    /// Upper bound on incoming HTL accepted for paid forwarding (`1..=10`).
+    #[serde(default = "default_forward_max_htl")]
+    pub forward_max_htl: u8,
+}
+
+fn default_forward_max_htl() -> u8 {
+    6
 }
 
 /// A Cashu token is whole sats, so one sat is the smallest top-up there is.
@@ -186,6 +199,9 @@ pub struct ProviderSettings {
     pub ledger_dir: PathBuf,
     pub paying_only: bool,
     pub http: bool,
+    pub forward: bool,
+    pub forward_markup_msat: u64,
+    pub forward_max_htl: u8,
 }
 
 /// Where a provider of the client is reached.
@@ -338,6 +354,9 @@ fn provider_settings(
         ledger_dir,
         paying_only: provider.paying_only,
         http: provider.http,
+        forward: provider.forward,
+        forward_markup_msat: provider.forward_markup_msat,
+        forward_max_htl: provider.forward_max_htl.clamp(1, 10),
     })
 }
 

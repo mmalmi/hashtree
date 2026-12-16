@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use hashtree_core::{BlobReply, BlobRequest, BlobRoute, BlobRouteContext, StoreError};
+use hashtree_core::{BlobReply, BlobRequest, BlobRoute, BlobRouteContext, Hash, StoreError};
 use hashtree_fips_transport::{FipsEndpoint, PeerIdentity};
+use hashtree_network::RootBloomTable;
 use hashtree_paid_retrieval::{
     discovered_paid_providers, ClientPolicy, FileAccountStore, FipsPaidTransportFactory,
     PaidBlobRoute, RetrievalWallet,
@@ -28,6 +29,7 @@ pub(crate) struct DynamicFipsPaidRoute {
     policy: ClientPolicy,
     accounts_dir: PathBuf,
     excluded_npubs: HashSet<String>,
+    root_bloom: Option<Arc<RootBloomTable>>,
     routes: Mutex<HashMap<String, PaidBlobRoute>>,
     cooldowns: Mutex<HashMap<String, Instant>>,
 }
@@ -40,6 +42,7 @@ impl DynamicFipsPaidRoute {
         policy: ClientPolicy,
         accounts_dir: PathBuf,
         excluded_npubs: HashSet<String>,
+        root_bloom: Option<Arc<RootBloomTable>>,
     ) -> Self {
         Self {
             endpoint,
@@ -48,6 +51,7 @@ impl DynamicFipsPaidRoute {
             policy,
             accounts_dir,
             excluded_npubs,
+            root_bloom,
             routes: Mutex::new(HashMap::new()),
             cooldowns: Mutex::new(HashMap::new()),
         }
@@ -62,7 +66,7 @@ impl DynamicFipsPaidRoute {
             .collect()
     }
 
-    async fn candidate_peers(&self) -> Vec<PeerIdentity> {
+    async fn candidate_peers(&self, hash: &Hash) -> Vec<PeerIdentity> {
         let mut seen = HashSet::new();
         let own = self.endpoint.npub().to_string();
         let now = Instant::now();
@@ -91,12 +95,22 @@ impl DynamicFipsPaidRoute {
         }
 
         // Filter out peers in failure cooldown.
-        let cooldowns = self.cooldowns.lock().unwrap();
-        out.retain(|peer| {
-            cooldowns
-                .get(&peer.npub())
-                .is_none_or(|until| *until <= now)
-        });
+        {
+            let cooldowns = self.cooldowns.lock().unwrap();
+            out.retain(|peer| {
+                cooldowns
+                    .get(&peer.npub())
+                    .is_none_or(|until| *until <= now)
+            });
+        }
+        // Steer cold lookups toward peers whose neighbor Bloom filter hints `hash`.
+        if let Some(bloom) = &self.root_bloom {
+            if out.len() > 1 {
+                let npubs: Vec<String> = out.iter().map(|p| p.npub()).collect();
+                let order = bloom.rank_indices(hash, &npubs);
+                out = order.into_iter().map(|i| out[i]).collect();
+            }
+        }
         out
     }
 
@@ -144,7 +158,7 @@ impl DynamicFipsPaidRoute {
 #[async_trait]
 impl BlobRoute for DynamicFipsPaidRoute {
     async fn route(&self, request: BlobRequest) -> Result<BlobReply, StoreError> {
-        let peers = self.candidate_peers().await;
+        let peers = self.candidate_peers(&request.hash).await;
         for peer in peers {
             let npub = peer.npub();
             let Some(route) = self.route_for_peer(peer) else {
@@ -166,7 +180,7 @@ impl BlobRoute for DynamicFipsPaidRoute {
         request: BlobRequest,
         context: BlobRouteContext,
     ) -> Result<BlobReply, StoreError> {
-        let peers = self.candidate_peers().await;
+        let peers = self.candidate_peers(&request.hash).await;
         for peer in peers {
             let rem = context.deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {

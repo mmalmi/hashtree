@@ -382,6 +382,107 @@ pub(crate) async fn run(data_dir: PathBuf, command: TorrentCommand) -> Result<()
             let config = Config::load()?;
             run_paid_share_session(&config, &data_dir, share_opts(share, Some(label))).await
         }
+
+        TorrentCommand::Watch { path, once, json } => {
+            let store = Arc::new(HashtreeStore::new(&data_dir)?);
+            let fs_seeds = Arc::new(hashtree_cli::fs_seed::FsSeedStore::open(&data_dir)?);
+            store.set_fs_seed_store(Some(Arc::clone(&fs_seeds)));
+            if path.is_dir() && !once {
+                fs_seeds.add_watch_dir(path.clone())?;
+                let added = fs_seeds.scan_watch_dirs(&store, None).await?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "watchDir": path,
+                            "newlyIndexed": added,
+                            "totalTorrents": fs_seeds.list_sources().len(),
+                            "totalIndexedBytes": fs_seeds.total_indexed_bytes(),
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Registered watch dir {} ({added} newly indexed, {} total seeded).",
+                        path.display(),
+                        fs_seeds.list_sources().len()
+                    );
+                }
+            } else {
+                let rec = fs_seeds
+                    .index_path_zero_copy(
+                        &store,
+                        &path,
+                        hashtree_cli::fs_seed::SeedSourceKind::Manual,
+                        None,
+                    )
+                    .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rec)?);
+                } else {
+                    println!(
+                        "Indexed {} zero-copy ({} bytes, {} chunks) -> {}",
+                        rec.name,
+                        rec.size_bytes,
+                        rec.chunk_count,
+                        rec.nhash.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        TorrentCommand::Seedbox { action } => {
+            use super::torrent_args::SeedboxCommand;
+            let fs_seeds = Arc::new(hashtree_cli::fs_seed::FsSeedStore::open(&data_dir)?);
+            match action {
+                SeedboxCommand::List { json } => {
+                    let list = fs_seeds.list_sources();
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    } else if list.is_empty() {
+                        println!("No seeded torrents indexed yet. Run `htree torrent watch <dir>`.");
+                    } else {
+                        for item in list {
+                            println!(
+                                "{}  {:12}  {:>10} B  served {:>10} B  {}  {}",
+                                item.id,
+                                item.status,
+                                item.size_bytes,
+                                item.bytes_served,
+                                item.name,
+                                item.nhash.as_deref().unwrap_or("")
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                SeedboxCommand::Scan { json } => {
+                    let store = Arc::new(HashtreeStore::new(&data_dir)?);
+                    store.set_fs_seed_store(Some(Arc::clone(&fs_seeds)));
+                    let added = fs_seeds.scan_watch_dirs(&store, None).await?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "newlyIndexed": added,
+                                "totalTorrents": fs_seeds.list_sources().len(),
+                            }))?
+                        );
+                    } else {
+                        println!("Scanned watch dirs: {added} newly indexed.");
+                    }
+                    Ok(())
+                }
+                SeedboxCommand::Remove { id } => {
+                    if fs_seeds.remove_source(&id, None)? {
+                        println!("Removed {id} from seedbox index (disk files untouched).");
+                    } else {
+                        bail!("no seeded torrent found with id {id}");
+                    }
+                    Ok(())
+                }
+            }
+        }
     }
 }
 

@@ -5,7 +5,10 @@ mod seller;
 
 pub use buyer::CreditBlobRoute;
 pub use peer_payments::{AccountStore as CreditJournal, Keypair as CreditKey};
-pub use seller::CreditBlobProvider;
+pub use seller::{
+    CreditBlobProvider, CreditForwardRoute, CreditForwarding, CreditProviderMetrics,
+    CreditProviderMetricsSnapshot,
+};
 
 use hashtree_core::{Hash, StoreError};
 use peer_payments::{AccountStore, Agreement, Controller, Error, Keypair, Receipt, Signed};
@@ -38,6 +41,22 @@ impl CreditAccount {
         })
     }
 
+    /// Read-only snapshot of available claims and debts in sat for this account.
+    pub fn balance_sat(&self) -> Result<(u64, u64), StoreError> {
+        let db = self.journal.lock().map_err(|_| failed("journal poisoned"))?;
+        let claims: u64 = db
+            .book()
+            .available_claims()
+            .map(|(_, amt)| amt)
+            .sum();
+        let debts: u64 = db
+            .book()
+            .available_debts()
+            .map(|(_, amt)| amt)
+            .sum();
+        Ok((claims, debts))
+    }
+
     async fn with<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut AccountStore, &Keypair) -> Result<T, Error> + Send + 'static,
@@ -53,12 +72,20 @@ impl CreditAccount {
     }
 }
 
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Request {
     Quote {
         hash: Hash,
         created_at: u64,
+        #[serde(default, skip_serializing_if = "is_zero_u8")]
+        htl: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_sat: Option<u64>,
     },
     Fetch {
         hash: Hash,

@@ -657,7 +657,8 @@ fn run_command(
                 Arc::clone(&store),
                 fips_peer_ids,
             )
-            .await?;
+            .await?
+            .map(Arc::new);
             let buckets = if pool_audit_read_only {
                 None
             } else {
@@ -676,7 +677,7 @@ fn run_command(
                     &config,
                     &data_dir,
                     &bind_address,
-                    fips_handle.as_ref(),
+                    fips_handle.as_deref(),
                     &store,
                     Some(&keys),
                     buckets.clone(),
@@ -702,7 +703,7 @@ fn run_command(
             };
             let nostr_provider = hashtree_cli::fips_transport::start_daemon_nostr_provider(
                 &config,
-                fips_handle.as_ref(),
+                fips_handle.as_deref(),
                 Some(Arc::clone(&nostr_cache)),
                 retained_nostr_cache,
             )
@@ -710,7 +711,7 @@ fn run_command(
             #[cfg(feature = "experimental-decentralized-pubsub")]
             let nostr_pubsub_handle = hashtree_cli::fips_transport::start_daemon_nostr_pubsub(
                 &config,
-                fips_handle.as_ref(),
+                fips_handle.as_deref(),
                 nostr_relay.clone(),
                 nostr_cache,
             )
@@ -766,6 +767,46 @@ fn run_command(
             if let Some(paid) = &paid_retrieval {
                 server = server.with_paid_retrieval(paid.clone());
             }
+            let forwarding_enabled = config
+                .paid_retrieval
+                .provider
+                .as_ref()
+                .is_some_and(|p| p.forward)
+                || config
+                    .paid_retrieval
+                    .credit
+                    .as_ref()
+                    .is_some_and(|c| c.forward);
+            let torrent_seeder = if !pool_audit_read_only {
+                match hashtree_cli::torrent_seeder::DaemonTorrentSeeder::open(
+                    &data_dir,
+                    &config.torrent_seeder,
+                    Arc::clone(&store),
+                    fips_handle.clone(),
+                    paid_retrieval.clone(),
+                    forwarding_enabled,
+                    config.paid_retrieval.paying_only(),
+                ) {
+                    Ok(seeder) => {
+                        if config.torrent_seeder.enabled
+                            || !seeder.fs_seeds().watch_dirs().is_empty()
+                        {
+                            seeder
+                                .start_background(config.torrent_seeder.scan_interval_secs)
+                                .await;
+                        }
+                        server = server.with_torrent_seeder(Arc::clone(&seeder));
+                        Some(seeder)
+                    }
+                    Err(err) => {
+                        tracing::warn!("Torrent seeder initialization skipped: {err}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let _ = &torrent_seeder;
             if let Some(buckets) = &buckets {
                 server = server.with_buckets(Arc::clone(buckets));
                 if let Some(offer) = config.storage.leases.clone() {

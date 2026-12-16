@@ -10,6 +10,7 @@ pub mod diagnostics;
 pub mod eviction;
 pub mod fetch;
 pub mod fips_transport;
+pub mod fs_seed;
 pub mod ignore_rules;
 mod managed_env;
 pub mod nostr_mirror;
@@ -22,6 +23,7 @@ pub mod storage;
 pub mod storage_buckets;
 pub mod storage_lease_client;
 pub mod sync;
+pub mod torrent_seeder;
 
 pub mod root_events;
 

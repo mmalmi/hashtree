@@ -73,10 +73,16 @@ something other than blobs (BitTorrent gate mode). One request at a time
 carries a given token; concurrent reads wait for it and then read from the
 balance.
 
-`l` is the hop budget, the same HTL as in the free blob request: the provider
-passes it to its own source, which may forward. Paid forwarding itself, where a
-provider buys from the next hop within what the requester authorised, is not
-built yet.
+`l` is the hop budget, the same HTL as in the free blob request: when
+`PaidForwarding` (Cashu) or `CreditForwarding` (peer-credit) is attached, a
+provider that misses locally can query its own free and paid upstream peers
+within the remaining hop budget (`l - 1`) after verifying the buyer has
+sufficient balance or credit line, verifying `SHA256(bytes) == h`, caching the
+verified blob locally, and charging its own tariff (or upstream cost plus
+relay margin). Neighbor root-hash Bloom filter steering (`hashtree.bloom/1`,
+FIPS port 39022) lets peers exchange split-horizon 4 KiB Bloom filters of
+seeded root hashes so cold multihop lookups steer toward seedboxes privately
+without publishing seeder inventories to public relays.
 
 `none {h}` means only that this provider has no data for the hash (it becomes
 `BlobReply::NoResult`). `err {r, d, i?}` reports `bad`, `mint`, `method`,

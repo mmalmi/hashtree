@@ -26,6 +26,9 @@ pub struct Config {
     /// Selling and buying blobs. Unset: nothing paid is started.
     #[serde(default, skip_serializing_if = "PaidRetrievalConfig::is_unset")]
     pub paid_retrieval: PaidRetrievalConfig,
+    /// Daemon-managed torrent seedbox (zero-copy watch dirs + auto-curation).
+    #[serde(default)]
+    pub torrent_seeder: crate::torrent_seeder::TorrentSeederConfig,
 }
 
 /// htree self-update preferences. Auto-check is on by default — htree
