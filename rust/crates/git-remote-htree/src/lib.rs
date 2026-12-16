@@ -47,6 +47,7 @@ pub mod nostr_client;
 mod runtime;
 
 use hashtree_config::Config;
+pub use helper::repo_metadata::read_git_config_publisher;
 use helper::RemoteHelper;
 use nostr_client::{load_key_lists, resolve_identity};
 
@@ -374,12 +375,16 @@ pub(crate) fn missing_project_publisher_error() -> anyhow::Error {
     }
 }
 
-fn resolve_target_identity(identifier: &str) -> Result<(String, Option<String>)> {
+/// Resolve the repository owner, including a repo-local htree.publisher for project URLs.
+pub fn resolve_target_identity(identifier: &str) -> Result<(String, Option<String>)> {
     if identifier == "project" {
-        if let Some(pubkey_hex) = helper::repo_metadata::read_git_config_publisher()? {
-            return resolve_identity(&pubkey_hex);
-        }
-        return resolve_identity(identifier).map_err(|_| missing_project_publisher_error());
+        let pubkey = read_git_config_publisher()?.ok_or_else(missing_project_publisher_error)?;
+        let secret = nostr_client::read_key_lists()?
+            .keys_file_entries
+            .into_iter()
+            .filter(|key| key.pubkey_hex == pubkey)
+            .find_map(|key| key.secret_hex);
+        return Ok((pubkey, secret));
     }
     resolve_identity(identifier)
 }

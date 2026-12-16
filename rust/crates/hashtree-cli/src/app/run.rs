@@ -83,7 +83,7 @@ use super::socialgraph::{
     run_socialgraph_snapshot, run_socialgraph_stats, run_socialgraph_warm,
 };
 use super::storage_stats::print_storage_inventory;
-use super::user::show_user_identity;
+use super::user;
 use super::util::{chrono_humanize_timestamp, format_bytes};
 #[cfg(feature = "fuse")]
 use std::io;
@@ -336,7 +336,10 @@ pub(crate) async fn pin_input_target(
 }
 
 pub(crate) fn should_spawn_background_update(cli: &Cli) -> bool {
-    if matches!(cli.command, Commands::Torrent { .. }) {
+    if matches!(
+        cli.command,
+        Commands::Torrent { .. } | Commands::User { .. }
+    ) {
         return false;
     }
     if matches!(&cli.command, Commands::Update { .. } | Commands::BgCheck) {
@@ -377,7 +380,18 @@ pub(crate) fn run() -> Result<futures::future::LocalBoxFuture<'static, Result<()
         .with_writer(std::io::stderr)
         .init();
 
-    let cli = Cli::parse();
+    // Clap can silently override a global option given again on a subcommand.
+    if std::env::args_os()
+        .skip(1)
+        .take_while(|arg| arg != "--")
+        .filter(|arg| arg == "--as" || arg.as_encoded_bytes().starts_with(b"--as="))
+        .nth(1)
+        .is_some()
+    {
+        bail!("Specify --as only once");
+    }
+    let mut cli = Cli::parse();
+    user::select_signer(&mut cli)?;
 
     // Get data_dir early to avoid borrow issues in match arms
     let data_dir = cli.data_dir();
@@ -1667,46 +1681,8 @@ fn run_command(
                 gc_stats.freed_bytes as f64 / 1024.0
             );
         }),
-        Commands::User { identity } => command_future!({
-            use hashtree_cli::config::get_keys_path;
-            use nostr::nips::nip19::FromBech32;
-            use std::fs;
-
-            match identity {
-                None => {
-                    show_user_identity()?;
-                }
-                Some(id) => {
-                    // Set identity - accept nsec or derive from input
-                    let nsec = if id.starts_with("nsec1") {
-                        // Validate it's a valid nsec
-                        nostr::SecretKey::from_bech32(&id).context("Invalid nsec")?;
-                        id
-                    } else {
-                        anyhow::bail!("Identity must be an nsec (secret key). Use 'htree user' to see your current npub.");
-                    };
-
-                    // Save to keys file
-                    let keys_path = get_keys_path();
-                    if let Some(parent) = keys_path.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::write(&keys_path, &nsec)?;
-
-                    // Set permissions to 0600
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        fs::set_permissions(&keys_path, fs::Permissions::from_mode(0o600))?;
-                    }
-
-                    // Show the new npub
-                    let secret_key = nostr::SecretKey::from_bech32(&nsec)?;
-                    let keys = nostr::Keys::new(secret_key);
-                    let npub = keys.public_key().to_bech32()?;
-                    println!("{}", npub);
-                }
-            }
+        Commands::User { command, identity } => command_future!({
+            user::run(command, identity)?;
         }),
         Commands::Publish {
             ref_name,

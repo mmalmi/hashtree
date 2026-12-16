@@ -39,12 +39,39 @@ pub(crate) fn parse_public_key_hex(raw: &str, source: &str) -> Result<String> {
 }
 
 /// Read the local repository's configured publisher public key from `git config htree.publisher`.
-pub(crate) fn read_git_config_publisher() -> Result<Option<String>> {
-    let Some(raw) = read_git_config_value("htree.publisher") else {
+pub fn read_git_config_publisher() -> Result<Option<String>> {
+    // Standalone htree publishing outside a checkout does not require Git.
+    if std::env::var_os("GIT_DIR").is_none()
+        && !std::env::current_dir()?.ancestors().any(|dir| {
+            dir.join(".git").exists()
+                || (dir.join("HEAD").is_file() && dir.join("objects").is_dir())
+        })
+    {
         return Ok(None);
-    };
-    let pubkey_hex = parse_public_key_hex(&raw, "git config htree.publisher")?;
-    Ok(Some(pubkey_hex))
+    }
+    let output = Command::new("git")
+        .args([
+            "config",
+            "--local",
+            "--no-includes",
+            "--null",
+            "--get-all",
+            "htree.publisher",
+        ])
+        .output()?;
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    if !output.status.success() {
+        bail!("Cannot read local git config htree.publisher");
+    }
+    let raw = std::str::from_utf8(&output.stdout)
+        .map_err(|_| anyhow::anyhow!("Invalid git config htree.publisher"))?;
+    let value = raw.strip_suffix('\0').unwrap_or(raw);
+    if value.contains('\0') {
+        bail!("Multiple local htree.publisher values. Configure just one public key.");
+    }
+    parse_public_key_hex(value, "git config htree.publisher").map(Some)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

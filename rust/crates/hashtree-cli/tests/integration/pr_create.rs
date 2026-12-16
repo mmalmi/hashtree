@@ -711,3 +711,203 @@ fn test_pr_create_fails_outside_git_repo() {
         "should fail before publishing any PR event"
     );
 }
+
+#[test]
+fn explicit_author_signs_pr_and_issue_without_changing_repo_or_default() {
+    let fixture = setup_pr_create_fixture();
+    let author = Keys::generate();
+    let author_npub = author.public_key().to_bech32().unwrap();
+    let path = fixture.config_dir.join("keys");
+    let keys = format!(
+        "{}{} work\n",
+        fs::read_to_string(&path).unwrap(),
+        author.secret_key().to_bech32().unwrap()
+    );
+    fs::write(&path, &keys).unwrap();
+    run_git(
+        &fixture.repo_dir,
+        &["config", "htree.publisher", &fixture.target_npub],
+    );
+    let repo = format!("htree://project/{}", fixture.target_repo_name);
+    let expected_repo = format!(
+        "30617:{}:{}",
+        fixture.target_pubkey_hex, fixture.target_repo_name
+    );
+    let source = format!("htree://{author_npub}/{}", fixture.target_repo_name);
+    for (kind, args) in [
+        (
+            1618,
+            vec!["pr", "create", &repo, "--title", "Test", "--as", "work"],
+        ),
+        (
+            1621,
+            vec![
+                "--as",
+                &author_npub,
+                "issue",
+                "create",
+                &repo,
+                "--title",
+                "Test",
+            ],
+        ),
+    ] {
+        let out = fixture.run_htree(&args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let event = fixture
+            .relay
+            .wait_for_kind(kind, Duration::from_secs(5))
+            .unwrap();
+        let signed: nostr::Event = serde_json::from_value(event.clone()).unwrap();
+        signed.verify().unwrap();
+        assert_eq!(signed.pubkey, author.public_key());
+        assert_eq!(tag_value(&event, "a"), Some(expected_repo.as_str()));
+        if kind == 1618 {
+            assert_eq!(tag_value(&event, "clone"), Some(source.as_str()));
+        }
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), keys);
+    let out = fixture.run_htree(&["user"]);
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with(&fixture.self_npub));
+}
+
+#[test]
+fn secondary_signer_has_separate_contact_and_mute_lists() {
+    let fixture = setup_pr_create_fixture();
+    let author = Keys::generate();
+    let path = fixture.config_dir.join("keys");
+    let keys = format!(
+        "{}{} work\n",
+        fs::read_to_string(&path).unwrap(),
+        author.secret_key().to_bech32().unwrap()
+    );
+    fs::write(&path, &keys).unwrap();
+    let mut config = hashtree_cli::Config::default();
+    config.nostr.relays = vec![fixture.relay.url()];
+    config.updater.auto_check = false;
+    fs::write(
+        fixture.config_dir.join("config.toml"),
+        toml::to_string(&config).unwrap(),
+    )
+    .unwrap();
+    for (write, read, filename, kind) in [
+        ("follow", "following", "contacts.json", 3),
+        ("mute", "muted", "mutes.json", 10000),
+    ] {
+        let saved = serde_json::json!([fixture.self_pubkey_hex]).to_string();
+        let original = fixture.data_dir.join(filename);
+        fs::write(&original, &saved).unwrap();
+        let out = fixture.run_htree(&[write, &fixture.target_npub, "--as", "work"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let event = fixture
+            .relay
+            .wait_for_kind(kind, Duration::from_secs(5))
+            .unwrap();
+        let signed: nostr::Event = serde_json::from_value(event.clone()).unwrap();
+        signed.verify().unwrap();
+        assert_eq!(signed.pubkey, author.public_key());
+        assert_eq!(
+            tag_value(&event, "p"),
+            Some(fixture.target_pubkey_hex.as_str())
+        );
+        assert!(!event.to_string().contains(&fixture.self_pubkey_hex));
+        assert_eq!(fs::read_to_string(original).unwrap(), saved);
+        let work = fixture.run_htree(&["--as", "work", read]);
+        assert!(String::from_utf8_lossy(&work.stdout).contains(&fixture.target_npub));
+        let personal = fixture.run_htree(&[read]);
+        assert!(String::from_utf8_lossy(&personal.stdout).contains(&fixture.self_npub));
+    }
+}
+
+#[test]
+fn project_publisher_is_local_to_git_and_only_defaults_project_writes() {
+    let fixture = setup_pr_create_fixture();
+    let repo = &fixture.repo_dir;
+    let project = Keys::generate();
+    let npub = project.public_key().to_bech32().unwrap();
+    let path = fixture.config_dir.join("keys");
+    let keys = format!(
+        "{}{} work\n",
+        fs::read_to_string(&path).unwrap(),
+        project.secret_key().to_bech32().unwrap()
+    );
+    fs::write(&path, &keys).unwrap();
+    let mut config = hashtree_cli::Config::default();
+    config.nostr.relays = vec![fixture.relay.url()];
+    config.updater.auto_check = false;
+    fs::write(
+        fixture.config_dir.join("config.toml"),
+        toml::to_string(&config).unwrap(),
+    )
+    .unwrap();
+    let preview = ["user", "--as", "project"];
+    fs::write(
+        fixture._tmp.path().join(".gitconfig"),
+        format!("[htree]\n\tpublisher = {npub}\n"),
+    )
+    .unwrap();
+    fs::create_dir(repo.join(".hashtree")).unwrap();
+    fs::write(
+        repo.join(".hashtree/project.toml"),
+        format!("publisher = \"{npub}\"\n"),
+    )
+    .unwrap();
+    assert!(!fixture.run_htree(&preview).status.success());
+
+    run_git(
+        repo,
+        &["config", "--local", "htree.publisher", &fixture.target_npub],
+    );
+    let hash = "01".repeat(32);
+    let publish = ["publish", "site", &hash];
+    let unavailable = fixture.run_htree(&publish);
+    assert!(!unavailable.status.success());
+    assert!(String::from_utf8_lossy(&unavailable.stderr).contains("htree.publisher"));
+    run_git(repo, &["config", "--local", "htree.publisher", &npub]);
+    let out = fixture.run_htree(&preview);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), npub);
+    let conflict = fixture.run_htree(&["add", "README.md", "--publish", "site", "--as", "self"]);
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("htree.publisher"));
+    let out = fixture.run_htree(&publish);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let event = fixture
+        .relay
+        .wait_for_kind(30064, Duration::from_secs(5))
+        .unwrap();
+    let signed: nostr::Event = serde_json::from_value(event).unwrap();
+    signed.verify().unwrap();
+    assert_eq!(signed.pubkey, project.public_key());
+
+    let issue = fixture.run_htree(&["issue", "create", "htree://project/test", "--title", "Test"]);
+    assert!(
+        issue.status.success(),
+        "{}",
+        String::from_utf8_lossy(&issue.stderr)
+    );
+    let event = fixture
+        .relay
+        .wait_for_kind(1621, Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(event["pubkey"], fixture.self_pubkey_hex);
+    let target = format!("30617:{}:test", project.public_key().to_hex());
+    assert_eq!(tag_value(&event, "a"), Some(target.as_str()));
+    run_git(
+        repo,
+        &["config", "--add", "htree.publisher", &fixture.self_npub],
+    );
+    assert!(!fixture.run_htree(&preview).status.success());
+    assert_eq!(fs::read_to_string(path).unwrap(), keys);
+}

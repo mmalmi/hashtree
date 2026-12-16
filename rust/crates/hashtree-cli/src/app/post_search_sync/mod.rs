@@ -73,9 +73,9 @@ pub(crate) struct PostSearchSyncArgs {
     /// Path to archive checkpoint JSON containing candidate.state.root or root
     #[arg(long)]
     pub(crate) checkpoint_file: PathBuf,
-    /// Path to publisher Nostr secret key file (nsec or 64-hex)
+    /// Publisher secret key file (nsec or 64-hex). Required unless using --as.
     #[arg(long)]
-    pub(crate) identity_key_file: PathBuf,
+    pub(crate) identity_key_file: Option<PathBuf>,
     /// Published Hashtree tree name
     #[arg(long, default_value = "nostr-post-search")]
     pub(crate) tree_name: String,
@@ -134,9 +134,9 @@ pub(crate) struct PostSearchPruneArgs {
     /// Path to archive checkpoint JSON containing candidate.state.root or root
     #[arg(long)]
     pub(crate) checkpoint_file: PathBuf,
-    /// Path to publisher Nostr secret key file (nsec or 64-hex)
+    /// Publisher secret key file (nsec or 64-hex). Required unless using --as.
     #[arg(long)]
-    pub(crate) identity_key_file: PathBuf,
+    pub(crate) identity_key_file: Option<PathBuf>,
     /// Published Hashtree tree name
     #[arg(long, default_value = "nostr-post-search")]
     pub(crate) tree_name: String,
@@ -172,7 +172,12 @@ fn file_mtime_secs(path: Option<&Path>) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn parse_publisher_keys(identity_key_file: &Path) -> Result<Keys> {
+fn parse_publisher_keys(identity_key_file: Option<&Path>) -> Result<Keys> {
+    let Some(identity_key_file) = identity_key_file else {
+        return hashtree_cli::config::command_signer()
+            .cloned()
+            .context("Specify --as or --identity-key-file");
+    };
     let raw = fs::read_to_string(identity_key_file)
         .with_context(|| format!("read identity key file {}", identity_key_file.display()))?;
     let token = raw
@@ -212,7 +217,7 @@ pub(crate) async fn run_post_search_sync(args: PostSearchSyncArgs) -> Result<()>
     )?);
     let snapshot_reader = SnapshotReader::new(Arc::clone(&remote_store), args.read_concurrency);
 
-    let publisher_keys = parse_publisher_keys(&args.identity_key_file)?;
+    let publisher_keys = parse_publisher_keys(args.identity_key_file.as_deref())?;
     let publisher_id = publisher_keys.public_key().to_hex();
     let relays = parse_relays(args.relays.as_deref());
     let batch_size = args.batch_size.clamp(1, 5_000);
@@ -1479,7 +1484,7 @@ pub(crate) async fn run_post_search_prune(args: PostSearchPruneArgs) -> Result<(
             &creds,
             65_536,
         )?);
-        let publisher_keys = parse_publisher_keys(&args.identity_key_file)?;
+        let publisher_keys = parse_publisher_keys(args.identity_key_file.as_deref())?;
         let publisher_id = publisher_keys.public_key().to_hex();
         let relays = parse_relays(args.relays.as_deref());
         let snapshot_root_str = read_snapshot_root(&args.checkpoint_file)?;

@@ -64,7 +64,8 @@ use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 use tracing::{debug, info, warn};
 
 pub use identity::{
-    load_key_lists, load_keys, resolve_identity, resolve_self_identity, StoredKey, StoredKeyLists,
+    load_key_lists, load_keys, read_key_lists, resolve_identity, resolve_self_identity,
+    save_signing_key, StoredKey, StoredKeyLists,
 };
 pub use nip34::{
     IssueDetail, IssueListItem, IssueState, IssueStateFilter, PullRequestDetail, ThreadComment,

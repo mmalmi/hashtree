@@ -53,7 +53,7 @@ Update Commands:
   update       Self-update the htree binary itself
 
 Identity & Social Commands:
-  user         Show or set your nostr identity
+  user         Show, list or add Nostr identities
   profile      Show or update your Nostr profile
   mirror       Manage mirrored authors
   nostr-index  Query local Nostr event indexes
@@ -114,7 +114,7 @@ Update Commands:
   update       Self-update the htree binary itself
 
 Identity & Social Commands:
-  user         Show or set your nostr identity
+  user         Show, list or add Nostr identities
   profile      Show or update your Nostr profile
   mirror       Manage mirrored authors
   nostr-index  Query local Nostr event indexes
@@ -143,6 +143,10 @@ pub(crate) struct Cli {
     /// Data directory (default: ~/.hashtree/data)
     #[arg(long, global = true, env = "HTREE_DATA_DIR")]
     pub(crate) data_dir: Option<PathBuf>,
+
+    /// Sign once with a saved npub, alias or 'project' (local htree.publisher)
+    #[arg(long = "as", global = true, value_name = "NPUB_OR_ALIAS")]
+    pub(crate) signer: Option<String>,
 
     #[command(subcommand)]
     pub(crate) command: Commands,
@@ -525,9 +529,12 @@ pub(crate) enum Commands {
     },
 
     // ── Identity & Social ───────────────────────────────────
-    /// Show or set your nostr identity
+    /// Show your default identity (generate if absent), list saved identities or add one
     User {
-        /// npub or nsec to set as active identity (omit to show current)
+        #[command(subcommand)]
+        command: Option<UserCommands>,
+        // Consume legacy arguments without echoing a secret in a Clap error.
+        #[arg(hide = true)]
         identity: Option<String>,
     },
 
@@ -698,6 +705,24 @@ pub(crate) enum CreditCommands {
     },
     /// Resend the exact receipt for a verified delivery
     Reconcile { provider: String, hash: String },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum UserCommands {
+    /// List saved public identities without creating keys
+    List {
+        /// Print npub, alias, default and can_sign for each entry
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import an nsec at a hidden prompt, preserving existing identities
+    Add {
+        /// Optional local name for --as
+        alias: Option<String>,
+        /// Read the nsec from a pipe instead of prompting
+        #[arg(long)]
+        stdin: bool,
+    },
 }
 
 #[derive(Subcommand)]

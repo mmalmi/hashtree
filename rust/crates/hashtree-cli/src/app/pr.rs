@@ -1,9 +1,9 @@
 //! Pull request creation via NIP-34 (kind 1618)
 
 use anyhow::{Context, Result};
-use git_remote_htree::nostr_client::resolve_identity;
 #[cfg(test)]
 use git_remote_htree::nostr_client::PullRequestStateFilter;
+use git_remote_htree::resolve_target_identity;
 use nostr_sdk::prelude::*;
 use std::path::Path;
 use std::process::Command;
@@ -84,14 +84,7 @@ pub(crate) async fn create_pr(
     })?;
 
     // 1. Resolve our own identity (contributor)
-    let (_self_pubkey, self_secret) = resolve_identity("self")?;
-    let self_secret: String =
-        self_secret.context("No secret key found. Run 'htree user <nsec>' first.")?;
-
-    let secret_bytes = hex::decode(&self_secret).context("Invalid secret key hex")?;
-    let secret = nostr::SecretKey::from_slice(&secret_bytes)
-        .map_err(|e| anyhow::anyhow!("Invalid secret key: {}", e))?;
-    let keys = Keys::new(secret);
+    let keys = super::issue::load_self_keys()?;
     let self_npub = keys
         .public_key()
         .to_bech32()
@@ -427,7 +420,7 @@ pub(super) fn parse_repo_target(repo: &str) -> Result<(String, String)> {
         .context("Invalid repo format. Expected: npub.../reponame or htree://npub.../reponame")?;
 
     // Resolve the identity to a pubkey hex
-    let (pubkey, _) = resolve_identity(identity)?;
+    let (pubkey, _) = resolve_target_identity(identity)?;
 
     Ok((pubkey, repo_name.to_string()))
 }

@@ -8,7 +8,7 @@ pub use observe::{search, search_with, SearchOptions};
 pub use selection::{choose, suggestions};
 pub use state::{Candidate, SearchResults};
 
-use crate::nostr_client::{load_keys, resolve_identity};
+use crate::nostr_client::load_keys;
 use anyhow::{ensure, Result};
 use nostr::{PublicKey, ToBech32};
 
@@ -82,15 +82,7 @@ pub fn explicit_target(input: &str) -> Result<Option<String>> {
         .split_once('/')
         .ok_or_else(|| anyhow::anyhow!("An explicit publisher needs a tree name"))?;
     ensure!(!rest.is_empty(), "An explicit publisher needs a tree name");
-    let (pubkey, _) = if owner == "project" {
-        if let Some(pubkey_hex) = crate::helper::repo_metadata::read_git_config_publisher()? {
-            (pubkey_hex, None)
-        } else {
-            resolve_identity(owner).map_err(|_| crate::missing_project_publisher_error())?
-        }
-    } else {
-        resolve_identity(owner)?
-    };
+    let (pubkey, _) = crate::resolve_target_identity(owner)?;
     Ok(Some(format!(
         "htree://{}/{}",
         PublicKey::from_hex(&pubkey)?.to_bech32()?,

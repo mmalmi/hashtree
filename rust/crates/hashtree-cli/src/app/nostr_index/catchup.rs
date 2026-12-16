@@ -125,7 +125,7 @@ pub(crate) struct CatchupArgs {
     #[arg(long, default_value_t = 10 * 1024 * 1024 * 1024u64)]
     min_free_bytes: u64,
     #[command(flatten)]
-    continuous: continuous::ContinuousPublishArgs,
+    pub(crate) continuous: continuous::ContinuousPublishArgs,
 }
 
 pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {

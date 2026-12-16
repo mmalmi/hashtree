@@ -1083,9 +1083,26 @@ pub fn read_auth_cookie() -> Result<(String, String)> {
     Ok((parts[0].to_string(), parts[1].to_string()))
 }
 
+// One htree process runs one command. Share its resolved signer with workers
+// (including background uploads) without changing config files or the environment.
+static COMMAND_SIGNER: std::sync::OnceLock<Keys> = std::sync::OnceLock::new();
+
+pub fn set_command_signer(keys: Keys) -> Result<()> {
+    COMMAND_SIGNER
+        .set(keys)
+        .map_err(|_| anyhow::anyhow!("Command signer already selected"))
+}
+
+pub fn command_signer() -> Option<&'static Keys> {
+    COMMAND_SIGNER.get()
+}
+
 /// Ensure keys file exists, generating one if not present
 /// Returns (Keys, was_generated)
 pub fn ensure_keys() -> Result<(Keys, bool)> {
+    if let Some(keys) = command_signer() {
+        return Ok((keys.clone(), false));
+    }
     let config_dir = get_hashtree_dir();
     let config = Config::load().ok();
     let data_dir = config
@@ -1124,6 +1141,9 @@ pub fn read_keys_in(config_dir: &Path) -> Result<Keys> {
 /// Get nsec string, ensuring keys file exists (generate if needed)
 /// Returns (nsec_string, was_generated)
 pub fn ensure_keys_string() -> Result<(String, bool)> {
+    if let Some(keys) = command_signer() {
+        return Ok((keys.secret_key().to_bech32()?, false));
+    }
     let config_dir = get_hashtree_dir();
     let config = Config::load().ok();
     let data_dir = config

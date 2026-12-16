@@ -98,8 +98,11 @@ pub(super) fn resolve_nip34_relays(
 }
 
 pub(super) fn load_self_keys() -> Result<Keys> {
+    if let Some(keys) = hashtree_cli::config::command_signer() {
+        return Ok(keys.clone());
+    }
     let (_self_pubkey, self_secret) = resolve_identity("self")?;
-    let self_secret = self_secret.context("No secret key found. Run 'htree user <nsec>' first.")?;
+    let self_secret = self_secret.context("No secret key found. Run 'htree user add' first.")?;
     let secret_bytes = hex::decode(&self_secret).context("Invalid secret key hex")?;
     let secret = nostr::SecretKey::from_slice(&secret_bytes)
         .map_err(|e| anyhow::anyhow!("Invalid secret key: {}", e))?;

@@ -14,7 +14,7 @@
 //!   htree info <cid>
 //!   htree stats
 //!   htree gc
-//!   htree user [<nsec>]
+//!   htree user [list [--json] | add [alias] [--stdin]]
 //!   htree publish <ref_name> <hash> [--key <key>]
 //!   htree release publish <tree_name> <version_path> <cid> [--expected-root <cid>] [--draft] [--local]
 //!

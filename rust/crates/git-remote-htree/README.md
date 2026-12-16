@@ -119,10 +119,12 @@ Use petnames in remote URLs: `htree://work/myproject`
 
 ### Local repository publisher (`git config htree.publisher`)
 
-Each checkout can configure its own publishing public key locally in `.git/config` (untracked by Git, so different owners and forks never conflict):
+Git stores the publisher locally in `.git/config`. Linked worktrees share it.
+Global settings, tracked metadata and aliases cannot set the project publisher.
 
 ```bash
-git config htree.publisher npub1...   # Public key only (npub1... or 64-char hex); never store an nsec
+git config --local htree.publisher npub1...   # Public npub or 64-character hex key only
+htree user --as project                      # Verify the local signer
 ```
 
 - Use `htree://project/<repo>` (or `htree://<npub>/<repo>`) to sign with the matching key from `~/.hashtree/keys`.

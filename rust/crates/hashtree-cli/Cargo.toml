@@ -102,6 +102,8 @@ page_size = "0.6"
 uuid.workspace = true
 
 # CLI
+rpassword = "7"
+zeroize = "1"
 clap.workspace = true
 dirs.workspace = true
 toml.workspace = true

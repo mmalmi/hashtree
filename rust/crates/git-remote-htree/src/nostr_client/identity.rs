@@ -1,6 +1,7 @@
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use nostr_sdk::prelude::{Keys, PublicKey, SecretKey, ToBech32};
-use tracing::{debug, info};
+use tracing::info;
+use zeroize::Zeroizing;
 
 /// A stored key with optional petname
 #[derive(Debug, Clone)]
@@ -133,24 +134,22 @@ fn parse_identity_entry(
     key.ok()
 }
 
-fn load_identities_from_path(path: &std::path::Path, kind: IdentityFileKind) -> Vec<StoredKey> {
-    let mut keys = Vec::new();
-
-    if let Ok(content) = std::fs::read_to_string(path) {
-        for entry in hashtree_config::parse_keys_file(&content) {
-            if let Some(key) = parse_identity_entry(&entry.secret, entry.alias, kind) {
-                debug!(
-                    "Loaded identity: pubkey={}, petname={:?}, has_secret={}",
-                    key.pubkey_hex,
-                    key.petname,
-                    key.secret_hex.is_some()
-                );
-                keys.push(key);
-            }
-        }
+fn load_identities_from_path(
+    path: &std::path::Path,
+    kind: IdentityFileKind,
+) -> std::io::Result<Vec<StoredKey>> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Ok(parse_identities(&Zeroizing::new(content), kind)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
     }
+}
 
-    keys
+fn parse_identities(content: &str, kind: IdentityFileKind) -> Vec<StoredKey> {
+    hashtree_config::parse_keys_file(content)
+        .into_iter()
+        .filter_map(|entry| parse_identity_entry(&entry.secret, entry.alias, kind))
+        .collect()
 }
 
 pub fn resolve_self_identity(keys: &[StoredKey]) -> Option<(String, Option<String>)> {
@@ -164,6 +163,22 @@ pub fn resolve_self_identity(keys: &[StoredKey]) -> Option<(String, Option<Strin
         .map(|key| (key.pubkey_hex.clone(), key.secret_hex.clone()))
 }
 
+/// Read saved identities without creating a key or seeding aliases.
+pub fn read_key_lists() -> Result<StoredKeyLists> {
+    Ok(StoredKeyLists {
+        keys_file_entries: load_identities_from_path(
+            &hashtree_config::get_keys_path(),
+            IdentityFileKind::Keys,
+        )
+        .context("Failed to read saved keys")?,
+        alias_file_entries: load_identities_from_path(
+            &hashtree_config::get_aliases_path(),
+            IdentityFileKind::Aliases,
+        )
+        .context("Failed to read saved aliases")?,
+    })
+}
+
 /// Load identities from config files, grouped by source.
 pub fn load_key_lists() -> StoredKeyLists {
     ensure_aliases_file_hint();
@@ -172,11 +187,13 @@ pub fn load_key_lists() -> StoredKeyLists {
         keys_file_entries: load_identities_from_path(
             &hashtree_config::get_keys_path(),
             IdentityFileKind::Keys,
-        ),
+        )
+        .unwrap_or_default(),
         alias_file_entries: load_identities_from_path(
             &hashtree_config::get_aliases_path(),
             IdentityFileKind::Aliases,
-        ),
+        )
+        .unwrap_or_default(),
     }
 }
 
@@ -240,49 +257,87 @@ pub fn resolve_identity(identifier: &str) -> Result<(String, Option<String>)> {
     )
 }
 
-/// Generate a new key and save it to ~/.hashtree/keys with the given petname
-fn generate_and_save_key(petname: &str) -> Result<StoredKey> {
-    use std::fs::{self, OpenOptions};
-    use std::io::Write;
-
-    let keys = Keys::generate();
-    let secret_hex = hex::encode(keys.secret_key().to_secret_bytes());
-    let pubkey_hex = hex::encode(keys.public_key().to_bytes());
-
-    let keys_path = hashtree_config::get_keys_path();
-    if let Some(parent) = keys_path.parent() {
-        fs::create_dir_all(parent)?;
+/// Append a signing identity without rewriting existing keys or comments.
+pub fn save_signing_key(keys: &Keys, alias: Option<&str>) -> Result<()> {
+    if let Some(name) = alias {
+        ensure!(
+            !name.trim().is_empty()
+                && name == name.trim()
+                && !name.contains(char::is_control)
+                && !matches!(name, "self" | "default" | "project")
+                && !name.to_ascii_lowercase().contains("nsec1")
+                && !name.starts_with("npub1"),
+            "Choose a non-reserved alias"
+        );
     }
-    ensure_aliases_file_hint();
+    append_key(keys, alias)
+}
 
-    let mut options = OpenOptions::new();
-    options.create(true).append(true);
+fn append_key(keys: &Keys, alias: Option<&str>) -> Result<()> {
+    use std::io::{Read, Write};
+
+    let path = hashtree_config::get_keys_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = options.open(&keys_path)?;
+    let mut file = options.open(&path)?;
+    file.lock()?;
+    let mut original = Zeroizing::new(String::new());
+    file.read_to_string(&mut original)?;
+    let saved = parse_identities(&original, IdentityFileKind::Keys);
+    let pubkey = keys.public_key().to_hex();
+    ensure!(
+        !saved
+            .iter()
+            .any(|k| k.secret_hex.is_some() && k.pubkey_hex == pubkey),
+        "Identity already saved"
+    );
+    if let Some(name) = alias {
+        let aliases = load_identities_from_path(
+            &hashtree_config::get_aliases_path(),
+            IdentityFileKind::Aliases,
+        )?;
+        ensure!(
+            !saved
+                .iter()
+                .chain(&aliases)
+                .any(|k| k.petname.as_deref() == Some(name)),
+            "Alias already in use"
+        );
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
+    let mut line = Zeroizing::new(keys.secret_key().to_bech32()?);
+    if !original.is_empty() && !original.ends_with('\n') {
+        line.insert(0, '\n');
+    }
+    if let Some(name) = alias {
+        line.push(' ');
+        line.push_str(name);
+    }
+    line.push('\n');
+    file.write_all(line.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
 
-    let nsec = keys
-        .secret_key()
-        .to_bech32()
-        .map_err(|e| anyhow::anyhow!("Failed to encode nsec: {}", e))?;
-    writeln!(file, "{} {}", nsec, petname)?;
-
-    info!(
-        "Saved new key to {:?} with petname '{}'",
-        keys_path, petname
-    );
-
+fn generate_and_save_key(petname: &str) -> Result<StoredKey> {
+    let keys = Keys::generate();
+    append_key(&keys, Some(petname))?;
+    ensure_aliases_file_hint();
     Ok(StoredKey {
-        secret_hex: Some(secret_hex),
-        pubkey_hex,
+        secret_hex: Some(hex::encode(keys.secret_key().to_secret_bytes())),
+        pubkey_hex: keys.public_key().to_hex(),
         petname: Some(petname.to_string()),
     })
 }

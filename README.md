@@ -40,8 +40,46 @@ always share full `npub…` URLs (never `htree://self/…`):
 export HTREE_CONFIG_DIR="$HOME/.local/share/hashtree-agent/config"
 export HTREE_DATA_DIR="$HOME/.local/share/hashtree-agent/data"
 umask 077 && mkdir -p "$HTREE_CONFIG_DIR" "$HTREE_DATA_DIR"
-htree user   # Generates a key if absent; first field of line 1 is your npub
+htree user list --json  # Read-only, including on first use
+htree user              # Show the default first, generating a key if absent
 ```
+
+To import an existing key, run `htree user add work` and enter the nsec
+at the hidden prompt. A password manager can pipe it to
+`htree user add work --stdin`. Keep secrets out of command arguments.
+Adding a key preserves the others. The first signing key is the default
+unless a saved key is named `self` or `default`, in that order.
+
+Use `--as <alias-or-npub>` for one command. Preview the signer first.
+
+```sh
+htree user --as work
+htree --as work add public --publish site
+htree issue create origin --title "Update the docs" --as work
+```
+
+Set a project's public key once in the local Git config. Git keeps
+it out of commits. Linked worktrees share this setting.
+
+```sh
+git config --local htree.publisher <npub>
+htree user --as project
+```
+
+Inside that repository, `add --publish`, `publish`, `release publish` and
+`push` use this key. An unavailable key or conflicting `--as` stops
+publication. Use `htree://project/<repo>` for Git pushes. Tracked
+`.hashtree/project.toml` can describe a project but cannot select a signer.
+
+PRs, issues and personal commands keep the user default. Use `--as project`
+to sign one as the project. The repository owner and author can differ.
+
+The same option works for releases, Blossom uploads and server lists,
+profiles, follows, mutes, published indexes, torrent announcements and
+storage leases. Use only one signer source per command. Follow and mute
+commands publish the full local list for the selected key. A second key
+starts with separate empty lists. Check `htree following --as work` or
+`htree muted --as work` before replacing a list used on other clients.
 
 ### 3. Basic `htree` and Git workflow
 
