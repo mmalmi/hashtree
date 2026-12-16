@@ -28,7 +28,9 @@ use std::io::Read as _;
 
 const NIP35_TORRENT_KIND: u16 = 2003;
 const HINT_RELAY_TIMEOUT: Duration = Duration::from_secs(4);
-const BLOB_FETCH_TIMEOUT: Duration = Duration::from_secs(4);
+/// Must exceed the daemon's default free-FIPS query timeout (5.5s) so local
+/// `htree torrent` reads wait for paid/peer-credit fallback routes to complete.
+const BLOB_FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Read-through `Store` checking local `HashtreeStore` first, then the local `htree` daemon
 /// (which serves FIPS mesh + paid retrieval blobs) and configured Blossom read servers.

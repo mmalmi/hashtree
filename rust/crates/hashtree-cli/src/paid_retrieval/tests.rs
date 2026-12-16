@@ -1127,3 +1127,596 @@ max_tariff = {{ msat = 1, per_bytes = 1024, min_msat = 1000 }}"#
     client.fips.shutdown().await;
     provider.fips.shutdown().await;
 }
+
+/// Deposits every redeemed Cashu sat straight into `wallet.balance_sat` so a daemon can
+/// earn sats by seeding and immediately spend those earned sats to download from another peer.
+struct DepositingReceiver {
+    inner: Arc<FakeReceiver>,
+    wallet: Arc<FakeWallet>,
+}
+
+#[async_trait::async_trait]
+impl hashtree_paid_retrieval::PaymentReceiver for DepositingReceiver {
+    async fn receive(
+        &self,
+        mint_url: &str,
+        token: &str,
+    ) -> std::result::Result<u64, hashtree_paid_retrieval::ReceiveError> {
+        let sat = self.inner.receive(mint_url, token).await?;
+        *self.wallet.balance_sat.lock().unwrap() += sat;
+        Ok(sat)
+    }
+
+    async fn already_received(
+        &self,
+        mint_url: &str,
+        token: &str,
+    ) -> std::result::Result<Option<u64>, hashtree_paid_retrieval::ReceiveError> {
+        self.inner.already_received(mint_url, token).await
+    }
+}
+
+struct PaidDaemonReadStore {
+    local: Arc<HashtreeStore>,
+    paid: Arc<DaemonPaidRetrieval>,
+}
+
+#[async_trait::async_trait]
+impl Store for PaidDaemonReadStore {
+    async fn put(
+        &self,
+        hash: hashtree_core::Hash,
+        data: Vec<u8>,
+    ) -> std::result::Result<bool, hashtree_core::StoreError> {
+        self.local.store_arc().put(hash, data).await
+    }
+
+    async fn get(
+        &self,
+        hash: &hashtree_core::Hash,
+    ) -> std::result::Result<Option<Vec<u8>>, hashtree_core::StoreError> {
+        if let Some(hit) = self.local.store_arc().get(hash).await? {
+            return Ok(Some(hit));
+        }
+        match self.paid.buy(TestDaemon::request(*hash)).await? {
+            BlobReply::Data(bytes) => {
+                let _ = self.local.store_arc().put(*hash, bytes.clone()).await;
+                Ok(Some(bytes))
+            }
+            BlobReply::NoResult => Ok(None),
+        }
+    }
+
+    async fn has(
+        &self,
+        hash: &hashtree_core::Hash,
+    ) -> std::result::Result<bool, hashtree_core::StoreError> {
+        self.local.store_arc().has(hash).await
+    }
+
+    async fn delete(
+        &self,
+        hash: &hashtree_core::Hash,
+    ) -> std::result::Result<bool, hashtree_core::StoreError> {
+        self.local.store_arc().delete(hash).await
+    }
+}
+
+async fn seed_hybrid_torrent_in_daemon(
+    store: &Arc<HashtreeStore>,
+    name: &str,
+    payload: &[u8],
+) -> [u8; 32] {
+    use hashtree_bittorrent::{
+        create_torrent_from_snapshot, store_v2_torrent_from_snapshot, PureFormat, Snapshot,
+    };
+    use hashtree_core::{HashTree, HashTreeConfig};
+
+    let tree = HashTree::new(HashTreeConfig::new(store.store_arc()).public());
+    let (cid, _) = tree.put_file(payload).await.unwrap();
+    let snap = Snapshot::new(store.store_arc(), cid, name, false)
+        .await
+        .unwrap();
+    let meta = create_torrent_from_snapshot(&snap, PureFormat::Hybrid, 32 * 1024)
+        .await
+        .unwrap();
+    store_v2_torrent_from_snapshot(store.store_arc().as_ref(), &snap, &meta)
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_hybrid_torrent_closed_cashu_earn_then_spend_across_three_htree_daemons_over_fips() {
+    use hashtree_bittorrent::{fetch_verified_v2_info, materialize_v2_all_to_hashtree};
+    use hashtree_core::{HashTree, HashTreeConfig};
+
+    let rendezvous = rendezvous_addr();
+    let mint = Arc::new(FakeMint::default());
+
+    // Daemon A seeds hybrid torrent #2 (paying-only over FIPS)
+    let daemon_a = TestDaemon::start(
+        rendezvous,
+        "v2-seller-a",
+        &format!(
+            r#"[provider]
+mints = ["{MINT}"]
+paying_only = true
+tariff = {{ msat = 1, per_bytes = 1024, min_msat = 100 }}"#
+        ),
+    )
+    .await;
+    let payload_a: Vec<u8> = (0..44_000usize)
+        .map(|i| ((i * 53 + (i >> 8) * 7 + 9) & 0xff) as u8)
+        .collect();
+    let v2_hash_a = seed_hybrid_torrent_in_daemon(&daemon_a.store, "from-a.bin", &payload_a).await;
+    let recv_a = FakeReceiver::new(&mint);
+    let paid_a = daemon_a
+        .start_paid(FakeWallet::funded(&mint, 0), recv_a.clone())
+        .await;
+
+    // Daemon B starts with 0 sats! It sells hybrid torrent #1 AND buys from Daemon A once it earns sats.
+    let daemon_b = TestDaemon::start(
+        rendezvous,
+        "v2-relay-b",
+        &format!(
+            r#"[provider]
+mints = ["{MINT}"]
+paying_only = true
+tariff = {{ msat = 1, per_bytes = 1024, min_msat = 100 }}
+
+[client]
+spending_limit_sat = 50
+mints = ["{MINT}"]
+topup_sat = 2
+max_prepaid_msat = 20000
+max_loss_msat = 5000
+max_token_fee_sat = 0
+max_redeem_fee_msat = 0
+max_tariff = {{ msat = 1, per_bytes = 1024, min_msat = 100 }}
+
+[[client.providers]]
+name = "seller-a"
+npub = "{}""#,
+            daemon_a.fips.endpoint_npub
+        ),
+    )
+    .await;
+    let payload_b: Vec<u8> = (0..40_000usize)
+        .map(|i| ((i * 19 + (i >> 8) * 11 + 3) & 0xff) as u8)
+        .collect();
+    let v2_hash_b = seed_hybrid_torrent_in_daemon(&daemon_b.store, "from-b.bin", &payload_b).await;
+    let wallet_b = FakeWallet::funded(&mint, 0);
+    let recv_b = Arc::new(DepositingReceiver {
+        inner: FakeReceiver::new(&mint),
+        wallet: wallet_b.clone(),
+    });
+    let settings_b = PaidRetrievalSettings::from_config(
+        &daemon_b.config.paid_retrieval,
+        &[],
+        &daemon_b.data_dir(),
+    )
+    .unwrap()
+    .unwrap();
+    let paid_b = start_paid_retrieval(
+        settings_b,
+        "127.0.0.1:8080",
+        Some(&daemon_b.fips),
+        &daemon_b.store,
+        wallet_b.clone(),
+        recv_b.clone(),
+    )
+    .await
+    .unwrap();
+
+    // Daemon C is funded with 20 sats and buys Daemon B's hybrid torrent #1 purely by `info_hash_v2`.
+    let daemon_c = TestDaemon::start(
+        rendezvous,
+        "v2-buyer-c",
+        &format!(
+            r#"[client]
+spending_limit_sat = 50
+mints = ["{MINT}"]
+topup_sat = 5
+max_prepaid_msat = 20000
+max_loss_msat = 5000
+max_token_fee_sat = 0
+max_redeem_fee_msat = 0
+max_tariff = {{ msat = 1, per_bytes = 1024, min_msat = 100 }}
+
+[[client.providers]]
+name = "seller-b"
+npub = "{}""#,
+            daemon_b.fips.endpoint_npub
+        ),
+    )
+    .await;
+    let wallet_c = FakeWallet::funded(&mint, 20);
+    let paid_c = daemon_c
+        .start_paid(wallet_c.clone(), FakeReceiver::new(&mint))
+        .await;
+
+    // Wait for FIPS discovery C -> B and B -> A
+    for (client_ep, provider_npub) in [
+        (
+            &daemon_c.fips.endpoint,
+            daemon_b.fips.endpoint_npub.as_str(),
+        ),
+        (
+            &daemon_b.fips.endpoint,
+            daemon_a.fips.endpoint_npub.as_str(),
+        ),
+    ] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if discovered_paid_providers(client_ep)
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.npub() == provider_npub)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("paid FIPS peer discovery");
+    }
+
+    // 1) Daemon B starts at 0 sats
+    assert_eq!(wallet_b.balance(), 0);
+
+    // 2) Daemon C fetches Daemon B's hybrid torrent #1 purely from `info_hash_v2` over paid FIPS!
+    let store_c = Arc::new(PaidDaemonReadStore {
+        local: daemon_c.store.clone(),
+        paid: paid_c.clone(),
+    });
+    let meta_b = fetch_verified_v2_info(store_c.as_ref(), v2_hash_b)
+        .await
+        .unwrap()
+        .expect("v2 info dict fetched from B over paid FIPS");
+    let (cid_b, size_b) = materialize_v2_all_to_hashtree(
+        store_c,
+        &meta_b,
+        HashTreeConfig::new(daemon_c.store.store_arc()).public(),
+    )
+    .await
+    .unwrap()
+    .expect("hybrid torrent #1 materialized over paid FIPS");
+    assert_eq!(size_b, payload_b.len() as u64);
+    let tree_c = HashTree::new(HashTreeConfig::new(daemon_c.store.store_arc()).public());
+    assert_eq!(
+        tree_c.read_file(&cid_b.hash).await.unwrap().unwrap(),
+        payload_b
+    );
+
+    // Daemon B earned Cashu sats into its wallet (from 0 -> >= 5 sat)!
+    let earned_by_b = wallet_b.balance();
+    assert!(
+        earned_by_b >= 5,
+        "Daemon B should earn >= 5 sat, got {earned_by_b}"
+    );
+
+    // 3) Daemon B spends ONLY its earned sats to fetch Daemon A's hybrid torrent #2 by `info_hash_v2`!
+    let store_b = Arc::new(PaidDaemonReadStore {
+        local: daemon_b.store.clone(),
+        paid: paid_b.clone(),
+    });
+    let meta_a = fetch_verified_v2_info(store_b.as_ref(), v2_hash_a)
+        .await
+        .unwrap()
+        .expect("v2 info dict fetched from A using B's earned sats");
+    let (cid_a, size_a) = materialize_v2_all_to_hashtree(
+        store_b,
+        &meta_a,
+        HashTreeConfig::new(daemon_b.store.store_arc()).public(),
+    )
+    .await
+    .unwrap()
+    .expect("hybrid torrent #2 materialized using earned sats");
+    assert_eq!(size_a, payload_a.len() as u64);
+    let tree_b = HashTree::new(HashTreeConfig::new(daemon_b.store.store_arc()).public());
+    assert_eq!(
+        tree_b.read_file(&cid_a.hash).await.unwrap().unwrap(),
+        payload_a
+    );
+
+    assert!(recv_a.received() >= 2, "Daemon A earned sats from Daemon B");
+    assert_eq!(wallet_b.balance(), earned_by_b - recv_a.received());
+
+    paid_c.shutdown().await;
+    paid_b.shutdown().await;
+    paid_a.shutdown().await;
+    daemon_c.fips.shutdown().await;
+    daemon_b.fips.shutdown().await;
+    daemon_a.fips.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_hybrid_torrent_bidirectional_peer_credit_and_netting_over_fips() {
+    use hashtree_bittorrent::{
+        create_torrent_from_snapshot, fetch_verified_v2_info, read_v2_file_range,
+        store_v2_torrent_from_snapshot, PureFormat, Snapshot,
+    };
+    use hashtree_core::{BlobRoute, HashTree, HashTreeConfig, MemoryStore};
+    use hashtree_paid_retrieval::credit::{CreditAccount, CreditBlobProvider, CreditBlobRoute};
+    use hashtree_paid_retrieval::{FipsPaidBlobService, FipsPaidConfig};
+    use peer_payments::{
+        Account, AccountStore, Book, Buyer, Controller, Keypair, Limits, SpendingLimits,
+    };
+    use std::sync::Mutex;
+
+    struct CreditReadStore {
+        cache: Arc<MemoryStore>,
+        route: CreditBlobRoute,
+    }
+
+    #[async_trait::async_trait]
+    impl Store for CreditReadStore {
+        async fn put(
+            &self,
+            hash: hashtree_core::Hash,
+            data: Vec<u8>,
+        ) -> std::result::Result<bool, hashtree_core::StoreError> {
+            self.cache.put(hash, data).await
+        }
+        async fn get(
+            &self,
+            hash: &hashtree_core::Hash,
+        ) -> std::result::Result<Option<Vec<u8>>, hashtree_core::StoreError> {
+            if let Some(hit) = self.cache.get(hash).await? {
+                return Ok(Some(hit));
+            }
+            match self
+                .route
+                .route(BlobRequest {
+                    hash: *hash,
+                    htl: 0,
+                })
+                .await?
+            {
+                BlobReply::Data(bytes) => {
+                    let _ = self.cache.put(*hash, bytes.clone()).await;
+                    Ok(Some(bytes))
+                }
+                BlobReply::NoResult => Ok(None),
+            }
+        }
+        async fn has(
+            &self,
+            hash: &hashtree_core::Hash,
+        ) -> std::result::Result<bool, hashtree_core::StoreError> {
+            self.cache.has(hash).await
+        }
+        async fn delete(
+            &self,
+            hash: &hashtree_core::Hash,
+        ) -> std::result::Result<bool, hashtree_core::StoreError> {
+            self.cache.delete(hash).await
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let rendezvous = rendezvous_addr();
+    let keys_a = nostr::Keys::generate();
+    let keys_b = nostr::Keys::generate();
+    let pk_a = keys_a.public_key().to_hex();
+    let pk_b = keys_b.public_key().to_hex();
+
+    let kp = |k: &nostr::Keys| {
+        Keypair::from_seckey_slice(
+            &secp256k1::Secp256k1::signing_only(),
+            k.secret_key().as_secret_bytes(),
+        )
+        .unwrap()
+    };
+    let open_journal = |name: &str, owner: &str, trusted_peer: &str| {
+        let lim = Limits {
+            max_peer_exposure_sat: 30,
+            max_total_exposure_sat: 60,
+            ..Limits::default()
+        };
+        let spend = SpendingLimits {
+            max_reserved_sat: 60,
+            max_lifetime_sat: 60,
+            ..SpendingLimits::default()
+        };
+        let acct = Account::new(
+            Book::new(owner, lim, [trusted_peer.to_string()]).unwrap(),
+            Buyer::new(owner, spend).unwrap(),
+        )
+        .unwrap();
+        Arc::new(Mutex::new(
+            AccountStore::create(dir.path().join(name), acct).unwrap(),
+        ))
+    };
+
+    let journal_a = open_journal("a.sqlite", &pk_a, &pk_b);
+    let journal_b = open_journal("b.sqlite", &pk_b, &pk_a);
+
+    async fn start_credit_ep(
+        rendezvous: std::net::SocketAddrV4,
+        role: &str,
+        keys: &nostr::Keys,
+        store: Arc<HashtreeStore>,
+    ) -> DaemonFipsHandle {
+        let mut cfg = Config::default();
+        cfg.server.fips_discovery_scope = format!("htree-credit-v2-{role}");
+        cfg.server.fips_relays = Some(Vec::new());
+        cfg.server.fips_websocket_seed_urls = Some(Vec::new());
+        cfg.server.enable_fips_udp = false;
+        cfg.server.enable_fips_webrtc = false;
+        cfg.server.enable_fips_lan_discovery = false;
+        cfg.server.fips_local_rendezvous_addr = Some(rendezvous.to_string());
+        start_daemon_fips_transport(&cfg, keys, store, Vec::new())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    let store_a = Arc::new(HashtreeStore::new(dir.path().join("store-a")).unwrap());
+    let store_b = Arc::new(HashtreeStore::new(dir.path().join("store-b")).unwrap());
+    let fips_a = start_credit_ep(rendezvous, "peer", &keys_a, store_a.clone()).await;
+    let fips_b = start_credit_ep(rendezvous, "peer", &keys_b, store_b.clone()).await;
+
+    // Wait for FIPS peer connection
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let connected = fips_a
+                .endpoint
+                .peers()
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.npub == fips_b.endpoint_npub && p.connected);
+            if connected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("FIPS endpoints connected");
+
+    // Seed hybrid torrent #1 on A and hybrid torrent #2 on B
+    let bytes_a: Vec<u8> = (0..36_000usize)
+        .map(|i| ((i * 31 + (i >> 8) * 5) & 0xff) as u8)
+        .collect();
+    let bytes_b: Vec<u8> = (0..36_000usize)
+        .map(|i| ((i * 47 + (i >> 8) * 9) & 0xff) as u8)
+        .collect();
+    let seed_hybrid = |store: Arc<HashtreeStore>, name: &'static str, data: Vec<u8>| async move {
+        let tree = HashTree::new(HashTreeConfig::new(store.store_arc()).public());
+        let (cid, _) = tree.put_file(&data).await.unwrap();
+        let snap = Snapshot::new(store.store_arc(), cid, name, false)
+            .await
+            .unwrap();
+        let meta = create_torrent_from_snapshot(&snap, PureFormat::Hybrid, 32 * 1024)
+            .await
+            .unwrap();
+        store_v2_torrent_from_snapshot(store.store_arc().as_ref(), &snap, &meta)
+            .await
+            .unwrap()
+    };
+    let v2_a = seed_hybrid(store_a.clone(), "a.bin", bytes_a.clone()).await;
+    let v2_b = seed_hybrid(store_b.clone(), "b.bin", bytes_b.clone()).await;
+
+    let prov_a = CreditBlobProvider::new(
+        store_a.store_arc(),
+        CreditAccount::new(journal_a.clone(), kp(&keys_a)).unwrap(),
+        1,
+    )
+    .unwrap();
+    let prov_b = CreditBlobProvider::new(
+        store_b.store_arc(),
+        CreditAccount::new(journal_b.clone(), kp(&keys_b)).unwrap(),
+        1,
+    )
+    .unwrap();
+
+    let svc_a = FipsPaidBlobService::credit(
+        fips_a.endpoint.clone(),
+        Some(prov_a),
+        FipsPaidConfig::default(),
+    )
+    .await
+    .unwrap();
+    let svc_b = FipsPaidBlobService::credit(
+        fips_b.endpoint.clone(),
+        Some(prov_b),
+        FipsPaidConfig::default(),
+    )
+    .await
+    .unwrap();
+
+    let peer_a = hashtree_fips_transport::PeerIdentity::from_npub(&fips_a.endpoint_npub).unwrap();
+    let peer_b = hashtree_fips_transport::PeerIdentity::from_npub(&fips_b.endpoint_npub).unwrap();
+
+    let route_b_to_a = CreditBlobRoute::new(
+        CreditAccount::new(journal_b.clone(), kp(&keys_b)).unwrap(),
+        pk_a.clone(),
+        Arc::new(svc_b.transport_to(peer_a)),
+        1,
+        Arc::new(MemoryStore::new()),
+    )
+    .unwrap();
+    let route_a_to_b = CreditBlobRoute::new(
+        CreditAccount::new(journal_a.clone(), kp(&keys_a)).unwrap(),
+        pk_b.clone(),
+        Arc::new(svc_a.transport_to(peer_b)),
+        1,
+        Arc::new(MemoryStore::new()),
+    )
+    .unwrap();
+
+    // 1) B downloads A's hybrid torrent purely by `info_hash_v2` on peer credit (0 Cashu mint!)
+    let cs_b = CreditReadStore {
+        cache: Arc::new(MemoryStore::new()),
+        route: route_b_to_a,
+    };
+    let meta_a = fetch_verified_v2_info(&cs_b, v2_a)
+        .await
+        .unwrap()
+        .expect("v2 meta A");
+    let got_a = read_v2_file_range(
+        &cs_b,
+        meta_a.files[0].pieces_root.unwrap(),
+        meta_a.files[0].length,
+        0,
+        meta_a.files[0].length - 1,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(got_a, bytes_a);
+
+    // 2) A downloads B's hybrid torrent purely by `info_hash_v2` on peer credit!
+    let cs_a = CreditReadStore {
+        cache: Arc::new(MemoryStore::new()),
+        route: route_a_to_b,
+    };
+    let meta_b = fetch_verified_v2_info(&cs_a, v2_b)
+        .await
+        .unwrap()
+        .expect("v2 meta B");
+    let got_b = read_v2_file_range(
+        &cs_a,
+        meta_b.files[0].pieces_root.unwrap(),
+        meta_b.files[0].length,
+        0,
+        meta_b.files[0].length - 1,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(got_b, bytes_b);
+
+    // 3) Reciprocal netting zeroes opposite claims across both journals!
+    {
+        let mut ja = journal_a.lock().unwrap();
+        let mut jb = journal_b.lock().unwrap();
+        let claims_a: u64 = ja.book().available_claims().map(|(_, s)| s).sum();
+        let claims_b: u64 = jb.book().available_claims().map(|(_, s)| s).sum();
+        assert!(claims_a >= 5 && claims_a == claims_b);
+
+        let ka = kp(&keys_a);
+        let kb = kp(&keys_b);
+        let mut ca = Controller::new(&mut ja, &ka).unwrap();
+        let mut cb = Controller::new(&mut jb, &kb).unwrap();
+        let (left, right, right_id) = if pk_a < pk_b {
+            (&mut ca, &mut cb, pk_b.as_str())
+        } else {
+            (&mut cb, &mut ca, pk_a.as_str())
+        };
+        while let Some(proposal) = left.propose_netting(right_id).unwrap() {
+            let ack = right.accept_netting(&proposal).unwrap();
+            left.finish_netting(&ack).unwrap();
+        }
+        assert_eq!(ja.book().available_claims().count(), 0);
+        assert_eq!(jb.book().available_claims().count(), 0);
+    }
+
+    svc_a.shutdown().await.unwrap();
+    svc_b.shutdown().await.unwrap();
+    fips_a.shutdown().await;
+    fips_b.shutdown().await;
+}
