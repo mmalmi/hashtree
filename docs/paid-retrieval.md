@@ -80,9 +80,10 @@ within the remaining hop budget (`l - 1`) after verifying the buyer has
 sufficient balance or credit line, verifying `SHA256(bytes) == h`, caching the
 verified blob locally, and charging its own tariff (or upstream cost plus
 relay margin). Neighbor root-hash Bloom filter steering (`hashtree.bloom/1`,
-FIPS port 39022) lets peers exchange split-horizon 4 KiB Bloom filters of
-seeded root hashes so cold multihop lookups steer toward seedboxes privately
-without publishing seeder inventories to public relays.
+FIPS port 39022) lets peers exchange split-horizon 16 KiB attenuated per-hop
+Bloom layers (`HTB2`, layers `0..=3`, fill-capped at 45%) of seeded root hashes
+so cold multihop lookups steer down exact hop gradients toward seedboxes
+privately without publishing seeder inventories to public relays.
 
 `none {h}` means only that this provider has no data for the hash (it becomes
 `BlobReply::NoResult`). `err {r, d, i?}` reports `bad`, `mint`, `method`,

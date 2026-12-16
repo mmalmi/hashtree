@@ -42,12 +42,10 @@ impl DaemonRootBloomService {
         let handler_table = Arc::clone(&table);
         let handler = Arc::new(move |peer: hashtree_fips_transport::PeerIdentity, req: &[u8]| {
             let peer_npub = peer.npub();
-            if let Ok((filter, depth)) = RootBloomFilter::decode(req) {
-                handler_table.update_neighbor(peer_npub.clone(), filter, depth);
+            if let Ok(layers) = RootBloomFilter::decode_layers(req) {
+                handler_table.update_neighbor_layers(peer_npub.clone(), layers);
             }
-            let (reply_filter, reply_depth) =
-                handler_table.advertised_for(Some(&peer_npub), DEFAULT_MAX_MERGE_HOPS);
-            reply_filter.encode(reply_depth)
+            handler_table.encode_advertised_for(Some(&peer_npub), DEFAULT_MAX_MERGE_HOPS)
         });
         let service = FipsPaidBlobService::raw_service(
             Arc::clone(&endpoint),
@@ -137,14 +135,13 @@ async fn sync_connected_peers(
         .filter(|p| p.connected && p.npub != own)
         .take(MAX_PEERS_PER_SYNC_ROUND)
     {
-        let (adv, depth) = table.advertised_for(Some(&peer.npub), DEFAULT_MAX_MERGE_HOPS);
-        let wire = adv.encode(depth);
+        let wire = table.encode_advertised_for(Some(&peer.npub), DEFAULT_MAX_MERGE_HOPS);
         let transport = factory.transport_to(peer.identity);
         if let Ok(Ok(reply)) =
             tokio::time::timeout(BLOOM_EXCHANGE_TIMEOUT, transport.exchange(wire)).await
         {
-            if let Ok((remote_filter, remote_depth)) = RootBloomFilter::decode(&reply) {
-                table.update_neighbor(peer.npub, remote_filter, remote_depth);
+            if let Ok(remote_layers) = RootBloomFilter::decode_layers(&reply) {
+                table.update_neighbor_layers(peer.npub, remote_layers);
             }
         }
     }

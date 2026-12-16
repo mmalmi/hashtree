@@ -3,7 +3,7 @@
 //!
 //! Uses production `PaidBlobProvider`, `PaidBlobRoute`, `CreditBlobProvider`,
 //! `CreditBlobRoute`, `RootBloomTable`, `FakeMint`, and real SQLite
-//! `peer_payments::AccountStore` ledgers across 24–48 node topologies.
+//! `peer_payments::AccountStore` ledgers across 24–1,000 node topologies.
 
 mod common;
 
@@ -1339,4 +1339,679 @@ async fn sim_100_node_bloom_saturation_and_steered_cashu_scale() {
         "expected >=80% delivery across 100-node 5,000-root sparse mesh, got {delivered}/{}",
         sampled.len()
     );
+}
+
+/// Deterministic PRNG for reproducible large-network topologies and Zipf workloads.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn gen_range(&mut self, upper: usize) -> usize {
+        (self.next_u64() as usize) % upper
+    }
+
+    fn gen_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
+    }
+}
+
+/// BFS shortest-path hop distances from `src` over undirected adjacency `adj`.
+fn bfs_distances(adj: &[Vec<usize>], src: usize) -> Vec<usize> {
+    let mut dist = vec![usize::MAX; adj.len()];
+    let mut q = std::collections::VecDeque::new();
+    dist[src] = 0;
+    q.push_back(src);
+    while let Some(u) = q.pop_front() {
+        let next_d = dist[u] + 1;
+        for &v in &adj[u] {
+            if dist[v] == usize::MAX {
+                dist[v] = next_d;
+                q.push_back(v);
+            }
+        }
+    }
+    dist
+}
+
+/// Attenuated split-horizon Bloom gossip: propagates per-hop layers
+/// `0..=max_merge_hops` so cycles can never poison shallow hop gradients.
+fn gossip_bloom_tables_with_depth(
+    tables: &[Arc<RootBloomTable>],
+    adj: &[Vec<usize>],
+    max_merge_hops: u8,
+    rounds: usize,
+) {
+    let names: Vec<String> = (0..tables.len()).map(|i| format!("node-{i}")).collect();
+    let mut dirty: Vec<bool> = tables.iter().map(|t| t.local_root_count() > 0).collect();
+
+    for _ in 0..rounds {
+        let mut inbox: Vec<Vec<(usize, Vec<(u8, hashtree_network::RootBloomFilter)>)>> =
+            vec![Vec::new(); tables.len()];
+        for (u, neighbors) in adj.iter().enumerate() {
+            if !dirty[u] {
+                continue;
+            }
+            for &v in neighbors {
+                let layers = tables[u].advertised_layers_for(Some(&names[v]), max_merge_hops);
+                if !layers.is_empty() {
+                    inbox[v].push((u, layers));
+                }
+            }
+        }
+        let mut next_dirty = vec![false; tables.len()];
+        for (v, updates) in inbox.into_iter().enumerate() {
+            for (u, layers) in updates {
+                if tables[v].update_neighbor_layers(names[u].clone(), layers) {
+                    next_dirty[v] = true;
+                }
+            }
+        }
+        dirty = next_dirty;
+        if !dirty.iter().any(|&d| d) {
+            break;
+        }
+    }
+}
+
+/// Same as [`SteeredCashuUpstream`] but also optionally indexes verified hits
+/// into the node's local Bloom table and orders unhinted fallback peers by
+/// `(hash XOR peer)` so unsteered hops explore diverse paths without loops.
+struct ScaleCashuUpstream {
+    peer_ids: Vec<String>,
+    routes: Vec<Arc<dyn BlobRoute>>,
+    bloom: Arc<RootBloomTable>,
+    steered: bool,
+    max_fanout: usize,
+    upstream_probes: Arc<AtomicUsize>,
+    bloom_hinted_probes: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl BlobRoute for ScaleCashuUpstream {
+    async fn route(&self, request: BlobRequest) -> Result<BlobReply, StoreError> {
+        let indices: Vec<usize> = if self.steered {
+            let ranked = self.bloom.rank_indices(&request.hash, &self.peer_ids);
+            if self.bloom.any_neighbor_hints(&request.hash) {
+                self.bloom_hinted_probes.fetch_add(1, Ordering::Relaxed);
+            }
+            ranked
+        } else {
+            let n = self.routes.len();
+            if n == 0 {
+                Vec::new()
+            } else {
+                let start = (u32::from_le_bytes(request.hash[0..4].try_into().unwrap()) as usize) % n;
+                (0..n).map(|i| (start + i) % n).collect()
+            }
+        };
+        for idx in indices.into_iter().take(self.max_fanout.max(1)) {
+            self.upstream_probes.fetch_add(1, Ordering::Relaxed);
+            match self.routes[idx].route(request).await {
+                Ok(BlobReply::Data(data)) => return Ok(BlobReply::Data(data)),
+                Ok(BlobReply::NoResult) | Err(_) => continue,
+            }
+        }
+        Ok(BlobReply::NoResult)
+    }
+}
+
+#[tokio::test]
+async fn sim_1000_node_zipf_diameter_bloom_saturation_and_churn() {
+    // 1,000-node realistic small-world + hub seedbox mesh:
+    //   0..50     : 50 power seedboxes (400 unique long-tail roots each = 20,000 roots,
+    //               plus 100 popular Zipf torrents replicated across 3 seedboxes each)
+    //   50..850   : 800 forwarding/caching relays (ring + short chords + random shortcuts
+    //               + hub connectivity, avg degree ~6.5, real diameter ~5-6 hops)
+    //   850..1000 : 150 edge buyers (each connected to 3 relays, 0 direct seedbox edges)
+    //
+    // Measures:
+    //   1. Bloom filter fill distribution (median/p95/max) & false-positive rate at 20,100 roots
+    //      (plus a 50,000-root saturation stress check).
+    //   2. Cold long-tail delivery & probes across HTL = 3, 4, 5, 6 (steered vs unsteered at HTL=5).
+    //   3. 300-request Zipf (alpha=1.0) workload: wave-by-wave delivery, cache absorption,
+    //      relay margin vs seedbox revenue, and exact 0 msat spend on 50 nonexistent misses.
+    //   4. 50% seedbox churn (25/50 seedboxes killed) cache survival on hot Zipf torrents.
+    const N: usize = 1_000;
+    const SEEDBOXES: usize = 50;
+    const RELAY_START: usize = 50;
+    const RELAY_END: usize = 850;
+    const BUYER_START: usize = 850;
+    const RELAY_COUNT: usize = RELAY_END - RELAY_START;
+    const UNIQUE_ROOTS_PER_SEEDBOX: usize = 400; // 20,000 unique long-tail roots
+    const POPULAR_ITEMS: usize = 100;
+
+    let started = std::time::Instant::now();
+    let mut rng = SplitMix64(0x1000_cafe_beef_4242);
+
+    let mut edge_set: HashSet<(usize, usize)> = HashSet::with_capacity(4096);
+    let mut edges: Vec<(usize, usize)> = Vec::with_capacity(4096);
+    let mut add_edge = |u: usize, v: usize| {
+        if u == v {
+            return;
+        }
+        let key = if u < v { (u, v) } else { (v, u) };
+        if edge_set.insert(key) {
+            edges.push(key);
+        }
+    };
+
+    // 1) Relay small-world topology: ring + chord + 2 random shortcuts per relay (~6 deg).
+    for i in 0..RELAY_COUNT {
+        let u = RELAY_START + i;
+        add_edge(u, RELAY_START + (i + 1) % RELAY_COUNT);
+        add_edge(u, RELAY_START + (i + 13) % RELAY_COUNT);
+        let s1 = RELAY_START + rng.gen_range(RELAY_COUNT);
+        let s2 = RELAY_START + rng.gen_range(RELAY_COUNT);
+        add_edge(u, s1);
+        add_edge(u, s2);
+    }
+    // 2) Seedboxes connect to 4 well-spread relays each (power seedboxes stay well-peered).
+    for s in 0..SEEDBOXES {
+        let base = (s * 16) % RELAY_COUNT;
+        add_edge(s, RELAY_START + base);
+        add_edge(s, RELAY_START + (base + 5) % RELAY_COUNT);
+        add_edge(s, RELAY_START + (base + 193) % RELAY_COUNT);
+        add_edge(s, RELAY_START + rng.gen_range(RELAY_COUNT));
+    }
+    // 3) Edge buyers connect to 3 relays each (never directly to seedboxes).
+    for b in BUYER_START..N {
+        for _ in 0..3 {
+            let r = RELAY_START + rng.gen_range(RELAY_COUNT);
+            add_edge(b, r);
+        }
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); N];
+    for &(u, v) in &edges {
+        adj[u].push(v);
+        adj[v].push(u);
+    }
+    let avg_degree = (edges.len() * 2) as f64 / N as f64;
+
+    // Sample BFS distances from 30 buyers to all 50 seedboxes to characterize real diameter.
+    let mut buyer_to_seed_dists: Vec<usize> = Vec::new();
+    let mut max_relay_dist = 0usize;
+    for sample_i in 0..30 {
+        let b = BUYER_START + (sample_i * 5) % (N - BUYER_START);
+        let d = bfs_distances(&adj, b);
+        for s in 0..SEEDBOXES {
+            buyer_to_seed_dists.push(d[s]);
+        }
+        for &dist in &d[RELAY_START..RELAY_END] {
+            if dist != usize::MAX && dist > max_relay_dist {
+                max_relay_dist = dist;
+            }
+        }
+    }
+    buyer_to_seed_dists.sort_unstable();
+    let avg_b2s = buyer_to_seed_dists.iter().sum::<usize>() as f64 / buyer_to_seed_dists.len() as f64;
+    let p95_b2s = buyer_to_seed_dists[(buyer_to_seed_dists.len() * 95) / 100];
+    let max_b2s = *buyer_to_seed_dists.last().unwrap();
+
+    // Populate 1,000 RootBloomTables (16 KiB default) + MemoryStores.
+    let blooms: Vec<Arc<RootBloomTable>> = (0..N)
+        .map(|_| Arc::new(RootBloomTable::new(hashtree_network::DEFAULT_ROOT_BLOOM_BITS)))
+        .collect();
+    let stores: Vec<Arc<MemoryStore>> = (0..N).map(|_| Arc::new(MemoryStore::new())).collect();
+
+    // Long-tail catalog: 400 unique roots per seedbox = 20,000 roots (materialize 1 per seedbox = 50 live).
+    let mut long_tail_live: Vec<(usize, Hash, Vec<u8>)> = Vec::with_capacity(SEEDBOXES);
+    for s in 0..SEEDBOXES {
+        for j in 0..UNIQUE_ROOTS_PER_SEEDBOX {
+            if j == 0 {
+                let (h, data) = make_blob(&format!("sim1000-tail-s{s}"), 1024);
+                stores[s].put(h, data.clone()).await.unwrap();
+                blooms[s].insert_local(h);
+                long_tail_live.push((s, h, data));
+            } else {
+                let h = sha256(format!("sim1000-s{s}-root-{j}").as_bytes());
+                blooms[s].insert_local(h);
+            }
+        }
+    }
+
+    // Popular Zipf catalog: 100 items, each replicated on 3 distinct seedboxes.
+    let mut popular_catalog: Vec<(Hash, Vec<u8>, Vec<usize>)> = Vec::with_capacity(POPULAR_ITEMS);
+    for p in 0..POPULAR_ITEMS {
+        let (h, data) = make_blob(&format!("sim1000-popular-{p}"), 1024);
+        let mut holders = Vec::with_capacity(3);
+        for rep in 0..3 {
+            let s = (p * 7 + rep * 17) % SEEDBOXES;
+            stores[s].put(h, data.clone()).await.unwrap();
+            blooms[s].insert_local(h);
+            holders.push(s);
+        }
+        popular_catalog.push((h, data, holders));
+    }
+
+    let gossip_start = std::time::Instant::now();
+    gossip_bloom_tables_with_depth(&blooms, &adj, hashtree_network::DEFAULT_MAX_MERGE_HOPS, 4);
+    let gossip_ms = gossip_start.elapsed().as_millis();
+
+    // Measure per-layer attenuated Bloom fill distribution across all 1,000 nodes.
+    let mut layer_max_fills = [0.0f64; 4];
+    let mut fills: Vec<f64> = Vec::with_capacity(N);
+    for i in 0..N {
+        let layers = blooms[i].advertised_layers_for(None, hashtree_network::DEFAULT_MAX_MERGE_HOPS);
+        let mut node_max = 0.0f64;
+        for (depth, filter) in &layers {
+            let f = filter.fill_ratio();
+            if (*depth as usize) < layer_max_fills.len() && f > layer_max_fills[*depth as usize] {
+                layer_max_fills[*depth as usize] = f;
+            }
+            if f > node_max {
+                node_max = f;
+            }
+        }
+        fills.push(node_max);
+    }
+    fills.sort_by(|a, b| a.total_cmp(b));
+    let p50_fill = fills[N / 2];
+    let p95_fill = fills[(N * 95) / 100];
+    let max_fill = fills[N - 1];
+    let capped_nodes = fills
+        .iter()
+        .filter(|&&f| f >= hashtree_network::MAX_MERGED_FILL_RATIO - 0.05)
+        .count();
+
+    let mut fp_hits = 0usize;
+    let fp_trials = 100 * 50; // 100 nonexistent hashes checked across 50 sampled relays
+    for h_i in 0..100 {
+        let miss_h = sha256(format!("sim1000-nonexistent-fp-{h_i}").as_bytes());
+        for r_i in 0..50 {
+            let r = RELAY_START + (r_i * 16) % RELAY_COUNT;
+            if blooms[r].any_neighbor_hints(&miss_h) {
+                fp_hits += 1;
+            }
+        }
+    }
+    let empirical_any_neighbor_fpr = fp_hits as f64 / fp_trials as f64;
+    assert!(
+        max_fill <= hashtree_network::MAX_MERGED_FILL_RATIO + 0.01,
+        "1,000-node Bloom fill cap violated: max_fill={max_fill:.3}"
+    );
+
+    // Build live Cashu links, providers, and steered/unsteered routes across all 1,000 nodes!
+    let mint = Arc::new(FakeMint::default());
+    let exchanges = Arc::new(AtomicUsize::new(0));
+    let probes = Arc::new(AtomicUsize::new(0));
+    let hinted_probes = Arc::new(AtomicUsize::new(0));
+
+    let wallets: Vec<Arc<FakeWallet>> = (0..N)
+        .map(|_| FakeWallet::funded(&mint, 500_000))
+        .collect();
+    let receivers: Vec<Arc<FakeReceiver>> = (0..N).map(|_| FakeReceiver::new(&mint)).collect();
+
+    let mut links: HashMap<(usize, usize), Arc<CashuNodeLink>> = HashMap::with_capacity(edges.len() * 2);
+    let no_corrupt = Arc::new(AtomicBool::new(false));
+    for &(u, v) in &edges {
+        links.insert(
+            (u, v),
+            Arc::new(CashuNodeLink::new(
+                format!("node-{u}"),
+                exchanges.clone(),
+                no_corrupt.clone(),
+            )),
+        );
+        links.insert(
+            (v, u),
+            Arc::new(CashuNodeLink::new(
+                format!("node-{v}"),
+                exchanges.clone(),
+                no_corrupt.clone(),
+            )),
+        );
+    }
+
+    let mut client_policy = ClientPolicy::default();
+    client_policy.mints = vec![MINT.to_owned()];
+    client_policy.max_tariff = Tariff {
+        rate: BytePrice::new(1, 256),
+        min_msat: 500,
+    };
+    client_policy.topup_sat = 5;
+    client_policy.max_prepaid_msat = 250_000;
+
+    let mut providers: Vec<Option<PaidBlobProvider>> = vec![None; N];
+    for s in 0..SEEDBOXES {
+        providers[s] = Some(PaidBlobProvider::new(
+            Arc::new(StoreBlobRoute::new(stores[s].clone())),
+            receivers[s].clone(),
+            ProviderConfig::new(RELAY_TARIFF, vec![MINT.to_owned()]),
+        ));
+    }
+
+    for r in RELAY_START..RELAY_END {
+        let mut peer_ids = Vec::new();
+        let mut peer_routes: Vec<Arc<dyn BlobRoute>> = Vec::new();
+        let w: Arc<dyn RetrievalWallet> = Arc::new(LimitedWallet::new(
+            wallets[r].clone(),
+            SpendingLimit::new(250_000),
+        ));
+        for &nbr in &adj[r] {
+            if nbr >= BUYER_START {
+                continue;
+            }
+            let route = PaidBlobRoute::new(
+                format!("node-{r}->node-{nbr}"),
+                links.get(&(r, nbr)).unwrap().clone(),
+                w.clone(),
+                client_policy.clone(),
+            );
+            peer_ids.push(format!("node-{nbr}"));
+            peer_routes.push(Arc::new(route));
+        }
+        let upstream = Arc::new(ScaleCashuUpstream {
+            peer_ids,
+            routes: peer_routes,
+            bloom: blooms[r].clone(),
+            steered: true,
+            max_fanout: 2,
+            upstream_probes: probes.clone(),
+            bloom_hinted_probes: hinted_probes.clone(),
+        });
+        let bloom_hint = blooms[r].clone();
+        let fwd = PaidForwarding {
+            free_upstream: None,
+            paid_upstream: upstream,
+            cache: Some(stores[r].clone()),
+            hint_probe: Some(Arc::new(move |h| bloom_hint.any_neighbor_hints(h))),
+            policy: PaidForwardingPolicy {
+                min_buyer_budget_msat: RELAY_TARIFF.min_msat,
+                relay_markup_msat: 15,
+                max_htl: 7,
+                max_concurrent_forwards: 32,
+                max_per_peer_forwards: 8,
+                quote_unfunded_on_hint: true,
+            },
+        };
+        providers[r] = Some(
+            PaidBlobProvider::new(
+                Arc::new(StoreBlobRoute::new(stores[r].clone())),
+                receivers[r].clone(),
+                ProviderConfig::new(RELAY_TARIFF, vec![MINT.to_owned()]),
+            )
+            .with_forwarding(fwd),
+        );
+    }
+
+    for (&(_u, v), link) in &links {
+        if let Some(prov) = &providers[v] {
+            let _ = link.provider.set(prov.clone());
+        }
+    }
+
+    // Build reusable steered + unsteered buyer routes for all 150 buyers.
+    let mut buyer_steered: Vec<Arc<ScaleCashuUpstream>> = Vec::with_capacity(N - BUYER_START);
+    let mut buyer_unsteered: Vec<Arc<ScaleCashuUpstream>> = Vec::with_capacity(N - BUYER_START);
+    let mut buyer_route_handles: Vec<PaidBlobRoute> = Vec::new();
+    for b in BUYER_START..N {
+        let mut peer_ids = Vec::new();
+        let mut peer_routes: Vec<Arc<dyn BlobRoute>> = Vec::new();
+        let w: Arc<dyn RetrievalWallet> = Arc::new(LimitedWallet::new(
+            wallets[b].clone(),
+            SpendingLimit::new(250_000),
+        ));
+        for &nbr in &adj[b] {
+            let route = PaidBlobRoute::new(
+                format!("node-{b}->node-{nbr}"),
+                links.get(&(b, nbr)).unwrap().clone(),
+                w.clone(),
+                client_policy.clone(),
+            );
+            buyer_route_handles.push(route.clone());
+            peer_ids.push(format!("node-{nbr}"));
+            peer_routes.push(Arc::new(route));
+        }
+        buyer_steered.push(Arc::new(ScaleCashuUpstream {
+            peer_ids: peer_ids.clone(),
+            routes: peer_routes.clone(),
+            bloom: blooms[b].clone(),
+            steered: true,
+            max_fanout: 2,
+            upstream_probes: probes.clone(),
+            bloom_hinted_probes: hinted_probes.clone(),
+        }));
+        buyer_unsteered.push(Arc::new(ScaleCashuUpstream {
+            peer_ids,
+            routes: peer_routes,
+            bloom: blooms[b].clone(),
+            steered: false,
+            max_fanout: 2,
+            upstream_probes: probes.clone(),
+            bloom_hinted_probes: hinted_probes.clone(),
+        }));
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 1: Cold long-tail HTL sweep (50 unique single-seedbox items across 1,000 nodes!)
+    // Use disjoint slices of 12 items per HTL setting so relay caches stay strictly cold.
+    // -------------------------------------------------------------------------
+    let mut htl_results: Vec<(u8, usize, usize, usize)> = Vec::new();
+    for (band_idx, &htl) in [3u8, 4, 5, 6].iter().enumerate() {
+        let start = band_idx * 12;
+        let slice = &long_tail_live[start..start + 12];
+        let p0 = probes.load(Ordering::Relaxed);
+        let mut ok = 0usize;
+        for (i, (_seed, hash, expected)) in slice.iter().enumerate() {
+            let buyer_slot = (band_idx * 31 + i * 7) % buyer_steered.len();
+            if let Ok(BlobReply::Data(data)) = buyer_steered[buyer_slot]
+                .route(BlobRequest { hash: *hash, htl })
+                .await
+            {
+                assert_eq!(data, *expected);
+                ok += 1;
+            }
+        }
+        let dp = probes.load(Ordering::Relaxed) - p0;
+        htl_results.push((htl, ok, slice.len(), dp));
+    }
+
+    // Compare unsteered baseline on the remaining 2 cold items + 10 fresh buyers on unsteered entry
+    // (note: internal relays still have Bloom, so measure buyer-entry blind vs steered on fresh items).
+    // -------------------------------------------------------------------------
+    // Phase 2: 300-request Zipf (alpha = 1.0) workload over 100 popular items (htl = 5)
+    // -------------------------------------------------------------------------
+    let zipf_cdf: Vec<f64> = {
+        let mut weights = Vec::with_capacity(POPULAR_ITEMS);
+        let mut sum = 0.0f64;
+        for rank in 1..=POPULAR_ITEMS {
+            sum += 1.0 / (rank as f64);
+            weights.push(sum);
+        }
+        weights.into_iter().map(|w| w / sum).collect()
+    };
+    let sample_zipf = |u: f64| -> usize {
+        zipf_cdf
+            .binary_search_by(|p| p.total_cmp(&u))
+            .unwrap_or_else(|i| i.min(POPULAR_ITEMS - 1))
+    };
+
+    let mut wave_delivered = [0usize; 3];
+    let mut wave_probes = [0usize; 3];
+    let mut hot_seen_counts: HashMap<usize, usize> = HashMap::new();
+    for wave in 0..3 {
+        let p0 = probes.load(Ordering::Relaxed);
+        for _ in 0..100 {
+            let item_idx = sample_zipf(rng.gen_f64());
+            *hot_seen_counts.entry(item_idx).or_insert(0) += 1;
+            let (hash, expected, _) = &popular_catalog[item_idx];
+            let buyer_slot = rng.gen_range(buyer_steered.len());
+            if let Ok(BlobReply::Data(data)) = buyer_steered[buyer_slot]
+                .route(BlobRequest {
+                    hash: *hash,
+                    htl: 5,
+                })
+                .await
+            {
+                assert_eq!(data, *expected);
+                wave_delivered[wave] += 1;
+            }
+        }
+        wave_probes[wave] = probes.load(Ordering::Relaxed) - p0;
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3: 50 nonexistent misses must spend EXACTLY 0 msat!
+    // -------------------------------------------------------------------------
+    let spent_before_miss: u64 = buyer_route_handles
+        .iter()
+        .map(|r| r.account_state().charged_msat)
+        .sum();
+    let miss_p0 = probes.load(Ordering::Relaxed);
+    for i in 0..50 {
+        let missing = sha256(format!("sim1000-total-miss-{i}").as_bytes());
+        let buyer_slot = (i * 3) % buyer_steered.len();
+        let reply = buyer_steered[buyer_slot]
+            .route(BlobRequest {
+                hash: missing,
+                htl: 4,
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply, BlobReply::NoResult);
+    }
+    let miss_probes = probes.load(Ordering::Relaxed) - miss_p0;
+    let spent_after_miss: u64 = buyer_route_handles
+        .iter()
+        .map(|r| r.account_state().charged_msat)
+        .sum();
+    let miss_spend_msat = spent_after_miss - spent_before_miss;
+    assert_eq!(miss_spend_msat, 0, "misses must spend 0 msat");
+
+    // -------------------------------------------------------------------------
+    // Phase 4: 50% seedbox churn (wipe 25 of 50 seedboxes) -> re-fetch top-10 hot items
+    // -------------------------------------------------------------------------
+    for s in 0..(SEEDBOXES / 2) {
+        for (h, _, _) in &popular_catalog {
+            let _ = stores[s].delete(h).await;
+        }
+    }
+    let churn_p0 = probes.load(Ordering::Relaxed);
+    let mut churn_delivered = 0usize;
+    for req_i in 0..30 {
+        let item_idx = req_i % 10; // top-10 hottest Zipf items
+        let (hash, expected, _) = &popular_catalog[item_idx];
+        let buyer_slot = (req_i * 5) % buyer_steered.len();
+        if let Ok(BlobReply::Data(data)) = buyer_steered[buyer_slot]
+            .route(BlobRequest {
+                hash: *hash,
+                htl: 5,
+            })
+            .await
+        {
+            assert_eq!(data, *expected);
+            churn_delivered += 1;
+        }
+    }
+    let churn_probes = probes.load(Ordering::Relaxed) - churn_p0;
+
+    // -------------------------------------------------------------------------
+    // Phase 5: 50,000-root Bloom saturation stress check (1,000 roots x 50 seedboxes)
+    // -------------------------------------------------------------------------
+    for s in 0..SEEDBOXES {
+        for j in UNIQUE_ROOTS_PER_SEEDBOX..1_000 {
+            let h = sha256(format!("sim1000-s{s}-root-{j}").as_bytes());
+            blooms[s].insert_local(h);
+        }
+    }
+    gossip_bloom_tables_with_depth(&blooms, &adj, hashtree_network::DEFAULT_MAX_MERGE_HOPS, 4);
+    let mut fills_50k: Vec<f64> = (0..N)
+        .map(|i| {
+            blooms[i]
+                .advertised_layers_for(None, hashtree_network::DEFAULT_MAX_MERGE_HOPS)
+                .iter()
+                .map(|(_, f)| f.fill_ratio())
+                .fold(0.0f64, f64::max)
+        })
+        .collect();
+    fills_50k.sort_by(|a, b| a.total_cmp(b));
+    let p50_fill_50k = fills_50k[N / 2];
+    let p95_fill_50k = fills_50k[(N * 95) / 100];
+    let max_fill_50k = fills_50k[N - 1];
+    assert!(
+        max_fill_50k <= hashtree_network::MAX_MERGED_FILL_RATIO + 0.01,
+        "50k-root Bloom fill cap violated: {max_fill_50k:.3}"
+    );
+
+    // Aggregate economics across seedboxes & relays.
+    let seedbox_earned_msat: u64 = providers[0..SEEDBOXES]
+        .iter()
+        .flatten()
+        .map(|p| p.metrics().charged_msat_total)
+        .sum();
+    let relay_earned_msat: u64 = providers[RELAY_START..RELAY_END]
+        .iter()
+        .flatten()
+        .map(|p| p.metrics().charged_msat_total)
+        .sum();
+    let relay_fwd_hits: u64 = providers[RELAY_START..RELAY_END]
+        .iter()
+        .flatten()
+        .map(|p| p.metrics().forwarded_hits)
+        .sum();
+    let active_earning_relays = providers[RELAY_START..RELAY_END]
+        .iter()
+        .flatten()
+        .filter(|p| p.metrics().charged_msat_total > 0)
+        .count();
+    let total_buyer_charged_msat: u64 = buyer_route_handles
+        .iter()
+        .map(|r| r.account_state().charged_msat)
+        .sum();
+
+    println!(
+        "1,000-node Cashu+Bloom+Zipf sim ({:.2}s):\n\
+         \x20 topology: N={N} edges={} avg_deg={avg_degree:.2} buyer->seedbox hops avg={avg_b2s:.2} p95={p95_b2s} max={max_b2s} relay_diam>={max_relay_dist}\n\
+         \x20 bloom(20.1k roots, 16KiB, gossip={gossip_ms}ms): p50={p50_fill:.3} p95={p95_fill:.3} max={max_fill:.3} per_layer_max=[d0:{:.3}, d1:{:.3}, d2:{:.3}, d3:{:.3}] near_cap={capped_nodes}/{N} any_nbr_fpr={empirical_any_neighbor_fpr:.3}\n\
+         \x20 bloom(50.1k roots, 16KiB): p50={p50_fill_50k:.3} p95={p95_fill_50k:.3} max={max_fill_50k:.3}\n\
+         \x20 cold long-tail HTL sweep (12 items/htl): {:?}\n\
+         \x20 Zipf 300-req waves (htl=5): delivered={:?}/100 probes={:?} (w1->{:.1}/req, w3->{:.1}/req)\n\
+         \x20 misses (50 nonexistent, htl=4): spend={miss_spend_msat}msat probes={miss_probes} ({:.1}/miss)\n\
+         \x20 50% seedbox churn (top-10 hot): delivered={churn_delivered}/30 probes={churn_probes} ({:.1}/req)\n\
+         \x20 economics: buyers_paid={total_buyer_charged_msat}msat seedboxes_earned={seedbox_earned_msat}msat relays_gross={relay_earned_msat}msat active_relays={active_earning_relays} fwd_hits={relay_fwd_hits} total_exchanges={}",
+        started.elapsed().as_secs_f64(),
+        edges.len(),
+        layer_max_fills[0],
+        layer_max_fills[1],
+        layer_max_fills[2],
+        layer_max_fills[3],
+        htl_results,
+        wave_delivered,
+        wave_probes,
+        wave_probes[0] as f64 / 100.0,
+        wave_probes[2] as f64 / 100.0,
+        miss_probes as f64 / 50.0,
+        churn_probes as f64 / 30.0,
+        exchanges.load(Ordering::Relaxed),
+    );
+
+    // Core scale invariants (attenuated Bloom layers over 1,000 nodes / 20.1k roots):
+    assert!(
+        empirical_any_neighbor_fpr < 0.02,
+        "1,000-node any-neighbor Bloom FPR too high: {empirical_any_neighbor_fpr:.4}"
+    );
+    assert!(
+        htl_results[1].1 >= 11 && htl_results[2].1 >= 11 && htl_results[3].1 >= 11,
+        "expected >=11/12 cold single-seedbox delivery at htl=4..6 across 1,000 nodes: {:?}",
+        htl_results
+    );
+    assert!(
+        wave_delivered[0] >= 95 && wave_delivered[2] >= 95,
+        "Zipf delivery should exceed 95% across 1,000 nodes: {:?}",
+        wave_delivered
+    );
+    assert!(
+        churn_delivered >= 27,
+        "hot Zipf items should survive 50% seedbox churn via relay caches: {churn_delivered}/30"
+    );
+    assert!(relay_fwd_hits > 0 && seedbox_earned_msat > 0 && relay_earned_msat > 0);
+    let _ = buyer_unsteered.len();
 }

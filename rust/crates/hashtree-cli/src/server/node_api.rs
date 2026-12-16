@@ -11,7 +11,7 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Json, Response},
-    routing::{delete, get, options, patch, post},
+    routing::{delete, get, patch, post},
     Router,
 };
 use serde::Deserialize;
