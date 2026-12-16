@@ -284,6 +284,9 @@ pub struct BlossomConfig {
     /// Discover read-only Blossom servers advertised by remote authors via BUD-03 (kind 10063).
     #[serde(default = "default_discover_author_servers")]
     pub discover_author_servers: bool,
+    /// Discover write-enabled Blossom servers from the local signer's own BUD-03 (kind 10063) list.
+    #[serde(default = "default_discover_own_servers")]
+    pub discover_own_servers: bool,
 }
 
 impl Default for BlossomConfig {
@@ -297,6 +300,7 @@ impl Default for BlossomConfig {
             upload_concurrency: default_upload_concurrency(),
             force_upload: false,
             discover_author_servers: default_discover_author_servers(),
+            discover_own_servers: default_discover_own_servers(),
         }
     }
 }
@@ -336,6 +340,10 @@ fn default_upload_concurrency() -> usize {
 }
 
 fn default_discover_author_servers() -> bool {
+    true
+}
+
+fn default_discover_own_servers() -> bool {
     true
 }
 
@@ -852,13 +860,16 @@ upload_concurrency = 24
         assert_eq!(config.blossom.upload_concurrency, 24);
         assert!(!config.blossom.read_servers.is_empty());
         assert!(config.blossom.discover_author_servers);
+        assert!(config.blossom.discover_own_servers);
 
         let disabled_toml = r#"
 [blossom]
 discover_author_servers = false
+discover_own_servers = false
 "#;
         let disabled: Config = toml::from_str(disabled_toml).unwrap();
         assert!(!disabled.blossom.discover_author_servers);
+        assert!(!disabled.blossom.discover_own_servers);
     }
 
     #[test]
@@ -890,6 +901,7 @@ discover_author_servers = false
             upload_concurrency: default_upload_concurrency(),
             force_upload: false,
             discover_author_servers: default_discover_author_servers(),
+            discover_own_servers: default_discover_own_servers(),
         };
 
         let mut expected_read = default_read_servers();

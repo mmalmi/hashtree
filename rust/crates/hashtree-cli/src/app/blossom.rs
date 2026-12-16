@@ -166,6 +166,16 @@ pub(crate) async fn publish_blossom_servers(
         );
     }
 
+    hashtree_cli::blossom_push::record_own_blossom_list_cache(
+        &pubkey_hex,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        &published.event_id.to_hex(),
+        &published.servers,
+    );
+
     println!(
         "Published BUD-03 (kind 10063) for {} (event {}, {} server(s), preserved {} existing):",
         author_display,

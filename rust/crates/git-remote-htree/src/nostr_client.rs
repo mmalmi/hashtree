@@ -436,7 +436,8 @@ struct ResolvedRoot {
 }
 use hashtree_config::Config;
 use hashtree_resolver::nostr::{
-    blossom_server_list_filter, merge_read_blossom_servers, select_latest_author_blossom_servers,
+    blossom_server_list_filter, merge_read_blossom_servers, merge_write_blossom_servers,
+    select_latest_author_blossom_servers,
 };
 
 /// Result of publishing to relays
@@ -537,6 +538,8 @@ pub struct NostrClient {
     local_daemon_only: bool,
     /// Discover read-only Blossom servers advertised by remote authors via BUD-03 (kind 10063).
     discover_author_servers: bool,
+    /// Discover write-enabled Blossom servers advertised by the local signer via BUD-03 (kind 10063).
+    discover_own_servers: bool,
     /// Allow loopback HTTP/HTTPS author Blossom URLs (local tests only).
     allow_loopback_author_blossom_servers: bool,
     /// Shared HTTP client for local daemon requests.
@@ -705,12 +708,46 @@ impl NostrClient {
             local_daemon_url,
             local_daemon_only,
             discover_author_servers: config.blossom.discover_author_servers,
-            allow_loopback_author_blossom_servers: false,
+            discover_own_servers: config.blossom.discover_own_servers,
+            allow_loopback_author_blossom_servers: std::env::var("HTREE_ALLOW_LOOPBACK_BLOSSOM_LIST")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")),
             daemon_http,
             root_lookup,
             #[cfg(test)]
             forced_fetch_refs_results: std::collections::VecDeque::new(),
         })
+    }
+
+    /// Resolve effective write servers for pushes: configured write servers merged with the
+    /// signing identity's own BUD-03 kind 10063 Blossom servers when enabled.
+    pub async fn resolve_write_servers_for_push(&self) -> Vec<String> {
+        let configured = self.blossom.write_servers().to_vec();
+        if !self.discover_own_servers || self.local_daemon_only || self.relays.is_empty() {
+            return configured;
+        }
+        let Some(keys) = self.keys.as_ref() else {
+            return configured;
+        };
+        let signer = keys.public_key();
+        let filter = blossom_server_list_filter(signer);
+        let events = match self
+            .root_lookup
+            .query_with_extra_filter(filter, None, &self.relays, Duration::from_secs(2))
+            .await
+        {
+            Ok((events, _)) => events,
+            Err(err) => {
+                debug!("Skipping own BUD-03 kind 10063 write-server lookup: {err}");
+                return configured;
+            }
+        };
+        let own_servers = select_latest_author_blossom_servers(
+            events.iter(),
+            &signer,
+            self.allow_loopback_author_blossom_servers,
+        );
+        merge_write_blossom_servers(&configured, &own_servers)
     }
 
     #[cfg(test)]

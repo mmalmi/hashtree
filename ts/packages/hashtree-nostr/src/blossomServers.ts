@@ -212,6 +212,30 @@ export function parseAuthorBlossomServerListEvent(
 }
 
 /**
+ * Select the newest NIP-01 replaceable BUD-03 kind 10063 event from an event set
+ * and return its sanitized Blossom server URLs.
+ */
+export function selectLatestBlossomServers(
+  events: Iterable<BlossomServerListEventLike | null | undefined>,
+  options: ParseAuthorBlossomEventOptions = {},
+): string[] {
+  let latest: { createdAt: number; id: string; urls: string[] } | null = null;
+  for (const event of events) {
+    if (!event || event.kind !== BLOSSOM_SERVER_LIST_KIND) continue;
+    if (options.expectedPubkey && event.pubkey !== options.expectedPubkey) continue;
+    if (!isNewerReplaceableEvent(event, latest)) continue;
+    const urls = parseAuthorBlossomServerListEvent(event, options);
+    if (urls === null) continue;
+    latest = {
+      createdAt: typeof event.created_at === 'number' && Number.isFinite(event.created_at) ? event.created_at : 0,
+      id: typeof event.id === 'string' ? event.id : '',
+      urls,
+    };
+  }
+  return latest ? latest.urls : [];
+}
+
+/**
  * Append read-only author Blossom servers after the viewer's configured servers without
  * mutating or overriding any server the viewer explicitly configured.
  */
@@ -236,6 +260,57 @@ export function mergeBlossomServersWithAuthorReadServers<T extends BlossomServer
       url: normalized,
       read: true,
       write: false,
+    } as T);
+  }
+
+  return merged;
+}
+
+export interface MergeOwnBlossomServersOptions {
+  /**
+   * When an own kind 10063 server already exists in configuredServers with `write: false`
+   * (e.g. a default read-only mirror like blossom.primal.net), promote it to `write: true`.
+   * Defaults to true.
+   */
+  promoteExistingToWrite?: boolean;
+}
+
+/**
+ * Merge locally configured Blossom servers with the signed-in user's own BUD-03 (kind 10063)
+ * servers so writes fan out to both local defaults and the user's published Blossom servers.
+ */
+export function mergeBlossomServersWithOwnServers<T extends BlossomServerConfigLike>(
+  configuredServers: readonly T[],
+  ownServerUrls: readonly string[],
+  options: MergeOwnBlossomServersOptions = {},
+): T[] {
+  const merged: T[] = configuredServers.map(server => ({ ...server }));
+  if (ownServerUrls.length === 0) return merged;
+
+  const promoteExistingToWrite = options.promoteExistingToWrite !== false;
+  const indexByNormalized = new Map<string, number>();
+  for (let i = 0; i < merged.length; i++) {
+    const normalized = normalizeServerUrl(merged[i].url);
+    if (normalized && !indexByNormalized.has(normalized)) {
+      indexByNormalized.set(normalized, i);
+    }
+  }
+
+  for (const rawUrl of ownServerUrls) {
+    const normalized = normalizeServerUrl(rawUrl);
+    if (!normalized) continue;
+    const existingIndex = indexByNormalized.get(normalized);
+    if (existingIndex !== undefined) {
+      if (promoteExistingToWrite && !merged[existingIndex].write) {
+        merged[existingIndex] = { ...merged[existingIndex], write: true };
+      }
+      continue;
+    }
+    indexByNormalized.set(normalized, merged.length);
+    merged.push({
+      url: normalized,
+      read: true,
+      write: true,
     } as T);
   }
 

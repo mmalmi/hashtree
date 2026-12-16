@@ -5,8 +5,10 @@ import {
   isNewerReplaceableEvent,
   mergeBlossomServersForPublish,
   mergeBlossomServersWithAuthorReadServers,
+  mergeBlossomServersWithOwnServers,
   parseAuthorBlossomServerListEvent,
   sanitizeAuthorBlossomServerUrl,
+  selectLatestBlossomServers,
 } from '../src/blossomServers.js';
 
 describe('BUD-03 author Blossom server list helpers', () => {
@@ -170,5 +172,65 @@ describe('BUD-03 author Blossom server list helpers', () => {
       ],
       content: '',
     });
+  });
+
+  it('selects latest replaceable kind 10063 event and merges own write servers', () => {
+    const pubkey = 'a'.repeat(64);
+    const selected = selectLatestBlossomServers(
+      [
+        {
+          kind: BLOSSOM_SERVER_LIST_KIND,
+          pubkey,
+          created_at: 100,
+          id: '1'.repeat(64),
+          tags: [['server', 'https://old.example.com']],
+        },
+        {
+          kind: BLOSSOM_SERVER_LIST_KIND,
+          pubkey: 'b'.repeat(64),
+          created_at: 300,
+          id: '3'.repeat(64),
+          tags: [['server', 'https://other.example.com']],
+        },
+        {
+          kind: BLOSSOM_SERVER_LIST_KIND,
+          pubkey,
+          created_at: 200,
+          id: '2'.repeat(64),
+          tags: [
+            ['server', 'https://blossom.primal.net/'],
+            ['server', 'https://my-blossom.example.com/'],
+            ['server', 'http://127.0.0.1:8080/'],
+          ],
+        },
+      ],
+      { expectedPubkey: pubkey },
+    );
+
+    expect(selected).toEqual([
+      'https://blossom.primal.net',
+      'https://my-blossom.example.com',
+    ]);
+
+    const configured = [
+      { url: 'https://cdn.iris.to', read: true, write: false },
+      { url: 'https://blossom.primal.net', read: true, write: false },
+      { url: 'https://upload.iris.to', read: false, write: true },
+    ];
+    expect(mergeBlossomServersWithOwnServers(configured, selected)).toEqual([
+      { url: 'https://cdn.iris.to', read: true, write: false },
+      { url: 'https://blossom.primal.net', read: true, write: true },
+      { url: 'https://upload.iris.to', read: false, write: true },
+      { url: 'https://my-blossom.example.com', read: true, write: true },
+    ]);
+
+    expect(
+      mergeBlossomServersWithOwnServers(configured, selected, { promoteExistingToWrite: false }),
+    ).toEqual([
+      { url: 'https://cdn.iris.to', read: true, write: false },
+      { url: 'https://blossom.primal.net', read: true, write: false },
+      { url: 'https://upload.iris.to', read: false, write: true },
+      { url: 'https://my-blossom.example.com', read: true, write: true },
+    ]);
   });
 });

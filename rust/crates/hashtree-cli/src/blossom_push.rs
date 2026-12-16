@@ -1,8 +1,10 @@
 use anyhow::{Context, Result};
 use futures::stream::{self, StreamExt};
 use hashtree_blossom::{BatchUploadItem, BlossomClient, BATCH_UPLOAD_MAX_BLOBS};
-use hashtree_core::{to_hex, Cid, HashTree, HashTreeConfig, HashTreeError, Link, TreeNode};
-use std::collections::HashSet;
+use hashtree_core::{from_hex, to_hex, Cid, HashTree, HashTreeConfig, HashTreeError, Link, TreeNode};
+use hashtree_resolver::nostr::merge_write_blossom_servers;
+use hashtree_resolver::RootResolver;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,6 +17,296 @@ const BLOSSOM_PUSH_BATCH_CONCURRENCY: usize = 4;
 const BLOSSOM_PUSH_SINGLE_CONCURRENCY: usize = 8;
 const BLOSSOM_PUSH_BATCH_TARGET_BYTES: usize = 8 * 1024 * 1024;
 const BLOSSOM_PUSH_PROGRESS_EVERY: usize = 512;
+const OWN_BLOSSOM_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+const OWN_BLOSSOM_STALE_REVALIDATE_TIMEOUT: Duration = Duration::from_millis(400);
+const OWN_BLOSSOM_CACHE_FRESH_SECS: u64 = 5 * 60;
+const OWN_BLOSSOM_CACHE_MAX_ENTRIES: usize = 64;
+const SECONDARY_SERVER_GRACE: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerPushSummary {
+    pub server: String,
+    pub uploaded: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct CachedBlossomListEntry {
+    created_at: u64,
+    event_id: String,
+    servers: Vec<String>,
+    checked_at: u64,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct BlossomListCache {
+    entries: HashMap<String, CachedBlossomListEntry>,
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn own_blossom_cache_path() -> std::path::PathBuf {
+    crate::config::get_hashtree_dir().join("blossom-list-cache.json")
+}
+
+fn load_blossom_list_cache(path: &Path) -> BlossomListCache {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<BlossomListCache>(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_blossom_list_cache(path: &Path, cache: &mut BlossomListCache) {
+    while cache.entries.len() > OWN_BLOSSOM_CACHE_MAX_ENTRIES {
+        let Some(oldest_key) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.checked_at)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        cache.entries.remove(&oldest_key);
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(cache) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+fn is_newer_cached_list(
+    candidate_created_at: u64,
+    candidate_id: &str,
+    existing: &CachedBlossomListEntry,
+) -> bool {
+    if candidate_created_at != existing.created_at {
+        return candidate_created_at > existing.created_at;
+    }
+    if candidate_id.is_empty() || existing.event_id.is_empty() {
+        return false;
+    }
+    candidate_id < existing.event_id.as_str()
+}
+
+/// Update the stale-while-revalidate kind 10063 cache immediately after publishing a new list.
+pub fn record_own_blossom_list_cache(
+    pubkey_hex: &str,
+    created_at: u64,
+    event_id: &str,
+    servers: &[String],
+) {
+    let path = own_blossom_cache_path();
+    let mut cache = load_blossom_list_cache(&path);
+    let key = pubkey_hex.trim().to_ascii_lowercase();
+    let now = unix_now_secs();
+    let should_replace = cache
+        .entries
+        .get(&key)
+        .is_none_or(|existing| is_newer_cached_list(created_at, event_id, existing));
+    if should_replace {
+        cache.entries.insert(
+            key,
+            CachedBlossomListEntry {
+                created_at,
+                event_id: event_id.to_string(),
+                servers: servers.to_vec(),
+                checked_at: now,
+            },
+        );
+        save_blossom_list_cache(&path, &mut cache);
+    }
+}
+
+fn allow_loopback_own_blossom_servers() -> bool {
+    std::env::var("HTREE_ALLOW_LOOPBACK_BLOSSOM_LIST")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+pub async fn resolve_effective_write_servers(
+    config: &crate::Config,
+    explicit_servers: &[String],
+    pubkey_hex: &str,
+) -> Vec<String> {
+    resolve_effective_write_servers_with_options(
+        config,
+        explicit_servers,
+        pubkey_hex,
+        OWN_BLOSSOM_DISCOVERY_TIMEOUT,
+        allow_loopback_own_blossom_servers(),
+    )
+    .await
+}
+
+pub async fn resolve_effective_write_servers_with_options(
+    config: &crate::Config,
+    explicit_servers: &[String],
+    pubkey_hex: &str,
+    timeout: Duration,
+    allow_loopback_http: bool,
+) -> Vec<String> {
+    resolve_effective_write_servers_with_cache(
+        config,
+        explicit_servers,
+        pubkey_hex,
+        timeout,
+        allow_loopback_http,
+        Some(&own_blossom_cache_path()),
+    )
+    .await
+}
+
+async fn resolve_effective_write_servers_with_cache(
+    config: &crate::Config,
+    explicit_servers: &[String],
+    pubkey_hex: &str,
+    timeout: Duration,
+    allow_loopback_http: bool,
+    cache_path: Option<&Path>,
+) -> Vec<String> {
+    if !config.blossom.enabled {
+        return Vec::new();
+    }
+    let configured = if explicit_servers.is_empty() {
+        config.blossom.all_write_servers()
+    } else {
+        explicit_servers.to_vec()
+    };
+    if !config.blossom.discover_own_servers {
+        return configured;
+    }
+
+    let key = pubkey_hex.trim().to_ascii_lowercase();
+    let now = unix_now_secs();
+    let cached_entry = cache_path
+        .map(load_blossom_list_cache)
+        .and_then(|cache| cache.entries.get(&key).cloned());
+
+    // Fresh cache hit: serve immediately with zero relay latency.
+    if let Some(ref entry) = cached_entry {
+        if now.saturating_sub(entry.checked_at) < OWN_BLOSSOM_CACHE_FRESH_SECS {
+            return merge_write_blossom_servers(&configured, &entry.servers);
+        }
+    }
+
+    let relays = config.nostr.active_relays();
+    if relays.is_empty() {
+        return match cached_entry {
+            Some(entry) => merge_write_blossom_servers(&configured, &entry.servers),
+            None => configured,
+        };
+    }
+
+    // Stale-while-revalidate: if we already have a cached list, cap relay wait tightly
+    // so a stale cache never blocks a push on slow relays.
+    let effective_timeout = if cached_entry.is_some() {
+        timeout.min(OWN_BLOSSOM_STALE_REVALIDATE_TIMEOUT)
+    } else {
+        timeout
+    };
+
+    let resolver = match crate::NostrRootResolver::new(crate::NostrResolverConfig {
+        relays,
+        resolve_timeout: effective_timeout,
+        ..Default::default()
+    })
+    .await
+    {
+        Ok(resolver) => resolver,
+        Err(err) => {
+            tracing::debug!("Skipping own BUD-03 kind 10063 lookup (relay connect failed): {err}");
+            return match cached_entry {
+                Some(entry) => merge_write_blossom_servers(&configured, &entry.servers),
+                None => configured,
+            };
+        }
+    };
+    let fetched = resolver
+        .resolve_own_blossom_snapshot_with_options(pubkey_hex, effective_timeout, allow_loopback_http)
+        .await;
+    let _ = resolver.stop().await;
+
+    let own_servers = match fetched {
+        Ok((servers, Some((created_at, event_id)))) => {
+            let accepted = match &cached_entry {
+                Some(existing) if !is_newer_cached_list(created_at, &event_id, existing) => {
+                    // Relay returned an older or identical event; keep existing list and bump checked_at.
+                    if let Some(path) = cache_path {
+                        let mut cache = load_blossom_list_cache(path);
+                        let mut refreshed = existing.clone();
+                        refreshed.checked_at = now;
+                        cache.entries.insert(key, refreshed);
+                        save_blossom_list_cache(path, &mut cache);
+                    }
+                    existing.servers.clone()
+                }
+                _ => {
+                    if let Some(path) = cache_path {
+                        let mut cache = load_blossom_list_cache(path);
+                        cache.entries.insert(
+                            key,
+                            CachedBlossomListEntry {
+                                created_at,
+                                event_id,
+                                servers: servers.clone(),
+                                checked_at: now,
+                            },
+                        );
+                        save_blossom_list_cache(path, &mut cache);
+                    }
+                    servers
+                }
+            };
+            accepted
+        }
+        Ok((_, None)) => {
+            if let Some(entry) = cached_entry {
+                if let Some(path) = cache_path {
+                    let mut cache = load_blossom_list_cache(path);
+                    let mut refreshed = entry.clone();
+                    refreshed.checked_at = now;
+                    cache.entries.insert(key, refreshed);
+                    save_blossom_list_cache(path, &mut cache);
+                }
+                entry.servers
+            } else {
+                // Remember empty lookup briefly so repeat pushes without kind 10063 don't re-query relays every time.
+                if let Some(path) = cache_path {
+                    let mut cache = load_blossom_list_cache(path);
+                    cache.entries.insert(
+                        key,
+                        CachedBlossomListEntry {
+                            created_at: 0,
+                            event_id: String::new(),
+                            servers: Vec::new(),
+                            checked_at: now,
+                        },
+                    );
+                    save_blossom_list_cache(path, &mut cache);
+                }
+                Vec::new()
+            }
+        }
+        Err(err) => {
+            tracing::debug!("Skipping own BUD-03 kind 10063 lookup: {err}");
+            cached_entry.map(|e| e.servers).unwrap_or_default()
+        }
+    };
+
+    merge_write_blossom_servers(&configured, &own_servers)
+}
 
 fn parse_root_cid(cid_str: &str) -> Result<Cid> {
     Cid::parse(cid_str).map_err(|e| anyhow::anyhow!("Invalid CID '{}': {}", cid_str, e))
@@ -239,38 +531,77 @@ async fn collect_incremental_cids(
     Ok(cids_to_push)
 }
 
-enum BatchOutcome {
-    Done { uploaded: usize, existing: usize },
-    Unsupported,
+struct AdaptiveBatchResult {
+    uploaded: usize,
+    existing: usize,
+    cid_outcomes: HashMap<[u8; 32], bool>,
+    failed_items: Vec<BatchUploadItem>,
+    unsupported_items: Vec<BatchUploadItem>,
+    last_error: Option<String>,
+}
+
+fn record_batch_outcomes(
+    cid_outcomes: &mut HashMap<[u8; 32], bool>,
+    batch: &[BatchUploadItem],
+    uploaded_count: usize,
+) {
+    for (idx, item) in batch.iter().enumerate() {
+        if let Ok(hash) = from_hex(&item.hash) {
+            let was_uploaded = idx < uploaded_count;
+            cid_outcomes
+                .entry(hash)
+                .and_modify(|prev| *prev |= was_uploaded)
+                .or_insert(was_uploaded);
+        }
+    }
 }
 
 async fn upload_batch_adaptive(
     client: &BlossomClient,
     server: &str,
     items: Vec<BatchUploadItem>,
-) -> Result<BatchOutcome> {
+) -> AdaptiveBatchResult {
     let mut stack = vec![items];
-    let mut uploaded = 0usize;
-    let mut existing = 0usize;
+    let mut result = AdaptiveBatchResult {
+        uploaded: 0,
+        existing: 0,
+        cid_outcomes: HashMap::new(),
+        failed_items: Vec::new(),
+        unsupported_items: Vec::new(),
+        last_error: None,
+    };
 
     while let Some(mut batch) = stack.pop() {
         let mut last_err = None;
         let attempts = if batch.len() > 1 { 2 } else { 3 };
         let mut settled = false;
+        let mut unsupported = false;
         for attempt in 0..attempts {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
             }
             match client.upload_batch_to_server(server, &batch).await {
                 Ok(Some(res)) => {
-                    uploaded += res.uploaded;
-                    existing += res.accepted - res.uploaded;
+                    let existing = res.accepted.saturating_sub(res.uploaded);
+                    result.uploaded += res.uploaded;
+                    result.existing += existing;
+                    record_batch_outcomes(&mut result.cid_outcomes, &batch, res.uploaded);
                     settled = true;
                     break;
                 }
-                Ok(None) => return Ok(BatchOutcome::Unsupported),
+                Ok(None) => {
+                    unsupported = true;
+                    break;
+                }
                 Err(err) => last_err = Some(err),
             }
+        }
+        if unsupported {
+            result.unsupported_items.extend(batch);
+            while let Some(remaining) = stack.pop() {
+                result.unsupported_items.extend(remaining);
+            }
+            break;
         }
         if settled {
             continue;
@@ -280,42 +611,62 @@ async fn upload_batch_adaptive(
             stack.push(right);
             stack.push(batch);
         } else {
-            return Err(anyhow::anyhow!(
-                "{}",
-                last_err.expect("batch attempt recorded an error")
-            ));
+            if let Some(err) = last_err {
+                result.last_error = Some(err.to_string());
+            }
+            result.failed_items.extend(batch);
         }
     }
 
-    Ok(BatchOutcome::Done { uploaded, existing })
+    result
 }
 
 #[derive(Default)]
-struct PushStats {
+struct ServerPushState {
     uploaded: usize,
     skipped: usize,
-    errors: usize,
+    failed: usize,
     last_error: Option<String>,
+    cid_outcomes: HashMap<[u8; 32], bool>,
 }
 
-impl PushStats {
+impl ServerPushState {
     fn merge(&mut self, other: Self) {
         self.uploaded += other.uploaded;
         self.skipped += other.skipped;
-        self.errors += other.errors;
+        self.failed += other.failed;
         if other.last_error.is_some() {
             self.last_error = other.last_error;
         }
+        for (hash, was_uploaded) in other.cid_outcomes {
+            self.cid_outcomes
+                .entry(hash)
+                .and_modify(|prev| *prev |= was_uploaded)
+                .or_insert(was_uploaded);
+        }
+    }
+
+    fn into_summary(self, server: String) -> (ServerPushSummary, HashMap<[u8; 32], bool>) {
+        (
+            ServerPushSummary {
+                server,
+                uploaded: self.uploaded,
+                skipped: self.skipped,
+                failed: self.failed,
+                last_error: self.last_error,
+            },
+            self.cid_outcomes,
+        )
     }
 }
 
 enum SinglePushTarget {
-    Loaded(Vec<u8>),
+    Loaded([u8; 32], Vec<u8>),
     Cid(Cid),
 }
 
 async fn take_next_batch(
-    pending: &mut std::collections::VecDeque<Cid>,
+    pending: &mut VecDeque<Cid>,
     store: &HashtreeStore,
     fetcher: Option<&Fetcher>,
 ) -> Result<Vec<BatchUploadItem>> {
@@ -344,45 +695,49 @@ async fn take_next_batch(
     Ok(batch)
 }
 
-async fn upload_singles(
+async fn upload_singles_to_server(
     store: Arc<HashtreeStore>,
     fetcher: Option<Arc<Fetcher>>,
-    client: BlossomClient,
+    server_client: BlossomClient,
+    server: String,
     preloaded: Vec<BatchUploadItem>,
     cids: Vec<Cid>,
     force_upload: bool,
-    servers_override: Option<Vec<String>>,
-) -> PushStats {
+) -> ServerPushState {
     let targets = preloaded
         .into_iter()
-        .map(|item| SinglePushTarget::Loaded(item.data))
+        .filter_map(|item| {
+            from_hex(&item.hash)
+                .ok()
+                .map(|hash| SinglePushTarget::Loaded(hash, item.data))
+        })
         .chain(cids.into_iter().map(SinglePushTarget::Cid));
 
     let uploads = stream::iter(targets.map(|target| {
         let store = Arc::clone(&store);
         let fetcher = fetcher.clone();
-        let client = client.clone();
-        let servers_override = servers_override.clone();
+        let server_client = server_client.clone();
+        let server = server.clone();
         async move {
-            let data = match target {
-                SinglePushTarget::Loaded(data) => data,
+            let (hash, data) = match target {
+                SinglePushTarget::Loaded(hash, data) => (hash, data),
                 SinglePushTarget::Cid(cid) => {
-                    load_local_blob_for_push(store.as_ref(), fetcher.as_deref(), &cid).await?
+                    let data =
+                        load_local_blob_for_push(store.as_ref(), fetcher.as_deref(), &cid).await?;
+                    (cid.hash, data)
                 }
             };
             if force_upload {
-                let targets = servers_override
-                    .as_deref()
-                    .unwrap_or_else(|| client.write_servers());
-                client
-                    .upload_to_selected_servers(&data, targets)
+                server_client
+                    .upload_to_selected_servers(&data, std::slice::from_ref(&server))
                     .await
-                    .map(|(hash, _)| (hash, true))
+                    .map(|_| (hash, true))
                     .map_err(|error| anyhow::anyhow!(error.to_string()))
             } else {
-                client
+                server_client
                     .upload_if_missing(&data)
                     .await
+                    .map(|(_, uploaded)| (hash, uploaded))
                     .map_err(|error| anyhow::anyhow!(error.to_string()))
             }
         }
@@ -393,144 +748,346 @@ async fn upload_singles(
 }
 
 async fn collect_single_results(
-    mut uploads: impl futures::Stream<Item = Result<(String, bool)>> + Unpin,
-) -> PushStats {
-    let mut stats = PushStats::default();
+    mut uploads: impl futures::Stream<Item = Result<([u8; 32], bool)>> + Unpin,
+) -> ServerPushState {
+    let mut state = ServerPushState::default();
     while let Some(result) = uploads.next().await {
         match result {
-            Ok((_hash, true)) => stats.uploaded += 1,
-            Ok((_hash, false)) => stats.skipped += 1,
+            Ok((hash, true)) => {
+                state.uploaded += 1;
+                state.cid_outcomes.insert(hash, true);
+            }
+            Ok((hash, false)) => {
+                state.skipped += 1;
+                state.cid_outcomes.entry(hash).or_insert(false);
+            }
             Err(error) => {
                 tracing::warn!("Blossom upload failed: {}", error);
-                stats.errors += 1;
-                stats.last_error = Some(error.to_string());
+                state.failed += 1;
+                state.last_error = Some(error.to_string());
             }
         }
     }
-    stats
+    state
 }
 
-async fn upload_regular_batch(
-    client: &BlossomClient,
-    servers: &[String],
-    batch: Vec<BatchUploadItem>,
-) -> PushStats {
-    let mut pending = vec![batch];
-    let mut stats = PushStats::default();
-    'next_batch: while let Some(mut batch) = pending.pop() {
-        let mut too_large = false;
-        for server in servers {
-            match client.upload_batch_to_server(server, &batch).await {
-                Ok(Some(receipt)) => {
-                    stats.uploaded += receipt.uploaded;
-                    stats.skipped += receipt.accepted - receipt.uploaded;
-                    continue 'next_batch;
-                }
-                Ok(None) => {}
-                Err(hashtree_blossom::BlossomError::Http(err))
-                    if err.status() == Some(reqwest::StatusCode::PAYLOAD_TOO_LARGE) =>
-                {
-                    too_large = true;
-                }
-                Err(err) => tracing::warn!("Blossom batch upload to {server} failed: {err}"),
-            }
-        }
-        if too_large && batch.len() > 1 {
-            pending.push(batch.split_off(batch.len() / 2));
-            pending.push(batch);
-            continue;
-        }
-
-        // Plain Blossom servers and single-upload endpoints remain usable
-        // when all batch endpoints decline this range.
-        let uploads = stream::iter(batch.into_iter().map(|item| async move {
-            client
-                .upload_if_missing(&item.data)
-                .await
-                .map_err(anyhow::Error::from)
-        }))
-        .buffer_unordered(BLOSSOM_PUSH_SINGLE_CONCURRENCY / BLOSSOM_PUSH_BATCH_CONCURRENCY);
-        stats.merge(collect_single_results(uploads).await);
-    }
-    stats
-}
-
-#[derive(Clone, Copy)]
-enum BatchTargets<'a> {
-    Any(&'a [String]),
-    One(&'a str),
-}
-
-impl BatchTargets<'_> {
-    async fn upload(self, client: &BlossomClient, batch: Vec<BatchUploadItem>) -> PushStats {
-        let server = match self {
-            Self::Any(servers) => return upload_regular_batch(client, servers, batch).await,
-            Self::One(server) => server,
-        };
-        let len = batch.len();
-        let error = match upload_batch_adaptive(client, server, batch).await {
-            Ok(BatchOutcome::Done { uploaded, existing }) => {
-                return PushStats {
-                    uploaded,
-                    skipped: existing,
-                    ..Default::default()
-                }
-            }
-            Ok(BatchOutcome::Unsupported) => "server stopped accepting batch uploads".to_string(),
-            Err(err) => err.to_string(),
-        };
-        tracing::warn!("Blossom batch upload failed: {error}");
-        PushStats {
-            errors: len,
-            last_error: Some(error),
-            ..Default::default()
-        }
-    }
-}
-
-async fn upload_batches(
-    store: &HashtreeStore,
-    fetcher: Option<&Fetcher>,
-    client: &BlossomClient,
-    targets: BatchTargets<'_>,
-    pending: &mut std::collections::VecDeque<Cid>,
-    total: usize,
-) -> Result<PushStats> {
+async fn push_cids_to_server(
+    store: Arc<HashtreeStore>,
+    fetcher: Option<Arc<Fetcher>>,
+    client: BlossomClient,
+    server: String,
+    cids_to_push: Vec<Cid>,
+    force_upload: bool,
+    report_progress: bool,
+) -> Result<(ServerPushSummary, HashMap<[u8; 32], bool>)> {
     use futures::stream::FuturesUnordered;
 
-    let mut stats = PushStats::default();
-    let mut processed = 0;
+    let total = cids_to_push.len();
+    let server_client = client.with_write_servers(vec![server.clone()]);
+    let probe = [to_hex(&cids_to_push[0].hash)];
+    let supports_batch = server_client
+        .check_uploads_on_server(&probe, &server)
+        .await
+        .is_some();
+
+    if !supports_batch {
+        let state = upload_singles_to_server(
+            store,
+            fetcher,
+            server_client,
+            server.clone(),
+            Vec::new(),
+            cids_to_push,
+            force_upload,
+        )
+        .await;
+        return Ok(state.into_summary(server));
+    }
+
+    let mut pending: VecDeque<Cid> = cids_to_push.into();
+    let mut state = ServerPushState::default();
+    let mut processed = 0usize;
     let mut next_report = BLOSSOM_PUSH_PROGRESS_EVERY;
     let mut in_flight = FuturesUnordered::new();
+    let mut batch_unsupported = false;
 
     loop {
-        while in_flight.len() < BLOSSOM_PUSH_BATCH_CONCURRENCY && !pending.is_empty() {
-            let batch = take_next_batch(pending, store, fetcher).await?;
+        while !batch_unsupported
+            && in_flight.len() < BLOSSOM_PUSH_BATCH_CONCURRENCY
+            && !pending.is_empty()
+        {
+            let batch = take_next_batch(&mut pending, store.as_ref(), fetcher.as_deref()).await?;
             if batch.is_empty() {
                 break;
             }
             let len = batch.len();
-            in_flight.push(async move { (len, targets.upload(client, batch).await) });
+            let batch_client = server_client.clone();
+            let batch_server = server.clone();
+            in_flight.push(async move {
+                let res = upload_batch_adaptive(&batch_client, &batch_server, batch).await;
+                (len, res)
+            });
         }
 
-        let Some((len, result)) = in_flight.next().await else {
+        let Some((len, batch_res)) = in_flight.next().await else {
             break;
         };
+
+        state.uploaded += batch_res.uploaded;
+        state.skipped += batch_res.existing;
+        for (hash, was_uploaded) in batch_res.cid_outcomes {
+            state
+                .cid_outcomes
+                .entry(hash)
+                .and_modify(|prev| *prev |= was_uploaded)
+                .or_insert(was_uploaded);
+        }
+        if batch_res.last_error.is_some() {
+            state.last_error = batch_res.last_error.clone();
+        }
+
+        if !batch_res.unsupported_items.is_empty() {
+            batch_unsupported = true;
+            let fallback = upload_singles_to_server(
+                Arc::clone(&store),
+                fetcher.clone(),
+                server_client.clone(),
+                server.clone(),
+                batch_res.unsupported_items,
+                Vec::new(),
+                force_upload,
+            )
+            .await;
+            state.merge(fallback);
+        }
+
+        if !batch_res.failed_items.is_empty() {
+            if force_upload {
+                state.failed += batch_res.failed_items.len();
+            } else {
+                let fallback = upload_singles_to_server(
+                    Arc::clone(&store),
+                    fetcher.clone(),
+                    server_client.clone(),
+                    server.clone(),
+                    batch_res.failed_items,
+                    Vec::new(),
+                    false,
+                )
+                .await;
+                state.merge(fallback);
+            }
+        }
+
         processed += len;
-        stats.merge(result);
-        if total > 0 && processed >= next_report && processed < total {
+        if report_progress && total > 0 && processed >= next_report && processed < total {
             println!(
-                "  file servers: {processed}/{total} processed ({} uploaded, {} already exist, {} failed)",
-                stats.uploaded,
-                stats.skipped,
-                stats.errors,
+                "  file servers ({server}): {processed}/{total} processed ({} uploaded, {} already exist, {} failed)",
+                state.uploaded, state.skipped, state.failed,
             );
             next_report =
                 ((processed / BLOSSOM_PUSH_PROGRESS_EVERY) + 1) * BLOSSOM_PUSH_PROGRESS_EVERY;
         }
     }
 
-    Ok(stats)
+    if batch_unsupported && !pending.is_empty() {
+        let fallback = upload_singles_to_server(
+            store,
+            fetcher,
+            server_client,
+            server.clone(),
+            Vec::new(),
+            pending.into(),
+            force_upload,
+        )
+        .await;
+        state.merge(fallback);
+    }
+
+    Ok(state.into_summary(server))
+}
+
+async fn upload_cids_with_client_detailed(
+    store: Arc<HashtreeStore>,
+    fetcher: Option<Arc<Fetcher>>,
+    client: BlossomClient,
+    cids_to_push: Vec<Cid>,
+    force_upload: bool,
+) -> Result<(usize, usize, Vec<ServerPushSummary>)> {
+    upload_cids_with_client_with_grace(
+        store,
+        fetcher,
+        client,
+        cids_to_push,
+        force_upload,
+        SECONDARY_SERVER_GRACE,
+    )
+    .await
+}
+
+async fn upload_cids_with_client_with_grace(
+    store: Arc<HashtreeStore>,
+    fetcher: Option<Arc<Fetcher>>,
+    client: BlossomClient,
+    cids_to_push: Vec<Cid>,
+    force_upload: bool,
+    secondary_grace: Duration,
+) -> Result<(usize, usize, Vec<ServerPushSummary>)> {
+    let total = cids_to_push.len();
+    if total == 0 {
+        return Ok((0, 0, Vec::new()));
+    }
+
+    let write_servers = client.write_servers().to_vec();
+    if write_servers.is_empty() {
+        anyhow::bail!(
+            "No file servers configured. Use --server or add write_servers to config.toml"
+        );
+    }
+
+    let client = client.with_confirmed_uploads();
+    let report_progress = write_servers.len() == 1;
+    let mut tasks = tokio::task::JoinSet::new();
+    for (idx, server) in write_servers.iter().cloned().enumerate() {
+        let store = Arc::clone(&store);
+        let fetcher = fetcher.clone();
+        let client = client.clone();
+        let cids = cids_to_push.clone();
+        tasks.spawn(async move {
+            let res = push_cids_to_server(
+                store,
+                fetcher,
+                client,
+                server,
+                cids,
+                force_upload,
+                report_progress,
+            )
+            .await;
+            (idx, res)
+        });
+    }
+
+    let mut completed: Vec<Option<(ServerPushSummary, HashMap<[u8; 32], bool>)>> =
+        vec![None; write_servers.len()];
+    let mut covered_hashes: HashSet<[u8; 32]> = HashSet::with_capacity(total);
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let joined = match grace_deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, tasks.join_next()).await {
+                Ok(Some(res)) => res,
+                Ok(None) => break,
+                Err(_) => {
+                    tasks.abort_all();
+                    while tasks.join_next().await.is_some() {}
+                    break;
+                }
+            },
+            None => match tasks.join_next().await {
+                Some(res) => res,
+                None => break,
+            },
+        };
+
+        let (idx, server_res) = joined.context("Blossom upload task failed")?;
+        let (summary, outcomes) = server_res?;
+        for hash in outcomes.keys() {
+            covered_hashes.insert(*hash);
+        }
+        completed[idx] = Some((summary, outcomes));
+
+        if grace_deadline.is_none()
+            && covered_hashes.len() >= total
+            && !tasks.is_empty()
+        {
+            grace_deadline = Some(tokio::time::Instant::now() + secondary_grace);
+        }
+    }
+
+    let mut server_summaries = Vec::with_capacity(write_servers.len());
+    let mut per_server_outcomes = Vec::with_capacity(write_servers.len());
+    let mut last_error: Option<String> = None;
+
+    for (idx, slot) in completed.into_iter().enumerate() {
+        if let Some((summary, outcomes)) = slot {
+            if summary.last_error.is_some() {
+                last_error = summary.last_error.clone();
+            }
+            server_summaries.push(summary);
+            per_server_outcomes.push(outcomes);
+        } else {
+            server_summaries.push(ServerPushSummary {
+                server: write_servers[idx].clone(),
+                uploaded: 0,
+                skipped: 0,
+                failed: total,
+                last_error: Some("timed out waiting for secondary server".to_string()),
+            });
+            per_server_outcomes.push(HashMap::new());
+        }
+    }
+
+    let mut unique_uploaded = 0usize;
+    let mut unique_skipped = 0usize;
+    let mut unique_errors = 0usize;
+
+    for cid in &cids_to_push {
+        let mut any_uploaded = false;
+        let mut any_covered = false;
+        for outcomes in &per_server_outcomes {
+            if let Some(&was_uploaded) = outcomes.get(&cid.hash) {
+                any_covered = true;
+                if was_uploaded {
+                    any_uploaded = true;
+                    break;
+                }
+            }
+        }
+        if any_uploaded {
+            unique_uploaded += 1;
+        } else if any_covered {
+            unique_skipped += 1;
+        } else {
+            unique_errors += 1;
+        }
+    }
+
+    println!(
+        "  file servers: {total}/{total} processed ({unique_uploaded} uploaded, {unique_skipped} already exist, {unique_errors} failed)"
+    );
+    for summary in &server_summaries {
+        if summary.failed == 0 {
+            println!(
+                "    {} ({} uploaded, {} already exist)",
+                summary.server, summary.uploaded, summary.skipped
+            );
+        } else {
+            let detail = summary
+                .last_error
+                .as_deref()
+                .map(|err| format!(": {err}"))
+                .unwrap_or_default();
+            println!(
+                "    {} ({} uploaded, {} already exist, {} failed{})",
+                summary.server, summary.uploaded, summary.skipped, summary.failed, detail
+            );
+        }
+    }
+
+    if unique_errors > 0 {
+        let detail = last_error
+            .as_deref()
+            .map(|err| format!(" (last error: {err})"))
+            .unwrap_or_default();
+        anyhow::bail!(
+            "failed to upload {} blob(s) to configured file servers{}",
+            unique_errors,
+            detail
+        );
+    }
+
+    Ok((unique_uploaded, unique_skipped, server_summaries))
 }
 
 async fn upload_cids_with_client(
@@ -540,150 +1097,10 @@ async fn upload_cids_with_client(
     cids_to_push: Vec<Cid>,
     force_upload: bool,
 ) -> Result<(usize, usize)> {
-    use std::collections::VecDeque;
-
-    let total = cids_to_push.len();
-    if total == 0 {
-        return Ok((0, 0));
-    }
-
-    let mut stats = PushStats::default();
-
-    let pending_cids = cids_to_push;
-    let client = client.with_confirmed_uploads();
-    if !force_upload {
-        let probe = [to_hex(&pending_cids[0].hash)];
-        let mut batch_servers = Vec::new();
-        for server in client.write_servers() {
-            // Global presence only identifies the batch API. A signed upload
-            // lets the server record this publisher even for existing bytes.
-            if client
-                .check_uploads_on_server(&probe, server)
-                .await
-                .is_some()
-            {
-                batch_servers.push(server.clone());
-            }
-        }
-        if batch_servers.is_empty() {
-            stats = upload_singles(
-                store,
-                fetcher,
-                client,
-                Vec::new(),
-                pending_cids,
-                false,
-                None,
-            )
-            .await;
-        } else {
-            let mut pending = pending_cids.into();
-            stats = upload_batches(
-                &store,
-                fetcher.as_deref(),
-                &client,
-                BatchTargets::Any(&batch_servers),
-                &mut pending,
-                total,
-            )
+    let (uploaded, skipped, _) =
+        upload_cids_with_client_detailed(store, fetcher, client, cids_to_push, force_upload)
             .await?;
-        }
-    } else {
-        // force_upload pushes every blob to all configured write servers.
-        // A one-blob batch can commit a shallow root on an optimistic PUT server.
-        let item_count = pending_cids.len();
-        let probe_hash = vec![to_hex(&pending_cids[0].hash)];
-        let mut any_server_succeeded = false;
-        for server in client.write_servers().to_vec() {
-            let supports_batch = client
-                .check_uploads_on_server(&probe_hash, &server)
-                .await
-                .is_some();
-            if !supports_batch {
-                let single = upload_singles(
-                    Arc::clone(&store),
-                    fetcher.clone(),
-                    client.clone(),
-                    Vec::new(),
-                    pending_cids.clone(),
-                    true,
-                    Some(vec![server]),
-                )
-                .await;
-                if single.errors == 0 {
-                    any_server_succeeded = true;
-                } else {
-                    stats.last_error = single.last_error;
-                }
-                continue;
-            }
-            let mut pending: VecDeque<Cid> = pending_cids.iter().cloned().collect();
-            let first = take_next_batch(&mut pending, store.as_ref(), fetcher.as_deref()).await?;
-            match upload_batch_adaptive(&client, &server, first.clone()).await {
-                Ok(BatchOutcome::Done { .. }) => {
-                    let rest = upload_batches(
-                        store.as_ref(),
-                        fetcher.as_deref(),
-                        &client,
-                        BatchTargets::One(&server),
-                        &mut pending,
-                        0,
-                    )
-                    .await?;
-                    if rest.errors == 0 {
-                        any_server_succeeded = true;
-                    } else {
-                        stats.last_error = rest.last_error;
-                    }
-                }
-                Ok(BatchOutcome::Unsupported) => {
-                    let single = upload_singles(
-                        Arc::clone(&store),
-                        fetcher.clone(),
-                        client.clone(),
-                        first,
-                        pending.into(),
-                        true,
-                        Some(vec![server]),
-                    )
-                    .await;
-                    if single.errors == 0 {
-                        any_server_succeeded = true;
-                    } else {
-                        stats.last_error = single.last_error;
-                    }
-                }
-                Err(err) => {
-                    stats.last_error = Some(err.to_string());
-                }
-            }
-        }
-        if any_server_succeeded {
-            stats.uploaded += item_count;
-        } else {
-            stats.errors += item_count;
-        }
-    }
-
-    println!(
-        "  file servers: {total}/{total} processed ({} uploaded, {} already exist, {} failed)",
-        stats.uploaded, stats.skipped, stats.errors,
-    );
-
-    if stats.errors > 0 {
-        let detail = stats
-            .last_error
-            .as_deref()
-            .map(|err| format!(" (last error: {err})"))
-            .unwrap_or_default();
-        anyhow::bail!(
-            "failed to upload {} blob(s) to configured file servers{}",
-            stats.errors,
-            detail
-        );
-    }
-
-    Ok((stats.uploaded, stats.skipped))
+    Ok((uploaded, skipped))
 }
 
 /// Push content to Blossom servers.
@@ -707,7 +1124,10 @@ pub async fn push_to_blossom(
     let client = if let Some(server) = server_override {
         BlossomClient::new(keys).with_write_servers(vec![server])
     } else {
-        BlossomClient::new(keys)
+        let config = crate::Config::load().unwrap_or_default();
+        let write_servers =
+            resolve_effective_write_servers(&config, &[], &keys.public_key().to_hex()).await;
+        BlossomClient::new(keys).with_write_servers(write_servers)
     };
 
     if client.write_servers().is_empty() {
@@ -811,11 +1231,13 @@ pub async fn background_blossom_push_incremental_with_store(
         return Ok(());
     }
 
-    let client = if servers.is_empty() {
-        BlossomClient::new(keys)
-    } else {
-        BlossomClient::new(keys).with_write_servers(servers.to_vec())
-    };
+    let config = crate::Config::load().unwrap_or_default();
+    let write_servers =
+        resolve_effective_write_servers(&config, servers, &keys.public_key().to_hex()).await;
+    if write_servers.is_empty() {
+        return Ok(());
+    }
+    let client = BlossomClient::new(keys).with_write_servers(write_servers);
     upload_cids_with_client(store, Some(fetcher), client, cids_to_push, false).await?;
     Ok(())
 }

@@ -297,9 +297,8 @@ pub(crate) async fn run_add(data_dir: PathBuf, path: PathBuf, options: AddOption
     let mut write_servers = Vec::new();
     if !local {
         let config = Config::load()?;
-        write_servers = config.blossom.servers.clone();
-        write_servers.extend(config.blossom.write_servers.clone());
-        if !write_servers.is_empty() && publish.is_none() {
+        write_servers = config.blossom.all_write_servers();
+        if config.blossom.enabled && publish.is_none() {
             let push_result = background_blossom_push_with_store(
                 Arc::clone(&store),
                 &cid_for_push,

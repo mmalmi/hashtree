@@ -115,4 +115,80 @@ describe('AuthorBlossomServerTracker', () => {
       { url: 'http://127.0.0.1:18780', read: true, write: false },
     ]);
   });
+
+  it('merges signed-in user own BUD-03 servers as read+write, handles opt-out and account switch', () => {
+    const tracker = new AuthorBlossomServerTracker();
+    const configured = [
+      { url: 'https://cdn.iris.to', read: true, write: false },
+      { url: 'https://blossom.primal.net', read: true, write: false },
+      { url: 'https://upload.iris.to', read: false, write: true },
+    ];
+    tracker.configure({
+      enabled: true,
+      discoverOwnServers: true,
+      ownPubkey: AUTHOR_A,
+      configuredServers: configured,
+    });
+
+    const ownUpdate = tracker.handleEvent(makeBlossomEvent(AUTHOR_A, [
+      ['server', 'https://blossom.primal.net/'],
+      ['server', 'https://my-blossom.example.com/'],
+    ], { created_at: 300, id: '4'.repeat(64) }));
+
+    expect(ownUpdate.changed).toBe(true);
+    expect(ownUpdate.effectiveServers).toEqual([
+      { url: 'https://cdn.iris.to', read: true, write: false },
+      { url: 'https://blossom.primal.net', read: true, write: true },
+      { url: 'https://upload.iris.to', read: false, write: true },
+      { url: 'https://my-blossom.example.com', read: true, write: true },
+    ]);
+
+    // Switching accounts drops AUTHOR_A's write servers cleanly.
+    const switched = tracker.setOwnPubkey(AUTHOR_B);
+    expect(switched.changed).toBe(true);
+    expect(switched.effectiveServers).toEqual(configured);
+
+    // Opt-out disables own kind 10063 discovery even if own events arrive.
+    tracker.configure({
+      enabled: false,
+      discoverOwnServers: false,
+      ownPubkey: AUTHOR_A,
+      configuredServers: configured,
+    });
+    const optedOut = tracker.handleEvent(makeBlossomEvent(AUTHOR_A, [
+      ['server', 'https://ignored.example.com/'],
+    ], { created_at: 400, id: '5'.repeat(64) }));
+    expect(optedOut.changed).toBe(false);
+    expect(optedOut.effectiveServers).toEqual(configured);
+  });
+
+  it('gates remote author read servers using optional isAuthorTrusted predicate', () => {
+    const trusted = new Set<string>([AUTHOR_A]);
+    const tracker = new AuthorBlossomServerTracker();
+    const configured = [{ url: 'https://cdn.iris.to', read: true, write: false }];
+    tracker.configure({
+      enabled: true,
+      isAuthorTrusted: pubkey => trusted.has(pubkey),
+      configuredServers: configured,
+    });
+    tracker.activateAuthor(AUTHOR_A);
+    tracker.activateAuthor(AUTHOR_B);
+
+    tracker.handleEvent(makeBlossomEvent(AUTHOR_A, [['server', 'https://trusted.example.com']], { created_at: 100, id: 'a'.repeat(64) }));
+    const res = tracker.handleEvent(makeBlossomEvent(AUTHOR_B, [['server', 'https://untrusted.example.com']], { created_at: 100, id: 'b'.repeat(64) }));
+    expect(res.effectiveServers).toEqual([
+      { url: 'https://cdn.iris.to', read: true, write: false },
+      { url: 'https://trusted.example.com', read: true, write: false },
+    ]);
+
+    // Promoting AUTHOR_B to trusted + refresh immediately activates their cached read server.
+    trusted.add(AUTHOR_B);
+    const refreshed = tracker.refresh();
+    expect(refreshed.changed).toBe(true);
+    expect(refreshed.effectiveServers).toEqual([
+      { url: 'https://cdn.iris.to', read: true, write: false },
+      { url: 'https://trusted.example.com', read: true, write: false },
+      { url: 'https://untrusted.example.com', read: true, write: false },
+    ]);
+  });
 });

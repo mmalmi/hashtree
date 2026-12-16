@@ -18,7 +18,7 @@ mod open;
 
 pub use blossom_servers::{
     blossom_server_list_event_builder, blossom_server_list_filter,
-    merge_blossom_server_list_for_publish, merge_read_blossom_servers,
+    merge_blossom_server_list_for_publish, merge_read_blossom_servers, merge_write_blossom_servers,
     parse_author_blossom_server_list_event, sanitize_author_blossom_server_url,
     select_latest_author_blossom_servers, PublishedBlossomServerList, BLOSSOM_SERVER_LIST_KIND,
     MAX_AUTHOR_BLOSSOM_SERVERS,

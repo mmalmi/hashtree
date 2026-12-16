@@ -836,4 +836,49 @@ describe('BlossomStore', () => {
     await vi.advanceTimersByTimeAsync(5 * 60_000 + 1);
     await expect(store.put(hash, DATA)).resolves.toBe(true);
   });
+
+  it('fans out writes to all write servers without blocking on a hung secondary server', async () => {
+    const hash = await makeHashFor(DATA);
+    const hashHex = toHex(hash);
+    const signer = vi.fn(async (draft: any) => ({ ...draft, pubkey: 'a'.repeat(64), id: 'b'.repeat(64), sig: 'c'.repeat(128) }));
+    const uploadedServers: string[] = [];
+    let resolveSlow: ((response: Response) => void) | undefined;
+
+    const fetchMock = vi.fn((input: string | URL) => {
+      const url = String(input);
+      if (url === 'https://fast.example/upload') {
+        uploadedServers.push('https://fast.example');
+        return Promise.resolve(makeResponse(201, undefined, { sha256: hashHex }));
+      }
+      if (url === 'https://slow.example/upload') {
+        return new Promise<Response>((resolve) => {
+          resolveSlow = (res) => {
+            uploadedServers.push('https://slow.example');
+            resolve(res);
+          };
+        });
+      }
+      throw new Error(`unexpected url ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const store = new BlossomStore({
+      servers: [
+        { url: 'https://fast.example', write: true },
+        { url: 'https://slow.example', write: true },
+      ],
+      signer,
+    });
+
+    // put() resolves immediately once the fast server confirms, without waiting on the slow server.
+    await expect(store.put(hash, DATA)).resolves.toBe(true);
+    expect(uploadedServers).toEqual(['https://fast.example']);
+    expect(signer).toHaveBeenCalledTimes(1);
+
+    // Slow secondary server still completes cleanly in the background.
+    resolveSlow?.(makeResponse(201, undefined, { sha256: hashHex }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(uploadedServers).toEqual(['https://fast.example', 'https://slow.example']);
+  });
 });

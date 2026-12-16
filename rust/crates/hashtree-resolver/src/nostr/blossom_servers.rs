@@ -239,6 +239,12 @@ pub fn merge_read_blossom_servers(
     merged
 }
 
+/// Merge locally configured write servers with the signer's own BUD-03 (kind 10063)
+/// Blossom servers, preserving configured server order and deduplicating normalized URLs.
+pub fn merge_write_blossom_servers(configured: &[String], own_servers: &[String]) -> Vec<String> {
+    merge_read_blossom_servers(configured, own_servers)
+}
+
 fn parse_author_pubkey(author_or_key: &str) -> Result<PublicKey, ResolverError> {
     let author = author_or_key
         .split('/')
@@ -330,7 +336,8 @@ impl NostrRootResolver {
         timeout: Duration,
         allow_loopback_http: bool,
         max_servers: Option<usize>,
-    ) -> Result<(Vec<String>, Option<Timestamp>), ResolverError> {
+        finish_on_all_eose: bool,
+    ) -> Result<(Vec<String>, Option<(Timestamp, String)>), ResolverError> {
         let pubkey = parse_author_pubkey(author)?;
         if self.config.relays.is_empty() {
             return Ok((Vec::new(), None));
@@ -411,10 +418,18 @@ impl NostrRootResolver {
                     subscription_id, ..
                 } if subscription_id.as_ref() == &id => {
                     eose_relays.insert(relay_url);
-                    // EOSE alone is not proof of absence; only finish early once at least one
-                    // signed kind 10063 event has been observed and all relays reported EOSE.
+                    // Only break immediately once a signed kind 10063 event has been observed
+                    // and every configured relay reported EOSE. When no event has been seen yet
+                    // and `finish_on_all_eose` is enabled, start a short settle grace once a
+                    // quorum of relays reports EOSE so any event arriving alongside EOSE is not
+                    // dropped while still avoiding waiting the full timeout on empty/slow relays.
                     if latest.is_some() && eose_relays.len() >= expected_relays {
                         break;
+                    }
+                    if finish_on_all_eose && eose_relays.len() >= expected_relays.min(2) {
+                        settle_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + AUTHOR_BLOSSOM_SETTLE_AFTER_EVENT
+                        });
                     }
                 }
                 _ => {}
@@ -423,7 +438,10 @@ impl NostrRootResolver {
 
         self.client.unsubscribe(&id).await;
         Ok(match latest {
-            Some((verified, urls)) => (urls, Some(verified.created_at())),
+            Some((verified, urls)) => (
+                urls,
+                Some((verified.created_at(), verified.id().to_hex())),
+            ),
             None => (Vec::new(), None),
         })
     }
@@ -452,9 +470,61 @@ impl NostrRootResolver {
                 timeout,
                 allow_loopback_http,
                 Some(MAX_AUTHOR_BLOSSOM_SERVERS),
+                false,
             )
             .await?;
         Ok(urls)
+    }
+
+    /// Resolve the local signer's own BUD-03 kind 10063 Blossom write servers from connected relays.
+    /// Finishes promptly once a quorum of relays replies EOSE so pushes without a published kind 10063
+    /// do not block for the full timeout.
+    pub async fn resolve_own_blossom_servers(
+        &self,
+        author: &str,
+        timeout: Duration,
+    ) -> Result<Vec<String>, ResolverError> {
+        self.resolve_own_blossom_servers_with_options(author, timeout, false)
+            .await
+    }
+
+    /// Resolve the local signer's own BUD-03 kind 10063 Blossom write servers with explicit loopback control.
+    pub async fn resolve_own_blossom_servers_with_options(
+        &self,
+        author: &str,
+        timeout: Duration,
+        allow_loopback_http: bool,
+    ) -> Result<Vec<String>, ResolverError> {
+        let (urls, _) = self
+            .observe_author_blossom_list_with_options(
+                author,
+                timeout,
+                allow_loopback_http,
+                Some(MAX_AUTHOR_BLOSSOM_SERVERS),
+                true,
+            )
+            .await?;
+        Ok(urls)
+    }
+
+    /// Resolve the local signer's own BUD-03 kind 10063 snapshot `(servers, Some((created_at, event_id)))`
+    /// for stale-while-revalidate caching with NIP-01 replaceable event ordering.
+    pub async fn resolve_own_blossom_snapshot_with_options(
+        &self,
+        author: &str,
+        timeout: Duration,
+        allow_loopback_http: bool,
+    ) -> Result<(Vec<String>, Option<(u64, String)>), ResolverError> {
+        let (urls, meta) = self
+            .observe_author_blossom_list_with_options(
+                author,
+                timeout,
+                allow_loopback_http,
+                Some(MAX_AUTHOR_BLOSSOM_SERVERS),
+                true,
+            )
+            .await?;
+        Ok((urls, meta.map(|(ts, id)| (ts.as_secs(), id))))
     }
 
     /// Observe all sanitized BUD-03 kind 10063 Blossom servers for an author without applying
@@ -465,7 +535,7 @@ impl NostrRootResolver {
         timeout: Duration,
     ) -> Result<Vec<String>, ResolverError> {
         let (urls, _) = self
-            .observe_author_blossom_list_with_options(author, timeout, false, None)
+            .observe_author_blossom_list_with_options(author, timeout, false, None, false)
             .await?;
         Ok(urls)
     }
@@ -499,14 +569,16 @@ impl NostrRootResolver {
             .ok_or(ResolverError::NotAuthorized)?;
         let pubkey_hex = keys.public_key().to_hex();
 
-        let (existing_urls, latest_created_at) = self
+        let (existing_urls, latest_meta) = self
             .observe_author_blossom_list_with_options(
                 &pubkey_hex,
                 observe_existing_timeout,
                 allow_loopback_http,
                 None,
+                false,
             )
             .await?;
+        let latest_created_at = latest_meta.map(|(ts, _)| ts);
 
         let merged = merge_blossom_server_list_for_publish(
             &existing_urls,
@@ -748,6 +820,25 @@ mod tests {
         assert_eq!(
             merge_blossom_server_list_for_publish(&existing, &additions, true, false),
             vec!["https://img.sprovoost.nl", "https://blossom.primal.net"]
+        );
+    }
+
+    #[test]
+    fn merge_write_blossom_servers_appends_own_servers_without_duplicating() {
+        let configured = vec!["https://upload.iris.to/".to_string()];
+        let own = vec![
+            "https://upload.iris.to".to_string(),
+            "https://blossom.primal.net/".to_string(),
+            "https://img.sprovoost.nl".to_string(),
+            "https://img.sprovoost.nl/".to_string(),
+        ];
+        assert_eq!(
+            merge_write_blossom_servers(&configured, &own),
+            vec![
+                "https://upload.iris.to/",
+                "https://blossom.primal.net",
+                "https://img.sprovoost.nl",
+            ]
         );
     }
 }

@@ -543,9 +543,16 @@ pub struct BlossomConfig {
     /// Discover read-only Blossom servers advertised by remote authors via BUD-03 (kind 10063).
     #[serde(default = "default_discover_author_servers")]
     pub discover_author_servers: bool,
+    /// Discover write-enabled Blossom servers from the local signer's own BUD-03 (kind 10063) list.
+    #[serde(default = "default_discover_own_servers")]
+    pub discover_own_servers: bool,
 }
 
 fn default_discover_author_servers() -> bool {
+    true
+}
+
+fn default_discover_own_servers() -> bool {
     true
 }
 
@@ -963,6 +970,7 @@ impl Default for BlossomConfig {
             replicate_servers: Vec::new(),
             replicate_queue_mb: default_replicate_queue_mb(),
             discover_author_servers: default_discover_author_servers(),
+            discover_own_servers: default_discover_own_servers(),
         }
     }
 }
@@ -1624,6 +1632,7 @@ chunk_target_bytes = 65536
             replicate_servers: Vec::new(),
             replicate_queue_mb: default_replicate_queue_mb(),
             discover_author_servers: default_discover_author_servers(),
+            discover_own_servers: default_discover_own_servers(),
         };
 
         let read = config.all_read_servers();
@@ -1660,6 +1669,7 @@ chunk_target_bytes = 65536
             replicate_servers: Vec::new(),
             replicate_queue_mb: default_replicate_queue_mb(),
             discover_author_servers: default_discover_author_servers(),
+            discover_own_servers: default_discover_own_servers(),
         };
         assert!(blossom.all_read_servers().is_empty());
         assert!(blossom.all_write_servers().is_empty());

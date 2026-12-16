@@ -1233,115 +1233,128 @@ export class BlossomStore implements StoreWithMeta {
       throw new Error('All write servers are in backoff');
     }
 
-    // For large blobs, check each write server individually so one server's
-    // HEAD 200 cannot cause uploads to other write servers to be skipped.
-    let targetWriteServers = writeServers;
-    let skippedCount = 0;
-    if (!this.skipExistenceCheck && data.length >= EXISTENCE_CHECK_THRESHOLD) {
-      const checks = await Promise.all(
-        writeServers.map(async (server) => ({
-          server,
-          exists: await this.hasOnServer(server, hashHex),
-        })),
-      );
-      targetWriteServers = [];
-      for (const { server, exists } of checks) {
-        if (exists) {
-          skippedCount += 1;
-          this.log({ operation: 'put', server: server.url, hash: hashHex, success: true, bytes: 0 });
-          this.onUploadProgress?.(server.url, 'skipped');
-        } else {
-          targetWriteServers.push(server);
-        }
+    // Share one lazy auth header across all servers that actually need an upload
+    // so NIP-07 extensions are only prompted once per chunk.
+    let authHeaderPromise: Promise<string> | null = null;
+    const getAuthHeader = (): Promise<string> => {
+      if (!authHeaderPromise) {
+        authHeaderPromise = this.createAuthHeader('upload', hashHex, contentType);
       }
-      if (targetWriteServers.length === 0) {
-        return false; // Already exists on all available write servers
-      }
-    }
+      return authHeaderPromise;
+    };
 
-    const authHeader = await this.createAuthHeader('upload', hashHex, contentType);
+    const checkExistence = !this.skipExistenceCheck && data.length >= EXISTENCE_CHECK_THRESHOLD;
 
-    // Upload to all remaining available write-enabled servers in parallel
-    const results = await Promise.allSettled(
-      targetWriteServers.map(async (server) => {
-        try {
-          const response = await fetch(`${server.url}/upload`, {
-            method: 'PUT',
-            credentials: 'omit',
-            signal: AbortSignal.timeout(this.putTimeoutMs),
-            headers: {
-              'Authorization': authHeader,
-              'Content-Type': contentType || 'application/octet-stream',
-              'X-SHA-256': hashHex,
-            },
-            body: new Blob([data as BlobPart]),
-          });
-
-          if (!response.ok && response.status !== 409) {
-            const text = await response.text();
-            const error = `${response.status} ${text}`;
-            this.log({ operation: 'put', server: server.url, hash: hashHex, success: false, error });
-            this.recordError(server.url);
-            this.onUploadProgress?.(server.url, 'failed');
-            throw new Error(`${server.url}: ${error}`);
+    // Upload to all available write servers independently in parallel and resolve as soon as
+    // any write server confirms the blob so a slow or hung Blossom server never blocks writes.
+    // Remaining in-flight servers finish in the background and update their health/backoff state.
+    const serverPromises = writeServers.map(async (server): Promise<boolean> => {
+      try {
+        if (checkExistence) {
+          const exists = await this.hasOnServer(server, hashHex);
+          if (exists) {
+            this.log({ operation: 'put', server: server.url, hash: hashHex, success: true, bytes: 0 });
+            this.onUploadProgress?.(server.url, 'skipped');
+            return false;
           }
+        }
 
-          // 200 (BUD-02) means already exists; 409 is accepted for older servers.
-          const alreadyExisted = response.status === 200 || response.status === 409;
+        const authHeader = await getAuthHeader();
+        const response = await fetch(`${server.url}/upload`, {
+          method: 'PUT',
+          credentials: 'omit',
+          signal: AbortSignal.timeout(this.putTimeoutMs),
+          headers: {
+            'Authorization': authHeader,
+            'Content-Type': contentType || 'application/octet-stream',
+            'X-SHA-256': hashHex,
+          },
+          body: new Blob([data as BlobPart]),
+        });
 
-          // Verify blossom received the correct data by checking returned hash
-          if (response.status === 409) {
-            cancelResponseBody(response);
-          } else {
-            try {
-              const result = await response.json();
-              if (result.sha256 && result.sha256 !== hashHex) {
-                const error = `Hash mismatch: sent ${hashHex}, server got ${result.sha256}`;
-                this.log({ operation: 'put', server: server.url, hash: hashHex, success: false, error });
-                this.recordError(server.url);
-                this.onUploadProgress?.(server.url, 'failed');
-                throw new Error(`${server.url}: ${error}`);
-              }
-            } catch (e) {
-              // JSON parse error is fine - some servers may not return JSON
-              if (e instanceof SyntaxError) {
-                // Ignore JSON parse errors
-              } else {
-                throw e;
-              }
+        if (!response.ok && response.status !== 409) {
+          const text = await response.text();
+          const error = `${response.status} ${text}`;
+          this.log({ operation: 'put', server: server.url, hash: hashHex, success: false, error });
+          this.recordError(server.url);
+          this.onUploadProgress?.(server.url, 'failed');
+          throw new Error(`${server.url}: ${error}`);
+        }
+
+        // 200 (BUD-02) means already exists; 409 is accepted for older servers.
+        const alreadyExisted = response.status === 200 || response.status === 409;
+
+        // Verify blossom received the correct data by checking returned hash
+        if (response.status === 409) {
+          cancelResponseBody(response);
+        } else {
+          try {
+            const result = await response.json();
+            if (result.sha256 && result.sha256 !== hashHex) {
+              const error = `Hash mismatch: sent ${hashHex}, server got ${result.sha256}`;
+              this.log({ operation: 'put', server: server.url, hash: hashHex, success: false, error });
+              this.recordError(server.url);
+              this.onUploadProgress?.(server.url, 'failed');
+              throw new Error(`${server.url}: ${error}`);
+            }
+          } catch (e) {
+            // JSON parse error is fine - some servers may not return JSON
+            if (e instanceof SyntaxError) {
+              // Ignore JSON parse errors
+            } else {
+              throw e;
             }
           }
-
-          this.log({ operation: 'put', server: server.url, hash: hashHex, success: true, bytes: data.length });
-          this.recordSuccess(server.url);
-          this.onUploadProgress?.(server.url, alreadyExisted ? 'skipped' : 'uploaded');
-          return !alreadyExisted; // true if new, false if already existed
-        } catch (e) {
-          const error = e instanceof Error ? e.message : String(e);
-          if (!error.includes(server.url)) { // Don't double-log
-            this.log({ operation: 'put', server: server.url, hash: hashHex, success: false, error });
-            this.recordError(server.url);
-            this.onUploadProgress?.(server.url, 'failed');
-          }
-          throw e;
         }
-      })
-    );
 
-    // Check if any succeeded (or already existed on another write server)
-    const successes = results.filter(r => r.status === 'fulfilled');
-    if (successes.length === 0 && skippedCount === 0) {
-      // All failed - record hash failure and report first error
-      this.recordHashFailure(hashHex);
-      const firstError = results.find(r => r.status === 'rejected') as PromiseRejectedResult;
-      throw new Error(`Blossom upload failed: ${firstError.reason}`);
-    }
+        this.log({ operation: 'put', server: server.url, hash: hashHex, success: true, bytes: data.length });
+        this.recordSuccess(server.url);
+        this.onUploadProgress?.(server.url, alreadyExisted ? 'skipped' : 'uploaded');
+        return !alreadyExisted; // true if new, false if already existed
+      } catch (e) {
+        const error = e instanceof Error ? e.message : String(e);
+        if (!error.includes(server.url)) { // Don't double-log
+          this.log({ operation: 'put', server: server.url, hash: hashHex, success: false, error });
+          this.recordError(server.url);
+          this.onUploadProgress?.(server.url, 'failed');
+        }
+        throw e;
+      }
+    });
+
+    const uploaded = await new Promise<boolean>((resolve, reject) => {
+      let settled = false;
+      let remaining = serverPromises.length;
+      let firstError: unknown;
+      let hasFirstError = false;
+
+      for (const promise of serverPromises) {
+        promise.then(
+          (wasUploaded) => {
+            if (!settled) {
+              settled = true;
+              resolve(wasUploaded);
+            }
+          },
+          (err) => {
+            if (!hasFirstError) {
+              hasFirstError = true;
+              firstError = err;
+            }
+            remaining -= 1;
+            if (!settled && remaining === 0) {
+              settled = true;
+              this.recordHashFailure(hashHex);
+              reject(new Error(`Blossom upload failed: ${firstError}`));
+            }
+          },
+        );
+      }
+    });
 
     // Success - clear any previous failure tracking for this hash
     this.clearHashFailure(hashHex);
-
-    // Return true if any server stored it as new (not already existed)
-    return successes.some(r => (r as PromiseFulfilledResult<boolean>).value);
+    return uploaded;
   }
 
   async get(hash: Hash, signal?: AbortSignal): Promise<Uint8Array | null> {

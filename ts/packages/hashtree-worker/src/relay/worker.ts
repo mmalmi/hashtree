@@ -95,6 +95,60 @@ const p2pBridge = new P2PBridge({
 const p2pPeerRoutes = new P2PPeerRoutes(p2pBridge);
 const treeRootSubscriptionRefs = new Map<string, number>();
 const authorBlossomTracker = new AuthorBlossomServerTracker();
+const OWN_BLOSSOM_SUB_ID = 'own-blossom-servers';
+let ownBlossomSubscribedPubkey: string | null = null;
+const blossomUploadListeners = new Set<(serverUrl: string, status: 'uploaded' | 'skipped' | 'failed') => void>();
+
+function syncOwnBlossomSubscription(pubkey: string | null): void {
+  const normalized = pubkey ? pubkey.trim().toLowerCase() || null : null;
+  const shouldSubscribe = authorBlossomTracker.isOwnDiscoveryEnabled() && normalized !== null;
+  if (!shouldSubscribe) {
+    if (ownBlossomSubscribedPubkey !== null) {
+      nostrUnsubscribe(OWN_BLOSSOM_SUB_ID);
+      ownBlossomSubscribedPubkey = null;
+    }
+    return;
+  }
+  if (ownBlossomSubscribedPubkey === normalized) return;
+  if (ownBlossomSubscribedPubkey !== null) {
+    nostrUnsubscribe(OWN_BLOSSOM_SUB_ID);
+  }
+  ownBlossomSubscribedPubkey = normalized;
+  nostrSubscribe(OWN_BLOSSOM_SUB_ID, [{ kinds: [BLOSSOM_SERVER_LIST_KIND], authors: [normalized], limit: 1 }]);
+}
+
+function makeAuthorTrustPredicate(maxFollowDistance: number | undefined): ((pubkeyHex: string) => boolean) | undefined {
+  if (maxFollowDistance === undefined || !Number.isFinite(maxFollowDistance) || maxFollowDistance < 0) {
+    return undefined;
+  }
+  return (pubkeyHex: string) => {
+    if (!socialGraph) return false;
+    const distance = socialGraph.getFollowDistance(pubkeyHex);
+    return Number.isFinite(distance) && distance <= maxFollowDistance;
+  };
+}
+
+function beginPerPushServerTracking(serverUrls: readonly string[]) {
+  const statusByServer = new Map<string, BlossomServerStatus>();
+  for (const url of serverUrls) {
+    statusByServer.set(url, { url, uploaded: 0, failed: 0, skipped: 0 });
+  }
+  const listener = (serverUrl: string, status: 'uploaded' | 'skipped' | 'failed') => {
+    let entry = statusByServer.get(serverUrl);
+    if (!entry) {
+      entry = { url: serverUrl, uploaded: 0, failed: 0, skipped: 0 };
+      statusByServer.set(serverUrl, entry);
+    }
+    entry[status]++;
+  };
+  blossomUploadListeners.add(listener);
+  return {
+    finish: (): BlossomServerStatus[] => {
+      blossomUploadListeners.delete(listener);
+      return Array.from(statusByServer.values());
+    },
+  };
+}
 
 function applyEffectiveBlossomServers(
   servers: NonNullable<WorkerConfig['blossomServers']>,
@@ -169,6 +223,9 @@ function initBlossomProgress(sessionId: string, totalChunks: number, serverUrls:
 }
 
 function updateBlossomProgress(serverUrl: string, status: 'uploaded' | 'skipped' | 'failed'): void {
+  for (const listener of blossomUploadListeners) {
+    listener(serverUrl, status);
+  }
   if (!blossomProgress) return;
 
   const serverStat = blossomProgress.serverStatus.get(serverUrl);
@@ -224,6 +281,7 @@ async function handlePushToBlossom(id: string, cidHash: Uint8Array, cidKey?: Uin
   const name = treeName || 'unknown';
   let lastNotify = 0;
 
+  const pushTracker = beginPerPushServerTracking(blossomStore.getWriteServers());
   try {
     console.log('[Worker] Starting blossom push for:', name);
 
@@ -245,7 +303,8 @@ async function handlePushToBlossom(id: string, cidHash: Uint8Array, cidKey?: Uin
       },
     });
 
-    console.log('[Worker] Blossom push complete:', name, result);
+    const servers = pushTracker.finish();
+    console.log('[Worker] Blossom push complete:', name, result, servers);
 
     // Extract error messages from failed uploads
     const errorMessages = result.errors.map(e => e.error.message);
@@ -257,6 +316,7 @@ async function handlePushToBlossom(id: string, cidHash: Uint8Array, cidKey?: Uin
       pushed: result.pushed,
       skipped: result.skipped,
       failed: result.failed,
+      servers,
     });
 
     respond({
@@ -265,9 +325,11 @@ async function handlePushToBlossom(id: string, cidHash: Uint8Array, cidKey?: Uin
       pushed: result.pushed,
       skipped: result.skipped,
       failed: result.failed,
+      servers,
       errors: errorMessages.length > 0 ? errorMessages : undefined,
     });
   } catch (err) {
+    pushTracker.finish();
     const error = getErrorMessage(err);
     console.error('[Worker] Blossom push failed:', error);
     respond({ type: 'blossomPushResult', id, pushed: 0, skipped: 0, failed: 0, error });
@@ -325,16 +387,24 @@ async function pushToBlossomWithProgress(
     };
   }
 
-  const result = await tree.push(cid, blossomStore, {
-    onProgress: (current, total) => {
-      const now = Date.now();
-      // Throttle to every 100ms
-      if (now - lastNotify >= 100 || current === total) {
-        lastNotify = now;
-        respond({ type: 'blossomPushProgress', treeName, current, total });
-      }
-    },
-  });
+  const pushTracker = beginPerPushServerTracking(blossomStore.getWriteServers());
+  let result;
+  try {
+    result = await tree.push(cid, blossomStore, {
+      onProgress: (current, total) => {
+        const now = Date.now();
+        // Throttle to every 100ms
+        if (now - lastNotify >= 100 || current === total) {
+          lastNotify = now;
+          respond({ type: 'blossomPushProgress', treeName, current, total });
+        }
+      },
+    });
+  } catch (err) {
+    pushTracker.finish();
+    throw err;
+  }
+  const servers = pushTracker.finish();
 
   const errorMessages = result.errors.map(e => e.error.message);
 
@@ -344,6 +414,7 @@ async function pushToBlossomWithProgress(
     pushed: result.pushed,
     skipped: result.skipped,
     failed: result.failed,
+    servers,
   });
 
   return { pushed: result.pushed, skipped: result.skipped, failed: result.failed, errors: errorMessages };
@@ -515,6 +586,12 @@ function scheduleFollowDistanceRefresh() {
 function notifySocialGraphVersionUpdate(persist = true) {
   socialGraphVersion++;
   self.postMessage({ type: 'socialGraphVersion', version: socialGraphVersion });
+  if (_config?.authorBlossomMaxFollowDistance !== undefined) {
+    const update = authorBlossomTracker.refresh();
+    if (update.changed) {
+      applyEffectiveBlossomServers(update.effectiveServers, 'updated after social graph trust refresh');
+    }
+  }
   // A packaged-only first visit must remain eligible for signed discovery next
   // time. Real local changes and accepted signed snapshots still become durable.
   if (!persist) return;
@@ -952,6 +1029,9 @@ async function handleInit(id: string, cfg: WorkerConfig, hasP2PProvider: boolean
     treeRootSubscriptionRefs.clear();
     const { effectiveServers } = authorBlossomTracker.configure({
       enabled: cfg.discoverAuthorBlossomServers !== false,
+      discoverOwnServers: cfg.discoverOwnBlossomServers !== false,
+      ownPubkey: cfg.pubkey,
+      isAuthorTrusted: makeAuthorTrustPredicate(cfg.authorBlossomMaxFollowDistance),
       allowLoopbackHttp: cfg.allowLoopbackAuthorBlossomServers === true,
       configuredServers: cfg.blossomServers ?? [],
     });
@@ -1027,6 +1107,9 @@ async function handleInit(id: string, cfg: WorkerConfig, hasP2PProvider: boolean
     initMediaHandler(tree);
     console.log('[Worker] FIPS mesh provider bridge ready');
 
+    // Subscribe to the signed-in user's own BUD-03 kind 10063 Blossom server list
+    syncOwnBlossomSubscription(cfg.pubkey);
+
     // Initialize SocialGraph with user's pubkey as root
     socialGraph = new SocialGraph(cfg.pubkey);
     console.log('[Worker] SocialGraph initialized with root:', cfg.pubkey.slice(0, 16) + '...');
@@ -1094,7 +1177,9 @@ async function handleSetIdentity(id: string, pubkey: string, nsec?: string) {
   notifySocialGraphVersionUpdate(socialGraphDirty);
   console.log('[Worker] SocialGraph root updated:', pubkey.slice(0, 16) + '...');
 
-  // Reinitialize Blossom with new signer and progress callback
+  // Reinitialize Blossom with new signer, own kind 10063 subscription, and progress callback
+  authorBlossomTracker.setOwnPubkey(pubkey);
+  syncOwnBlossomSubscription(pubkey);
   const effectiveServers = authorBlossomTracker.getEffectiveServers();
   if (effectiveServers.length > 0) {
     blossomStore = createTrackedBlossomStore(effectiveServers);
@@ -1216,6 +1301,8 @@ async function handleClose(id: string) {
   tree = null;
   blossomStore = null;
   treeRootSubscriptionRefs.clear();
+  ownBlossomSubscribedPubkey = null;
+  blossomUploadListeners.clear();
   authorBlossomTracker.reset();
   p2pPeerRoutes.setEnabled(false);
   blossomBandwidthTracker.reset();

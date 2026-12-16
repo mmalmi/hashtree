@@ -324,6 +324,10 @@ export interface WorkerConfig {
     blossomServers?: BlossomServerConfig[];
     /** Discover read-only Blossom servers advertised by subscribed tree authors via BUD-03 (kind 10063). Defaults to true. */
     discoverAuthorBlossomServers?: boolean;
+    /** Discover write+read Blossom servers from the signed-in user's own BUD-03 (kind 10063) list. Defaults to true. */
+    discoverOwnBlossomServers?: boolean;
+    /** Optional max social-graph follow distance for automatic remote author BUD-03 read-server discovery. */
+    authorBlossomMaxFollowDistance?: number;
     /** Allow loopback HTTP/HTTPS URLs in BUD-03 kind 10063 lists (local tests only). Defaults to false. */
     allowLoopbackAuthorBlossomServers?: boolean;
     pubkey: string;
@@ -434,6 +438,7 @@ export type WorkerResponse = {
     pushed: number;
     skipped: number;
     failed: number;
+    servers?: BlossomServerStatus[];
     error?: string;
     errors?: string[];
 } | {
@@ -457,6 +462,7 @@ export type WorkerResponse = {
     pushed: number;
     skipped: number;
     failed: number;
+    servers?: BlossomServerStatus[];
 } | {
     type: 'treeRootUpdate';
     npub: string;

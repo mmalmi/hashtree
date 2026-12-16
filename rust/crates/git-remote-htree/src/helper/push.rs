@@ -4769,22 +4769,24 @@ impl RemoteHelper {
         }
     }
 
-    /// Prepare each reachable block and require one writer to confirm the entire tree.
+    /// Prepare each reachable block, fan out to all write servers (configured + own kind 10063),
+    /// and require at least one writer to confirm the entire tree.
     pub(super) fn push_to_file_servers(
         &self,
         root_hash: &str,
         encryption_key: Option<&hashtree_core::ObjectKey>,
     ) -> BlossomResult {
         let blossom = self.nostr.blossom();
-        let configured = blossom.write_servers().to_vec();
         let mut result = BlossomResult {
-            configured: configured.clone(),
+            configured: blossom.write_servers().to_vec(),
             succeeded: Vec::new(),
             failed: Vec::new(),
             local_complete: false,
             degraded: true,
         };
         let outcome = block_on_result(async {
+            let configured = self.nostr.resolve_write_servers_for_push().await;
+            result.configured = configured.clone();
             let root = hashtree_core::Cid {
                 hash: hashtree_core::from_hex(root_hash)?,
                 key: encryption_key.copied(),
@@ -4803,45 +4805,110 @@ impl RemoteHelper {
                 "no matching signing identity for this repository"
             );
             let readback = allow_public_readback(self.is_private, self.url_secret.is_some());
-            for server in &configured {
+            let mut tasks = tokio::task::JoinSet::new();
+            for (idx, server) in configured.iter().cloned().enumerate() {
                 let writer = blossom
                     .clone()
                     .with_write_servers(vec![server.clone()])
                     .with_confirmed_upload_receipts();
-                let counters = UploadCounters::default();
-                counters
-                    .discovered_total
-                    .store(hashes.len(), Ordering::Relaxed);
-                let complete = Arc::new(AtomicBool::new(true));
-                let progress =
-                    spawn_periodic_upload_progress(counters.clone(), complete.clone(), false);
-                emit_upload_progress(upload_progress_from_counters(&counters, &complete, false));
-                let upload = upload_archive_to_writer(
-                    &*store,
-                    &hashes,
-                    root_hash,
-                    &writer,
-                    server,
-                    &counters,
-                    concurrency,
-                    self.config.blossom.force_upload,
-                    readback,
-                )
-                .await;
-                progress.finish().await;
-                emit_upload_progress(upload_progress_from_counters(&counters, &complete, false));
-                match upload {
-                    Ok(()) => {
-                        result.succeeded.push(server.clone());
-                        result.degraded = false;
-                        break;
+                let store = store.clone();
+                let hashes = hashes.clone();
+                let root_hash = root_hash.to_string();
+                let force_upload = self.config.blossom.force_upload;
+                let report_progress = configured.len() == 1;
+                tasks.spawn(async move {
+                    let counters = UploadCounters::default();
+                    counters
+                        .discovered_total
+                        .store(hashes.len(), Ordering::Relaxed);
+                    let complete = Arc::new(AtomicBool::new(true));
+                    let progress = if report_progress {
+                        Some(spawn_periodic_upload_progress(
+                            counters.clone(),
+                            complete.clone(),
+                            false,
+                        ))
+                    } else {
+                        None
+                    };
+                    if report_progress {
+                        emit_upload_progress(upload_progress_from_counters(
+                            &counters, &complete, false,
+                        ));
                     }
-                    Err(error) => {
+                    let upload = upload_archive_to_writer(
+                        &*store,
+                        &hashes,
+                        &root_hash,
+                        &writer,
+                        &server,
+                        &counters,
+                        concurrency,
+                        force_upload,
+                        readback,
+                    )
+                    .await;
+                    if let Some(progress) = progress {
+                        progress.finish().await;
+                        emit_upload_progress(upload_progress_from_counters(
+                            &counters, &complete, false,
+                        ));
+                    }
+                    (idx, server, upload)
+                });
+            }
+
+            let mut completed: Vec<Option<(String, Result<()>)>> =
+                (0..configured.len()).map(|_| None).collect();
+            let mut grace_deadline: Option<tokio::time::Instant> = None;
+            loop {
+                let joined = match grace_deadline {
+                    Some(deadline) => {
+                        match tokio::time::timeout_at(deadline, tasks.join_next()).await {
+                            Ok(Some(res)) => res,
+                            Ok(None) => break,
+                            Err(_) => {
+                                tasks.abort_all();
+                                while tasks.join_next().await.is_some() {}
+                                break;
+                            }
+                        }
+                    }
+                    None => match tasks.join_next().await {
+                        Some(res) => res,
+                        None => break,
+                    },
+                };
+                if let Ok((idx, server, upload)) = joined {
+                    let succeeded = upload.is_ok();
+                    completed[idx] = Some((server, upload));
+                    if succeeded && grace_deadline.is_none() && !tasks.is_empty() {
+                        grace_deadline =
+                            Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                    }
+                }
+            }
+
+            for (idx, slot) in completed.into_iter().enumerate() {
+                match slot {
+                    Some((server, Ok(()))) => {
+                        result.succeeded.push(server);
+                        result.degraded = false;
+                    }
+                    Some((server, Err(error))) => {
                         eprintln!(
                             "  Blossom writer {} could not confirm this repository: {:#}",
                             server, error
                         );
-                        result.failed.push(server.clone());
+                        result.failed.push(server);
+                    }
+                    None => {
+                        let server = configured[idx].clone();
+                        eprintln!(
+                            "  Blossom writer {} timed out waiting after primary confirmation",
+                            server
+                        );
+                        result.failed.push(server);
                     }
                 }
             }

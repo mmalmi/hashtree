@@ -186,6 +186,10 @@ export interface WorkerConfig {
   blossomServers?: BlossomServerConfig[];  // Blossom servers with read/write config
   /** Discover read-only Blossom servers advertised by subscribed tree authors via BUD-03 (kind 10063). Defaults to true. */
   discoverAuthorBlossomServers?: boolean;
+  /** Discover write+read Blossom servers from the signed-in user's own BUD-03 (kind 10063) list. Defaults to true. */
+  discoverOwnBlossomServers?: boolean;
+  /** Optional max social-graph follow distance for automatic remote author BUD-03 read-server discovery. */
+  authorBlossomMaxFollowDistance?: number;
   /** Allow loopback HTTP/HTTPS URLs in BUD-03 kind 10063 lists (local tests only). Defaults to false. */
   allowLoopbackAuthorBlossomServers?: boolean;
   pubkey: string;  // User's pubkey (required - user always logged in)
@@ -243,7 +247,7 @@ export type WorkerResponse =
   | { type: 'blossomReadError'; server: string; error: string }
   | { type: 'blossomUploadError'; hash: string; error: string }
   | { type: 'blossomUploadProgress'; progress: BlossomUploadProgress }
-  | { type: 'blossomPushResult'; id: string; pushed: number; skipped: number; failed: number; error?: string; errors?: string[] }
+  | { type: 'blossomPushResult'; id: string; pushed: number; skipped: number; failed: number; servers?: BlossomServerStatus[]; error?: string; errors?: string[] }
 
   // Republish result
   | { type: 'republishResult'; id: string; count: number; error?: string; encryptionErrors?: string[] }
@@ -251,7 +255,7 @@ export type WorkerResponse =
   // Background Blossom push progress (for automatic pushes)
   | { type: 'blossomPushStarted'; treeName: string; totalChunks: number }
   | { type: 'blossomPushProgress'; treeName: string; current: number; total: number }
-  | { type: 'blossomPushComplete'; treeName: string; pushed: number; skipped: number; failed: number }
+  | { type: 'blossomPushComplete'; treeName: string; pushed: number; skipped: number; failed: number; servers?: BlossomServerStatus[] }
 
   // Tree root updates (worker → main thread notification)
   | { type: 'treeRootUpdate'; npub: string; treeName: string; hash: Uint8Array; key?: Uint8Array; visibility: TreeVisibility; labels?: string[]; updatedAt: number; snapshotNhash?: string; encryptedKey?: string; keyId?: string; selfEncryptedKey?: string; selfEncryptedLinkKey?: string }
