@@ -10,6 +10,7 @@
 //! filter saturation in large networks.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
@@ -383,6 +384,7 @@ struct TableInner {
 /// HTL lookups.
 #[derive(Debug)]
 pub struct RootBloomTable {
+    generation: AtomicU64,
     inner: RwLock<TableInner>,
 }
 
@@ -405,6 +407,7 @@ impl RootBloomTable {
     pub fn with_options(bit_len: usize, k: u8, max_neighbors: usize, ttl: Duration) -> Self {
         let local_filter = RootBloomFilter::with_k(bit_len, k);
         Self {
+            generation: AtomicU64::new(1),
             inner: RwLock::new(TableInner {
                 bit_len: local_filter.bit_len(),
                 k: local_filter.k(),
@@ -417,10 +420,27 @@ impl RootBloomTable {
         }
     }
 
+    /// Monotonic generation bumped strictly when local roots or active neighbor
+    /// layers actually change (used to suppress redundant idle Bloom gossip).
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Whether `peer_id` currently contributes any active non-empty neighbor layers
+    /// (when `false`, split-horizon exclusion for `peer_id` is a no-op).
+    pub fn has_neighbor_layers(&self, peer_id: &str) -> bool {
+        let now = Instant::now();
+        let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        inner.neighbors.get(peer_id).is_some_and(|entry| {
+            now.duration_since(entry.updated_at) <= inner.ttl && !entry.layers.is_empty()
+        })
+    }
+
     pub fn insert_local(&self, hash: Hash) -> bool {
         let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
         if inner.local_roots.insert(hash) {
             inner.local_filter.insert(&hash);
+            self.generation.fetch_add(1, Ordering::Release);
             true
         } else {
             false
@@ -437,19 +457,23 @@ impl RootBloomTable {
             rebuilt.insert(h);
         }
         inner.local_filter = rebuilt;
+        self.generation.fetch_add(1, Ordering::Release);
         true
     }
 
     pub fn set_local_roots(&self, roots: impl IntoIterator<Item = Hash>) {
         let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
-        inner.local_roots.clear();
-        let mut rebuilt = RootBloomFilter::with_k(inner.bit_len, inner.k);
-        for hash in roots {
-            if inner.local_roots.insert(hash) {
-                rebuilt.insert(&hash);
-            }
+        let next_set: HashSet<Hash> = roots.into_iter().collect();
+        if next_set == inner.local_roots {
+            return;
         }
+        let mut rebuilt = RootBloomFilter::with_k(inner.bit_len, inner.k);
+        for hash in &next_set {
+            rebuilt.insert(hash);
+        }
+        inner.local_roots = next_set;
         inner.local_filter = rebuilt;
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     pub fn local_root_count(&self) -> usize {
@@ -552,24 +576,36 @@ impl RootBloomTable {
                 updated_at: now,
             },
         );
+        if changed {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
         changed
     }
 
     pub fn remove_neighbor(&self, peer_id: &str) {
-        self.inner
+        if self
+            .inner
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .neighbors
-            .remove(peer_id);
+            .remove(peer_id)
+            .is_some()
+        {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
     }
 
     pub fn prune_expired(&self) {
         let now = Instant::now();
         let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        let before = inner.neighbors.len();
         let ttl = inner.ttl;
         inner
             .neighbors
             .retain(|_, entry| now.duration_since(entry.updated_at) <= ttl);
+        if inner.neighbors.len() != before {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Build attenuated split-horizon hop layers (`depth = 0..=max_merge_hops`)

@@ -6,8 +6,10 @@
 //! blob lookups steer toward seedboxes privately without public Nostr inventory
 //! announcements.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use hashtree_fips_transport::FipsEndpoint;
 use hashtree_network::{
@@ -19,12 +21,23 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 const BLOOM_SYNC_INTERVAL: Duration = Duration::from_secs(20);
+/// Quiet keepalive interval for unchanged generations (safely under 300s neighbor TTL).
+const BLOOM_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(120);
 const BLOOM_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_PEERS_PER_SYNC_ROUND: usize = 32;
+
+#[derive(Default)]
+struct SyncTracker {
+    /// Per-peer `(generation_sent, sent_at)` to suppress redundant idle gossip.
+    last_sent: Mutex<HashMap<String, (u64, Instant)>>,
+    exchanges_sent: AtomicU64,
+    bytes_sent: AtomicU64,
+}
 
 pub struct DaemonRootBloomService {
     table: Arc<RootBloomTable>,
     notify: Arc<Notify>,
+    tracker: Arc<SyncTracker>,
     service: tokio::sync::Mutex<Option<FipsPaidBlobService>>,
     sync_task: JoinHandle<()>,
 }
@@ -60,9 +73,11 @@ impl DaemonRootBloomService {
 
         let factory = service.transport_factory();
         let notify = Arc::new(Notify::new());
+        let tracker = Arc::new(SyncTracker::default());
         let task_table = Arc::clone(&table);
         let task_notify = Arc::clone(&notify);
         let task_endpoint = Arc::clone(&endpoint);
+        let task_tracker = Arc::clone(&tracker);
 
         let sync_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(BLOOM_SYNC_INTERVAL);
@@ -73,13 +88,14 @@ impl DaemonRootBloomService {
                     _ = task_notify.notified() => {}
                 }
                 task_table.prune_expired();
-                sync_connected_peers(&task_endpoint, &factory, &task_table).await;
+                sync_connected_peers(&task_endpoint, &factory, &task_table, &task_tracker).await;
             }
         });
 
         Ok(Self {
             table,
             notify,
+            tracker,
             service: tokio::sync::Mutex::new(Some(service)),
             sync_task,
         })
@@ -87,6 +103,14 @@ impl DaemonRootBloomService {
 
     pub fn table(&self) -> Arc<RootBloomTable> {
         Arc::clone(&self.table)
+    }
+
+    pub fn sync_exchanges_sent(&self) -> u64 {
+        self.tracker.exchanges_sent.load(Ordering::Relaxed)
+    }
+
+    pub fn sync_bytes_sent(&self) -> u64 {
+        self.tracker.bytes_sent.load(Ordering::Relaxed)
     }
 
     /// Wake the background sync task immediately (e.g. after indexing a new torrent).
@@ -101,7 +125,7 @@ impl DaemonRootBloomService {
             guard.as_ref().map(|s| s.transport_factory())
         };
         if let Some(factory) = factory {
-            sync_connected_peers(endpoint, &factory, &self.table).await;
+            sync_connected_peers(endpoint, &factory, &self.table, &self.tracker).await;
         }
     }
 
@@ -125,21 +149,60 @@ async fn sync_connected_peers(
     endpoint: &FipsEndpoint,
     factory: &hashtree_paid_retrieval::FipsPaidTransportFactory,
     table: &RootBloomTable,
+    tracker: &SyncTracker,
 ) {
     let Ok(peers) = endpoint.peers().await else {
         return;
     };
     let own = endpoint.npub().to_string();
-    for peer in peers
+    let connected: Vec<_> = peers
         .into_iter()
         .filter(|p| p.connected && p.npub != own)
         .take(MAX_PEERS_PER_SYNC_ROUND)
-    {
-        let wire = table.encode_advertised_for(Some(&peer.npub), DEFAULT_MAX_MERGE_HOPS);
+        .collect();
+
+    // Prune disconnected peers from `last_sent` so memory stays bounded.
+    let active_set: HashSet<&str> = connected.iter().map(|p| p.npub.as_str()).collect();
+    if let Ok(mut guard) = tracker.last_sent.lock() {
+        guard.retain(|npub, _| active_set.contains(npub.as_str()));
+    }
+
+    let now = Instant::now();
+    let current_gen = table.generation();
+    // Lazily cache the un-excluded wire frame once per round for peers that contribute
+    // no neighbor layers (split-horizon is a no-op for them).
+    let mut cached_base_wire: Option<Vec<u8>> = None;
+
+    for peer in connected {
+        let needs_send = tracker
+            .last_sent
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&peer.npub).copied())
+            .is_none_or(|(sent_gen, sent_at)| {
+                sent_gen != current_gen || now.duration_since(sent_at) >= BLOOM_KEEPALIVE_INTERVAL
+            });
+        if !needs_send {
+            continue;
+        }
+
+        let wire = if table.has_neighbor_layers(&peer.npub) {
+            table.encode_advertised_for(Some(&peer.npub), DEFAULT_MAX_MERGE_HOPS)
+        } else {
+            cached_base_wire
+                .get_or_insert_with(|| table.encode_advertised_for(None, DEFAULT_MAX_MERGE_HOPS))
+                .clone()
+        };
+        let wire_len = wire.len() as u64;
         let transport = factory.transport_to(peer.identity);
         if let Ok(Ok(reply)) =
             tokio::time::timeout(BLOOM_EXCHANGE_TIMEOUT, transport.exchange(wire)).await
         {
+            tracker.exchanges_sent.fetch_add(1, Ordering::Relaxed);
+            tracker.bytes_sent.fetch_add(wire_len, Ordering::Relaxed);
+            if let Ok(mut guard) = tracker.last_sent.lock() {
+                guard.insert(peer.npub.clone(), (current_gen, Instant::now()));
+            }
             if let Ok(remote_layers) = RootBloomFilter::decode_layers(&reply) {
                 table.update_neighbor_layers(peer.npub, remote_layers);
             }
@@ -248,6 +311,28 @@ mod tests {
             ep_b2.npub(),
             "Bloom steering must put B2 (branch to C) ahead of dead branch B1"
         );
+
+        // Idle suppression regression check: once converged, repeated sync ticks send 0 frames/bytes!
+        svc_c.sync_now(&ep_c).await;
+        let ex_after_first = svc_c.sync_exchanges_sent();
+        assert!(ex_after_first >= 1);
+        let bytes_after_first = svc_c.sync_bytes_sent();
+        for _ in 0..3 {
+            svc_c.sync_now(&ep_c).await;
+        }
+        assert_eq!(
+            svc_c.sync_exchanges_sent(),
+            ex_after_first,
+            "idle Bloom sync ticks must send zero redundant frames when unchanged"
+        );
+        assert_eq!(svc_c.sync_bytes_sent(), bytes_after_first);
+
+        // Mutating local roots bumps generation and triggers immediate sync on next round!
+        let root_h2 = sha256(b"second-seeded-root");
+        svc_c.table().insert_local(root_h2);
+        svc_c.sync_now(&ep_c).await;
+        assert_eq!(svc_c.sync_exchanges_sent(), ex_after_first + 1);
+        assert!(svc_b2.table().any_neighbor_hints(&root_h2));
 
         svc_a.shutdown().await;
         svc_b1.shutdown().await;

@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -91,9 +92,33 @@ struct PersistedFsSeedState {
 }
 
 #[derive(Default)]
+struct SourceCounters {
+    bytes_served: AtomicU64,
+    earned_msat: AtomicU64,
+    last_served_at: AtomicU64,
+}
+
+impl SourceCounters {
+    fn from_record(rec: &SeededTorrentRecord) -> Self {
+        Self {
+            bytes_served: AtomicU64::new(rec.bytes_served),
+            earned_msat: AtomicU64::new(rec.earned_msat),
+            last_served_at: AtomicU64::new(rec.last_served_at),
+        }
+    }
+
+    fn apply_to(&self, rec: &mut SeededTorrentRecord) {
+        rec.bytes_served = self.bytes_served.load(Ordering::Relaxed);
+        rec.earned_msat = self.earned_msat.load(Ordering::Relaxed);
+        rec.last_served_at = self.last_served_at.load(Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
 struct FsSeedIndex {
     watch_dirs: Vec<PathBuf>,
     sources: HashMap<String, SeededTorrentRecord>,
+    counters: HashMap<String, Arc<SourceCounters>>,
     chunks: HashMap<Hash, FsChunkRef>,
 }
 
@@ -139,6 +164,10 @@ impl FsSeedStore {
             if let Ok(raw) = fs::read(&index_path) {
                 if let Ok(state) = serde_json::from_slice::<PersistedFsSeedState>(&raw) {
                     idx.watch_dirs = state.watch_dirs;
+                    for (id, rec) in &state.sources {
+                        idx.counters
+                            .insert(id.clone(), Arc::new(SourceCounters::from_record(rec)));
+                    }
                     idx.sources = state.sources;
                     for (hex, chunk) in state.chunks {
                         if let Ok(hash) = from_hex(&hex) {
@@ -161,10 +190,18 @@ impl FsSeedStore {
             for (hash, entry) in &inner.chunks {
                 chunks.insert(to_hex(hash), entry.clone());
             }
+            let mut sources = HashMap::with_capacity(inner.sources.len());
+            for (id, rec) in &inner.sources {
+                let mut snap = rec.clone();
+                if let Some(c) = inner.counters.get(id) {
+                    c.apply_to(&mut snap);
+                }
+                sources.insert(id.clone(), snap);
+            }
             PersistedFsSeedState {
                 version: 1,
                 watch_dirs: inner.watch_dirs.clone(),
-                sources: inner.sources.clone(),
+                sources,
                 chunks,
             }
         };
@@ -216,18 +253,28 @@ impl FsSeedStore {
 
     pub fn list_sources(&self) -> Vec<SeededTorrentRecord> {
         let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
-        let mut out: Vec<SeededTorrentRecord> = inner.sources.values().cloned().collect();
+        let mut out: Vec<SeededTorrentRecord> = inner
+            .sources
+            .values()
+            .map(|rec| {
+                let mut snap = rec.clone();
+                if let Some(c) = inner.counters.get(&rec.id) {
+                    c.apply_to(&mut snap);
+                }
+                snap
+            })
+            .collect();
         out.sort_by(|a, b| b.added_at.cmp(&a.added_at).then_with(|| a.name.cmp(&b.name)));
         out
     }
 
     pub fn get_source(&self, id: &str) -> Option<SeededTorrentRecord> {
-        self.inner
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .sources
-            .get(id)
-            .cloned()
+        let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        let mut snap = inner.sources.get(id)?.clone();
+        if let Some(c) = inner.counters.get(id) {
+            c.apply_to(&mut snap);
+        }
+        Some(snap)
     }
 
     pub fn upsert_source(&self, record: SeededTorrentRecord, bloom: Option<&RootBloomTable>) -> Result<()> {
@@ -236,6 +283,9 @@ impl FsSeedStore {
         }
         {
             let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
+            inner
+                .counters
+                .insert(record.id.clone(), Arc::new(SourceCounters::from_record(&record)));
             inner.sources.insert(record.id.clone(), record);
         }
         self.save()
@@ -263,9 +313,9 @@ impl FsSeedStore {
         self.inner
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .sources
+            .counters
             .values()
-            .map(|s| s.bytes_served)
+            .map(|c| c.bytes_served.load(Ordering::Relaxed))
             .sum()
     }
 
@@ -298,15 +348,14 @@ impl FsSeedStore {
 
     /// Zero-copy read of a verified chunk straight from the underlying file on disk.
     /// Rejects modified or truncated files and strictly verifies `SHA256(bytes) == hash`.
+    /// Completely write-lock-free on the hot read path.
     pub fn get_sync(&self, hash: &Hash) -> Option<Vec<u8>> {
-        let chunk_ref = {
-            self.inner
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .chunks
-                .get(hash)
-                .cloned()
-        }?;
+        let (chunk_ref, counter) = {
+            let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
+            let cref = inner.chunks.get(hash)?.clone();
+            let counter = inner.counters.get(&cref.source_id).cloned();
+            (cref, counter)
+        };
         if chunk_ref.length as usize > MAX_FS_CHUNK_BYTES {
             return None;
         }
@@ -324,11 +373,13 @@ impl FsSeedStore {
         if sha256(&buf) != *hash {
             return None;
         }
-        if let Ok(mut inner) = self.inner.write() {
-            if let Some(src) = inner.sources.get_mut(&chunk_ref.source_id) {
-                src.bytes_served = src.bytes_served.saturating_add(chunk_ref.length);
-                src.last_served_at = now_secs();
-            }
+        if let Some(counter) = counter {
+            counter
+                .bytes_served
+                .fetch_add(chunk_ref.length, Ordering::Relaxed);
+            counter
+                .last_served_at
+                .store(now_secs(), Ordering::Relaxed);
         }
         Some(buf)
     }
@@ -343,13 +394,18 @@ impl FsSeedStore {
         Some(data[start as usize..=end].to_vec())
     }
 
-    /// Record earned millisats against a seeded source (used for revenue-aware eviction).
+    /// Record earned millisats against a seeded source (lock-free atomic update).
     pub fn record_source_earning(&self, source_id: &str, msat: u64) {
-        if let Ok(mut inner) = self.inner.write() {
-            if let Some(src) = inner.sources.get_mut(source_id) {
-                src.earned_msat = src.earned_msat.saturating_add(msat);
-                src.last_served_at = now_secs();
-            }
+        let counter = self
+            .inner
+            .read()
+            .ok()
+            .and_then(|inner| inner.counters.get(source_id).cloned());
+        if let Some(counter) = counter {
+            counter.earned_msat.fetch_add(msat, Ordering::Relaxed);
+            counter
+                .last_served_at
+                .store(now_secs(), Ordering::Relaxed);
         }
     }
 
@@ -360,6 +416,7 @@ impl FsSeedStore {
             let Some(record) = inner.sources.remove(id) else {
                 return Ok(false);
             };
+            inner.counters.remove(id);
             inner.chunks.retain(|_, c| c.source_id != id);
             record
         };
@@ -478,6 +535,9 @@ impl FsSeedStore {
             for (h, cref) in captured_chunks {
                 inner.chunks.insert(h, cref);
             }
+            inner
+                .counters
+                .insert(source_id.clone(), Arc::new(SourceCounters::from_record(&record)));
             inner.sources.insert(source_id, record.clone());
         }
         if let Some(bloom) = bloom {
@@ -564,7 +624,16 @@ impl FsSeedStore {
                     let size_gb = (s.size_bytes as f64 / 1_000_000_000.0).max(0.01);
                     let age_days =
                         (now.saturating_sub(s.added_at) as f64 / 86_400.0).max(0.1);
-                    let value = s.earned_msat as f64 + (s.bytes_served as f64 / 1024.0) + 1.0;
+                    let (earned_msat, bytes_served) = inner
+                        .counters
+                        .get(&s.id)
+                        .map_or((s.earned_msat, s.bytes_served), |c| {
+                            (
+                                c.earned_msat.load(Ordering::Relaxed),
+                                c.bytes_served.load(Ordering::Relaxed),
+                            )
+                        });
+                    let value = earned_msat as f64 + (bytes_served as f64 / 1024.0) + 1.0;
                     (s.id.clone(), value / (size_gb * age_days), s.size_bytes)
                 })
                 .collect();
@@ -576,6 +645,7 @@ impl FsSeedStore {
                     break;
                 }
                 if let Some(rec) = inner.sources.remove(&id) {
+                    inner.counters.remove(&id);
                     inner.chunks.retain(|_, c| c.source_id != id);
                     auto_bytes = auto_bytes.saturating_sub(bytes);
                     evicted_ids.push(id);
