@@ -3471,7 +3471,7 @@ dependencies = [
 
 [[package]]
 name = "git-remote-htree"
-version = "0.4.21"
+version = "0.4.22"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3771,7 +3771,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-bittorrent"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "aes-gcm 0.11.1",
  "async-trait",
@@ -3799,7 +3799,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-blossom"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3835,7 +3835,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-cashu-cli"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "anyhow",
  "cashu-service",
@@ -3852,7 +3852,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-cli"
-version = "0.5.30"
+version = "0.5.31"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3935,7 +3935,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-client"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3973,7 +3973,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-config"
-version = "0.2.88"
+version = "0.2.89"
 dependencies = [
  "anyhow",
  "dirs",
@@ -4005,7 +4005,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-embedded"
-version = "0.4.23"
+version = "0.4.24"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4021,14 +4021,14 @@ dependencies = [
 
 [[package]]
 name = "hashtree-embedded-ffi"
-version = "0.3.19"
+version = "0.3.20"
 dependencies = [
  "hashtree-embedded",
 ]
 
 [[package]]
 name = "hashtree-ffi"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "axum 0.7.9",
  "futures",
@@ -4057,7 +4057,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-fips-transport"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "async-trait",
  "hashtree-core",
@@ -4193,7 +4193,7 @@ version = "0.2.82"
 
 [[package]]
 name = "hashtree-network"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "async-trait",
  "futures",
@@ -4252,7 +4252,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-nvpn-exit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4279,7 +4279,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-paid-retrieval"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4320,7 +4320,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-resolver"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "async-trait",
  "futures",
@@ -4362,7 +4362,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-updater"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "async-trait",
  "flate2",
@@ -9012,7 +9012,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-hashtree-updater"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "hashtree-blossom",
  "hashtree-core",
