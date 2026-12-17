@@ -1,6 +1,6 @@
 [package]
 name = "hashtree-cli"
-version = "0.5.32"
+version = "0.5.33"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -36,8 +36,8 @@ hashtree-network.workspace = true
 hashtree-buckets.workspace = true
 hashtree-paid-retrieval = { workspace = true, features = ["cashu", "fips", "peer-credit"] }
 peer-payments = { package = "hashtree-peer-payments", path = "../../vendor/peer-payments", version = "=0.1.2" }
-fips-credit-link = { package = "hashtree-fips-credit-link", path = "../../vendor/fips-credit-link", version = "=0.1.3" }
-hashtree-bittorrent = { version = "0.2.10", path = "../hashtree-bittorrent" }
+fips-credit-link = { package = "hashtree-fips-credit-link", path = "../../vendor/fips-credit-link", version = "=0.1.4" }
+hashtree-bittorrent = { version = "0.2.11", path = "../hashtree-bittorrent" }
 hashtree-nvpn-exit.workspace = true
 hashtree-resolver = { workspace = true, features = ["nostr"] }
 hashtree-updater = { workspace = true, features = ["nostr-pubsub"] }
@@ -140,7 +140,7 @@ public-provider-stress = []
 
 [dev-dependencies]
 hashtree-paid-retrieval = { workspace = true, features = ["test-support"] }
-nvpn-fips-core = "=0.4.134"
+nvpn-fips-core = "=0.4.135"
 rcgen = "0.13"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

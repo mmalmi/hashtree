@@ -1,6 +1,6 @@
 [package]
 name = "hashtree-nvpn-exit"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -16,9 +16,9 @@ flate2 = "1"
 hex.workspace = true
 nostr.workspace = true
 nostr-sdk.workspace = true
-nvpn-fips-core = "0.4.134"
+nvpn-fips-core = "0.4.135"
 nvpn-fips-tcp = "0.2.7"
-nvpn-fips-tcp-endpoint = "0.2.68"
+nvpn-fips-tcp-endpoint = "0.2.69"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 secp256k1 = { version = "0.29", features = ["global-context"] }

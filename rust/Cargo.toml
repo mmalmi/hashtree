@@ -50,13 +50,13 @@ hashtree-nostr = { version = "0.4.11", path = "crates/hashtree-nostr" }
 hashtree-nostr-pubsub = { version = "0.4.11", path = "crates/hashtree-nostr-pubsub" }
 hashtree-network = { version = "0.4.9", path = "crates/hashtree-network" }
 hashtree-buckets = { version = "0.1.5", path = "crates/hashtree-buckets" }
-hashtree-paid-retrieval = { version = "0.1.11", path = "crates/hashtree-paid-retrieval" }
-hashtree-fips-transport = { version = "0.5.14", path = "crates/hashtree-fips-transport" }
-hashtree-nvpn-exit = { version = "0.1.1", path = "crates/hashtree-nvpn-exit" }
+hashtree-paid-retrieval = { version = "0.1.12", path = "crates/hashtree-paid-retrieval" }
+hashtree-fips-transport = { version = "0.5.15", path = "crates/hashtree-fips-transport" }
+hashtree-nvpn-exit = { version = "0.1.2", path = "crates/hashtree-nvpn-exit" }
 hashtree-updater = { version = "0.3.15", path = "crates/hashtree-updater" }
 cashu-service = { version = "0.3.0", default-features = false }
 nostr-pubsub = "=0.1.26"
-nostr-pubsub-fips = "=0.7.5"
+nostr-pubsub-fips = "=0.7.6"
 nostr-pubsub-relay = "=0.1.17"
 
 # AWS S3
