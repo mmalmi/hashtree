@@ -506,4 +506,21 @@ mod tests {
         let mut verifier2 = FileMerkleVerifier::new(root, file_len, piece_len).unwrap();
         assert!(verifier2.add_hashes_response(1, 0, 2, 1, &bad).is_err());
     }
+
+    #[test]
+    fn bep52_pieces_root_matches_typescript_package_bit_for_bit() {
+        let payload: Vec<u8> = (0..40_000usize)
+            .map(|i| ((i.wrapping_mul(31).wrapping_add(7)) & 0xff) as u8)
+            .collect();
+        let blocks: Vec<[u8; 32]> = payload
+            .chunks(MERKLE_BLOCK_SIZE)
+            .map(sha256_bytes)
+            .collect();
+        let (root, _layer) = compute_file_v2_hashes(&blocks, payload.len() as u64, 32_768).unwrap();
+        assert_eq!(
+            hex::encode(root),
+            "d114609b8e5818457eb191b9d5cd087c08a8b55885270a86c83bbb450afcd0e8",
+            "BEP 52 pieces_root must match TypeScript @hashtree/bittorrent bit-for-bit"
+        );
+    }
 }

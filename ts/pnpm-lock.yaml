@@ -9,6 +9,7 @@ overrides:
   '@fips/tcp': https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.10/fips-tcp-0.2.10.tgz
   '@fips/transport-webrtc': https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-webrtc-0.0.72.tgz
   '@fips/transport-websocket': https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-websocket-0.0.26.tgz
+  '@hashtree/bittorrent': link:packages/hashtree-bittorrent
   '@hashtree/collection': link:packages/hashtree-collection
   '@hashtree/core': link:packages/hashtree
   '@hashtree/dexie': link:packages/hashtree-dexie
@@ -17,6 +18,7 @@ overrides:
   '@hashtree/mesh': link:packages/hashtree-mesh
   '@hashtree/nostr': link:packages/hashtree-nostr
   '@hashtree/nostr-pubsub': link:packages/hashtree-nostr-pubsub
+  '@hashtree/nvpn-exit': link:packages/hashtree-nvpn-exit
   '@hashtree/worker': link:packages/hashtree-worker
   serialize-javascript: 7.0.7
   nostr-pubsub: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.55/nostr-pubsub-0.5.55.tgz
@@ -104,6 +106,22 @@ importers:
       ws:
         specifier: ^8.21.1
         version: 8.21.1
+
+  packages/hashtree-bittorrent:
+    dependencies:
+      '@hashtree/nvpn-exit':
+        specifier: link:../hashtree-nvpn-exit
+        version: link:../hashtree-nvpn-exit
+      '@noble/hashes':
+        specifier: ^2.0.1
+        version: 2.4.0
+    devDependencies:
+      typescript:
+        specifier: ^5.3.0
+        version: 5.9.3
+      vitest:
+        specifier: ^4.1.10
+        version: 4.1.10(@types/node@26.1.1)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.1)(yaml@2.9.1)
 
   packages/hashtree-collection:
     dependencies:
@@ -271,6 +289,34 @@ importers:
       nostr-tools:
         specifier: ^2.18.2
         version: 2.23.3(typescript@5.9.3)
+      typescript:
+        specifier: ^5.3.0
+        version: 5.9.3
+      vitest:
+        specifier: ^4.1.10
+        version: 4.1.10(@types/node@26.1.1)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.1)(yaml@2.9.1)
+
+  packages/hashtree-nvpn-exit:
+    dependencies:
+      '@fips/core':
+        specifier: https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz
+        version: https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz
+      '@fips/tcp':
+        specifier: https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.10/fips-tcp-0.2.10.tgz
+        version: https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.10/fips-tcp-0.2.10.tgz
+      '@fips/transport-websocket':
+        specifier: https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-websocket-0.0.26.tgz
+        version: https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-websocket-0.0.26.tgz
+      '@noble/curves':
+        specifier: ^2.0.1
+        version: 2.0.1
+      '@noble/hashes':
+        specifier: ^2.0.1
+        version: 2.4.0
+      nostr-tools:
+        specifier: ^2.18.2
+        version: 2.25.5(nostr-wasm@0.1.0)(typescript@5.9.3)
+    devDependencies:
       typescript:
         specifier: ^5.3.0
         version: 5.9.3

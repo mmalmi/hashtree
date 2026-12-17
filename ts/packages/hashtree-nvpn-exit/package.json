@@ -1,0 +1,67 @@
+{
+  "name": "@hashtree/nvpn-exit",
+  "version": "0.1.0",
+  "description": "TypeScript Nostr VPN paid exit client, Cashu Spilman channels, and userspace IPv4/TCP/UDP/DNS/HTTP stack over FIPS",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./store": {
+      "types": "./dist/spilman-store.d.ts",
+      "import": "./dist/spilman-store.js"
+    },
+    "./spilman": {
+      "types": "./dist/spilman.d.ts",
+      "import": "./dist/spilman.js"
+    },
+    "./net-stack": {
+      "types": "./dist/net-stack.d.ts",
+      "import": "./dist/net-stack.js"
+    },
+    "./multi-exit": {
+      "types": "./dist/multi-exit.d.ts",
+      "import": "./dist/multi-exit.js"
+    }
+  },
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "keywords": [
+    "hashtree",
+    "nostr-vpn",
+    "cashu",
+    "spilman",
+    "fips",
+    "vpn"
+  ],
+  "author": "Martti Malmi",
+  "license": "MIT",
+  "repository": "https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/hashtree",
+  "homepage": "https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/hashtree/ts/packages/hashtree-nvpn-exit",
+  "dependencies": {
+    "@fips/core": "https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz",
+    "@fips/tcp": "https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.10/fips-tcp-0.2.10.tgz",
+    "@fips/transport-websocket": "https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-websocket-0.0.26.tgz",
+    "@noble/curves": "^2.0.1",
+    "@noble/hashes": "^2.0.1",
+    "nostr-tools": "^2.18.2"
+  },
+  "devDependencies": {
+    "typescript": "^5.3.0",
+    "vitest": "^4.1.10"
+  }
+}

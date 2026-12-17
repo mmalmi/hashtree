@@ -1,0 +1,71 @@
+{
+  "name": "@hashtree/bittorrent",
+  "version": "0.1.0",
+  "description": "TypeScript BitTorrent v1/v2/hybrid engine, BEP 52 Merkle verifier, Kademlia DHT, bencode, and Hashtree raw-blob bridge",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./bencode": {
+      "types": "./dist/bencode.d.ts",
+      "import": "./dist/bencode.js"
+    },
+    "./merkle": {
+      "types": "./dist/merkle.d.ts",
+      "import": "./dist/merkle.js"
+    },
+    "./dht": {
+      "types": "./dist/dht.d.ts",
+      "import": "./dist/dht.js"
+    },
+    "./engine": {
+      "types": "./dist/bt-engine.d.ts",
+      "import": "./dist/bt-engine.js"
+    },
+    "./bridge": {
+      "types": "./dist/bridge.d.ts",
+      "import": "./dist/bridge.js"
+    },
+    "./file-progress": {
+      "types": "./dist/file-progress.d.ts",
+      "import": "./dist/file-progress.js"
+    }
+  },
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "keywords": [
+    "hashtree",
+    "bittorrent",
+    "bep52",
+    "merkle",
+    "dht",
+    "bencode"
+  ],
+  "author": "Martti Malmi",
+  "license": "MIT",
+  "repository": "https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/hashtree",
+  "homepage": "https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/hashtree/ts/packages/hashtree-bittorrent",
+  "dependencies": {
+    "@hashtree/nvpn-exit": "workspace:*",
+    "@noble/hashes": "^2.0.1"
+  },
+  "devDependencies": {
+    "typescript": "^5.3.0",
+    "vitest": "^4.1.10"
+  }
+}

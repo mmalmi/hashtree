@@ -26,8 +26,9 @@ use crate::control::{
 };
 use crate::discovery::{PaidExitOffer, DEFAULT_FIPS_WS_SEEDS};
 use crate::spilman::{
-    open_spilman_channel, reclaim_spilman_sender_change, refund_expired_spilman_channel,
-    FileReclaimStore, OpenedSpilmanChannel, ReclaimStatus,
+    channel_needs_renewal, channel_routing_expires_at_unix, open_spilman_channel,
+    reclaim_spilman_sender_change, refund_expired_spilman_channel, FileReclaimStore,
+    OpenedSpilmanChannel, ReclaimStatus,
 };
 use crate::{ExitError, Result};
 
@@ -947,6 +948,18 @@ impl NostrVpnExitTunnel {
             self.offer.free_probe_units,
             self.offer.price_msat_per_gb,
         );
+        // Proactively renew at 50% traffic credit consumed OR <= 60s before the 12h collection cutoff.
+        if channel_needs_renewal(
+            self.channel.params.setup_timestamp,
+            self.channel.params.expiry_timestamp,
+            self.channel.params.capacity,
+            self.offer.price_msat_per_gb,
+            self.offer.free_probe_units,
+            delivered,
+            now_unix_sec(),
+        ) {
+            self.fire_near_capacity();
+        }
         let paid = self.paid_sat.load(Ordering::Relaxed);
         if due_msat.saturating_add(250) < paid.saturating_mul(1000) {
             return;
@@ -1190,11 +1203,14 @@ where
 
     for rec in records {
         let is_closed = rec.closed_at.is_some_and(|t| t > 0);
+        let routing_cutoff =
+            channel_routing_expires_at_unix(rec.setup_timestamp, rec.expiry_timestamp);
+        let is_past_collection = routing_cutoff > 0 && now_sec >= routing_cutoff;
         let is_expired = now_sec > rec.expiry_timestamp;
-        if !is_closed && !is_expired {
+        if !is_closed && !is_past_collection && !is_expired {
             continue;
         }
-        if is_closed && !is_expired {
+        if is_closed && !is_expired && !is_past_collection {
             let closed_at = rec.closed_at.unwrap_or(0);
             if now_sec.saturating_sub(closed_at) < min_close_age_secs {
                 continue;

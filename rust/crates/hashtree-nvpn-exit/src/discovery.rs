@@ -357,6 +357,17 @@ pub fn aggregate_exit_ratings(
     now_sec: u64,
     muted_authors: &HashSet<String>,
 ) -> HashMap<String, ExitRatingSummary> {
+    aggregate_exit_ratings_trusted(events, now_sec, muted_authors, None)
+}
+
+/// Same as [`aggregate_exit_ratings`], optionally restricting raters to a direct-follow WoT
+/// trust boundary (`trusted_authors`: root + followDistance <= 1, `nostr-vpn` parity).
+pub fn aggregate_exit_ratings_trusted(
+    events: &[Event],
+    now_sec: u64,
+    muted_authors: &HashSet<String>,
+    trusted_authors: Option<&HashSet<String>>,
+) -> HashMap<String, ExitRatingSummary> {
     // Latest vote per (author, subject)
     let mut latest_votes: HashMap<(String, String), (u64, String, i64)> = HashMap::new();
 
@@ -388,6 +399,11 @@ pub fn aggregate_exit_ratings(
         let author = ev.pubkey.to_hex();
         if muted_authors.contains(&author) {
             continue;
+        }
+        if let Some(trusted) = trusted_authors {
+            if !trusted.is_empty() && !trusted.contains(&author) {
+                continue;
+            }
         }
         if let Some(rater) = tag_value(ev, "rater").and_then(|r| normalize_seller_pubkey(&r)) {
             if rater != author {

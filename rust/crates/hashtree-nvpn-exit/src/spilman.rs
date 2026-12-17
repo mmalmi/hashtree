@@ -185,7 +185,7 @@ pub struct OpenedSpilmanChannel {
     pub change_token: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SpilmanReclaimRecord {
     pub channel_id: String,
     pub mint_url: String,
@@ -203,6 +203,133 @@ pub struct SpilmanReclaimRecord {
     pub last_paid_sat: u64,
     pub closed_at: Option<u64>,
     pub funding_proofs: Vec<CashuProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum_amount: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keyset_amounts_desc: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seller_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_id: Option<String>,
+    #[serde(default)]
+    pub delivered_bytes: u64,
+    #[serde(default)]
+    pub price_msat_per_gb: u64,
+    #[serde(default)]
+    pub free_probe_units: u64,
+}
+
+/// Minimum acceptable seller channel expiry (5 minutes, `nostr-vpn` parity).
+pub const PAID_ROUTE_MIN_CHANNEL_EXPIRY_SECS: u64 = 300;
+/// Automatic channel capacity upper cap in sats.
+pub const PAID_ROUTE_AUTO_MAX_CHANNEL_CAPACITY_SAT: u64 = 100;
+/// Cold-start channel traffic budget (100 MiB, `nostr-vpn` parity).
+pub const CHANNEL_TARGET_BYTES: u64 = 100 * 1024 * 1024;
+/// Steady-state renewal horizon (1 hour, `nostr-vpn` parity).
+pub const CHANNEL_TARGET_SECS: u64 = 60 * 60;
+const MAX_COLLECTION_LIFETIME_SECS: u64 = 12 * 60 * 60;
+
+/// Sellers stop routing and auto-collect before the buyer's unilateral refund locktime so they
+/// have a retry window: 24h channels route for 12h, shorter channels for half their lifetime,
+/// longer channels still cap at 12h (`nostr-vpn::paid_route_collection_after_secs` parity).
+pub fn paid_route_collection_after_secs(refund_lifetime_secs: u64) -> u64 {
+    (refund_lifetime_secs / 2).min(MAX_COLLECTION_LIFETIME_SECS)
+}
+
+/// Effective routing cutoff for a Spilman channel (never shortens the on-wire `expiry_timestamp`).
+pub fn channel_routing_expires_at_unix(setup_timestamp: u64, expiry_timestamp: u64) -> u64 {
+    if expiry_timestamp == 0 {
+        return 0;
+    }
+    let lifetime = expiry_timestamp.saturating_sub(setup_timestamp);
+    setup_timestamp.saturating_add(paid_route_collection_after_secs(lifetime))
+}
+
+/// Proactive renewal trigger (`nostr-vpn::buyer_session_needs_renewal` parity):
+/// start preparing a replacement channel at 50% traffic credit consumed OR within 60s of the
+/// seller's routing/collection cutoff (never looping on a 0-byte fresh open).
+pub fn channel_needs_renewal(
+    setup_timestamp: u64,
+    expiry_timestamp: u64,
+    capacity_sat: u64,
+    price_msat_per_gb: u64,
+    free_probe_units: u64,
+    delivered_bytes: u64,
+    now_sec: u64,
+) -> bool {
+    let capacity_msat = capacity_sat.saturating_mul(1_000);
+    if capacity_msat == 0 {
+        return false;
+    }
+    let routing_cutoff = channel_routing_expires_at_unix(setup_timestamp, expiry_timestamp);
+    if routing_cutoff > 0 && routing_cutoff <= now_sec.saturating_add(60) {
+        return true;
+    }
+    if delivered_bytes == 0 || price_msat_per_gb == 0 {
+        return false;
+    }
+    let due_msat = crate::control::price_due_msat(delivered_bytes, free_probe_units, price_msat_per_gb);
+    due_msat >= capacity_msat.div_ceil(2)
+}
+
+/// Refuse automatic renewal if the seller raised price or shrank expiry/probe/grace terms.
+pub fn offer_terms_worsened(
+    accepted_price_msat_per_gb: u64,
+    accepted_free_probe_units: u64,
+    accepted_grace_units: u64,
+    live_price_msat_per_gb: u64,
+    live_channel_expiry_secs: u64,
+    live_free_probe_units: u64,
+    live_grace_units: u64,
+) -> bool {
+    live_price_msat_per_gb > accepted_price_msat_per_gb
+        || live_channel_expiry_secs < PAID_ROUTE_MIN_CHANNEL_EXPIRY_SECS
+        || live_free_probe_units < accepted_free_probe_units
+        || live_grace_units < accepted_grace_units
+}
+
+/// Traffic-aware Spilman channel capacity sizing (`nostr-vpn::recommended_capacity_sat` parity).
+pub fn recommended_channel_capacity_sat(
+    price_msat_per_gb: u64,
+    max_channel_capacity_sat: u64,
+    channel_expiry_secs: u64,
+    observed_bytes: u64,
+    observed_elapsed_secs: u64,
+    wallet_balance_sat: Option<u64>,
+    max_auto_cap_sat: u64,
+) -> u64 {
+    let max_cap = max_channel_capacity_sat
+        .max(1)
+        .min(max_auto_cap_sat.max(1));
+    let horizon = CHANNEL_TARGET_SECS.min(
+        paid_route_collection_after_secs(if channel_expiry_secs > 0 {
+            channel_expiry_secs
+        } else {
+            86_400
+        })
+        .max(60),
+    );
+    let mut traffic_bytes = u128::from(CHANNEL_TARGET_BYTES);
+    if observed_bytes > 0 {
+        let denom = u128::from(observed_elapsed_secs.max(60));
+        let projected = u128::from(observed_bytes).saturating_mul(u128::from(horizon)) / denom;
+        if projected > traffic_bytes {
+            traffic_bytes = projected;
+        }
+    }
+    let raw_sat = if price_msat_per_gb > 0 {
+        u128::from(price_msat_per_gb)
+            .saturating_mul(traffic_bytes)
+            .div_ceil(1_000_000_000_u128 * 1_000_u128)
+            .max(2) as u64
+    } else {
+        2
+    };
+    let mut cap = raw_sat.min(max_cap);
+    if let Some(bal) = wallet_balance_sat {
+        cap = cap.min(bal.max(1));
+    }
+    cap.max(1)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1520,8 +1647,71 @@ impl OpenedSpilmanChannel {
             last_paid_sat,
             closed_at,
             funding_proofs: self.funding_proofs.clone(),
+            maximum_amount: Some(self.params.maximum_amount),
+            keyset_amounts_desc: self.keyset.amounts_desc.clone(),
+            seller_pubkey: None,
+            offer_id: None,
+            delivered_bytes: 0,
+            price_msat_per_gb: 0,
+            free_probe_units: 0,
         }
     }
+}
+
+/// Reconstruct an `OpenedSpilmanChannel` completely offline (0 Cashu mint calls) from a persisted
+/// `SpilmanReclaimRecord` so reconnects & restarts reuse locked sats without re-funding.
+pub fn restore_spilman_channel(record: &SpilmanReclaimRecord) -> Result<OpenedSpilmanChannel> {
+    let channel_secret_hex =
+        compute_channel_secret_hex(&record.sender_secret_hex, &record.receiver_pubkey_hex)?;
+    let amounts_desc = if !record.keyset_amounts_desc.is_empty() {
+        let mut v = record.keyset_amounts_desc.clone();
+        v.sort_by(|a, b| b.cmp(a));
+        v
+    } else {
+        (0u32..24).rev().map(|i| 1u64 << i).collect()
+    };
+    let maximum_amount = record.maximum_amount.unwrap_or_else(|| {
+        amounts_desc
+            .iter()
+            .copied()
+            .next()
+            .unwrap_or(64)
+            .min(64)
+            .max(1)
+    });
+    let keyset = MintKeysetInfo {
+        mint_url: record.mint_url.trim_end_matches('/').to_string(),
+        keyset_id: record.keyset_id.clone(),
+        unit: record.unit.clone(),
+        input_fee_ppk: record.input_fee_ppk,
+        keys: BTreeMap::new(),
+        amounts_desc,
+        all_keysets: HashMap::new(),
+    };
+    let params = SpilmanChannelParams {
+        mint: record.mint_url.trim_end_matches('/').to_string(),
+        unit: record.unit.clone(),
+        capacity: record.capacity,
+        funding_token_amount: record.funding_token_amount,
+        keyset_id: record.keyset_id.clone(),
+        input_fee_ppk: record.input_fee_ppk,
+        maximum_amount,
+        setup_timestamp: record.setup_timestamp,
+        sender_pubkey: record.sender_pubkey_hex.clone(),
+        receiver_pubkey: record.receiver_pubkey_hex.clone(),
+        expiry_timestamp: record.expiry_timestamp,
+        output_version: record.output_version,
+    };
+    Ok(OpenedSpilmanChannel {
+        channel_id: record.channel_id.clone(),
+        channel_secret_hex,
+        sender_secret_hex: record.sender_secret_hex.clone(),
+        sender_pubkey_hex: record.sender_pubkey_hex.clone(),
+        params,
+        keyset,
+        funding_proofs: record.funding_proofs.clone(),
+        change_token: None,
+    })
 }
 
 /// Attempt NUT-09 `/v1/restore` sender change reclaim after a cooperative close settles.
@@ -2062,6 +2252,7 @@ mod tests {
             last_paid_sat: 2,
             closed_at: Some(1500),
             funding_proofs: vec![],
+            ..SpilmanReclaimRecord::default()
         };
         store.upsert(rec.clone()).unwrap();
         assert_eq!(store.load().unwrap().len(), 1);
@@ -2128,5 +2319,118 @@ mod tests {
         let mut partial = proofs[0].clone();
         partial.dleq.as_mut().unwrap().r = None;
         assert!(partial.to_canonical_json().get("dleq").is_none());
+    }
+
+    #[test]
+    fn nostr_vpn_collection_deadline_renewal_sizing_and_offline_restore_match_ts() {
+        let start = 1_000_000_u64;
+        let hour = 3_600_u64;
+        assert_eq!(paid_route_collection_after_secs(24 * hour), 12 * hour);
+        assert_eq!(paid_route_collection_after_secs(48 * hour), 12 * hour);
+        assert_eq!(paid_route_collection_after_secs(hour), hour / 2);
+        assert_eq!(paid_route_collection_after_secs(1), 0);
+        assert_eq!(
+            channel_routing_expires_at_unix(start, start + 24 * hour),
+            start + 12 * hour
+        );
+
+        let cutoff = start + 12 * hour;
+        // 10 sat @ 20 sat/GB = 500 MB capacity -> renews at 50% (250 MB) or 60s before cutoff.
+        assert!(!channel_needs_renewal(start, start + 24 * hour, 10, 20_000, 0, 0, start + 10));
+        assert!(!channel_needs_renewal(start, start + 24 * hour, 10, 20_000, 0, 200_000_000, start + 10));
+        assert!(channel_needs_renewal(start, start + 24 * hour, 10, 20_000, 0, 250_000_000, start + 10));
+        assert!(!channel_needs_renewal(start, start + 24 * hour, 10, 20_000, 0, 0, cutoff - 61));
+        assert!(channel_needs_renewal(start, start + 24 * hour, 10, 20_000, 0, 0, cutoff - 60));
+
+        assert!(!offer_terms_worsened(20_000, 0, 262_144, 20_000, 86_400, 0, 262_144));
+        assert!(offer_terms_worsened(20_000, 0, 262_144, 25_000, 86_400, 0, 262_144));
+        assert!(offer_terms_worsened(20_000, 0, 262_144, 20_000, 120, 0, 262_144));
+
+        // Cold-start & steady-state sizing vectors shared with TS:
+        assert_eq!(recommended_channel_capacity_sat(100_000, 1_000, 86_400, 0, 0, None, 100), 11);
+        assert_eq!(recommended_channel_capacity_sat(20_000, 1_000, 86_400, 0, 0, None, 100), 3);
+        assert_eq!(
+            recommended_channel_capacity_sat(20_000, 1_000, 86_400, 500_000_000, 600, None, 100),
+            60
+        );
+        assert_eq!(
+            recommended_channel_capacity_sat(20_000, 1_000, 86_400, 500_000_000, 600, Some(25), 100),
+            25
+        );
+
+        // Deterministic cross-language Spilman v2 vector (sk=1, receiver=2*G) for Rust <-> TS parity.
+        let secp = Secp256k1::new();
+        let sender_sk = SecretKey::from_slice(&[
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 1,
+        ])
+        .unwrap();
+        let recv_sk = SecretKey::from_slice(&[
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 2,
+        ])
+        .unwrap();
+        let sender_pk = hex::encode(PublicKey::from_secret_key(&secp, &sender_sk).serialize());
+        let recv_pk = hex::encode(PublicKey::from_secret_key(&secp, &recv_sk).serialize());
+        let sender_sk_hex = hex::encode(sender_sk.secret_bytes());
+        let secret = compute_channel_secret_hex(&sender_sk_hex, &recv_pk).unwrap();
+        assert_eq!(
+            secret,
+            "1f5ebc03195cd09bb7595e34cac1f67d5569f6d6c565663879462a5e8580cd24",
+            "Spilman channel_secret_hex must match TypeScript @hashtree/nvpn-exit bit-for-bit"
+        );
+        let params = SpilmanChannelParams {
+            mint: "https://mint.example".into(),
+            unit: "sat".into(),
+            capacity: 16,
+            funding_token_amount: 16,
+            keyset_id: "009a1f293253e41e".into(),
+            input_fee_ppk: 0,
+            maximum_amount: 64,
+            setup_timestamp: 1_700_000_000,
+            sender_pubkey: sender_pk.clone(),
+            receiver_pubkey: recv_pk.clone(),
+            expiry_timestamp: 1_700_086_400,
+            output_version: 2,
+        };
+        let channel_id = params.channel_id(&secret);
+        assert_eq!(
+            channel_id,
+            "ed24eaff139c71698ff4dae8021833c7cbad3d582ffc6c5583ffd3a0bcdf1474",
+            "Spilman v2 channel_id must match TypeScript @hashtree/nvpn-exit bit-for-bit"
+        );
+        let rec = SpilmanReclaimRecord {
+            channel_id: channel_id.clone(),
+            mint_url: "https://mint.example".into(),
+            unit: "sat".into(),
+            keyset_id: "009a1f293253e41e".into(),
+            input_fee_ppk: 0,
+            capacity: 16,
+            funding_token_amount: 16,
+            setup_timestamp: 1_700_000_000,
+            expiry_timestamp: 1_700_086_400,
+            sender_secret_hex: sender_sk_hex,
+            sender_pubkey_hex: sender_pk.clone(),
+            receiver_pubkey_hex: recv_pk,
+            output_version: 2,
+            last_paid_sat: 1,
+            closed_at: None,
+            funding_proofs: vec![CashuProof {
+                amount: 16,
+                id: "009a1f293253e41e".into(),
+                secret: "[\"P2PK\",{\"nonce\":\"deadbeef\",\"data\":\"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798\"}]".into(),
+                c: sender_pk,
+                witness: None,
+                dleq: None,
+            }],
+            maximum_amount: Some(64),
+            keyset_amounts_desc: vec![64, 32, 16, 8, 4, 2, 1],
+            ..SpilmanReclaimRecord::default()
+        };
+        let restored = restore_spilman_channel(&rec).unwrap();
+        assert_eq!(restored.channel_id, channel_id);
+        let signed = restored.sign_commitment(5).unwrap();
+        assert_eq!(signed.channel_id, channel_id);
+        assert!(signed.signature.starts_with("sigall-compat-v1:"));
     }
 }
