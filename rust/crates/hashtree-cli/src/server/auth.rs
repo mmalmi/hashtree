@@ -244,6 +244,9 @@ pub struct AppState {
     pub store: Arc<HashtreeStore>,
     /// Reusable bucket, quota grant, and fixed-term storage lease manager.
     pub buckets: Option<Arc<hashtree_buckets::BucketManager>>,
+    /// Bounded, priority-evicting plaintext/raw-media bucket for non-overmuted
+    /// social-graph authors (optional).
+    pub social_plaintext_bucket: Option<Arc<crate::social_plaintext_bucket::SocialPlaintextBucket>>,
     /// Advertised fixed-term storage lease offer, when selling quota.
     pub lease_offer: Option<Arc<hashtree_buckets::LeaseOfferConfig>>,
     /// Dedicated Cashu receiver for storage lease settlement (separate from retrieval).

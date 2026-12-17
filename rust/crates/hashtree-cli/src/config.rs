@@ -546,6 +546,87 @@ pub struct BlossomConfig {
     /// Discover write-enabled Blossom servers from the local signer's own BUD-03 (kind 10063) list.
     #[serde(default = "default_discover_own_servers")]
     pub discover_own_servers: bool,
+    /// Optional bounded, priority-evicting plaintext/raw-media bucket for
+    /// non-overmuted social-graph authors.
+    #[serde(default)]
+    pub social_plaintext: SocialPlaintextBucketConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocialPlaintextBucketConfig {
+    /// Enable bounded plaintext/raw-media Blossom uploads for non-overmuted
+    /// social-graph authors (default: false).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Total bucket storage budget in GiB (default: 1000 GiB / ~1 TB).
+    #[serde(default = "default_social_plaintext_max_size_gb")]
+    pub max_size_gb: u64,
+    /// Soft per-author usage threshold in MiB. Authors above this threshold are
+    /// quadratically deprioritized during eviction so heavy uploaders do not
+    /// push out smaller authors' media (default: 2048 MiB = 2 GiB).
+    #[serde(default = "default_social_plaintext_per_author_soft_cap_mb")]
+    pub per_author_soft_cap_mb: u64,
+    /// Hard per-author cap in MiB (default: 10240 MiB = 10 GiB; 0 disables).
+    /// When an author exceeds this cap, their own coldest blobs in this bucket
+    /// are evicted first so one account cannot flush other users' media.
+    #[serde(default = "default_social_plaintext_per_author_hard_cap_mb")]
+    pub per_author_hard_cap_mb: u64,
+    /// Optional ordered social-graph allowlist URL (`http://`, `https://`,
+    /// `file://`, or local path). Each line is a 64-char hex pubkey or npub
+    /// ordered by social-graph priority (earlier line = higher trust; already
+    /// excluding overmuted authors). When unset, uses the local social graph
+    /// access controller (with overmute filtering).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowlist_url: Option<String>,
+    /// Background refresh interval for `allowlist_url` in seconds (default: 300).
+    #[serde(default = "default_social_plaintext_allowlist_refresh_secs")]
+    pub allowlist_refresh_secs: u64,
+    /// Background eviction and removed-author purge interval in seconds (default: 60).
+    #[serde(default = "default_social_plaintext_eviction_interval_secs")]
+    pub eviction_interval_secs: u64,
+    /// Purge bucket claims (and unowned physical bytes) when an author drops
+    /// out of the social-graph allowlist or becomes overmuted (default: true).
+    #[serde(default = "default_social_plaintext_purge_removed_authors")]
+    pub purge_removed_authors: bool,
+}
+
+fn default_social_plaintext_max_size_gb() -> u64 {
+    1000
+}
+
+fn default_social_plaintext_per_author_soft_cap_mb() -> u64 {
+    2048
+}
+
+fn default_social_plaintext_per_author_hard_cap_mb() -> u64 {
+    10240
+}
+
+fn default_social_plaintext_allowlist_refresh_secs() -> u64 {
+    300
+}
+
+fn default_social_plaintext_eviction_interval_secs() -> u64 {
+    60
+}
+
+fn default_social_plaintext_purge_removed_authors() -> bool {
+    true
+}
+
+impl Default for SocialPlaintextBucketConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_size_gb: default_social_plaintext_max_size_gb(),
+            per_author_soft_cap_mb: default_social_plaintext_per_author_soft_cap_mb(),
+            per_author_hard_cap_mb: default_social_plaintext_per_author_hard_cap_mb(),
+            allowlist_url: None,
+            allowlist_refresh_secs: default_social_plaintext_allowlist_refresh_secs(),
+            eviction_interval_secs: default_social_plaintext_eviction_interval_secs(),
+            purge_removed_authors: default_social_plaintext_purge_removed_authors(),
+        }
+    }
 }
 
 fn default_discover_author_servers() -> bool {
@@ -971,6 +1052,7 @@ impl Default for BlossomConfig {
             replicate_queue_mb: default_replicate_queue_mb(),
             discover_author_servers: default_discover_author_servers(),
             discover_own_servers: default_discover_own_servers(),
+            social_plaintext: SocialPlaintextBucketConfig::default(),
         }
     }
 }
@@ -1633,6 +1715,7 @@ chunk_target_bytes = 65536
             replicate_queue_mb: default_replicate_queue_mb(),
             discover_author_servers: default_discover_author_servers(),
             discover_own_servers: default_discover_own_servers(),
+            social_plaintext: SocialPlaintextBucketConfig::default(),
         };
 
         let read = config.all_read_servers();
@@ -1670,6 +1753,7 @@ chunk_target_bytes = 65536
             replicate_queue_mb: default_replicate_queue_mb(),
             discover_author_servers: default_discover_author_servers(),
             discover_own_servers: default_discover_own_servers(),
+            social_plaintext: SocialPlaintextBucketConfig::default(),
         };
         assert!(blossom.all_read_servers().is_empty());
         assert!(blossom.all_write_servers().is_empty());
@@ -1959,5 +2043,49 @@ event_transport = "fips-local-only"
             .server
             .resolved_fips_relays(&["wss://must-not-open.example".to_string()])
             .is_empty());
+    }
+
+    #[test]
+    fn social_plaintext_bucket_config_defaults_and_toml_parse() {
+        let default_cfg: Config = toml::from_str("").unwrap();
+        assert!(!default_cfg.blossom.social_plaintext.enabled);
+        assert_eq!(default_cfg.blossom.social_plaintext.max_size_gb, 1000);
+        assert_eq!(
+            default_cfg.blossom.social_plaintext.per_author_soft_cap_mb,
+            2048
+        );
+        assert_eq!(
+            default_cfg.blossom.social_plaintext.per_author_hard_cap_mb,
+            10240
+        );
+        assert!(default_cfg.blossom.social_plaintext.purge_removed_authors);
+        assert!(default_cfg.blossom.social_plaintext.allowlist_url.is_none());
+
+        let parsed: Config = toml::from_str(
+            r#"
+[blossom.social_plaintext]
+enabled = true
+max_size_gb = 1000
+per_author_soft_cap_mb = 4096
+per_author_hard_cap_mb = 20480
+allowlist_url = "http://127.0.0.1:3001/allowlist"
+allowlist_refresh_secs = 120
+eviction_interval_secs = 30
+purge_removed_authors = true
+"#,
+        )
+        .unwrap();
+        let sp = &parsed.blossom.social_plaintext;
+        assert!(sp.enabled);
+        assert_eq!(sp.max_size_gb, 1000);
+        assert_eq!(sp.per_author_soft_cap_mb, 4096);
+        assert_eq!(sp.per_author_hard_cap_mb, 20480);
+        assert_eq!(
+            sp.allowlist_url.as_deref(),
+            Some("http://127.0.0.1:3001/allowlist")
+        );
+        assert_eq!(sp.allowlist_refresh_secs, 120);
+        assert_eq!(sp.eviction_interval_secs, 30);
+        assert!(sp.purge_removed_authors);
     }
 }

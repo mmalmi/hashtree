@@ -20,6 +20,7 @@ pub mod paid_retrieval;
 pub mod pwa;
 pub mod runtime_config;
 pub mod server;
+pub mod social_plaintext_bucket;
 pub mod storage;
 pub mod storage_buckets;
 pub mod storage_lease_client;

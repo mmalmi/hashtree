@@ -628,11 +628,14 @@ pub async fn start_embedded(opts: EmbeddedDaemonOptions) -> Result<EmbeddedDaemo
         );
         let opened_social_graph_store: Arc<dyn socialgraph::SocialGraphBackend> =
             opened_graph_store.clone();
-        let opened_social_graph = Arc::new(socialgraph::SocialGraphAccessControl::new(
-            Arc::clone(&opened_social_graph_store),
-            config.nostr.max_write_distance,
-            allowed_pubkeys.clone(),
-        ));
+        let opened_social_graph = Arc::new(
+            socialgraph::SocialGraphAccessControl::new(
+                Arc::clone(&opened_social_graph_store),
+                config.nostr.max_write_distance,
+                allowed_pubkeys.clone(),
+            )
+            .with_overmute_threshold(config.nostr.overmute_threshold),
+        );
         nostr_relay = if config.nostr.enabled {
             let mut public_event_pubkeys = HashSet::new();
             public_event_pubkeys.insert(hex::encode(pk_bytes));
@@ -776,8 +779,24 @@ pub async fn start_embedded(opts: EmbeddedDaemonOptions) -> Result<EmbeddedDaemo
         .with_nostr_relay_urls(active_nostr_relays)
         .with_public_root_read_relays(&config.nostr.public_root_read_relays)
         .with_cached_tree_roots(opts.initial_tree_roots);
+    let social_plaintext_bucket =
+        if config.blossom.social_plaintext.enabled && !store.is_pool_audit_read_only() {
+            Some(Arc::new(
+                crate::social_plaintext_bucket::SocialPlaintextBucket::open_from_config(
+                    &opts.data_dir,
+                    &config.blossom.social_plaintext,
+                    social_graph.clone(),
+                )
+                .context("Failed to initialize social plaintext bucket")?,
+            ))
+        } else {
+            None
+        };
     if let Some(social_graph) = social_graph {
         server = server.with_social_graph(social_graph);
+    }
+    if let Some(ref sp_bucket) = social_plaintext_bucket {
+        server = server.with_social_plaintext_bucket(Arc::clone(sp_bucket));
     }
     if let Some(social_graph_store) = social_graph_store.as_ref() {
         server = server.with_socialgraph_snapshot(
@@ -860,6 +879,8 @@ pub async fn start_embedded(opts: EmbeddedDaemonOptions) -> Result<EmbeddedDaemo
     let actual_addr = format!("{}:{}", local_addr.ip(), local_addr.port());
 
     let server_shutdown = Arc::new(Notify::new());
+    let _social_plaintext_handles =
+        server.spawn_social_plaintext_background_tasks(Arc::clone(&server_shutdown));
     let eviction_join = if store.is_pool_audit_read_only() {
         tracing::warn!(
             "Pool audit-serving read-only mode: embedded background eviction remains stopped"
@@ -867,9 +888,10 @@ pub async fn start_embedded(opts: EmbeddedDaemonOptions) -> Result<EmbeddedDaemo
         None
     } else {
         Some(
-            crate::eviction::spawn_background_eviction_task_with_buckets_until(
+            crate::eviction::spawn_background_eviction_task_full(
                 Arc::clone(&store),
                 buckets.clone(),
+                social_plaintext_bucket.clone(),
                 BACKGROUND_EVICTION_INTERVAL,
                 "embedded daemon",
                 Arc::clone(&server_shutdown),

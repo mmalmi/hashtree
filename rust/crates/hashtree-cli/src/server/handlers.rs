@@ -1428,6 +1428,12 @@ async fn serve_raw_blob_with_range(
         };
     };
 
+    if !head_only {
+        if let Some(bucket) = state.social_plaintext_bucket.as_deref() {
+            bucket.touch_access(&hash);
+        }
+    }
+
     let add_common_headers = |mut builder: http::response::Builder, content_length: usize| {
         builder = builder
             .header(header::CONTENT_TYPE, "application/octet-stream")

@@ -26,6 +26,17 @@ pub fn is_chk_content_type(content_type: &str) -> bool {
     base.is_empty() || base == "application/octet-stream"
 }
 
+/// Returns true when an uploaded payload is plaintext / raw media rather than
+/// encrypted CHK ciphertext (either a non-CHK content type such as `image/png`,
+/// a known unencrypted container/text header, or low-entropy data that fails
+/// the untrusted ciphertext check).
+pub fn is_plaintext_upload_payload(data: &[u8], content_type: &str) -> bool {
+    if !is_chk_content_type(content_type) {
+        return true;
+    }
+    validate_untrusted_blob(data, true).is_err() || has_known_unencrypted_header(data)
+}
+
 #[inline]
 pub fn looks_random(data: &[u8]) -> (bool, usize, usize) {
     let len = data.len();
@@ -95,7 +106,7 @@ fn is_printable_ascii_byte(b: u8) -> bool {
     matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7e)
 }
 
-fn has_known_unencrypted_header(data: &[u8]) -> bool {
+pub fn has_known_unencrypted_header(data: &[u8]) -> bool {
     if data.len() < 4 {
         return false;
     }
@@ -104,23 +115,24 @@ fn has_known_unencrypted_header(data: &[u8]) -> bool {
     // Every signature here is >=4 bytes so accidental match probability on
     // uniform AES-256-GCM ciphertext is < 2^-32 (~2.3e-10).
     const PREFIXES: &[&[u8]] = &[
-        b"\x89PNG\r\n\x1a\n",     // PNG
-        b"GIF87a",                 // GIF87a
-        b"GIF89a",                 // GIF89a
-        b"%PDF-",                  // PDF
-        b"PK\x03\x04",             // ZIP / DOCX / APK
-        b"\x1a\x45\xdf\xa3",       // Matroska / MKV / WebM
-        b"OggS",                   // Ogg / Opus / Vorbis
-        b"fLaC",                   // FLAC
-        b"7z\xbc\xaf\x27\x1c",     // 7-Zip
-        b"Rar!\x1a\x07",           // RAR
-        b"\x7fELF",                // ELF executable
-        b"SQLite format 3\0",      // SQLite DB
-        b"\xef\xbb\xbf<",          // UTF-8 BOM + markup
-        b"<!DOCTYPE",              // HTML
-        b"<!doctype",              // HTML
-        b"<html",                  // HTML
-        b"<?xml",                  // XML
+        b"\x89PNG\r\n\x1a\n",      // PNG
+        b"GIF87a",                  // GIF87a
+        b"GIF89a",                  // GIF89a
+        b"%PDF-",                   // PDF
+        b"PK\x03\x04",              // ZIP / DOCX / APK
+        b"\x1a\x45\xdf\xa3",        // Matroska / MKV / WebM
+        b"OggS",                    // Ogg / Opus / Vorbis
+        b"fLaC",                    // FLAC
+        b"7z\xbc\xaf\x27\x1c",      // 7-Zip
+        b"Rar!\x1a\x07",            // RAR
+        b"\x7fELF",                 // ELF executable
+        b"\x00asm\x01\x00\x00\x00", // WebAssembly binary module (v1)
+        b"SQLite format 3\0",       // SQLite DB
+        b"\xef\xbb\xbf<",           // UTF-8 BOM + markup
+        b"<!DOCTYPE",               // HTML
+        b"<!doctype",               // HTML
+        b"<html",                   // HTML
+        b"<?xml",                   // XML
     ];
     if PREFIXES.iter().any(|magic| data.starts_with(magic)) {
         return true;

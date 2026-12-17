@@ -85,14 +85,25 @@ pub(crate) fn run_bucket_expiry_sweep_with_cache(
     store: &HashtreeStore,
     blob_cache: Option<&BlobCache>,
 ) -> Result<ExpirySweepReport> {
+    run_bucket_expiry_sweep_preserving(buckets, store, blob_cache, None)
+}
+
+pub(crate) fn run_bucket_expiry_sweep_preserving(
+    buckets: &BucketManager,
+    store: &HashtreeStore,
+    blob_cache: Option<&BlobCache>,
+    social_plaintext_bucket: Option<&crate::social_plaintext_bucket::SocialPlaintextBucket>,
+) -> Result<ExpirySweepReport> {
     let report = buckets
         .sweep_expired()
         .context("Failed to sweep expired storage grants")?;
 
     for &(owner_pubkey, hash) in &report.released_owner_hashes {
-        // Double-check whether another active/grace grant or private bucket
-        // still retains this hash before allowing physical deletion.
-        let keep_bytes = buckets.has_any_claim(&hash);
+        // Double-check whether another active/grace grant, private bucket, or
+        // social-plaintext bucket still retains this hash before allowing
+        // physical deletion.
+        let keep_bytes = buckets.has_any_claim(&hash)
+            || social_plaintext_bucket.is_some_and(|b| b.has_any_claim(&hash));
         let deleted = store.delete_blossom_blob_preserving(&hash, &owner_pubkey, keep_bytes)?;
         if deleted {
             if let Some(cache) = blob_cache {

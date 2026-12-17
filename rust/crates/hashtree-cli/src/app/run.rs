@@ -590,12 +590,14 @@ fn run_command(
                 let opened_social_graph_store: Arc<
                     dyn hashtree_cli::socialgraph::SocialGraphBackend,
                 > = opened_graph_store.clone();
-                let opened_social_graph =
-                    Arc::new(hashtree_cli::socialgraph::SocialGraphAccessControl::new(
+                let opened_social_graph = Arc::new(
+                    hashtree_cli::socialgraph::SocialGraphAccessControl::new(
                         Arc::clone(&opened_social_graph_store),
                         config.nostr.max_write_distance,
                         allowed_pubkeys.clone(),
-                    ));
+                    )
+                    .with_overmute_threshold(config.nostr.overmute_threshold),
+                );
                 nostr_relay = if config.nostr.enabled {
                     let mut public_event_pubkeys = HashSet::new();
                     public_event_pubkeys.insert(hex::encode(pk_bytes));
@@ -739,9 +741,26 @@ fn run_command(
                 .with_nostr_relay_urls(active_nostr_relays)
                 .with_public_root_read_relays(&config.nostr.public_root_read_relays);
 
+            let social_plaintext_bucket =
+                if config.blossom.social_plaintext.enabled && !pool_audit_read_only {
+                    Some(Arc::new(
+                        hashtree_cli::social_plaintext_bucket::SocialPlaintextBucket::open_from_config(
+                            &data_dir,
+                            &config.blossom.social_plaintext,
+                            social_graph.clone(),
+                        )
+                        .context("Failed to initialize social plaintext bucket")?,
+                    ))
+                } else {
+                    None
+                };
+
             // Add social graph to server when its durable stores are writable.
             if let Some(social_graph) = social_graph {
                 server = server.with_social_graph(social_graph);
+            }
+            if let Some(ref sp_bucket) = social_plaintext_bucket {
+                server = server.with_social_plaintext_bucket(Arc::clone(sp_bucket));
             }
             if let Some(social_graph_store) = social_graph_store.as_ref() {
                 server = server.with_socialgraph_snapshot(
@@ -898,6 +917,22 @@ fn run_command(
                 );
             }
             println!("Storage limit: {} GB", config.storage.max_size_gb);
+            if let Some(ref sp_bucket) = social_plaintext_bucket {
+                let sp_cfg = &config.blossom.social_plaintext;
+                let source = sp_cfg
+                    .allowlist_url
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("local social graph");
+                println!(
+                    "Social plaintext bucket: enabled (max={} GB, used={} B, soft_cap={} MB, hard_cap={} MB, source={})",
+                    sp_cfg.max_size_gb,
+                    sp_bucket.total_bytes(),
+                    sp_cfg.per_author_soft_cap_mb,
+                    sp_cfg.per_author_hard_cap_mb,
+                    source
+                );
+            }
             if !config.cashu.accepted_mints.is_empty() {
                 println!(
                     "Cashu accepted mints: {}",
@@ -941,6 +976,9 @@ fn run_command(
                 println!("Auth: disabled");
             }
 
+            let background_shutdown = Arc::new(tokio::sync::Notify::new());
+            let social_plaintext_handles = server
+                .spawn_social_plaintext_background_tasks(Arc::clone(&background_shutdown));
             let listener = tokio::net::TcpListener::bind(&bind_address)
                 .await
                 .with_context(|| format!("Failed to bind daemon listener {}", bind_address))?;
@@ -963,11 +1001,13 @@ fn run_command(
                 None
             } else {
                 Some(
-                    hashtree_cli::eviction::spawn_background_eviction_task_with_buckets(
+                    hashtree_cli::eviction::spawn_background_eviction_task_full(
                         Arc::clone(&store),
                         buckets.clone(),
+                        social_plaintext_bucket.clone(),
                         BACKGROUND_EVICTION_INTERVAL,
                         "daemon",
+                        Arc::clone(&background_shutdown),
                     ),
                 )
             };
@@ -978,8 +1018,11 @@ fn run_command(
                 Err(err) => anyhow::bail!("Daemon server task failed: {}", err),
             }
 
-            // Shutdown social graph crawler
-            // Shutdown background eviction
+            // Shutdown social graph crawler and background maintenance tasks.
+            background_shutdown.notify_waiters();
+            for handle in social_plaintext_handles {
+                handle.abort();
+            }
             if let Some(eviction_handle) = eviction_handle {
                 eviction_handle.abort();
             }

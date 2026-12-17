@@ -247,6 +247,7 @@ impl HashtreeServer {
             state: AppState {
                 store,
                 buckets: None,
+                social_plaintext_bucket: None,
                 lease_offer: None,
                 lease_receiver: None,
                 auth: None,
@@ -413,6 +414,32 @@ impl HashtreeServer {
     pub fn with_buckets(mut self, buckets: Arc<hashtree_buckets::BucketManager>) -> Self {
         self.state.buckets = Some(buckets);
         self
+    }
+
+    pub fn with_social_plaintext_bucket(
+        mut self,
+        bucket: Arc<crate::social_plaintext_bucket::SocialPlaintextBucket>,
+    ) -> Self {
+        self.state.social_plaintext_bucket = Some(bucket);
+        self
+    }
+
+    pub fn spawn_social_plaintext_background_tasks(
+        &self,
+        shutdown: Arc<tokio::sync::Notify>,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        self.state
+            .social_plaintext_bucket
+            .as_ref()
+            .map(|bucket| {
+                bucket.spawn_background_tasks(
+                    Arc::clone(&self.state.store),
+                    self.state.buckets.clone(),
+                    Some(Arc::clone(&self.state.blob_cache)),
+                    shutdown,
+                )
+            })
+            .unwrap_or_default()
     }
 
     pub fn with_lease_sales(

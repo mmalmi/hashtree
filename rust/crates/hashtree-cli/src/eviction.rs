@@ -38,6 +38,17 @@ pub fn spawn_background_eviction_task_with_buckets_until(
     context: &'static str,
     shutdown: Arc<Notify>,
 ) -> JoinHandle<()> {
+    spawn_background_eviction_task_full(store, buckets, None, interval, context, shutdown)
+}
+
+pub fn spawn_background_eviction_task_full(
+    store: Arc<HashtreeStore>,
+    buckets: Option<Arc<hashtree_buckets::BucketManager>>,
+    social_plaintext_bucket: Option<Arc<crate::social_plaintext_bucket::SocialPlaintextBucket>>,
+    interval: Duration,
+    context: &'static str,
+    shutdown: Arc<Notify>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         loop {
@@ -46,7 +57,12 @@ pub fn spawn_background_eviction_task_with_buckets_until(
                 _ = ticker.tick() => {}
             }
             if let Some(buckets) = buckets.as_deref() {
-                match crate::storage_buckets::run_bucket_expiry_sweep(buckets, store.as_ref()) {
+                match crate::storage_buckets::run_bucket_expiry_sweep_preserving(
+                    buckets,
+                    store.as_ref(),
+                    None,
+                    social_plaintext_bucket.as_deref(),
+                ) {
                     Ok(report) if !report.expired_grant_ids.is_empty() => {
                         tracing::info!(
                             "{} bucket expiry sweep purged {} grant(s), released {} owner claim(s)",

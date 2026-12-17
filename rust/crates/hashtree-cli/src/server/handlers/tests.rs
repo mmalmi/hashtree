@@ -252,6 +252,7 @@ fn test_app_state(store: Arc<HashtreeStore>, upstream_blossom: Vec<String>) -> A
     AppState {
         store,
         buckets: None,
+        social_plaintext_bucket: None,
         lease_offer: None,
         lease_receiver: None,
         auth: None,

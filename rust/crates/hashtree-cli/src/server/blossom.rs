@@ -32,9 +32,11 @@ use super::blob_read::{
     run_blob_metadata_read, run_blob_write, BlobIoTaskError, BLOB_READ_BUSY, BLOB_WRITE_BUSY,
 };
 use super::ingest_filter::{
-    content_type_base, is_chk_content_type, validate_untrusted_blob, IngestRejection,
+    content_type_base, is_chk_content_type, is_plaintext_upload_payload, validate_untrusted_blob,
+    IngestRejection,
 };
 use super::mime::get_mime_type;
+use crate::social_plaintext_bucket::PlaintextUploadRecord;
 
 /// Blossom authorization event kind (NIP-98 style)
 pub(crate) const BLOSSOM_AUTH_KIND: u16 = 24242;
@@ -429,6 +431,26 @@ fn is_allowed_write_author(state: &AppState, pubkey: &str) -> bool {
         .as_ref()
         .map(|sg| sg.check_write_access(pubkey))
         .unwrap_or(false)
+}
+
+/// Authors that receive unlimited durable ownership (`blob_owners`) and bypass
+/// the bounded social-plaintext bucket. When the social-plaintext bucket is
+/// enabled, only explicitly configured `allowed_pubkeys` (plus the node's own
+/// key) remain in the unlimited durable tier while social-graph authors are
+/// bounded inside the social-plaintext bucket.
+fn is_durable_write_author(state: &AppState, pubkey: &str) -> bool {
+    if state.social_plaintext_bucket.is_some() {
+        state.allowed_pubkeys.contains(pubkey)
+    } else {
+        is_allowed_write_author(state, pubkey)
+    }
+}
+
+fn is_social_plaintext_author(state: &AppState, pubkey_bytes: &[u8; 32]) -> bool {
+    state
+        .social_plaintext_bucket
+        .as_deref()
+        .is_some_and(|bucket| bucket.can_admit_author(pubkey_bytes))
 }
 
 fn can_accept_upload_author(state: &AppState, pubkey: &str) -> bool {
@@ -943,11 +965,18 @@ pub async fn head_upload(State(state): State<AppState>, headers: HeaderMap) -> i
 
     if !is_chk_content_type(&content_type_base(&content_type)) {
         let auth = verify_blossom_auth(&headers, "upload", Some(&sha256_hex));
-        let can_upload_raw = auth
-            .as_ref()
-            .map(|auth| is_allowed_write_author(&state, &auth.pubkey))
-            .unwrap_or(false);
-        if !can_upload_raw {
+        let (is_durable, is_social) = match auth.as_ref() {
+            Ok(auth) => {
+                let durable = is_durable_write_author(&state, &auth.pubkey);
+                let social = !durable
+                    && from_hex(&auth.pubkey)
+                        .ok()
+                        .is_some_and(|pk| is_social_plaintext_author(&state, &pk));
+                (durable, social)
+            }
+            Err(_) => (false, false),
+        };
+        if !is_durable && !is_social {
             let status = if auth.is_err() {
                 StatusCode::UNAUTHORIZED
             } else {
@@ -959,6 +988,18 @@ pub async fn head_upload(State(state): State<AppState>, headers: HeaderMap) -> i
                 .header("X-Reason", "Raw media uploads require write access")
                 .body(Body::empty())
                 .unwrap();
+        }
+        if is_social {
+            if let Some(bucket) = state.social_plaintext_bucket.as_deref() {
+                if let Err((status, reason)) = bucket.check_incoming_size(content_length as u64) {
+                    return Response::builder()
+                        .status(status)
+                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                        .header("X-Reason", sanitize_reason_header(&reason))
+                        .body(Body::empty())
+                        .unwrap();
+                }
+            }
         }
     }
 
@@ -1827,15 +1868,18 @@ pub async fn upload_blob(
         .as_deref()
         .is_some_and(|b| b.has_any_grant(&pubkey_bytes));
 
-    // Check write access: allowed_npubs/social graph, active storage grant, or public_writes.
-    let is_allowed_author = is_allowed_write_author(&state, &auth.pubkey);
+    // Check write access: explicit allowed_npubs (or local social graph when
+    // social-plaintext bucket is disabled), active storage grant, bounded
+    // social-plaintext bucket, or public_writes.
+    let is_durable_author = is_durable_write_author(&state, &auth.pubkey);
+    let is_social_author = !is_durable_author && is_social_plaintext_author(&state, &pubkey_bytes);
     let use_grant_quota = state.buckets.is_some()
         && (has_active_grant
-            || (!is_allowed_author && has_any_grant)
+            || (!is_durable_author && has_any_grant)
             || preferred_bucket.is_some());
-    let track_ownership = is_allowed_author || has_active_grant;
+    let track_ownership = is_durable_author || has_active_grant;
 
-    if !is_allowed_author && has_any_grant && !has_active_grant {
+    if !is_durable_author && has_any_grant && !has_active_grant {
         // Reserve-check returns exact GrantInGrace / GrantExpired reason rather than
         // silently downgrading a backup uploader into disposable cache.
         if let Some(buckets) = state.buckets.as_deref() {
@@ -1852,7 +1896,8 @@ pub async fn upload_blob(
         return blossom_json_error(StatusCode::FORBIDDEN, "Storage grant is not active");
     }
 
-    let can_upload = track_ownership || can_accept_upload_author(&state, &auth.pubkey);
+    let can_upload =
+        track_ownership || is_social_author || can_accept_upload_author(&state, &auth.pubkey);
     if !can_upload {
         let _ = check_write_access(&state, &auth.pubkey);
         return Response::builder()
@@ -1863,13 +1908,26 @@ pub async fn upload_blob(
             .unwrap();
     }
 
+    let is_plaintext_payload = is_plaintext_upload_payload(&body, &content_type);
+    let route_to_social_plaintext_bucket =
+        is_social_author && !use_grant_quota && (is_plaintext_payload || !state.public_writes);
+
     if let Err((status, reason)) = validate_upload_payload(
         &body,
         &content_type,
-        is_allowed_author,
+        is_durable_author || route_to_social_plaintext_bucket,
         state.require_random_untrusted_ingest,
     ) {
         return blossom_json_error(status, reason);
+    }
+
+    let size = body.len() as u64;
+    if route_to_social_plaintext_bucket {
+        if let Some(bucket) = state.social_plaintext_bucket.as_deref() {
+            if let Err((status, reason)) = bucket.check_incoming_size(size) {
+                return blossom_json_error(status, reason);
+            }
+        }
     }
 
     // Compute SHA256 of uploaded data
@@ -1892,7 +1950,6 @@ pub async fn upload_blob(
             .unwrap();
     }
 
-    let size = body.len() as u64;
     let is_encrypted_payload =
         is_chk_content_type(&content_type) && validate_untrusted_blob(&body, true).is_ok();
     let grant_reservation = if use_grant_quota {
@@ -1919,9 +1976,10 @@ pub async fn upload_blob(
         .as_secs();
     let descriptor = make_blob_descriptor(&headers, sha256_hex.clone(), size, content_type, now);
 
-    // A backup receipt covers the writer's retention claim as well as the bytes.
-    // Only disposable cache uploads can share a hash-only background write.
-    if state.optimistic_blossom_uploads && !track_ownership {
+    // A backup receipt or social-plaintext bucket entry covers the writer's
+    // retention claim as well as the bytes. Only disposable cache uploads can
+    // share a hash-only background write.
+    if state.optimistic_blossom_uploads && !track_ownership && !route_to_social_plaintext_bucket {
         if optimistic_upload_is_inflight(&sha256_hex) {
             return upload_descriptor_response(StatusCode::ACCEPTED, &descriptor);
         }
@@ -1953,7 +2011,7 @@ pub async fn upload_blob(
                     &state_for_write,
                     body,
                     pubkey_bytes,
-                    is_allowed_author,
+                    track_ownership,
                 )
                 .await
                 {
@@ -2011,13 +2069,63 @@ pub async fn upload_blob(
                 (state.buckets.as_deref(), grant_reservation)
             {
                 if let Err(err) = buckets.commit_upload(reservation) {
-                    let keep_bytes = buckets.has_any_claim(&sha256_hash);
+                    let keep_bytes = buckets.has_any_claim(&sha256_hash)
+                        || state
+                            .social_plaintext_bucket
+                            .as_deref()
+                            .is_some_and(|b| b.has_any_claim(&sha256_hash));
                     let _ = state.store.delete_blossom_blob_preserving(
                         &sha256_hash,
                         &pubkey_bytes,
                         keep_bytes,
                     );
                     return bucket_error_response(err);
+                }
+            }
+            if route_to_social_plaintext_bucket {
+                if let Some(bucket) = state.social_plaintext_bucket.clone() {
+                    let store = state.store.clone();
+                    let buckets = state.buckets.clone();
+                    let blob_cache = state.blob_cache.clone();
+                    let record = PlaintextUploadRecord {
+                        hash: sha256_hash,
+                        size_bytes: size,
+                        mime_type: descriptor.mime_type.clone(),
+                    };
+                    let record_result = run_blob_write(move || {
+                        bucket.record_uploads(
+                            pubkey_bytes,
+                            &[record],
+                            store.as_ref(),
+                            buckets.as_deref(),
+                            Some(blob_cache.as_ref()),
+                        )
+                    })
+                    .await;
+                    if let Err(err) = record_result
+                        .map_err(|e| anyhow::anyhow!("{e:?}"))
+                        .and_then(|inner| inner)
+                    {
+                        tracing::error!(
+                            "Failed to record social plaintext upload {}: {}",
+                            &sha256_hex[..8],
+                            err
+                        );
+                        if inserted {
+                            let keep = state
+                                .buckets
+                                .as_deref()
+                                .is_some_and(|b| b.has_any_claim(&sha256_hash));
+                            if !keep {
+                                let _ = state.store.delete_unowned_cached_blob(&sha256_hash);
+                                state.blob_cache.remove(&sha256_hex);
+                            }
+                        }
+                        return blossom_json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Failed to record social plaintext upload",
+                        );
+                    }
                 }
             }
             if inserted {
@@ -2232,18 +2340,20 @@ async fn upload_decoded_blob_batch(
         .as_deref()
         .is_some_and(|b| b.has_any_grant(&pubkey_bytes));
 
-    let is_allowed_author = is_allowed_write_author(&state, &auth.pubkey);
+    let is_durable_author = is_durable_write_author(&state, &auth.pubkey);
+    let is_social_author = !is_durable_author && is_social_plaintext_author(&state, &pubkey_bytes);
     let use_grant_quota = state.buckets.is_some()
         && (has_active_grant
-            || (!is_allowed_author && has_any_grant)
+            || (!is_durable_author && has_any_grant)
             || preferred_bucket.is_some());
-    let track_ownership = is_allowed_author || has_active_grant;
+    let track_ownership = is_durable_author || has_active_grant;
 
-    if !is_allowed_author && has_any_grant && !has_active_grant {
+    if !is_durable_author && has_any_grant && !has_active_grant {
         return blossom_json_error(StatusCode::FORBIDDEN, "Storage grant is not active");
     }
 
-    let can_upload = track_ownership || can_accept_upload_author(&state, &auth.pubkey);
+    let can_upload =
+        track_ownership || is_social_author || can_accept_upload_author(&state, &auth.pubkey);
     if !can_upload {
         let _ = check_write_access(&state, &auth.pubkey);
         return blossom_json_error(StatusCode::FORBIDDEN, "Write access denied");
@@ -2257,6 +2367,8 @@ async fn upload_decoded_blob_batch(
     let mut items = Vec::with_capacity(payload_blobs);
     let mut replica_specs = Vec::with_capacity(payload_blobs);
     let mut descriptors = Vec::with_capacity(payload_blobs);
+    let mut social_plaintext_records = Vec::new();
+    let mut total_social_plaintext_bytes = 0u64;
     let mut decode_hash_ms = 0u128;
     let mut validate_ms = 0u128;
 
@@ -2321,13 +2433,25 @@ async fn upload_decoded_blob_batch(
             .as_deref()
             .map(content_type_base)
             .unwrap_or_else(|| "application/octet-stream".to_string());
+        let is_plaintext_blob = is_plaintext_upload_payload(&data, &content_type);
+        let route_blob_to_social_bucket =
+            is_social_author && !use_grant_quota && (is_plaintext_blob || !state.public_writes);
         if let Err((status, reason)) = validate_upload_payload(
             &data,
             &content_type,
-            is_allowed_author,
+            is_durable_author || route_blob_to_social_bucket,
             state.require_random_untrusted_ingest,
         ) {
             return blossom_json_error(status, reason);
+        }
+        if route_blob_to_social_bucket {
+            let blob_len = data.len() as u64;
+            total_social_plaintext_bytes = total_social_plaintext_bytes.saturating_add(blob_len);
+            social_plaintext_records.push(PlaintextUploadRecord {
+                hash: actual_hash,
+                size_bytes: blob_len,
+                mime_type: content_type.clone(),
+            });
         }
         validate_ms += validate_started.elapsed().as_millis();
 
@@ -2342,6 +2466,15 @@ async fn upload_decoded_blob_batch(
         items.push((actual_hash, data));
     }
     let prepare_ms = started_at.elapsed().as_millis();
+
+    if !social_plaintext_records.is_empty() {
+        if let Some(bucket) = state.social_plaintext_bucket.as_deref() {
+            if let Err((status, reason)) = bucket.check_incoming_size(total_social_plaintext_bytes)
+            {
+                return blossom_json_error(status, reason);
+            }
+        }
+    }
 
     let grant_reservations = if use_grant_quota {
         let Some(buckets) = state.buckets.as_deref() else {
@@ -2371,6 +2504,9 @@ async fn upload_decoded_blob_batch(
     };
 
     let store = state.store.clone();
+    let social_bucket_for_write = state.social_plaintext_bucket.clone();
+    let buckets_for_write = state.buckets.clone();
+    let blob_cache_for_write = state.blob_cache.clone();
     let store_started = Instant::now();
     let stored = run_blob_write(move || {
         let report = if track_ownership {
@@ -2378,6 +2514,17 @@ async fn upload_decoded_blob_batch(
         } else {
             store.put_cached_blobs_report(&items)
         }?;
+        if !social_plaintext_records.is_empty() {
+            if let Some(bucket) = social_bucket_for_write.as_deref() {
+                bucket.record_uploads(
+                    pubkey_bytes,
+                    &social_plaintext_records,
+                    store.as_ref(),
+                    buckets_for_write.as_deref(),
+                    Some(blob_cache_for_write.as_ref()),
+                )?;
+            }
+        }
         Ok::<_, anyhow::Error>((report, items))
     })
     .await
@@ -2437,7 +2584,8 @@ async fn upload_decoded_blob_batch(
                     validate_ms,
                     store_ms,
                     encoding,
-                    allowed_author = is_allowed_author,
+                    allowed_author = is_durable_author,
+                    social_author = is_social_author,
                     "slow Blossom batch upload"
                 );
             }
@@ -2576,22 +2724,31 @@ pub async fn delete_blob(
         }
     };
 
-    // Check ownership off the async runtime. Keep both lookups in one admitted
+    // Check ownership off the async runtime. Keep all lookups in one admitted
     // metadata task so a delete cannot amplify blocking-pool pressure.
     let store = state.store.clone();
+    let social_bucket = state.social_plaintext_bucket.clone();
     let ownership = run_blob_metadata_read(move || {
-        let is_owner = store.is_blob_owner(&sha256_bytes, &pubkey_bytes)?;
+        let is_durable_owner = store.is_blob_owner(&sha256_bytes, &pubkey_bytes)?;
+        let is_social_owner = match social_bucket.as_deref() {
+            Some(bucket) => bucket.has_owner_claim(&pubkey_bytes, &sha256_bytes)?,
+            None => false,
+        };
+        let is_owner = is_durable_owner || is_social_owner;
         let has_owners = if is_owner {
             true
         } else {
             store.blob_has_owners(&sha256_bytes)?
+                || social_bucket
+                    .as_deref()
+                    .is_some_and(|bucket| bucket.has_any_claim(&sha256_bytes))
         };
-        Ok::<_, anyhow::Error>((is_owner, has_owners))
+        Ok::<_, anyhow::Error>((is_durable_owner, is_social_owner, has_owners))
     })
     .await;
-    match ownership {
-        Ok(Ok((true, _))) => {}
-        Ok(Ok((false, true))) => {
+    let (is_durable_owner, is_social_owner) = match ownership {
+        Ok(Ok((d, s, _))) if d || s => (d, s),
+        Ok(Ok((_, _, true))) => {
             return Response::builder()
                 .status(StatusCode::FORBIDDEN)
                 .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
@@ -2599,7 +2756,7 @@ pub async fn delete_blob(
                 .body(Body::empty())
                 .unwrap();
         }
-        Ok(Ok((false, false))) => {
+        Ok(Ok((_, _, false))) => {
             return Response::builder()
                 .status(StatusCode::NOT_FOUND)
                 .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
@@ -2615,21 +2772,39 @@ pub async fn delete_blob(
                 .body(Body::empty())
                 .unwrap();
         }
-    }
+    };
 
-    // Remove this user's ownership and bucket grant claim (blob only deleted
-    // when no owners, grants, local pins, or indexed tree refs remain).
+    // Remove this user's ownership, bucket grant claim, and social-plaintext
+    // claim (blob only deleted when no owners, grants, social-plaintext claims,
+    // local pins, or indexed tree refs remain).
     let store = state.store.clone();
     let buckets = state.buckets.clone();
+    let social_bucket = state.social_plaintext_bucket.clone();
     let blob_cache = state.blob_cache.clone();
     match run_blob_write(move || {
-        let keep_bytes = if let Some(buckets) = buckets.as_deref() {
+        let mut keep_bytes = if let Some(buckets) = buckets.as_deref() {
             buckets.release_owner_claim(pubkey_bytes, sha256_bytes, None)?;
             buckets.has_any_claim(&sha256_bytes)
         } else {
             false
         };
-        store.delete_blossom_blob_preserving(&sha256_bytes, &pubkey_bytes, keep_bytes)
+        if let Some(bucket) = social_bucket.as_deref() {
+            if is_social_owner {
+                let unclaimed = bucket.release_owner_claim(&pubkey_bytes, &sha256_bytes)?;
+                if !unclaimed {
+                    keep_bytes = true;
+                }
+            } else if bucket.has_any_claim(&sha256_bytes) {
+                keep_bytes = true;
+            }
+        }
+        if is_durable_owner {
+            store.delete_blossom_blob_preserving(&sha256_bytes, &pubkey_bytes, keep_bytes)
+        } else if keep_bytes {
+            Ok(false)
+        } else {
+            store.delete_unowned_cached_blob(&sha256_bytes)
+        }
     })
     .await
     {
@@ -2728,11 +2903,33 @@ pub async fn list_blobs(
 
     // Get paginated blobs for this pubkey without blocking an async runtime worker.
     let store = state.store.clone();
+    let social_bucket = state.social_plaintext_bucket.clone();
     let since = query.since;
     let until = query.until;
     let limit = query.limit.unwrap_or(100).min(1000);
     match run_blob_metadata_read(move || {
-        store.list_blobs_by_pubkey_page(&pubkey_bytes, since, until, limit)
+        let mut blobs = store.list_blobs_by_pubkey_page(&pubkey_bytes, since, until, limit)?;
+        if let Some(bucket) = social_bucket.as_deref() {
+            let mut seen: HashSet<String> = blobs.iter().map(|b| b.sha256.clone()).collect();
+            for item in bucket.list_blobs_by_owner(&pubkey_bytes)? {
+                if let Some(s) = since {
+                    if item.uploaded < s {
+                        continue;
+                    }
+                }
+                if let Some(u) = until {
+                    if item.uploaded > u {
+                        continue;
+                    }
+                }
+                if seen.insert(item.sha256.clone()) {
+                    blobs.push(item);
+                }
+            }
+            blobs.sort_by(|a, b| b.uploaded.cmp(&a.uploaded).then_with(|| a.sha256.cmp(&b.sha256)));
+            blobs.truncate(limit);
+        }
+        Ok::<_, anyhow::Error>(blobs)
     })
     .await
     {
@@ -2969,6 +3166,7 @@ mod tests {
         AppState {
             store,
             buckets: None,
+            social_plaintext_bucket: None,
             lease_offer: None,
             lease_receiver: None,
             auth: None,

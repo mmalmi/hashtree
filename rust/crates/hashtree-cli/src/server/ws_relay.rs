@@ -839,6 +839,7 @@ mod tests {
         Ok(AppState {
             store,
             buckets: None,
+            social_plaintext_bucket: None,
             lease_offer: None,
             lease_receiver: None,
             auth: None,
