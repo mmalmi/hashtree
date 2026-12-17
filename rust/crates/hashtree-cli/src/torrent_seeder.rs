@@ -1,21 +1,26 @@
-//! Daemon-managed torrent & Hashtree seedbox controller (`[torrent_seeder]`) with
-//! zero-copy watch folders, manual "Seed on my node" requests (torrents, `nhash`,
-//! or `npub/tree`), optional NIP-35 + public Hashtree (`kind:30078`) hot-content
-//! auto-curation, revenue-aware eviction, and live Neighbor Root Bloom updates.
+//! Daemon-managed seedbox & content-blind paid-demand cache controller (`[torrent_seeder]`).
+//!
+//! Combines:
+//! - Zero-copy watch folders (index existing download/media folders without duplicating bytes)
+//! - Manual "Seed on my node" pins (`path`, `nhash`, `infohash`, `infohashV2`, `magnet`)
+//! - Content-blind **paid-demand cache** (`PaidDemandCache`): automatically retains opaque
+//!   32-byte SHA-256 hashes that peers actually pay to retrieve, advertises top earners in
+//!   the split-horizon `HTB2` neighbor Bloom filter (under a 35% fill cap), and evicts the
+//!   lowest-earning hashes per MB-day when storage reaches `max_disk_gb`. Never polls Nostr
+//!   catalogs, never inspects blob payloads, and works identically for torrents and any
+//!   Hashtree content.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
 use hashtree_core::{
-    decode_tree_node_by_cid, from_hex, nhash_decode, nhash_encode, sha256, to_hex, Cid, Hash,
-    HashTree, HashTreeConfig, ObjectKey, BLOB_MAX_BYTES,
+    decode_tree_node_by_cid, from_hex, nhash_decode, sha256, to_hex, Cid, Hash, HashTree,
+    HashTreeConfig, ObjectKey, BLOB_MAX_BYTES,
 };
-use nostr::{Event, Filter, Kind, PublicKey, SingleLetterTag, TagKind, Timestamp};
-use nostr::nips::nip19::FromBech32;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -23,25 +28,15 @@ use tokio::task::JoinHandle;
 use crate::fetch::{FetchConfig, Fetcher};
 use crate::fips_transport::DaemonFipsHandle;
 use crate::fs_seed::{FsSeedStore, SeedContentKind, SeedSourceKind, SeededTorrentRecord};
+use crate::paid_cache::PaidDemandCache;
 use crate::paid_retrieval::DaemonPaidRetrieval;
 use crate::storage::HashtreeStore;
 
 const SEEDER_SETTINGS_FILE: &str = "torrent-seeder.json";
-const NIP35_TORRENT_KIND: u16 = 2003;
-const HASHTREE_ROOT_KIND: u16 = 30078;
-const REACTION_KIND: u16 = 7;
-const ZAP_RECEIPT_KIND: u16 = 9735;
-const MAX_NOSTR_EVENT_BYTES: usize = 65_536;
 const MAX_TREE_BLOBS_PER_SEED: usize = 16_384;
-const MAX_AUTO_CURATE_PER_CYCLE: usize = 3;
-const RELAY_QUERY_TIMEOUT: Duration = Duration::from_secs(8);
 
 fn default_true() -> bool {
     true
-}
-
-fn default_auto_seed_interval_secs() -> u64 {
-    600
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -50,16 +45,20 @@ pub struct TorrentSeederConfig {
     pub enabled: bool,
     pub watch_dirs: Vec<String>,
     pub max_disk_gb: u64,
-    pub auto_seed_popular: bool,
-    /// Also auto-curate popular public Hashtree trees (`kind:30078`, `#l: ["hashtree"]`)
-    /// such as Iris Video, Iris Sites, and public Iris Drive trees alongside NIP-35 torrents.
+    /// Retain opaque hashes that peers pay to retrieve and evict lowest earners
+    /// per MB-day when cache reaches `max_disk_gb` (content-blind, zero Nostr lookups).
     #[serde(default = "default_true")]
-    pub auto_seed_hashtree: bool,
+    pub retain_paid_hashes: bool,
+    /// Legacy config field retained only for backward-compatible TOML deserialization.
+    #[serde(default)]
+    pub auto_seed_popular: bool,
+    #[serde(default)]
     pub auto_seed_max_torrents: usize,
+    #[serde(default)]
     pub auto_seed_max_torrent_gb: u64,
+    #[serde(default)]
     pub auto_seed_relays: Vec<String>,
-    #[serde(default = "default_auto_seed_interval_secs")]
-    pub auto_seed_interval_secs: u64,
+    #[serde(default = "default_true")]
     pub via_nvpn: bool,
     pub scan_interval_secs: u64,
 }
@@ -70,16 +69,11 @@ impl Default for TorrentSeederConfig {
             enabled: false,
             watch_dirs: Vec::new(),
             max_disk_gb: 100,
+            retain_paid_hashes: true,
             auto_seed_popular: false,
-            auto_seed_hashtree: true,
             auto_seed_max_torrents: 50,
             auto_seed_max_torrent_gb: 10,
-            auto_seed_relays: vec![
-                "wss://temp.iris.to".to_string(),
-                "wss://vault.iris.to".to_string(),
-                "wss://relay.ditto.pub".to_string(),
-            ],
-            auto_seed_interval_secs: default_auto_seed_interval_secs(),
+            auto_seed_relays: Vec::new(),
             via_nvpn: true,
             scan_interval_secs: 60,
         }
@@ -90,12 +84,9 @@ impl Default for TorrentSeederConfig {
 #[serde(rename_all = "camelCase")]
 pub struct NodeSeederSettings {
     pub enabled: bool,
-    pub auto_seed_popular: bool,
     #[serde(default = "default_true")]
-    pub auto_seed_hashtree: bool,
+    pub retain_paid_hashes: bool,
     pub max_disk_gb: u64,
-    pub auto_seed_max_torrents: usize,
-    pub auto_seed_max_torrent_gb: u64,
     pub forwarding_enabled: bool,
     pub paying_only: bool,
     pub watch_dirs: Vec<String>,
@@ -105,11 +96,9 @@ pub struct NodeSeederSettings {
 #[serde(rename_all = "camelCase")]
 pub struct NodeSettingsPatch {
     pub enabled: Option<bool>,
-    pub auto_seed_popular: Option<bool>,
-    pub auto_seed_hashtree: Option<bool>,
+    #[serde(alias = "autoSeedPopular")]
+    pub retain_paid_hashes: Option<bool>,
     pub max_disk_gb: Option<u64>,
-    pub auto_seed_max_torrents: Option<usize>,
-    pub auto_seed_max_torrent_gb: Option<u64>,
     pub forwarding_enabled: Option<bool>,
     pub paying_only: Option<bool>,
 }
@@ -119,8 +108,6 @@ pub struct NodeSettingsPatch {
 pub struct AddNodeTorrentRequest {
     pub name: Option<String>,
     pub nhash: Option<String>,
-    /// Optional Hashtree tree URI (`npub1.../tree-name` or `htree://npub1.../tree-name`).
-    pub tree_uri: Option<String>,
     pub infohash: Option<String>,
     pub infohash_v2: Option<String>,
     pub magnet: Option<String>,
@@ -158,6 +145,8 @@ pub struct NodeStatusSnapshot {
     pub indexed_bytes: u64,
     pub indexed_chunks: usize,
     pub active_torrents: usize,
+    pub cached_paid_hashes: usize,
+    pub cached_paid_bytes: u64,
     pub settings: NodeSeederSettings,
     pub earnings: NodeEarningsSnapshot,
 }
@@ -166,10 +155,9 @@ pub struct DaemonTorrentSeeder {
     data_dir: PathBuf,
     store: Arc<HashtreeStore>,
     fs_seeds: Arc<FsSeedStore>,
+    paid_cache: Arc<PaidDemandCache>,
     fips: Option<Arc<DaemonFipsHandle>>,
     paid: Option<Arc<DaemonPaidRetrieval>>,
-    auto_seed_relays: Vec<String>,
-    auto_seed_interval_secs: u64,
     scan_interval_secs: u64,
     settings: RwLock<NodeSeederSettings>,
     scan_notify: Arc<Notify>,
@@ -202,21 +190,14 @@ impl DaemonTorrentSeeder {
         }
         // Wire zero-copy fs-seed overlay directly into the daemon's StorageRouter so
         // free FIPS (39018), Cashu paid (39020), peer-credit (39021), HTTP, and HashTree
-        // all serve zero-copy seeded files immediately!
+        // all serve zero-copy seeded files immediately.
         store.set_fs_seed_store(Some(Arc::clone(&fs_seeds)));
-
-        if let Some(fips) = &fips {
-            fs_seeds.populate_bloom(&fips.root_bloom);
-        }
 
         let settings_path = data_dir.join(SEEDER_SETTINGS_FILE);
         let mut settings = NodeSeederSettings {
             enabled: cfg.enabled,
-            auto_seed_popular: cfg.auto_seed_popular,
-            auto_seed_hashtree: cfg.auto_seed_hashtree,
+            retain_paid_hashes: cfg.retain_paid_hashes,
             max_disk_gb: cfg.max_disk_gb.max(1),
-            auto_seed_max_torrents: cfg.auto_seed_max_torrents.max(1),
-            auto_seed_max_torrent_gb: cfg.auto_seed_max_torrent_gb.max(1),
             forwarding_enabled,
             paying_only,
             watch_dirs: fs_seeds
@@ -228,11 +209,8 @@ impl DaemonTorrentSeeder {
         if settings_path.exists() {
             if let Ok(raw) = fs::read(&settings_path) {
                 if let Ok(saved) = serde_json::from_slice::<NodeSeederSettings>(&raw) {
-                    settings.auto_seed_popular = saved.auto_seed_popular;
-                    settings.auto_seed_hashtree = saved.auto_seed_hashtree;
+                    settings.retain_paid_hashes = saved.retain_paid_hashes;
                     settings.max_disk_gb = saved.max_disk_gb.max(1);
-                    settings.auto_seed_max_torrents = saved.auto_seed_max_torrents.max(1);
-                    settings.auto_seed_max_torrent_gb = saved.auto_seed_max_torrent_gb.max(1);
                     if saved.enabled {
                         settings.enabled = true;
                     }
@@ -240,19 +218,21 @@ impl DaemonTorrentSeeder {
             }
         }
 
+        let paid_cache = Arc::new(PaidDemandCache::open(data_dir, settings.retain_paid_hashes)?);
+        if let Some(fips) = &fips {
+            fs_seeds.populate_bloom(&fips.root_bloom);
+            paid_cache.attach_bloom(Arc::clone(&fips.root_bloom), fips.bloom_notifier());
+            paid_cache.restore_bloom(&store);
+        }
+        store.set_paid_cache(Some(Arc::clone(&paid_cache)));
+
         let seeder = Arc::new(Self {
             data_dir: data_dir.to_path_buf(),
             store,
             fs_seeds,
+            paid_cache,
             fips,
             paid,
-            auto_seed_relays: cfg
-                .auto_seed_relays
-                .iter()
-                .map(|r| r.trim().to_string())
-                .filter(|r| !r.is_empty())
-                .collect(),
-            auto_seed_interval_secs: cfg.auto_seed_interval_secs.clamp(30, 86_400),
             scan_interval_secs: cfg.scan_interval_secs.clamp(5, 3600),
             settings: RwLock::new(settings),
             scan_notify: Arc::new(Notify::new()),
@@ -265,13 +245,19 @@ impl DaemonTorrentSeeder {
         Arc::clone(&self.fs_seeds)
     }
 
-    pub fn should_run_background(&self) -> bool {
-        let s = self.settings.read().unwrap_or_else(|p| p.into_inner());
-        s.enabled || s.auto_seed_popular || !self.fs_seeds.watch_dirs().is_empty()
+    pub fn paid_cache(&self) -> Arc<PaidDemandCache> {
+        Arc::clone(&self.paid_cache)
     }
 
-    /// Start background watch-directory scanning, popular torrent/Hashtree
-    /// auto-curation, and revenue-aware eviction loop.
+    pub fn should_run_background(&self) -> bool {
+        let s = self.settings.read().unwrap_or_else(|p| p.into_inner());
+        s.enabled
+            || s.retain_paid_hashes
+            || self.paid.is_some()
+            || !self.fs_seeds.watch_dirs().is_empty()
+    }
+
+    /// Start background watch-directory scanning & revenue-weighted paid-cache eviction loop.
     pub async fn start_background(self: &Arc<Self>, scan_interval_secs: u64) {
         self.ensure_background_started(scan_interval_secs);
     }
@@ -286,11 +272,9 @@ impl DaemonTorrentSeeder {
         };
         let seeder = Arc::clone(self);
         let interval = Duration::from_secs(scan_interval_secs.clamp(5, 3600));
-        let curate_interval = Duration::from_secs(seeder.auto_seed_interval_secs);
         let handle = rt.spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut last_curate: Option<Instant> = None;
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {}
@@ -298,74 +282,60 @@ impl DaemonTorrentSeeder {
                 }
                 if let Ok(added) = seeder.scan_now().await {
                     if added > 0 {
-                        tracing::info!("torrent_seeder: indexed {added} new watch-dir entries zero-copy");
+                        tracing::info!(
+                            "torrent_seeder: indexed {added} new watch-dir entries zero-copy"
+                        );
                     }
                 }
-                let (auto_popular, max_bytes) = {
+                let max_bytes = {
                     let s = seeder.settings.read().unwrap_or_else(|p| p.into_inner());
-                    (
-                        s.auto_seed_popular,
-                        s.max_disk_gb.saturating_mul(1_000_000_000),
-                    )
+                    s.max_disk_gb.saturating_mul(1_000_000_000)
                 };
-                if auto_popular
-                    && !seeder.auto_seed_relays.is_empty()
-                    && last_curate
-                        .is_none_or(|prev| prev.elapsed() >= curate_interval)
-                {
-                    last_curate = Some(Instant::now());
-                    match seeder.curate_popular_once().await {
-                        Ok(curated) if curated > 0 => {
-                            tracing::info!(
-                                "torrent_seeder: auto-curated {curated} popular torrent/hashtree item(s)"
-                            );
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            tracing::debug!("torrent_seeder: auto-curation round skipped: {err}");
-                        }
-                    }
-                } else if !auto_popular {
-                    last_curate = None;
-                }
                 seeder.evict_to_budget(max_bytes);
             }
         });
         *slot = Some(handle);
     }
 
+    /// Enforce `max_bytes` across the content-blind paid-demand cache (and any legacy
+    /// auto-curated entries), keeping highest-earning hashes per MB-day and flushing metadata.
     pub fn evict_to_budget(&self, max_bytes: u64) -> usize {
-        let bloom = self.fips.as_ref().map(|f| f.root_bloom.as_ref());
-        let Ok(evicted) = self
-            .fs_seeds
-            .evict_auto_curated_records_to_budget(max_bytes, bloom)
-        else {
-            return 0;
-        };
-        if evicted.is_empty() {
-            return 0;
-        }
-        for rec in &evicted {
-            if let Some(hex) = &rec.root_hash_hex {
-                if let Ok(hash) = from_hex(hex) {
-                    let _ = self.store.unpin(&hash);
-                }
+        let mut total_evicted = 0usize;
+        if let Ok(n) = self.paid_cache.evict_to_budget(max_bytes, &self.store) {
+            if n > 0 {
+                tracing::info!(
+                    "torrent_seeder: revenue-evicted {n} low-earning cached paid hash(es)"
+                );
+                total_evicted = total_evicted.saturating_add(n);
             }
         }
-        tracing::info!(
-            "torrent_seeder: revenue-evicted {} auto-curated item(s)",
-            evicted.len()
-        );
-        if let Some(fips) = &self.fips {
-            fips.notify_bloom_changed();
+        let bloom = self.fips.as_ref().map(|f| f.root_bloom.as_ref());
+        if let Ok(evicted) = self
+            .fs_seeds
+            .evict_auto_curated_records_to_budget(max_bytes, bloom)
+        {
+            if !evicted.is_empty() {
+                for rec in &evicted {
+                    if let Some(hex) = &rec.root_hash_hex {
+                        if let Ok(hash) = from_hex(hex) {
+                            let _ = self.store.unpin(&hash);
+                        }
+                    }
+                }
+                if let Some(fips) = &self.fips {
+                    fips.notify_bloom_changed();
+                }
+                total_evicted = total_evicted.saturating_add(evicted.len());
+            }
         }
-        evicted.len()
+        total_evicted
     }
 
     pub async fn shutdown(&self) {
         if let Some(task) = self.bg_task.lock().unwrap_or_else(|p| p.into_inner()).take() {
             task.abort();
         }
+        let _ = self.paid_cache.flush_if_dirty();
     }
 
     pub fn list_torrents(&self) -> Vec<SeededTorrentRecord> {
@@ -425,15 +395,9 @@ impl DaemonTorrentSeeder {
             return Ok(rec);
         }
 
-        // Case 2: Remote torrent or general Hashtree tree (`nhash`, `treeUri`, `infohash`, `infohashV2`, or `magnet`).
-        let mut nhash_clean = req
+        // Case 2: Explicit manual pin (`nhash`, `infohash`, `infohashV2`, or `magnet`).
+        let nhash_clean = req
             .nhash
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let tree_uri_clean = req
-            .tree_uri
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -457,43 +421,22 @@ impl DaemonTorrentSeeder {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        let mut resolved_root: Option<(Hash, Option<ObjectKey>)> = None;
-        let mut resolved_tree_name: Option<String> = None;
-        if nhash_clean.is_none() {
-            if let Some(uri) = &tree_uri_clean {
-                let (hash, key, label) = self.resolve_tree_uri(uri).await?;
-                nhash_clean = Some(if let Some(k) = key {
-                    hashtree_core::nhash_encode_full(&hashtree_core::NHashData {
-                        hash,
-                        decrypt_key: Some(k),
-                    })
-                    .unwrap_or_else(|_| to_hex(&hash))
-                } else {
-                    nhash_encode(&hash).unwrap_or_else(|_| to_hex(&hash))
-                });
-                resolved_root = Some((hash, key));
-                resolved_tree_name = Some(label);
-            }
-        }
-
         if nhash_clean.is_none()
             && infohash_clean.is_none()
             && infohash_v2_clean.is_none()
             && magnet_clean.is_none()
         {
-            bail!("provide at least one of path, nhash, treeUri, infohash, infohashV2, or magnet");
+            bail!("provide at least one of path, nhash, infohash, infohashV2, or magnet");
         }
 
-        let (decoded_root, decoded_key): (Option<Hash>, Option<ObjectKey>) = match resolved_root {
-            Some((h, k)) => (Some(h), k),
-            None => match nhash_clean.as_deref().and_then(|n| nhash_decode(n).ok()) {
+        let (decoded_root, decoded_key): (Option<Hash>, Option<ObjectKey>) =
+            match nhash_clean.as_deref().and_then(|n| nhash_decode(n).ok()) {
                 Some(d) => (Some(d.hash), d.decrypt_key),
                 None => (
                     infohash_v2_clean.as_deref().and_then(|h| from_hex(h).ok()),
                     None,
                 ),
-            },
-        };
+            };
 
         let id_seed = nhash_clean
             .as_deref()
@@ -519,7 +462,6 @@ impl DaemonTorrentSeeder {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .or(resolved_tree_name)
             .or_else(|| infohash_clean.clone())
             .or_else(|| nhash_clean.clone())
             .unwrap_or_else(|| "Seeded content".to_string());
@@ -559,7 +501,6 @@ impl DaemonTorrentSeeder {
             fips.notify_bloom_changed();
         }
 
-        // Kick off background fetch & pin if we have a root hash.
         if let Some(root_hash) = decoded_root {
             let max_bytes = {
                 let s = self.settings.read().unwrap_or_else(|p| p.into_inner());
@@ -569,63 +510,11 @@ impl DaemonTorrentSeeder {
             let record_id = id.clone();
             tokio::spawn(async move {
                 seeder
-                    .fetch_and_pin_root(&record_id, root_hash, decoded_key, max_bytes, false)
+                    .fetch_and_pin_root(&record_id, root_hash, decoded_key, max_bytes)
                     .await;
             });
         }
         Ok(record)
-    }
-
-    async fn resolve_tree_uri(&self, raw: &str) -> Result<(Hash, Option<ObjectKey>, String)> {
-        let stripped = raw
-            .trim()
-            .strip_prefix("htree://")
-            .unwrap_or(raw.trim())
-            .trim_start_matches('/');
-        let (npub_part, tree_name) = stripped
-            .split_once('/')
-            .filter(|(a, b)| !a.is_empty() && !b.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("treeUri must be in 'npub1.../tree-name' format"))?;
-        let pubkey = PublicKey::from_bech32(npub_part)
-            .or_else(|_| PublicKey::from_hex(npub_part))
-            .map_err(|_| anyhow::anyhow!("invalid npub/pubkey in treeUri"))?;
-        if self.auto_seed_relays.is_empty() {
-            bail!("no Nostr relays configured to resolve treeUri");
-        }
-        let client = nostr_sdk::Client::default();
-        for relay in &self.auto_seed_relays {
-            let _ = client.add_relay(relay.as_str()).await;
-        }
-        client.connect().await;
-        let filter = Filter::new()
-            .kind(Kind::Custom(HASHTREE_ROOT_KIND))
-            .author(pubkey)
-            .custom_tag(SingleLetterTag::lowercase(nostr::Alphabet::D), tree_name)
-            .limit(5);
-        let events = client.fetch_events(filter, RELAY_QUERY_TIMEOUT).await;
-        client.disconnect().await;
-        let mut best: Option<Event> = None;
-        if let Ok(set) = events {
-            for ev in set.into_iter() {
-                if !is_valid_bounded_event(&ev) || is_private_hashtree_event(&ev) {
-                    continue;
-                }
-                if best
-                    .as_ref()
-                    .is_none_or(|b| ev.created_at > b.created_at)
-                {
-                    best = Some(ev);
-                }
-            }
-        }
-        let Some(ev) = best else {
-            bail!("public hashtree root not found for {stripped}");
-        };
-        let hash = tag_value(&ev, "hash")
-            .and_then(|h| from_hex(h).ok())
-            .ok_or_else(|| anyhow::anyhow!("hashtree root event missing valid hash tag"))?;
-        let key = tag_value(&ev, "key").and_then(|k| from_hex(k).ok()).map(ObjectKey::from);
-        Ok((hash, key, tree_name.to_string()))
     }
 
     async fn fetch_blob_bytes(&self, hash: &Hash, fetcher: &Fetcher) -> Option<Vec<u8>> {
@@ -651,17 +540,12 @@ impl DaemonTorrentSeeder {
         None
     }
 
-    /// Walk and pin a full Hashtree Merkle tree (bounded by `max_bytes` and
-    /// `MAX_TREE_BLOBS_PER_SEED`), verifying every SHA-256 hash, registering all
-    /// fetched hashes for per-source paid earning attribution, and updating the
-    /// Neighbor Root Bloom table.
-    pub(crate) async fn fetch_and_pin_root(
+    async fn fetch_and_pin_root(
         &self,
         record_id: &str,
         root_hash: Hash,
         root_key: Option<ObjectKey>,
         max_bytes: u64,
-        remove_if_oversized: bool,
     ) -> bool {
         let fetcher = Fetcher::new(FetchConfig::default());
         let mut queue: VecDeque<(Hash, Option<ObjectKey>)> = VecDeque::new();
@@ -709,16 +593,6 @@ impl DaemonTorrentSeeder {
             }
         }
 
-        if oversized && remove_if_oversized {
-            let bloom = self.fips.as_ref().map(|f| f.root_bloom.as_ref());
-            let _ = self.fs_seeds.remove_source(record_id, bloom);
-            let _ = self.store.unpin(&root_hash);
-            if let Some(fips) = &self.fips {
-                fips.notify_bloom_changed();
-            }
-            return false;
-        }
-
         if root_fetched && !oversized {
             let _ = self.store.pin(&root_hash);
             self.fs_seeds
@@ -759,144 +633,6 @@ impl DaemonTorrentSeeder {
         root_fetched && !oversized
     }
 
-    /// Query configured Nostr relays for popular NIP-35 torrents (`kind:2003`)
-    /// and public Hashtree trees (`kind:30078`, `#l: ["hashtree"]`), strictly
-    /// verify signatures, rank by unique engagement, and fetch top missing items.
-    pub async fn curate_popular_once(self: &Arc<Self>) -> Result<usize> {
-        let (auto_popular, include_hashtree, max_items, max_item_gb) = {
-            let s = self.settings.read().unwrap_or_else(|p| p.into_inner());
-            (
-                s.auto_seed_popular,
-                s.auto_seed_hashtree,
-                s.auto_seed_max_torrents,
-                s.auto_seed_max_torrent_gb,
-            )
-        };
-        if !auto_popular || self.auto_seed_relays.is_empty() {
-            return Ok(0);
-        }
-        let current_auto = self.fs_seeds.auto_curated_count();
-        if current_auto >= max_items {
-            return Ok(0);
-        }
-
-        let client = nostr_sdk::Client::default();
-        for relay in &self.auto_seed_relays {
-            let _ = client.add_relay(relay.as_str()).await;
-        }
-        client.connect().await;
-
-        let since = Timestamp::from(now_secs().saturating_sub(14 * 86_400));
-        let mut collected: Vec<Event> = Vec::new();
-
-        let torrent_filter = Filter::new()
-            .kind(Kind::Custom(NIP35_TORRENT_KIND))
-            .since(since)
-            .limit(200);
-        if let Ok(events) = client.fetch_events(torrent_filter, RELAY_QUERY_TIMEOUT).await {
-            collected.extend(events.into_iter());
-        }
-
-        if include_hashtree {
-            let tree_filter = Filter::new()
-                .kind(Kind::Custom(HASHTREE_ROOT_KIND))
-                .custom_tag(SingleLetterTag::lowercase(nostr::Alphabet::L), "hashtree")
-                .since(since)
-                .limit(200);
-            if let Ok(events) = client.fetch_events(tree_filter, RELAY_QUERY_TIMEOUT).await {
-                collected.extend(events.into_iter());
-            }
-        }
-
-        let engagement_filter = Filter::new()
-            .kinds([Kind::Custom(REACTION_KIND), Kind::Custom(ZAP_RECEIPT_KIND)])
-            .since(since)
-            .limit(400);
-        if let Ok(events) = client
-            .fetch_events(engagement_filter, RELAY_QUERY_TIMEOUT)
-            .await
-        {
-            collected.extend(events.into_iter());
-        }
-
-        client.disconnect().await;
-
-        let max_item_bytes = max_item_gb.saturating_mul(1_000_000_000);
-        let slots = max_items
-            .saturating_sub(current_auto)
-            .min(MAX_AUTO_CURATE_PER_CYCLE);
-        Ok(self
-            .curate_from_events(&collected, include_hashtree, max_item_bytes, slots)
-            .await)
-    }
-
-    /// Pure-input curation entry point (also used directly by tests): ranks
-    /// verified candidates from `events` and fetches up to `max_new` missing items.
-    pub async fn curate_from_events(
-        self: &Arc<Self>,
-        events: &[Event],
-        include_hashtree: bool,
-        max_item_bytes: u64,
-        max_new: usize,
-    ) -> usize {
-        if max_new == 0 {
-            return 0;
-        }
-        let candidates = rank_popular_candidates(events, include_hashtree, max_item_bytes, now_secs());
-        let bloom = self.fips.as_ref().map(|f| f.root_bloom.as_ref());
-        let mut added = 0usize;
-
-        for cand in candidates {
-            if added >= max_new {
-                break;
-            }
-            let root_hex = to_hex(&cand.root_hash);
-            if self.fs_seeds.has_root_or_infohash(
-                Some(&root_hex),
-                cand.infohash_v1.as_deref(),
-                cand.infohash_v2.as_deref(),
-            ) {
-                continue;
-            }
-            let id = format!("auto:{}", &root_hex[..16]);
-            let record = SeededTorrentRecord {
-                id: id.clone(),
-                name: cand.name.clone(),
-                nhash: Some(cand.nhash.clone()),
-                root_hash_hex: Some(root_hex),
-                infohash_v1: cand.infohash_v1.clone(),
-                infohash_v2: cand.infohash_v2.clone(),
-                btinfo_hash_hex: None,
-                magnet: cand.magnet.clone(),
-                path: None,
-                source_kind: SeedSourceKind::AutoCurated,
-                content_kind: cand.content_kind,
-                size_bytes: cand.declared_size_bytes,
-                chunk_count: 0,
-                pinned: false,
-                status: "fetching".to_string(),
-                error: None,
-                added_at: now_secs(),
-                last_served_at: 0,
-                bytes_served: 0,
-                earned_msat: 0,
-            };
-            if self.fs_seeds.upsert_source(record, bloom).is_err() {
-                continue;
-            }
-            if self
-                .fetch_and_pin_root(&id, cand.root_hash, cand.root_key, max_item_bytes, true)
-                .await
-            {
-                added += 1;
-            } else {
-                // Avoid filling auto-curated slots with unreachable roots.
-                let _ = self.fs_seeds.remove_source(&id, bloom);
-            }
-        }
-        added
-    }
-
     pub fn remove_torrent(&self, id: &str) -> Result<bool> {
         let bloom = self.fips.as_ref().map(|f| f.root_bloom.as_ref());
         let removed = self.fs_seeds.remove_source(id, bloom)?;
@@ -914,20 +650,12 @@ impl DaemonTorrentSeeder {
             if let Some(v) = patch.enabled {
                 s.enabled = v;
             }
-            if let Some(v) = patch.auto_seed_popular {
-                s.auto_seed_popular = v;
-            }
-            if let Some(v) = patch.auto_seed_hashtree {
-                s.auto_seed_hashtree = v;
+            if let Some(v) = patch.retain_paid_hashes {
+                s.retain_paid_hashes = v;
+                self.paid_cache.set_enabled(v);
             }
             if let Some(v) = patch.max_disk_gb {
                 s.max_disk_gb = v.clamp(1, 100_000);
-            }
-            if let Some(v) = patch.auto_seed_max_torrents {
-                s.auto_seed_max_torrents = v.clamp(1, 10_000);
-            }
-            if let Some(v) = patch.auto_seed_max_torrent_gb {
-                s.auto_seed_max_torrent_gb = v.clamp(1, 1_000);
             }
             if let Some(v) = patch.forwarding_enabled {
                 s.forwarding_enabled = v;
@@ -944,7 +672,7 @@ impl DaemonTorrentSeeder {
             s.clone()
         };
         self.persist_settings()?;
-        if updated.enabled || updated.auto_seed_popular {
+        if updated.enabled || updated.retain_paid_hashes {
             self.ensure_background_started(self.scan_interval_secs);
         }
         self.scan_notify.notify_one();
@@ -1000,6 +728,7 @@ impl DaemonTorrentSeeder {
         let indexed_chunks = self.fs_seeds.chunk_count();
         let active_torrents = self.fs_seeds.list_sources().len();
         let fs_bytes_served = self.fs_seeds.total_bytes_served();
+        let cache_stats = self.paid_cache.stats();
 
         let (paid_status_accounts, paid_held_msat, paid_metrics, credit_claims, credit_debts, credit_metrics) =
             match &self.paid {
@@ -1042,14 +771,22 @@ impl DaemonTorrentSeeder {
             indexed_bytes,
             indexed_chunks,
             active_torrents,
+            cached_paid_hashes: cache_stats.entries,
+            cached_paid_bytes: cache_stats.total_bytes,
             settings,
             earnings: NodeEarningsSnapshot {
                 earned_sats,
                 held_msat: paid_held_msat,
                 paid_accounts: paid_status_accounts,
-                paid_blobs_served: paid_metrics.served_blobs.saturating_add(credit_metrics.served_blobs),
-                paid_bytes_served: paid_metrics.served_bytes.saturating_add(credit_metrics.served_bytes),
-                forwarded_hits: paid_metrics.forwarded_hits.saturating_add(credit_metrics.forwarded_hits),
+                paid_blobs_served: paid_metrics
+                    .served_blobs
+                    .saturating_add(credit_metrics.served_blobs),
+                paid_bytes_served: paid_metrics
+                    .served_bytes
+                    .saturating_add(credit_metrics.served_bytes),
+                forwarded_hits: paid_metrics
+                    .forwarded_hits
+                    .saturating_add(credit_metrics.forwarded_hits),
                 credit_claims_sat: credit_claims,
                 credit_debts_sat: credit_debts,
                 credit_earned_sat: credit_metrics.earned_sat_total,
@@ -1061,6 +798,7 @@ impl DaemonTorrentSeeder {
     pub async fn umbrel_widget_json(&self) -> serde_json::Value {
         let st = self.status_snapshot().await;
         let total_bytes = st.disk_used_bytes.saturating_add(st.indexed_bytes);
+        let seeding_count = st.active_torrents.saturating_add(st.cached_paid_hashes);
         serde_json::json!({
             "type": "four-stats",
             "refresh": "30s",
@@ -1070,8 +808,8 @@ impl DaemonTorrentSeeder {
                     "text": if st.paid_seeding_active { "Earning" } else { "Online" }
                 },
                 {
-                    "title": "Seeding",
-                    "text": st.active_torrents.to_string()
+                    "title": "Cached",
+                    "text": seeding_count.to_string()
                 },
                 {
                     "title": "Storage",
@@ -1105,444 +843,17 @@ fn format_human_bytes(bytes: u64) -> String {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct PopularSeedCandidate {
-    pub root_hash: Hash,
-    pub root_key: Option<ObjectKey>,
-    pub nhash: String,
-    pub name: String,
-    pub content_kind: SeedContentKind,
-    pub infohash_v1: Option<String>,
-    pub infohash_v2: Option<String>,
-    pub magnet: Option<String>,
-    pub declared_size_bytes: u64,
-    pub score: f64,
-    pub created_at: u64,
-}
-
-fn is_valid_bounded_event(event: &Event) -> bool {
-    let tag_bytes: usize = event
-        .tags
-        .iter()
-        .map(|t| t.as_slice().iter().map(|s| s.len()).sum::<usize>())
-        .sum();
-    if event.content.len().saturating_add(tag_bytes) > MAX_NOSTR_EVENT_BYTES {
-        return false;
-    }
-    event.verify().is_ok()
-}
-
-fn tag_value<'a>(event: &'a Event, name: &str) -> Option<&'a str> {
-    event.tags.iter().find_map(|tag| {
-        let slice = tag.as_slice();
-        (slice.first().map(String::as_str) == Some(name))
-            .then(|| slice.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()))
-            .flatten()
-    })
-}
-
-fn has_tag_value(event: &Event, name: &str, expected: &str) -> bool {
-    event.tags.iter().any(|tag| {
-        let slice = tag.as_slice();
-        slice.first().map(String::as_str) == Some(name)
-            && slice
-                .get(1)
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case(expected))
-    })
-}
-
-fn is_private_hashtree_event(event: &Event) -> bool {
-    event.tags.iter().any(|tag| {
-        matches!(
-            tag.as_slice().first().map(String::as_str),
-            Some("encryptedKey" | "selfEncryptedKey")
-        )
-    })
-}
-
-fn is_internal_hashtree_d_tag(d: &str) -> bool {
-    let lower = d.trim().to_ascii_lowercase();
-    lower.is_empty()
-        || lower.starts_with("nostr-event-index")
-        || lower.starts_with("social-graph")
-        || lower.starts_with("app-data")
-        || matches!(
-            lower.as_str(),
-            "follows" | "mutes" | "blossom" | "profile" | "dm" | "settings"
-        )
-}
-
-fn parse_nip35_size_bytes(event: &Event) -> u64 {
-    if let Some(raw) = tag_value(event, "size") {
-        if let Ok(sz) = raw.parse::<u64>() {
-            return sz;
-        }
-    }
-    let mut sum = 0u64;
-    for tag in event.tags.iter() {
-        let slice = tag.as_slice();
-        if slice.first().map(String::as_str) == Some("file") {
-            if let Some(sz) = slice.get(2).and_then(|v| v.trim().parse::<u64>().ok()) {
-                sum = sum.saturating_add(sz);
-            }
-        }
-    }
-    sum
-}
-
-/// Verify incoming Nostr events strictly, aggregate distinct engagement
-/// (`kind:7` reactions, `kind:9735` zap receipts, distinct publishers), and
-/// return ranked popular NIP-35 torrents & public Hashtree trees.
-pub fn rank_popular_candidates(
-    events: &[Event],
-    include_hashtree: bool,
-    max_item_bytes: u64,
-    now: u64,
-) -> Vec<PopularSeedCandidate> {
-    let mut reactions_by_e: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut reactions_by_a: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut zaps_by_e: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut zaps_by_a: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut content_events: Vec<&Event> = Vec::new();
-
-    for ev in events {
-        if !is_valid_bounded_event(ev) {
-            continue;
-        }
-        let kind = ev.kind.as_u16();
-        if kind == REACTION_KIND || kind == ZAP_RECEIPT_KIND {
-            let actor = ev.pubkey.to_hex();
-            let target_e = ev.tags.iter().find_map(|t| {
-                (t.kind() == TagKind::e())
-                    .then(|| t.content().map(str::trim).filter(|s| !s.is_empty()))
-                    .flatten()
-            });
-            let target_a = ev.tags.iter().find_map(|t| {
-                (t.kind() == TagKind::a())
-                    .then(|| t.content().map(str::trim).filter(|s| !s.is_empty()))
-                    .flatten()
-            });
-            let (e_map, a_map) = if kind == REACTION_KIND {
-                (&mut reactions_by_e, &mut reactions_by_a)
-            } else {
-                (&mut zaps_by_e, &mut zaps_by_a)
-            };
-            if let Some(eid) = target_e {
-                e_map.entry(eid.to_ascii_lowercase()).or_default().insert(actor.clone());
-            }
-            if let Some(coord) = target_a {
-                a_map.entry(coord.to_string()).or_default().insert(actor);
-            }
-        } else if kind == NIP35_TORRENT_KIND
-            || (include_hashtree && kind == HASHTREE_ROOT_KIND)
-        {
-            content_events.push(ev);
-        }
-    }
-
-    struct Acc {
-        candidate: PopularSeedCandidate,
-        publishers: HashSet<String>,
-        reactors: HashSet<String>,
-        zappers: HashSet<String>,
-    }
-
-    let mut by_root: HashMap<Hash, Acc> = HashMap::new();
-
-    for ev in content_events {
-        let kind = ev.kind.as_u16();
-        let extracted = if kind == NIP35_TORRENT_KIND {
-            let nhash_str = tag_value(ev, "nhash").map(str::to_owned);
-            let infohash_v1 = tag_value(ev, "x")
-                .map(|s| s.to_ascii_lowercase())
-                .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()));
-            let infohash_v2 = tag_value(ev, "btmh")
-                .and_then(|s| s.strip_prefix("1220").or(Some(s)))
-                .or_else(|| {
-                    tag_value(ev, "x").filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                })
-                .map(|s| s.to_ascii_lowercase())
-                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
-
-            let (root_hash, root_key, nhash) = match nhash_str
-                .as_deref()
-                .and_then(|n| nhash_decode(n).ok())
-            {
-                Some(d) => (d.hash, d.decrypt_key, nhash_str.unwrap()),
-                None => match infohash_v2.as_deref().and_then(|h| from_hex(h).ok()) {
-                    Some(h) => (h, None, nhash_encode(&h).unwrap_or_else(|_| to_hex(&h))),
-                    None => continue,
-                },
-            };
-            let size = parse_nip35_size_bytes(ev);
-            if max_item_bytes > 0 && size > max_item_bytes {
-                continue;
-            }
-            let name = tag_value(ev, "title")
-                .or_else(|| tag_value(ev, "d"))
-                .unwrap_or(&nhash)
-                .chars()
-                .take(180)
-                .collect::<String>();
-            let magnet = tag_value(ev, "magnet").map(str::to_owned);
-            Some((
-                PopularSeedCandidate {
-                    root_hash,
-                    root_key,
-                    nhash,
-                    name,
-                    content_kind: SeedContentKind::Torrent,
-                    infohash_v1,
-                    infohash_v2,
-                    magnet,
-                    declared_size_bytes: size,
-                    score: 0.0,
-                    created_at: ev.created_at.as_secs(),
-                },
-                None::<String>,
-            ))
-        } else {
-            // General public Hashtree tree (`kind:30078` with `#l: ["hashtree"]`).
-            if !has_tag_value(ev, "l", "hashtree") || is_private_hashtree_event(ev) {
-                continue;
-            }
-            let Some(d_tag) = tag_value(ev, "d") else {
-                continue;
-            };
-            if is_internal_hashtree_d_tag(d_tag) {
-                continue;
-            }
-            let Some(root_hash) = tag_value(ev, "hash").and_then(|h| from_hex(h).ok()) else {
-                continue;
-            };
-            let root_key = tag_value(ev, "key")
-                .and_then(|k| from_hex(k).ok())
-                .map(ObjectKey::from);
-            let size = tag_value(ev, "size")
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            if max_item_bytes > 0 && size > max_item_bytes {
-                continue;
-            }
-            let nhash = match root_key {
-                Some(k) => hashtree_core::nhash_encode_full(&hashtree_core::NHashData {
-                    hash: root_hash,
-                    decrypt_key: Some(k),
-                })
-                .unwrap_or_else(|_| to_hex(&root_hash)),
-                None => nhash_encode(&root_hash).unwrap_or_else(|_| to_hex(&root_hash)),
-            };
-            let name = tag_value(ev, "title")
-                .unwrap_or(d_tag)
-                .chars()
-                .take(180)
-                .collect::<String>();
-            let coord = format!("{HASHTREE_ROOT_KIND}:{}:{d_tag}", ev.pubkey.to_hex());
-            Some((
-                PopularSeedCandidate {
-                    root_hash,
-                    root_key,
-                    nhash,
-                    name,
-                    content_kind: SeedContentKind::Hashtree,
-                    infohash_v1: None,
-                    infohash_v2: None,
-                    magnet: None,
-                    declared_size_bytes: size,
-                    score: 0.0,
-                    created_at: ev.created_at.as_secs(),
-                },
-                Some(coord),
-            ))
-        };
-
-        let Some((cand, coord)) = extracted else {
-            continue;
-        };
-        let event_id_hex = ev.id.to_hex();
-        let entry = by_root.entry(cand.root_hash).or_insert_with(|| Acc {
-            candidate: cand.clone(),
-            publishers: HashSet::new(),
-            reactors: HashSet::new(),
-            zappers: HashSet::new(),
-        });
-        entry.publishers.insert(ev.pubkey.to_hex());
-        if cand.created_at > entry.candidate.created_at {
-            entry.candidate.created_at = cand.created_at;
-        }
-        if entry.candidate.declared_size_bytes == 0 && cand.declared_size_bytes > 0 {
-            entry.candidate.declared_size_bytes = cand.declared_size_bytes;
-        }
-        if let Some(set) = reactions_by_e.get(&event_id_hex) {
-            entry.reactors.extend(set.iter().cloned());
-        }
-        if let Some(set) = zaps_by_e.get(&event_id_hex) {
-            entry.zappers.extend(set.iter().cloned());
-        }
-        if let Some(c) = coord {
-            if let Some(set) = reactions_by_a.get(&c) {
-                entry.reactors.extend(set.iter().cloned());
-            }
-            if let Some(set) = zaps_by_a.get(&c) {
-                entry.zappers.extend(set.iter().cloned());
-            }
-        }
-    }
-
-    let mut ranked: Vec<PopularSeedCandidate> = by_root
-        .into_values()
-        .map(|mut acc| {
-            let engagement = acc.reactors.len() as f64 * 2.0
-                + acc.zappers.len() as f64 * 5.0
-                + acc.publishers.len() as f64 * 3.0
-                + 1.0;
-            let age_hours = (now.saturating_sub(acc.candidate.created_at) as f64 / 3600.0).max(1.0);
-            acc.candidate.score = engagement / age_hours.powf(0.35);
-            acc.candidate
-        })
-        .collect();
-
-    ranked.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| b.created_at.cmp(&a.created_at))
-            .then_with(|| a.root_hash.cmp(&b.root_hash))
-    });
-    ranked
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::{EventBuilder, Keys, Tag};
-
-    fn signed_torrent(keys: &Keys, title: &str, root: Hash, size: u64, created_at: u64) -> Event {
-        let nhash = nhash_encode(&root).unwrap();
-        EventBuilder::new(Kind::Custom(NIP35_TORRENT_KIND), "description")
-            .tags([
-                Tag::custom(TagKind::custom("title"), [title]),
-                Tag::custom(TagKind::custom("nhash"), [nhash]),
-                Tag::custom(TagKind::custom("size"), [size.to_string()]),
-            ])
-            .custom_created_at(Timestamp::from(created_at))
-            .sign_with_keys(keys)
-            .unwrap()
-    }
-
-    fn signed_hashtree(keys: &Keys, d: &str, root: Hash, extra_tags: Vec<Tag>, created_at: u64) -> Event {
-        let mut tags = vec![
-            Tag::custom(TagKind::custom("d"), [d]),
-            Tag::custom(TagKind::custom("l"), ["hashtree"]),
-            Tag::custom(TagKind::custom("hash"), [to_hex(&root)]),
-        ];
-        tags.extend(extra_tags);
-        EventBuilder::new(Kind::Custom(HASHTREE_ROOT_KIND), "")
-            .tags(tags)
-            .custom_created_at(Timestamp::from(created_at))
-            .sign_with_keys(keys)
-            .unwrap()
-    }
-
-    fn signed_reaction(keys: &Keys, target: &Event, created_at: u64) -> Event {
-        EventBuilder::new(Kind::Custom(REACTION_KIND), "+")
-            .tags([Tag::event(target.id)])
-            .custom_created_at(Timestamp::from(created_at))
-            .sign_with_keys(keys)
-            .unwrap()
-    }
-
-    #[test]
-    fn rank_popular_candidates_scores_torrents_and_hashtree_rejects_forged_private_and_oversized() {
-        let now = 1_750_000_000u64;
-        let k1 = Keys::generate();
-        let k2 = Keys::generate();
-        let k3 = Keys::generate();
-        let k4 = Keys::generate();
-
-        let torrent_root = sha256(b"popular-torrent");
-        let video_root = sha256(b"popular-iris-video");
-        let private_root = sha256(b"private-drive");
-        let index_root = sha256(b"event-index");
-        let huge_root = sha256(b"oversized-iso");
-        let forged_root = sha256(b"forged-torrent");
-
-        let ev_torrent = signed_torrent(&k1, "Ubuntu ISO", torrent_root, 500_000_000, now - 3600);
-        let ev_video = signed_hashtree(
-            &k2,
-            "videos/solar-eclipse",
-            video_root,
-            vec![Tag::custom(TagKind::custom("title"), ["Solar Eclipse 4K"])],
-            now - 3600,
-        );
-        let ev_private = signed_hashtree(
-            &k1,
-            "private/diary",
-            private_root,
-            vec![Tag::custom(TagKind::custom("encryptedKey"), ["deadbeef"])],
-            now - 60,
-        );
-        let ev_index = signed_hashtree(&k1, "nostr-event-index", index_root, vec![], now - 60);
-        let ev_huge = signed_torrent(&k1, "Huge Pack", huge_root, 50_000_000_000, now - 60);
-
-        // Tamper a signed event's content so `verify()` MUST reject it.
-        let mut ev_forged = signed_torrent(&k1, "Forged", forged_root, 1000, now - 60);
-        ev_forged.content = "tampered".to_string();
-
-        // Give the Iris Video 3 distinct reactions; give the torrent 1 reaction + 1 spam dup.
-        let r1 = signed_reaction(&k1, &ev_video, now - 100);
-        let r2 = signed_reaction(&k3, &ev_video, now - 90);
-        let r3 = signed_reaction(&k4, &ev_video, now - 80);
-        let rt1 = signed_reaction(&k2, &ev_torrent, now - 100);
-        let rt_dup = signed_reaction(&k2, &ev_torrent, now - 50);
-
-        let all = vec![
-            ev_torrent, ev_video, ev_private, ev_index, ev_huge, ev_forged, r1, r2, r3, rt1, rt_dup,
-        ];
-        let ranked = rank_popular_candidates(&all, true, 10_000_000_000, now);
-
-        assert_eq!(ranked.len(), 2, "must filter private, index, oversized, and forged");
-        assert_eq!(ranked[0].root_hash, video_root);
-        assert_eq!(ranked[0].content_kind, SeedContentKind::Hashtree);
-        assert_eq!(ranked[0].name, "Solar Eclipse 4K");
-        assert_eq!(ranked[1].root_hash, torrent_root);
-        assert_eq!(ranked[1].content_kind, SeedContentKind::Torrent);
-
-        // When `include_hashtree = false`, only NIP-35 torrents are curated.
-        let torrents_only = rank_popular_candidates(&all, false, 10_000_000_000, now);
-        assert_eq!(torrents_only.len(), 1);
-        assert_eq!(torrents_only[0].root_hash, torrent_root);
-    }
 
     #[tokio::test]
-    async fn auto_curate_walks_hashtree_credits_paid_earnings_and_evicts_coldest() {
+    async fn demand_driven_paid_cache_retains_hot_paid_hashes_ignores_unpaid_and_evicts_coldest() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Arc::new(HashtreeStore::new(tmp.path()).unwrap());
-
-        // Build two multi-blob public Hashtree trees directly in local store (simulating fetched content).
-        let tree = HashTree::new(HashTreeConfig::new(store.store_arc()).public());
-        let hot_chunk_a = vec![0xAAu8; 4096];
-        let hot_chunk_b = vec![0xBBu8; 4096];
-        let hot_a_cid = tree.put_file(&hot_chunk_a).await.unwrap().0;
-        let hot_b_cid = tree.put_file(&hot_chunk_b).await.unwrap().0;
-        let hot_root = tree
-            .put_directory(vec![
-                hashtree_core::DirEntry::from_cid("video.mp4", &hot_a_cid).with_size(4096),
-                hashtree_core::DirEntry::from_cid("thumb.jpg", &hot_b_cid).with_size(4096),
-            ])
-            .await
-            .unwrap()
-            .hash;
-
-        let cold_chunk = vec![0xCCu8; 8192];
-        let cold_root = tree.put_file(&cold_chunk).await.unwrap().0.hash;
-
-        let mut cfg = TorrentSeederConfig::default();
-        cfg.auto_seed_popular = true;
-        cfg.auto_seed_hashtree = true;
-        cfg.auto_seed_relays.clear();
         let seeder = DaemonTorrentSeeder::open(
             tmp.path(),
-            &cfg,
+            &TorrentSeederConfig::default(),
             Arc::clone(&store),
             None,
             None,
@@ -1551,40 +862,37 @@ mod tests {
         )
         .unwrap();
 
-        let keys = Keys::generate();
-        let now = now_secs();
-        let ev_hot = signed_hashtree(&keys, "videos/hot-clip", hot_root, vec![], now);
-        let ev_cold = signed_torrent(&keys, "Cold Release", cold_root, 8192, now);
+        // Store three completely opaque blobs (no Nostr events, no titles, no magnets).
+        let unpaid = vec![0x10u8; 16 * 1024];
+        let cold_paid = vec![0x20u8; 48 * 1024];
+        let hot_paid = vec![0x30u8; 32 * 1024];
+        let h_unpaid = sha256(&unpaid);
+        let h_cold = sha256(&cold_paid);
+        let h_hot = sha256(&hot_paid);
+        store.store_arc().put_sync(h_unpaid, &unpaid).unwrap();
+        store.store_arc().put_sync(h_cold, &cold_paid).unwrap();
+        store.store_arc().put_sync(h_hot, &hot_paid).unwrap();
 
-        let added = seeder
-            .curate_from_events(&[ev_hot, ev_cold], true, 10_000_000, 5)
-            .await;
-        assert_eq!(added, 2);
+        // 0 msat request -> never admitted.
+        assert!(!store.record_paid_sale(&h_unpaid, unpaid.len() as u64, 0));
+        // 1 small payment on a bigger blob.
+        assert!(store.record_paid_sale(&h_cold, cold_paid.len() as u64, 15));
+        // 12 repeat payments on a hotter blob.
+        for _ in 0..12 {
+            assert!(store.record_paid_sale(&h_hot, hot_paid.len() as u64, 200));
+        }
 
-        // Credit a paid sale against a CHILD blob of `hot_root` via `HashtreeStore::record_hash_earning`!
-        assert!(
-            store.record_hash_earning(&hot_a_cid.hash, 25_000),
-            "child blob hash must resolve back to auto-curated Hashtree source"
-        );
+        let snap = seeder.status_snapshot().await;
+        assert_eq!(snap.cached_paid_hashes, 2);
+        assert_eq!(snap.cached_paid_bytes, (48 + 32) * 1024);
 
-        let sources = seeder.list_torrents();
-        let hot_rec = sources
-            .iter()
-            .find(|s| s.root_hash_hex.as_deref() == Some(&to_hex(&hot_root)))
-            .unwrap();
-        assert_eq!(hot_rec.content_kind, SeedContentKind::Hashtree);
-        assert_eq!(hot_rec.status, "seeding");
-        assert_eq!(hot_rec.earned_msat, 25_000);
-        assert!(hot_rec.chunk_count >= 3, "must walk root + both children");
+        // Enforce 40 KiB cache budget -> cold_paid evicted, hot_paid retained!
+        assert_eq!(seeder.evict_to_budget(40 * 1024), 1);
+        assert!(store.store_arc().exists(&h_hot).unwrap());
+        assert!(!store.store_arc().exists(&h_cold).unwrap());
 
-        // Evict auto-curated items down to 10_000 bytes -> cold item evicted, earning Hashtree kept!
-        let evicted = seeder.evict_to_budget(10_000);
-        assert_eq!(evicted, 1);
-        let remaining = seeder.list_torrents();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(
-            remaining[0].root_hash_hex.as_deref(),
-            Some(to_hex(&hot_root).as_str())
-        );
+        let snap2 = seeder.status_snapshot().await;
+        assert_eq!(snap2.cached_paid_hashes, 1);
+        assert_eq!(snap2.cached_paid_bytes, 32 * 1024);
     }
 }

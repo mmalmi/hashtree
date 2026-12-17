@@ -607,14 +607,14 @@ mod tests {
         // 4. Patch settings & verify status reflects updates.
         let updated: serde_json::Value = client
             .patch(format!("{base}/api/node/settings"))
-            .json(&json!({ "autoSeedPopular": true, "maxDiskGb": 250 }))
+            .json(&json!({ "retainPaidHashes": false, "maxDiskGb": 250 }))
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
-        assert_eq!(updated["autoSeedPopular"], true);
+        assert_eq!(updated["retainPaidHashes"], false);
         assert_eq!(updated["maxDiskGb"], 250);
 
         let status: serde_json::Value = client
@@ -626,7 +626,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status["activeTorrents"], 1);
-        assert_eq!(status["settings"]["autoSeedPopular"], true);
+        assert_eq!(status["settings"]["retainPaidHashes"], false);
 
         // 5. Cross-origin browser request without Bearer token must be rejected (CSRF defense).
         let csrf = client

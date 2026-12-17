@@ -273,13 +273,12 @@ impl RunningCredit {
                 let sale_store = Arc::clone(store);
                 let mut provider = CreditBlobProvider::new(local.clone(), account.clone(), price)?
                     .with_on_sale(Arc::new(move |hash, msat| {
-                        sale_store.record_hash_earning(hash, msat);
+                        let bytes = sale_store.blob_size(hash).ok().flatten().unwrap_or(0);
+                        sale_store.record_paid_sale(hash, bytes, msat);
                     }));
                 if cfg.forward && !cfg.providers.is_empty() {
                     let slot = Arc::clone(&fwd_routes_slot);
                     let bloom = Arc::clone(&fips.root_bloom);
-                    let cache_bloom = Arc::clone(&fips.root_bloom);
-                    let cache_notifier = fips.bloom_notifier();
                     let margin = cfg.forward_margin_sat;
                     let max_htl = if cfg.forward_max_htl == 0 {
                         6
@@ -346,15 +345,7 @@ impl RunningCredit {
                         };
                         bloom.rank_indices(hash, npubs)
                     }));
-                    provider = provider
-                        .with_forwarding(fwd)
-                        .with_on_cached_forward(Arc::new(move |hash| {
-                            if cache_bloom.insert_local_if_below_fill(*hash, 0.35) {
-                                if let Some(n) = &cache_notifier {
-                                    n.notify_one();
-                                }
-                            }
-                        }));
+                    provider = provider.with_forwarding(fwd);
                 }
                 Ok::<_, StoreError>(provider)
             })

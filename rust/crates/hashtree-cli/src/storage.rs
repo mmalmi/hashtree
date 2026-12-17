@@ -1984,6 +1984,8 @@ pub struct StorageRouter {
     local: Arc<LocalStore>,
     /// Optional zero-copy filesystem seed overlay for serving uncopied torrent folders.
     fs_seed: std::sync::RwLock<Option<Arc<crate::fs_seed::FsSeedStore>>>,
+    /// Optional content-blind paid-demand cache for retaining opaque hashes peers pay for.
+    paid_cache: std::sync::RwLock<Option<Arc<crate::paid_cache::PaidDemandCache>>>,
     /// Monotonic counter incremented whenever any blob is deleted through this router.
     delete_generation: std::sync::atomic::AtomicU64,
     /// Optional S3 client for backup
@@ -2065,6 +2067,7 @@ impl StorageRouter {
         Self {
             local,
             fs_seed: std::sync::RwLock::new(None),
+            paid_cache: std::sync::RwLock::new(None),
             delete_generation: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "s3")]
             s3_client: None,
@@ -2237,6 +2240,7 @@ impl StorageRouter {
         Ok(Self {
             local,
             fs_seed: std::sync::RwLock::new(None),
+            paid_cache: std::sync::RwLock::new(None),
             delete_generation: std::sync::atomic::AtomicU64::new(0),
             s3_client: Some(s3_client),
             s3_bucket: Some(bucket),
@@ -2349,10 +2353,36 @@ impl StorageRouter {
         self.fs_seed.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    pub fn set_paid_cache(&self, cache: Option<Arc<crate::paid_cache::PaidDemandCache>>) {
+        *self.paid_cache.write().unwrap_or_else(|p| p.into_inner()) = cache;
+    }
+
+    fn paid_cache_arc(&self) -> Option<Arc<crate::paid_cache::PaidDemandCache>> {
+        self.paid_cache.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn fs_seed_owns(&self, hash: &Hash) -> bool {
+        self.fs_seed_arc().is_some_and(|fs| fs.has_sync(hash))
+    }
+
     /// Attribute a paid retrieval earning (`msat`) on `hash` to its owning seeded source, if any.
     pub fn record_hash_earning(&self, hash: &Hash, msat: u64) -> bool {
         self.fs_seed_arc()
             .is_some_and(|fs_seed| fs_seed.record_hash_earning(hash, msat))
+    }
+
+    /// Record a verified paid blob sale (`msat > 0`): credits a watch-dir/manual
+    /// source if `hash` belongs to `FsSeedStore`, otherwise admits/credits the
+    /// opaque hash in the content-blind `PaidDemandCache` (and Bloom table).
+    pub fn record_paid_sale(&self, hash: &Hash, size_bytes: u64, msat: u64) -> bool {
+        if msat == 0 {
+            return false;
+        }
+        if self.record_hash_earning(hash, msat) {
+            return true;
+        }
+        self.paid_cache_arc()
+            .is_some_and(|cache| cache.record_paid_sale(hash, size_bytes, msat))
     }
 
     /// Get data - tries LMDB first, then zero-copy fs-seed overlay, then S3
@@ -3498,9 +3528,57 @@ impl HashtreeStore {
         self.router.set_fs_seed_store(store);
     }
 
+    /// Attach or detach the content-blind paid-demand cache.
+    pub fn set_paid_cache(&self, cache: Option<Arc<crate::paid_cache::PaidDemandCache>>) {
+        self.router.set_paid_cache(cache);
+    }
+
     /// Attribute a paid retrieval earning (`msat`) on `hash` to its owning seeded source, if any.
     pub fn record_hash_earning(&self, hash: &Hash, msat: u64) -> bool {
         self.router.record_hash_earning(hash, msat)
+    }
+
+    /// Record a verified paid blob sale (`msat > 0`) for either a watch/manual source
+    /// or the content-blind paid-demand cache.
+    pub fn record_paid_sale(&self, hash: &Hash, size_bytes: u64, msat: u64) -> bool {
+        self.router.record_paid_sale(hash, size_bytes, msat)
+    }
+
+    /// Delete an unpinned, unowned, non-tree-referenced cached blob from local storage.
+    /// Returns `Ok(true)` if deleted, `Ok(false)` if protected or absent.
+    pub fn delete_unowned_cached_blob(&self, sha256: &Hash) -> Result<bool> {
+        if self.is_pool_audit_read_only() || self.router.full_deletes_blocked() {
+            return Ok(false);
+        }
+        if self.router.fs_seed_owns(sha256) {
+            return Ok(false);
+        }
+        let rtxn = self.env.read_txn()?;
+        if self.pins.get(&rtxn, sha256.as_slice())?.is_some() {
+            return Ok(false);
+        }
+        if self
+            .blob_owners
+            .prefix_iter(&rtxn, &sha256[..])?
+            .next()
+            .transpose()?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        if self
+            .blob_trees
+            .prefix_iter(&rtxn, sha256.as_slice())?
+            .next()
+            .transpose()?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        drop(rtxn);
+        self.router
+            .delete_sync(sha256)
+            .map_err(|e| anyhow::anyhow!("delete unowned cached blob: {e}"))
     }
 
     pub fn force_sync(&self) -> Result<()> {

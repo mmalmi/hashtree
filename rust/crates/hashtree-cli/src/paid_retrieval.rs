@@ -536,8 +536,8 @@ fn open_provider(
         probe_store.blob_size(hash).ok().flatten()
     });
     let sale_store = Arc::clone(store);
-    let sale_hook: hashtree_paid_retrieval::PaidSaleHook = Arc::new(move |hash, _bytes, msat| {
-        sale_store.record_hash_earning(hash, msat);
+    let sale_hook: hashtree_paid_retrieval::PaidSaleHook = Arc::new(move |hash, bytes, msat| {
+        sale_store.record_paid_sale(hash, bytes, msat);
     });
     let mut provider = PaidBlobProvider::open(
         source.clone(),
@@ -596,19 +596,6 @@ fn open_provider(
             },
         };
         provider = provider.with_forwarding(fwd);
-        if let Some(f) = fips {
-            let bloom = Arc::clone(&f.root_bloom);
-            let notifier = f.bloom_notifier();
-            provider = provider.with_on_cached_forward(Arc::new(move |hash| {
-                // Keep relay-cached entries below 35% local fill so large streams
-                // never saturate the neighbor root Bloom filter.
-                if bloom.insert_local_if_below_fill(*hash, 0.35) {
-                    if let Some(n) = &notifier {
-                        n.notify_one();
-                    }
-                }
-            }));
-        }
     }
     let http_provider = if settings.http {
         let http_ledger_dir = settings.ledger_dir.join("http");
