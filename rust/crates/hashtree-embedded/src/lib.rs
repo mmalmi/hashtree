@@ -77,6 +77,8 @@ struct BrowserSettings {
     fips_pubsub_max_inbound_routed_peers: Option<usize>,
     peer_budget: Option<hashtree_cli::config::PeerResourcePolicyConfig>,
     paid_retrieval: Option<hashtree_cli::paid_retrieval::PaidRetrievalConfig>,
+    cashu_accepted_mints: Option<Vec<String>>,
+    torrent_seeder: Option<hashtree_cli::torrent_seeder::TorrentSeederConfig>,
     social_graph_crawl_depth: Option<u32>,
     sync_enabled: Option<bool>,
     sync_own: Option<bool>,
@@ -298,6 +300,16 @@ fn browser_config(data_dir: &Path, config_dir: &Path) -> Config {
     if let Some(paid_retrieval) = settings.paid_retrieval {
         config.paid_retrieval = paid_retrieval;
     }
+    if let Some(mints) = settings.cashu_accepted_mints {
+        let mints = normalize_server_list(mints);
+        if config.cashu.default_mint.is_none() {
+            config.cashu.default_mint = mints.first().cloned();
+        }
+        config.cashu.accepted_mints = mints;
+    }
+    if let Some(torrent_seeder) = settings.torrent_seeder {
+        config.torrent_seeder = torrent_seeder;
+    }
     config.nostr.enabled = !config.nostr.relays.is_empty()
         || config.nostr.decentralized_pubsub
         || config.nostr.event_transport == hashtree_cli::config::NostrEventTransport::FipsLocalOnly
@@ -367,6 +379,8 @@ fn default_browser_settings() -> BrowserSettings {
         fips_pubsub_max_inbound_routed_peers: None,
         peer_budget: None,
         paid_retrieval: None,
+        cashu_accepted_mints: None,
+        torrent_seeder: None,
         social_graph_crawl_depth: None,
         sync_enabled: Some(false),
         sync_own: Some(true),
@@ -1046,5 +1060,53 @@ mod tests {
                 >= blob.len() as u64,
             "A should account served bytes under peer_budget: {status_a_after}"
         );
+    }
+
+    #[test]
+    fn browser_config_maps_paid_cache_cashu_mints_and_ciphertext_only() {
+        let temp = TempDir::new().expect("temp dir");
+        let config_dir = temp.path().join("config");
+        let data_dir = temp.path().join("data");
+        std::fs::create_dir_all(&config_dir).expect("config dir");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        std::fs::write(
+            config_dir.join("browser_settings.json"),
+            serde_json::to_vec(&json!({
+                "storageMaxSizeGb": 25,
+                "cashuAcceptedMints": ["https://mint.minibits.cash/Bitcoin", "  "],
+                "paidRetrieval": {
+                    "cache_ciphertext_only": true,
+                    "provider": {
+                        "forward": true,
+                        "paying_only": false
+                    }
+                },
+                "torrentSeeder": {
+                    "enabled": true,
+                    "retain_paid_hashes": true,
+                    "max_disk_gb": 25,
+                    "scan_interval_secs": 30
+                }
+            }))
+            .expect("serialize settings"),
+        )
+        .expect("write settings");
+
+        let cfg = browser_config(&data_dir, &config_dir);
+        assert_eq!(cfg.storage.max_size_gb, 25);
+        assert_eq!(
+            cfg.cashu.accepted_mints,
+            vec!["https://mint.minibits.cash/Bitcoin".to_string()]
+        );
+        assert_eq!(
+            cfg.cashu.default_mint.as_deref(),
+            Some("https://mint.minibits.cash/Bitcoin")
+        );
+        assert!(cfg.paid_retrieval.cache_ciphertext_only);
+        assert!(cfg.paid_retrieval.provider.as_ref().is_some_and(|p| p.forward));
+        assert!(cfg.torrent_seeder.enabled);
+        assert!(cfg.torrent_seeder.retain_paid_hashes);
+        assert_eq!(cfg.torrent_seeder.max_disk_gb, 25);
+        assert_eq!(cfg.torrent_seeder.scan_interval_secs, 30);
     }
 }

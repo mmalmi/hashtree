@@ -252,6 +252,7 @@ impl RunningCredit {
         keys: &nostr::Keys,
         store: &Arc<HashtreeStore>,
         fallback: Option<Arc<BlobRouter>>,
+        cache_ciphertext_only: bool,
     ) -> Result<Self> {
         let journal = cfg.open(data_dir, keys)?;
         let account = CreditAccount::new(journal.clone(), signing_key(keys)?)?;
@@ -260,7 +261,11 @@ impl RunningCredit {
             key: signing_key(keys)?,
         };
         let exchange = bind_exchange(cfg, fips, keys, journal.clone()).await?;
-        let local: Arc<dyn Store> = store.store_arc();
+        let local: Arc<dyn Store> = if cache_ciphertext_only {
+            Arc::new(super::CiphertextOnlyCacheStore::new(store.store_arc()))
+        } else {
+            store.store_arc()
+        };
         let fwd_routes_slot: Arc<
             std::sync::OnceLock<(
                 Vec<Arc<dyn hashtree_paid_retrieval::credit::CreditForwardRoute>>,

@@ -47,11 +47,19 @@ pub struct PaidRetrievalConfig {
     /// Buy blobs that no free route returned. Absent: nothing is bought.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<PaidClientConfig>,
+    /// Reject plaintext, unencrypted tree nodes, bencode info dicts, and common
+    /// unencrypted media/archive headers from being written to the local cache
+    /// during paid forwarding or paid client retrieval.
+    #[serde(default)]
+    pub cache_ciphertext_only: bool,
 }
 
 impl PaidRetrievalConfig {
     pub fn is_unset(&self) -> bool {
-        self.provider.is_none() && self.client.is_none() && self.credit.is_none()
+        self.provider.is_none()
+            && self.client.is_none()
+            && self.credit.is_none()
+            && !self.cache_ciphertext_only
     }
 
     /// Whether the free blob service must stop answering peers.
@@ -251,6 +259,7 @@ pub struct ClientSettings {
 pub struct PaidRetrievalSettings {
     pub provider: Option<ProviderSettings>,
     pub client: Option<ClientSettings>,
+    pub cache_ciphertext_only: bool,
 }
 
 impl PaidRetrievalSettings {
@@ -276,7 +285,11 @@ impl PaidRetrievalSettings {
         };
         Ok(match (&provider, &client) {
             (None, None) => None,
-            _ => Some(Self { provider, client }),
+            _ => Some(Self {
+                provider,
+                client,
+                cache_ciphertext_only: config.cache_ciphertext_only,
+            }),
         })
     }
 }

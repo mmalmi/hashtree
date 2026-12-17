@@ -5,7 +5,7 @@ pub mod blossom;
 mod frame_policy;
 mod handlers;
 mod inflight;
-mod ingest_filter;
+pub(crate) mod ingest_filter;
 mod local_access;
 mod mime;
 pub(crate) mod node_api;

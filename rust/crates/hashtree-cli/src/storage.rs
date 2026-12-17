@@ -2373,13 +2373,18 @@ impl StorageRouter {
 
     /// Record a verified paid blob sale (`msat > 0`): credits a watch-dir/manual
     /// source if `hash` belongs to `FsSeedStore`, otherwise admits/credits the
-    /// opaque hash in the content-blind `PaidDemandCache` (and Bloom table).
+    /// opaque hash in the content-blind `PaidDemandCache` (and Bloom table) only
+    /// when the blob is actually stored locally (never admitting blobs rejected
+    /// by a ciphertext-only cache guard).
     pub fn record_paid_sale(&self, hash: &Hash, size_bytes: u64, msat: u64) -> bool {
         if msat == 0 {
             return false;
         }
         if self.record_hash_earning(hash, msat) {
             return true;
+        }
+        if !self.local.exists(hash).unwrap_or(false) {
+            return false;
         }
         self.paid_cache_arc()
             .is_some_and(|cache| cache.record_paid_sale(hash, size_bytes, msat))

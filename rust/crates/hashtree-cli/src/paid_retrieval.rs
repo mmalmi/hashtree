@@ -324,8 +324,17 @@ pub async fn start_daemon_with_keys_and_buckets(
         .filter(|side| side.pays_for_http_reads)
         .map(|side| side.router.clone());
     paid.credit = Some(
-        credit::RunningCredit::start(credit, data_dir, bind_address, fips, keys, store, fallback)
-            .await?,
+        credit::RunningCredit::start(
+            credit,
+            data_dir,
+            bind_address,
+            fips,
+            keys,
+            store,
+            fallback,
+            config.paid_retrieval.cache_ciphertext_only,
+        )
+        .await?,
     );
     Ok(Some(Arc::new(paid)))
 }
@@ -427,10 +436,16 @@ pub(crate) async fn start_paid_retrieval_with_buckets(
     });
     let fwd_paid_slot: Arc<std::sync::OnceLock<Arc<BlobRouter>>> =
         Arc::new(std::sync::OnceLock::new());
+    let cache_store: Arc<dyn Store> = if settings.cache_ciphertext_only {
+        Arc::new(CiphertextOnlyCacheStore::new(store.store_arc()))
+    } else {
+        store.store_arc()
+    };
     let selling = match settings.provider {
         Some(provider) => Some(open_provider(
             provider,
             store,
+            Arc::clone(&cache_store),
             buckets,
             receiver,
             fips,
@@ -458,8 +473,8 @@ pub(crate) async fn start_paid_retrieval_with_buckets(
     .context("Failed to bind the paid blob service")?;
     let buying = match settings.client {
         Some(client) => {
-            // A blob that was paid for is kept, never bought twice.
-            let cache: Arc<dyn Store> = store.store_arc();
+            // A blob that was paid for is kept, never bought twice (subject to
+            // ciphertext-only cache filtering when configured).
             let service = service.as_ref();
             Some(open_client(
                 client,
@@ -467,7 +482,7 @@ pub(crate) async fn start_paid_retrieval_with_buckets(
                 fips,
                 service,
                 wallet,
-                Some(cache),
+                Some(cache_store),
             )?)
         }
         None => None,
@@ -500,9 +515,45 @@ pub(crate) async fn start_paid_retrieval_with_buckets(
     }))
 }
 
+/// Store wrapper that admits `put` writes only for blobs passing strict
+/// ciphertext-only checks (`validate_ciphertext_only_blob`). Reads and deletes
+/// delegate straight through to the inner store.
+pub(crate) struct CiphertextOnlyCacheStore {
+    inner: Arc<dyn Store>,
+}
+
+impl CiphertextOnlyCacheStore {
+    pub(crate) fn new(inner: Arc<dyn Store>) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait::async_trait]
+impl Store for CiphertextOnlyCacheStore {
+    async fn put(&self, hash: hashtree_core::Hash, data: Vec<u8>) -> Result<bool, StoreError> {
+        if let Err(rej) = crate::server::ingest_filter::validate_ciphertext_only_blob(&data) {
+            return Err(StoreError::Other(rej.reason));
+        }
+        self.inner.put(hash, data).await
+    }
+
+    async fn get(&self, hash: &hashtree_core::Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get(hash).await
+    }
+
+    async fn has(&self, hash: &hashtree_core::Hash) -> Result<bool, StoreError> {
+        self.inner.has(hash).await
+    }
+
+    async fn delete(&self, hash: &hashtree_core::Hash) -> Result<bool, StoreError> {
+        self.inner.delete(hash).await
+    }
+}
+
 fn open_provider(
     settings: ProviderSettings,
     store: &Arc<HashtreeStore>,
+    cache_store: Arc<dyn Store>,
     buckets: Option<Arc<BucketManager>>,
     receiver: Arc<dyn PaymentReceiver>,
     fips: Option<&DaemonFipsHandle>,
@@ -586,7 +637,7 @@ fn open_provider(
         let fwd = hashtree_paid_retrieval::PaidForwarding {
             free_upstream,
             paid_upstream: Arc::new(DeferredPaidUpstream(fwd_paid_slot)),
-            cache: Some(store.store_arc()),
+            cache: Some(cache_store),
             hint_probe,
             policy: hashtree_paid_retrieval::PaidForwardingPolicy {
                 min_buyer_budget_msat: settings.config.tariff.min_msat.max(1),

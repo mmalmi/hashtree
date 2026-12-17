@@ -1720,3 +1720,126 @@ async fn v2_hybrid_torrent_bidirectional_peer_credit_and_netting_over_fips() {
     fips_a.shutdown().await;
     fips_b.shutdown().await;
 }
+
+#[tokio::test]
+async fn ciphertext_only_cache_store_admits_chk_and_rejects_plaintext_and_bencode() {
+    use hashtree_core::{encrypt_chk, MemoryStore, Store};
+
+    let inner = Arc::new(MemoryStore::new());
+    let guarded = CiphertextOnlyCacheStore::new(inner.clone());
+
+    // 1. Plaintext and BEP 52 bencode must be rejected from cache writes.
+    let plain = b"Hello world! Plaintext content must never land on a ciphertext-only cache.".to_vec();
+    let plain_hash = hashtree_core::sha256(&plain);
+    assert!(guarded.put(plain_hash, plain).await.is_err());
+    assert!(!inner.has(&plain_hash).await.unwrap());
+
+    let mut bencode = b"d4:name9:movie.mkv6:pieces256:".to_vec();
+    bencode.extend(0u8..=255);
+    bencode.push(b'e');
+    let bencode_hash = hashtree_core::sha256(&bencode);
+    assert!(guarded.put(bencode_hash, bencode).await.is_err());
+    assert!(!inner.has(&bencode_hash).await.unwrap());
+
+    // 2. Convergent CHK-encrypted blob must be admitted and readable back.
+    let (chk_bytes, _key) = encrypt_chk(b"confidential torrent chunk payload 0123456789").unwrap();
+    let chk_hash = hashtree_core::sha256(&chk_bytes);
+    assert!(guarded.put(chk_hash, chk_bytes.clone()).await.unwrap());
+    assert_eq!(guarded.get(&chk_hash).await.unwrap(), Some(chk_bytes));
+}
+
+#[tokio::test]
+async fn ciphertext_only_forwarding_caches_chk_only_and_skips_plaintext_from_paid_cache() {
+    use hashtree_core::{encrypt_chk, BlobReply, BlobRequest, BlobRoute, StoreError};
+    use hashtree_paid_retrieval::{
+        BytePrice, ContentHash, PaidForwarding, PaidForwardingPolicy, ProviderConfig, Reply,
+        Request, Tariff,
+    };
+
+    struct MapRoute(std::collections::HashMap<hashtree_core::Hash, Vec<u8>>);
+    #[async_trait::async_trait]
+    impl BlobRoute for MapRoute {
+        async fn route(&self, req: BlobRequest) -> Result<BlobReply, StoreError> {
+            Ok(match self.0.get(&req.hash) {
+                Some(data) => BlobReply::Data(data.clone()),
+                None => BlobReply::NoResult,
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(HashtreeStore::new(tmp.path()).unwrap());
+    let paid_cache = Arc::new(crate::paid_cache::PaidDemandCache::open(tmp.path(), true).unwrap());
+    store.set_paid_cache(Some(Arc::clone(&paid_cache)));
+
+    let (chk_blob, _) = encrypt_chk(&vec![0x5au8; 2048]).unwrap();
+    let chk_hash = hashtree_core::sha256(&chk_blob);
+    let plain_blob =
+        b"d4:name12:pirated.mp412:piece lengthi16384e6:pieces32:0123456789abcdef0123456789abcdefe"
+            .to_vec();
+    let plain_hash = hashtree_core::sha256(&plain_blob);
+
+    let mut upstream_map = std::collections::HashMap::new();
+    upstream_map.insert(chk_hash, chk_blob.clone());
+    upstream_map.insert(plain_hash, plain_blob.clone());
+    let upstream: Arc<dyn BlobRoute> = Arc::new(MapRoute(upstream_map));
+
+    let guarded_cache: Arc<dyn Store> = Arc::new(CiphertextOnlyCacheStore::new(store.store_arc()));
+    let mint = Arc::new(FakeMint::default());
+    let receiver: Arc<dyn PaymentReceiver> = FakeReceiver::new(&mint);
+    let local_route: Arc<dyn BlobRoute> = Arc::new(StoreBlobRoute::new(store.store_arc()));
+    let cfg = ProviderConfig {
+        tariff: Tariff {
+            rate: BytePrice::new(1, 1024),
+            min_msat: 10,
+        },
+        mints: vec![MINT.to_string()],
+        min_topup_sat: 1,
+        grace_msat: 5_000,
+        lock: None,
+        max_accounts: 64,
+        redelivery_window: Duration::from_secs(60),
+    };
+    let sale_store = Arc::clone(&store);
+    let provider = PaidBlobProvider::new(local_route, receiver, cfg)
+        .with_on_sale(Arc::new(move |hash, bytes, msat| {
+            sale_store.record_paid_sale(hash, bytes, msat);
+        }))
+        .with_forwarding(PaidForwarding {
+            free_upstream: Some(upstream.clone()),
+            paid_upstream: upstream,
+            cache: Some(guarded_cache),
+            hint_probe: None,
+            policy: PaidForwardingPolicy::default(),
+        });
+
+    let buyer_peer = "buyer-peer-01";
+
+    // Forward CHK blob -> delivered, persisted in local store, AND tracked in PaidDemandCache.
+    let chk_req = Request::Get {
+        hash: ContentHash::Sha256(chk_hash),
+        account: None,
+        max_msat: 1_000,
+        payment: None,
+        htl: 4,
+    };
+    let chk_raw = provider.handle(Some(buyer_peer), &chk_req.encode()).await;
+    let chk_reply = Reply::decode(&chk_raw).unwrap();
+    assert!(matches!(chk_reply, Reply::Data { .. }));
+    assert!(store.store_arc().exists(&chk_hash).unwrap());
+    assert!(paid_cache.get(&chk_hash).is_some());
+
+    // Forward plaintext bencode -> never persisted in local store, never admitted to PaidDemandCache.
+    let plain_req = Request::Get {
+        hash: ContentHash::Sha256(plain_hash),
+        account: None,
+        max_msat: 1_000,
+        payment: None,
+        htl: 4,
+    };
+    let plain_raw = provider.handle(Some(buyer_peer), &plain_req.encode()).await;
+    let plain_reply = Reply::decode(&plain_raw).unwrap();
+    assert!(matches!(plain_reply, Reply::Data { .. }));
+    assert!(!store.store_arc().exists(&plain_hash).unwrap());
+    assert!(paid_cache.get(&plain_hash).is_none());
+}

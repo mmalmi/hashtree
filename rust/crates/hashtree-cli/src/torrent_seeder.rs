@@ -251,10 +251,7 @@ impl DaemonTorrentSeeder {
 
     pub fn should_run_background(&self) -> bool {
         let s = self.settings.read().unwrap_or_else(|p| p.into_inner());
-        s.enabled
-            || s.retain_paid_hashes
-            || self.paid.is_some()
-            || !self.fs_seeds.watch_dirs().is_empty()
+        s.enabled || self.paid.is_some() || !self.fs_seeds.watch_dirs().is_empty()
     }
 
     /// Start background watch-directory scanning & revenue-weighted paid-cache eviction loop.
@@ -840,6 +837,17 @@ fn format_human_bytes(bytes: u64) -> String {
         format!("{:.0} KB", b / KB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+impl Drop for DaemonTorrentSeeder {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.bg_task.lock() {
+            if let Some(handle) = slot.take() {
+                handle.abort();
+            }
+        }
+        let _ = self.paid_cache.flush_if_dirty();
     }
 }
 
