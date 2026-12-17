@@ -240,12 +240,21 @@ struct CreditForwardRuntime {
     state: Arc<CreditForwardState>,
 }
 
+/// Optional callback fired whenever a verified peer-credit receipt earns `msat > 0`:
+/// `(hash, earned_msat)`.
+pub type CreditSaleHook = Arc<dyn Fn(&Hash, u64) + Send + Sync>;
+
+/// Optional callback fired whenever a verified forwarded hit is cached locally.
+pub type CreditCachedForwardHook = Arc<dyn Fn(&Hash) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct CreditBlobProvider {
     local: Arc<dyn Store>,
     account: CreditAccount,
     price_sat: u64,
     forwarding: Option<CreditForwardRuntime>,
+    on_sale: Option<CreditSaleHook>,
+    on_cached_forward: Option<CreditCachedForwardHook>,
     metrics: Arc<CreditProviderMetrics>,
 }
 
@@ -263,6 +272,8 @@ impl CreditBlobProvider {
             account,
             price_sat,
             forwarding: None,
+            on_sale: None,
+            on_cached_forward: None,
             metrics: Arc::new(CreditProviderMetrics::default()),
         })
     }
@@ -276,6 +287,18 @@ impl CreditBlobProvider {
             config: forwarding,
             state,
         });
+        self
+    }
+
+    /// Attach a callback invoked after every verified peer-credit receipt (`msat > 0`).
+    pub fn with_on_sale(mut self, hook: CreditSaleHook) -> Self {
+        self.on_sale = Some(hook);
+        self
+    }
+
+    /// Attach a callback invoked whenever a verified forwarded hit is cached locally.
+    pub fn with_on_cached_forward(mut self, hook: CreditCachedForwardHook) -> Self {
+        self.on_cached_forward = Some(hook);
         self
     }
 
@@ -499,7 +522,11 @@ impl CreditBlobProvider {
                                 BlobReply::Data(data)
                                     if data.len() <= BLOB_MAX_BYTES && sha256(&data) == hash =>
                                 {
-                                    let _ = self.local.put(hash, data.clone()).await;
+                                    if self.local.put(hash, data.clone()).await.is_ok() {
+                                        if let Some(hook) = &self.on_cached_forward {
+                                            hook(&hash);
+                                        }
+                                    }
                                     self.metrics.forwarded_hits.fetch_add(1, Ordering::Relaxed);
                                     data
                                 }
@@ -557,6 +584,11 @@ impl CreditBlobProvider {
                 self.metrics
                     .earned_sat_total
                     .fetch_add(earned_sat, Ordering::Relaxed);
+                if earned_sat > 0 {
+                    if let Some(hook) = &self.on_sale {
+                        hook(&hash, earned_sat.saturating_mul(1_000));
+                    }
+                }
                 Reply::Ack(ack)
             }
         };

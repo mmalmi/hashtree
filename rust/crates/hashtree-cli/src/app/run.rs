@@ -788,9 +788,7 @@ fn run_command(
                     config.paid_retrieval.paying_only(),
                 ) {
                     Ok(seeder) => {
-                        if config.torrent_seeder.enabled
-                            || !seeder.fs_seeds().watch_dirs().is_empty()
-                        {
+                        if seeder.should_run_background() {
                             seeder
                                 .start_background(config.torrent_seeder.scan_interval_secs)
                                 .await;

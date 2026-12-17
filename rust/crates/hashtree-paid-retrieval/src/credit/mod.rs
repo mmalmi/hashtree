@@ -6,8 +6,8 @@ mod seller;
 pub use buyer::CreditBlobRoute;
 pub use peer_payments::{AccountStore as CreditJournal, Keypair as CreditKey};
 pub use seller::{
-    CreditBlobProvider, CreditForwardRoute, CreditForwarding, CreditProviderMetrics,
-    CreditProviderMetricsSnapshot,
+    CreditBlobProvider, CreditCachedForwardHook, CreditForwardRoute, CreditForwarding,
+    CreditProviderMetrics, CreditProviderMetricsSnapshot, CreditSaleHook,
 };
 
 use hashtree_core::{Hash, StoreError};

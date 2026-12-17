@@ -544,11 +544,16 @@ async fn three_node_cashu_multihop_over_fips_forwards_caches_and_survives_origin
     store_c.put(hash, payload.clone()).await.unwrap();
 
     // Node C: origin seedbox serving local store only.
+    let c_sales = Arc::new(std::sync::Mutex::new(Vec::<(Hash, u64, u64)>::new()));
+    let c_sales_hook = Arc::clone(&c_sales);
     let prov_c = PaidBlobProvider::new(
         Arc::new(StoreBlobRoute::new(store_c.clone())),
         FakeReceiver::new(&mint),
         ProviderConfig::new(TARIFF, vec![MINT.to_owned()]),
-    );
+    )
+    .with_on_sale(Arc::new(move |h, bytes, msat| {
+        c_sales_hook.lock().unwrap().push((*h, bytes, msat));
+    }));
     let svc_c = FipsPaidBlobService::serve(ep_c.clone(), prov_c.clone(), FipsPaidConfig::default())
         .await
         .unwrap();
@@ -601,12 +606,22 @@ async fn three_node_cashu_multihop_over_fips_forwards_caches_and_survives_origin
             quote_unfunded_on_hint: true,
         },
     };
+    let b_cached = Arc::new(std::sync::Mutex::new(Vec::<Hash>::new()));
+    let b_cached_hook = Arc::clone(&b_cached);
+    let b_sales = Arc::new(std::sync::Mutex::new(Vec::<(Hash, u64, u64)>::new()));
+    let b_sales_hook = Arc::clone(&b_sales);
     let prov_b = PaidBlobProvider::new(
         Arc::new(StoreBlobRoute::new(store_b.clone())),
         FakeReceiver::new(&mint),
         cfg_b,
     )
-    .with_forwarding(fwd_b);
+    .with_forwarding(fwd_b)
+    .with_on_sale(Arc::new(move |h, bytes, msat| {
+        b_sales_hook.lock().unwrap().push((*h, bytes, msat));
+    }))
+    .with_on_cached_forward(Arc::new(move |h| {
+        b_cached_hook.lock().unwrap().push(*h);
+    }));
     let svc_b = FipsPaidBlobService::serve(ep_b.clone(), prov_b.clone(), FipsPaidConfig::default())
         .await
         .unwrap();
@@ -663,6 +678,11 @@ async fn three_node_cashu_multihop_over_fips_forwards_caches_and_survives_origin
     assert_eq!(prov_c.metrics().served_blobs, 1);
     assert!(prov_b.metrics().charged_msat_total > 0);
     assert!(prov_c.metrics().charged_msat_total > 0);
+    assert_eq!(*b_cached.lock().unwrap(), vec![hash]);
+    assert_eq!(b_sales.lock().unwrap().len(), 1);
+    assert_eq!(b_sales.lock().unwrap()[0].0, hash);
+    assert_eq!(c_sales.lock().unwrap().len(), 1);
+    assert_eq!(c_sales.lock().unwrap()[0].0, hash);
 
     // 3. Shut down origin seedbox C! B must STILL serve the cached blob at HTL=0!
     svc_c.shutdown().await.unwrap();
@@ -743,7 +763,13 @@ async fn three_node_peer_credit_multihop_over_fips_quotes_forwards_and_caches() 
     store_c.put(hash, payload.clone()).await.unwrap();
 
     // Node C serves locally at 1 sat.
-    let prov_c = CreditBlobProvider::new(store_c.clone(), acc_c.clone(), 1).unwrap();
+    let c_credit_sales = Arc::new(std::sync::Mutex::new(Vec::<(Hash, u64)>::new()));
+    let c_credit_sales_hook = Arc::clone(&c_credit_sales);
+    let prov_c = CreditBlobProvider::new(store_c.clone(), acc_c.clone(), 1)
+        .unwrap()
+        .with_on_sale(Arc::new(move |h, msat| {
+            c_credit_sales_hook.lock().unwrap().push((*h, msat));
+        }));
     let svc_c = FipsPaidBlobService::credit(ep_c.clone(), Some(prov_c.clone()), FipsPaidConfig::default())
         .await
         .unwrap();
@@ -782,9 +808,19 @@ async fn three_node_peer_credit_multihop_over_fips_quotes_forwards_and_caches() 
     }
     let mut fwd_b = CreditForwarding::new(vec![Arc::new(DeferredCredit(bc_slot.clone()))]);
     fwd_b.margin_sat = 1;
+    let b_credit_cached = Arc::new(std::sync::Mutex::new(Vec::<Hash>::new()));
+    let b_credit_cached_hook = Arc::clone(&b_credit_cached);
+    let b_credit_sales = Arc::new(std::sync::Mutex::new(Vec::<(Hash, u64)>::new()));
+    let b_credit_sales_hook = Arc::clone(&b_credit_sales);
     let prov_b = CreditBlobProvider::new(store_b.clone(), acc_b.clone(), 1)
         .unwrap()
-        .with_forwarding(fwd_b);
+        .with_forwarding(fwd_b)
+        .with_on_sale(Arc::new(move |h, msat| {
+            b_credit_sales_hook.lock().unwrap().push((*h, msat));
+        }))
+        .with_on_cached_forward(Arc::new(move |h| {
+            b_credit_cached_hook.lock().unwrap().push(*h);
+        }));
     let svc_b = FipsPaidBlobService::credit(ep_b.clone(), Some(prov_b.clone()), FipsPaidConfig::default())
         .await
         .unwrap();
@@ -846,6 +882,9 @@ async fn three_node_peer_credit_multihop_over_fips_quotes_forwards_and_caches() 
     assert_eq!(acc_b.balance_sat().unwrap(), (2, 1));
     assert_eq!(acc_c.balance_sat().unwrap(), (1, 0));
     assert_eq!(prov_b.metrics().forwarded_hits, 1);
+    assert_eq!(*b_credit_cached.lock().unwrap(), vec![hash]);
+    assert_eq!(*b_credit_sales.lock().unwrap(), vec![(hash, 2_000)]);
+    assert_eq!(*c_credit_sales.lock().unwrap(), vec![(hash, 1_000)]);
 
     svc_a.shutdown().await.unwrap();
     svc_b.shutdown().await.unwrap();

@@ -2349,6 +2349,12 @@ impl StorageRouter {
         self.fs_seed.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    /// Attribute a paid retrieval earning (`msat`) on `hash` to its owning seeded source, if any.
+    pub fn record_hash_earning(&self, hash: &Hash, msat: u64) -> bool {
+        self.fs_seed_arc()
+            .is_some_and(|fs_seed| fs_seed.record_hash_earning(hash, msat))
+    }
+
     /// Get data - tries LMDB first, then zero-copy fs-seed overlay, then S3
     pub fn get_sync(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
         // Try local first
@@ -3490,6 +3496,11 @@ impl HashtreeStore {
     /// Attach or detach a zero-copy filesystem seed store for serving uncopied torrent directories.
     pub fn set_fs_seed_store(&self, store: Option<Arc<crate::fs_seed::FsSeedStore>>) {
         self.router.set_fs_seed_store(store);
+    }
+
+    /// Attribute a paid retrieval earning (`msat`) on `hash` to its owning seeded source, if any.
+    pub fn record_hash_earning(&self, hash: &Hash, msat: u64) -> bool {
+        self.router.record_hash_earning(hash, msat)
     }
 
     pub fn force_sync(&self) -> Result<()> {

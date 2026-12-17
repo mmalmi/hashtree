@@ -447,6 +447,23 @@ impl RootBloomTable {
         }
     }
 
+    /// Insert `hash` into the local Bloom filter only if it is not already present
+    /// and the current local filter fill ratio is strictly below `max_fill_ratio`.
+    /// Prevents relay-cached leaf chunks from saturating the root Bloom filter.
+    pub fn insert_local_if_below_fill(&self, hash: Hash, max_fill_ratio: f64) -> bool {
+        let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        if inner.local_roots.contains(&hash) {
+            return false;
+        }
+        if inner.local_filter.fill_ratio() >= max_fill_ratio {
+            return false;
+        }
+        inner.local_roots.insert(hash);
+        inner.local_filter.insert(&hash);
+        self.generation.fetch_add(1, Ordering::Release);
+        true
+    }
+
     pub fn remove_local(&self, hash: &Hash) -> bool {
         let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
         if !inner.local_roots.remove(hash) {
@@ -866,5 +883,26 @@ mod tests {
         assert_eq!(ranked_a[0], "a");
         let ranked_c = b.rank_peers(&h_c, &["a".into(), "c".into()]);
         assert_eq!(ranked_c[0], "c");
+    }
+
+    #[test]
+    fn insert_local_if_below_fill_caps_relay_cache_fill() {
+        let t = RootBloomTable::new(1_024);
+        let mut inserted = 0usize;
+        for i in 0..1_000u32 {
+            let h = sha256(&i.to_le_bytes());
+            if t.insert_local_if_below_fill(h, 0.35) {
+                inserted += 1;
+            }
+        }
+        assert!(inserted > 0 && inserted < 300, "inserted={inserted}");
+        // Re-inserting an existing root is a no-op returning false.
+        assert!(!t.insert_local_if_below_fill(sha256(&0u32.to_le_bytes()), 0.35));
+        let (adv, _) = t.advertised_for(None, 0);
+        assert!(
+            adv.fill_ratio() <= 0.36,
+            "fill ratio exceeded cap: {}",
+            adv.fill_ratio()
+        );
     }
 }

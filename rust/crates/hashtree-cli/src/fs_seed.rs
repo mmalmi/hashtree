@@ -29,6 +29,8 @@ use crate::storage::{HashtreeStore, StorageRouter};
 
 const FS_SEEDS_INDEX_FILE: &str = "fs-seeds.json";
 const MAX_FS_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+/// Bound secondary hash -> source_id map used for earning attribution on CAS-stored trees.
+const MAX_TRACKED_SOURCE_HASHES: usize = 200_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -36,6 +38,15 @@ pub enum SeedSourceKind {
     WatchDir,
     Manual,
     AutoCurated,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SeedContentKind {
+    #[default]
+    Torrent,
+    Hashtree,
+    File,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +79,8 @@ pub struct SeededTorrentRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     pub source_kind: SeedSourceKind,
+    #[serde(default)]
+    pub content_kind: SeedContentKind,
     pub size_bytes: u64,
     pub chunk_count: usize,
     pub pinned: bool,
@@ -120,6 +133,8 @@ struct FsSeedIndex {
     sources: HashMap<String, SeededTorrentRecord>,
     counters: HashMap<String, Arc<SourceCounters>>,
     chunks: HashMap<Hash, FsChunkRef>,
+    /// Secondary hash -> source_id map for roots, btinfo/v2 hashes, and CAS-stored tree chunks.
+    hash_to_source: HashMap<Hash, String>,
 }
 
 /// Thread-safe zero-copy filesystem seed index persisted under `<data_dir>/fs-seeds.json`.
@@ -167,6 +182,7 @@ impl FsSeedStore {
                     for (id, rec) in &state.sources {
                         idx.counters
                             .insert(id.clone(), Arc::new(SourceCounters::from_record(rec)));
+                        register_record_hashes_in_map(rec, &mut idx.hash_to_source);
                     }
                     idx.sources = state.sources;
                     for (hex, chunk) in state.chunks {
@@ -283,12 +299,77 @@ impl FsSeedStore {
         }
         {
             let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
+            register_record_hashes_in_map(&record, &mut inner.hash_to_source);
             inner
                 .counters
-                .insert(record.id.clone(), Arc::new(SourceCounters::from_record(&record)));
+                .entry(record.id.clone())
+                .or_insert_with(|| Arc::new(SourceCounters::from_record(&record)));
             inner.sources.insert(record.id.clone(), record);
         }
         self.save()
+    }
+
+    /// Associate additional CAS-stored tree/child blob hashes with `source_id` so
+    /// paid retrieval earnings on any blob in the tree credit that source for eviction.
+    pub fn register_source_hashes(&self, source_id: &str, hashes: &[Hash]) {
+        if hashes.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        if !inner.sources.contains_key(source_id) {
+            return;
+        }
+        for &hash in hashes {
+            if inner.hash_to_source.len() >= MAX_TRACKED_SOURCE_HASHES
+                && !inner.hash_to_source.contains_key(&hash)
+            {
+                break;
+            }
+            inner.hash_to_source.insert(hash, source_id.to_owned());
+        }
+    }
+
+    /// Check whether a root hash or BitTorrent infohash is already tracked by any seeded source.
+    pub fn has_root_or_infohash(
+        &self,
+        root_hex: Option<&str>,
+        infohash_v1: Option<&str>,
+        infohash_v2: Option<&str>,
+    ) -> bool {
+        let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(rh) = root_hex {
+            if let Ok(hash) = from_hex(rh) {
+                if inner.hash_to_source.contains_key(&hash) {
+                    return true;
+                }
+            }
+        }
+        inner.sources.values().any(|s| {
+            root_hex.is_some_and(|rh| {
+                s.root_hash_hex
+                    .as_deref()
+                    .is_some_and(|x| x.eq_ignore_ascii_case(rh))
+            }) || infohash_v1.is_some_and(|v1| {
+                s.infohash_v1
+                    .as_deref()
+                    .is_some_and(|x| x.eq_ignore_ascii_case(v1))
+            }) || infohash_v2.is_some_and(|v2| {
+                s.infohash_v2
+                    .as_deref()
+                    .is_some_and(|x| x.eq_ignore_ascii_case(v2))
+            })
+        })
+    }
+
+    /// Count currently tracked `AutoCurated` sources.
+    pub fn auto_curated_count(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .sources
+            .values()
+            .filter(|s| s.source_kind == SeedSourceKind::AutoCurated)
+            .count()
     }
 
     /// Populate `bloom` with every seeded root / `infohash_v2` / `btinfo` currently tracked.
@@ -409,6 +490,32 @@ impl FsSeedStore {
         }
     }
 
+    /// Attribute a paid retrieval earning (`msat`) for `hash` to its owning seeded
+    /// source (either a zero-copy filesystem chunk or a tracked CAS root/tree blob).
+    /// Returns `true` if `hash` belonged to a tracked seeded source.
+    pub fn record_hash_earning(&self, hash: &Hash, msat: u64) -> bool {
+        if msat == 0 {
+            return false;
+        }
+        let counter = self.inner.read().ok().and_then(|inner| {
+            let source_id = inner
+                .chunks
+                .get(hash)
+                .map(|c| c.source_id.as_str())
+                .or_else(|| inner.hash_to_source.get(hash).map(String::as_str))?;
+            inner.counters.get(source_id).cloned()
+        });
+        if let Some(counter) = counter {
+            counter.earned_msat.fetch_add(msat, Ordering::Relaxed);
+            counter
+                .last_served_at
+                .store(now_secs(), Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Remove a seeded source from the index (NEVER deletes user files on disk).
     pub fn remove_source(&self, id: &str, bloom: Option<&RootBloomTable>) -> Result<bool> {
         let removed = {
@@ -418,6 +525,7 @@ impl FsSeedStore {
             };
             inner.counters.remove(id);
             inner.chunks.retain(|_, c| c.source_id != id);
+            inner.hash_to_source.retain(|_, sid| sid != id);
             record
         };
         if let Some(bloom) = bloom {
@@ -507,6 +615,11 @@ impl FsSeedStore {
 
         // Preserve existing stats if re-indexing an existing source.
         let prev = self.get_source(&source_id);
+        let content_kind = if infohash_v1.is_some() || infohash_v2.is_some() {
+            SeedContentKind::Torrent
+        } else {
+            SeedContentKind::File
+        };
         let record = SeededTorrentRecord {
             id: source_id.clone(),
             name,
@@ -518,6 +631,7 @@ impl FsSeedStore {
             magnet: prev.as_ref().and_then(|p| p.magnet.clone()),
             path: Some(canonical.to_string_lossy().into_owned()),
             source_kind,
+            content_kind,
             size_bytes: total_bytes,
             chunk_count,
             pinned: prev.as_ref().map_or(source_kind != SeedSourceKind::AutoCurated, |p| p.pinned),
@@ -532,12 +646,15 @@ impl FsSeedStore {
         {
             let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
             inner.chunks.retain(|_, c| c.source_id != source_id);
+            inner.hash_to_source.retain(|_, sid| sid != &source_id);
             for (h, cref) in captured_chunks {
                 inner.chunks.insert(h, cref);
             }
+            register_record_hashes_in_map(&record, &mut inner.hash_to_source);
             inner
                 .counters
-                .insert(source_id.clone(), Arc::new(SourceCounters::from_record(&record)));
+                .entry(source_id.clone())
+                .or_insert_with(|| Arc::new(SourceCounters::from_record(&record)));
             inner.sources.insert(source_id, record.clone());
         }
         if let Some(bloom) = bloom {
@@ -603,8 +720,18 @@ impl FsSeedStore {
         max_bytes: u64,
         bloom: Option<&RootBloomTable>,
     ) -> Result<Vec<String>> {
+        let evicted = self.evict_auto_curated_records_to_budget(max_bytes, bloom)?;
+        Ok(evicted.into_iter().map(|r| r.id).collect())
+    }
+
+    /// Same as [`Self::evict_auto_curated_to_budget`], returning the full evicted records
+    /// so callers can unpin their roots from `HashtreeStore`.
+    pub fn evict_auto_curated_records_to_budget(
+        &self,
+        max_bytes: u64,
+        bloom: Option<&RootBloomTable>,
+    ) -> Result<Vec<SeededTorrentRecord>> {
         let now = now_secs();
-        let mut evicted_ids = Vec::new();
         let evicted_records: Vec<SeededTorrentRecord> = {
             let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
             let mut auto_bytes: u64 = inner
@@ -647,8 +774,8 @@ impl FsSeedStore {
                 if let Some(rec) = inner.sources.remove(&id) {
                     inner.counters.remove(&id);
                     inner.chunks.retain(|_, c| c.source_id != id);
+                    inner.hash_to_source.retain(|_, sid| sid != &id);
                     auto_bytes = auto_bytes.saturating_sub(bytes);
-                    evicted_ids.push(id);
                     removed.push(rec);
                 }
             }
@@ -659,10 +786,29 @@ impl FsSeedStore {
                 unregister_record_from_bloom(rec, bloom);
             }
         }
-        if !evicted_ids.is_empty() {
+        if !evicted_records.is_empty() {
             self.save()?;
         }
-        Ok(evicted_ids)
+        Ok(evicted_records)
+    }
+}
+
+fn register_record_hashes_in_map(
+    record: &SeededTorrentRecord,
+    map: &mut HashMap<Hash, String>,
+) {
+    for hex_opt in [
+        &record.root_hash_hex,
+        &record.infohash_v2,
+        &record.btinfo_hash_hex,
+    ] {
+        if let Some(hex_str) = hex_opt {
+            if let Ok(hash) = from_hex(hex_str) {
+                if map.len() < MAX_TRACKED_SOURCE_HASHES || map.contains_key(&hash) {
+                    map.insert(hash, record.id.clone());
+                }
+            }
+        }
     }
 }
 
@@ -970,6 +1116,7 @@ mod tests {
                 magnet: None,
                 path: None,
                 source_kind: kind,
+                content_kind: SeedContentKind::Torrent,
                 size_bytes: size,
                 chunk_count: 1,
                 pinned,

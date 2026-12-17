@@ -25,6 +25,14 @@ pub type BlobSizeProbe = Arc<dyn Fn(&Hash) -> Option<u64> + Send + Sync>;
 /// (e.g. via a merged neighbor root Bloom filter).
 pub type ForwardHintProbe = Arc<dyn Fn(&Hash) -> bool + Send + Sync>;
 
+/// Optional callback fired whenever a non-duplicate paid blob sale charges `msat > 0`:
+/// `(hash, blob_bytes, charged_msat)`.
+pub type PaidSaleHook = Arc<dyn Fn(&Hash, u64, u64) + Send + Sync>;
+
+/// Optional callback fired whenever a verified forwarded blob is written to the
+/// local cache so relays can advertise newly cached content in their Bloom table.
+pub type CachedForwardHook = Arc<dyn Fn(&Hash) + Send + Sync>;
+
 /// Lock-free provider counters for telemetry, Node API, and network simulations.
 #[derive(Debug, Default)]
 pub struct PaidProviderMetrics {
@@ -242,6 +250,8 @@ pub struct PaidBlobProvider {
     peer_accounts: Arc<Mutex<HashSet<AccountId>>>,
     size_probe: Option<BlobSizeProbe>,
     forwarding: Option<ForwardingRuntime>,
+    on_sale: Option<PaidSaleHook>,
+    on_cached_forward: Option<CachedForwardHook>,
     metrics: Arc<PaidProviderMetrics>,
 }
 
@@ -258,6 +268,8 @@ impl PaidBlobProvider {
             peer_accounts: Arc::new(Mutex::new(HashSet::new())),
             size_probe: None,
             forwarding: None,
+            on_sale: None,
+            on_cached_forward: None,
             metrics: Arc::new(PaidProviderMetrics::default()),
         }
     }
@@ -276,6 +288,8 @@ impl PaidBlobProvider {
             peer_accounts: Arc::new(Mutex::new(HashSet::new())),
             size_probe: None,
             forwarding: None,
+            on_sale: None,
+            on_cached_forward: None,
             metrics: Arc::new(PaidProviderMetrics::default()),
         })
     }
@@ -296,6 +310,18 @@ impl PaidBlobProvider {
             config: forwarding,
             state,
         });
+        self
+    }
+
+    /// Attach a callback invoked after every non-duplicate charged sale (`msat > 0`).
+    pub fn with_on_sale(mut self, hook: PaidSaleHook) -> Self {
+        self.on_sale = Some(hook);
+        self
+    }
+
+    /// Attach a callback invoked whenever a verified forwarded hit is cached locally.
+    pub fn with_on_cached_forward(mut self, hook: CachedForwardHook) -> Self {
+        self.on_cached_forward = Some(hook);
         self
     }
 
@@ -435,6 +461,11 @@ impl PaidBlobProvider {
                     self.metrics
                         .charged_msat_total
                         .fetch_add(charged_msat, Ordering::Relaxed);
+                    if charged_msat > 0 {
+                        if let (Some(hook), Some(hash)) = (&self.on_sale, content.sha256()) {
+                            hook(&hash, data.len() as u64, charged_msat);
+                        }
+                    }
                 }
                 Reply::Data {
                     hash: content,
@@ -497,7 +528,11 @@ impl PaidBlobProvider {
             if let Ok(BlobReply::Data(data)) = free_res {
                 if data.len() <= BLOB_MAX_BYTES && sha256(&data) == hash {
                     if let Some(cache) = &fwd.config.cache {
-                        let _ = cache.put(hash, data.clone()).await;
+                        if cache.put(hash, data.clone()).await.is_ok() {
+                            if let Some(hook) = &self.on_cached_forward {
+                                hook(&hash);
+                            }
+                        }
                     }
                     self.metrics.forwarded_hits.fetch_add(1, Ordering::Relaxed);
                     let price_msat = self
@@ -614,7 +649,11 @@ impl PaidBlobProvider {
                     return Reply::error(ErrorCode::Retry, "upstream blob failed verification");
                 }
                 if let Some(cache) = &fwd.config.cache {
-                    let _ = cache.put(hash, data.clone()).await;
+                    if cache.put(hash, data.clone()).await.is_ok() {
+                        if let Some(hook) = &self.on_cached_forward {
+                            hook(&hash);
+                        }
+                    }
                 }
                 self.metrics.forwarded_hits.fetch_add(1, Ordering::Relaxed);
                 let price_msat = self

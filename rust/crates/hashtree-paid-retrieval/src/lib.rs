@@ -65,8 +65,8 @@ pub use message::{
 };
 pub use price::{BytePrice, Tariff};
 pub use provider::{
-    BlobSizeProbe, ForwardHintProbe, PaidBlobProvider, PaidForwarding, PaidForwardingPolicy,
-    PaidProviderMetrics, PaidProviderMetricsSnapshot,
+    BlobSizeProbe, CachedForwardHook, ForwardHintProbe, PaidBlobProvider, PaidForwarding,
+    PaidForwardingPolicy, PaidProviderMetrics, PaidProviderMetricsSnapshot, PaidSaleHook,
 };
 pub use seller::{
     account_for_peer, PaidSeller, PaymentReceiver, ProviderConfig, ReceiveError, Sale,

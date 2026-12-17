@@ -118,6 +118,11 @@ impl DaemonRootBloomService {
         self.notify.notify_one();
     }
 
+    /// Cloneable notifier handle so background callbacks can wake Bloom gossip.
+    pub fn notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
+    }
+
     /// Perform one immediate synchronous gossip round with currently connected peers.
     pub async fn sync_now(&self, endpoint: &FipsEndpoint) {
         let factory = {

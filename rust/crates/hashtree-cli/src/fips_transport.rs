@@ -76,6 +76,13 @@ impl DaemonFipsHandle {
         }
     }
 
+    pub fn bloom_notifier(&self) -> Option<Arc<tokio::sync::Notify>> {
+        self.bloom_service
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|svc| svc.notifier()))
+    }
+
     pub async fn shutdown(&self) {
         if let Some(svc) = self.bloom_service.lock().await.take() {
             svc.shutdown().await;

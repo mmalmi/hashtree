@@ -535,6 +535,10 @@ fn open_provider(
         }
         probe_store.blob_size(hash).ok().flatten()
     });
+    let sale_store = Arc::clone(store);
+    let sale_hook: hashtree_paid_retrieval::PaidSaleHook = Arc::new(move |hash, _bytes, msat| {
+        sale_store.record_hash_earning(hash, msat);
+    });
     let mut provider = PaidBlobProvider::open(
         source.clone(),
         receiver.clone(),
@@ -542,7 +546,8 @@ fn open_provider(
         Arc::new(ledger),
     )
     .context("Failed to read the paid ledger")?
-    .with_size_probe(size_probe.clone());
+    .with_size_probe(size_probe.clone())
+    .with_on_sale(sale_hook.clone());
     if settings.forward {
         struct DeferredPaidUpstream(Arc<std::sync::OnceLock<Arc<BlobRouter>>>);
         #[async_trait::async_trait]
@@ -591,6 +596,19 @@ fn open_provider(
             },
         };
         provider = provider.with_forwarding(fwd);
+        if let Some(f) = fips {
+            let bloom = Arc::clone(&f.root_bloom);
+            let notifier = f.bloom_notifier();
+            provider = provider.with_on_cached_forward(Arc::new(move |hash| {
+                // Keep relay-cached entries below 35% local fill so large streams
+                // never saturate the neighbor root Bloom filter.
+                if bloom.insert_local_if_below_fill(*hash, 0.35) {
+                    if let Some(n) = &notifier {
+                        n.notify_one();
+                    }
+                }
+            }));
+        }
     }
     let http_provider = if settings.http {
         let http_ledger_dir = settings.ledger_dir.join("http");
@@ -601,7 +619,8 @@ fn open_provider(
         Some(
             PaidBlobProvider::open(source, receiver, settings.config, Arc::new(http_ledger))
                 .context("Failed to read the HTTP paid ledger")?
-                .with_size_probe(size_probe),
+                .with_size_probe(size_probe)
+                .with_on_sale(sale_hook),
         )
     } else {
         None
