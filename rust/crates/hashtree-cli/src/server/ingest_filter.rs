@@ -65,14 +65,10 @@ pub fn looks_random(data: &[u8]) -> (bool, usize, usize) {
 }
 
 pub fn validate_untrusted_blob(data: &[u8], require_random: bool) -> Result<(), IngestRejection> {
-    if data.len() < MIN_CHK_SIZE {
-        return Err(IngestRejection {
-            status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            reason: "Blob too small".to_string(),
-        });
-    }
-
-    if !require_random {
+    // Filesystem-style content-addressed trees legitimately contain empty and
+    // short blobs (e.g. 0-byte markers or 8-byte PkgInfo files), and blobs
+    // under 64 bytes already bypass the entropy threshold.
+    if !require_random || data.len() < 64 {
         return Ok(());
     }
 
@@ -239,10 +235,26 @@ mod tests {
     use hashtree_core::{encode_tree_node, encrypt_chk, Link, LinkType, TreeNode};
 
     #[test]
-    fn rejects_too_small_blobs() {
-        let err = validate_untrusted_blob(&[0u8; 12], true).expect_err("rejected");
-        assert_eq!(err.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        assert_eq!(err.reason, "Blob too small");
+    fn accepts_empty_and_small_blobs() {
+        for sample in [
+            &[][..],
+            b"x",
+            b"APPL????",
+            &[0u8; 12],
+            &[0u8; 15],
+            &[0u8; 63],
+        ] {
+            assert!(
+                validate_untrusted_blob(sample, true).is_ok(),
+                "expected len {} accepted when require_random=true",
+                sample.len()
+            );
+            assert!(
+                validate_untrusted_blob(sample, false).is_ok(),
+                "expected len {} accepted when require_random=false",
+                sample.len()
+            );
+        }
     }
 
     #[test]
@@ -305,10 +317,12 @@ mod tests {
     }
 
     #[test]
-    fn disabled_filter_still_rejects_too_small_blobs() {
-        let err = validate_untrusted_blob(&[0u8; 12], false).expect_err("rejected");
-        assert_eq!(err.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        assert_eq!(err.reason, "Blob too small");
+    fn ciphertext_only_rejects_too_small_blobs() {
+        for sample in [&[][..], b"APPL????", &[0u8; 12]] {
+            let err = validate_ciphertext_only_blob(sample).expect_err("rejected");
+            assert_eq!(err.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+            assert_eq!(err.reason, "Blob too small");
+        }
     }
 
     #[test]

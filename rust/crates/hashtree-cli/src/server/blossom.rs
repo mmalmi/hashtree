@@ -3739,6 +3739,52 @@ mod tests {
         assert_eq!(second_descriptor.url, first_descriptor.url);
     }
 
+    #[tokio::test]
+    async fn upload_blob_accepts_empty_and_small_blobs() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let store = Arc::new(
+            HashtreeStore::with_options(temp_dir.path(), None, 128 * 1024 * 1024).expect("store"),
+        );
+        let mut state = test_app_state(Arc::clone(&store));
+        state.require_random_untrusted_ingest = true;
+        let keys = nostr::Keys::generate();
+        let mut headers = hosted_headers();
+        headers.insert(
+            header::AUTHORIZATION,
+            create_upload_auth_header(&keys)
+                .parse()
+                .expect("auth header value"),
+        );
+        headers.insert(
+            header::CONTENT_TYPE,
+            "application/octet-stream"
+                .parse()
+                .expect("content type header value"),
+        );
+
+        for sample in [&[][..], b"x", b"APPL????"] {
+            let body = axum::body::Bytes::copy_from_slice(sample);
+            let hash = sha256(&body);
+            let hash_hex = hex::encode(hash);
+            let resp = upload_blob(State(state.clone()), headers.clone(), body)
+                .await
+                .into_response();
+            assert_eq!(
+                resp.status(),
+                StatusCode::CREATED,
+                "expected 201 for len {}",
+                sample.len()
+            );
+            let descriptor = read_descriptor(resp).await;
+            assert_eq!(descriptor.sha256, hash_hex);
+            assert_eq!(descriptor.size, sample.len() as u64);
+            assert_eq!(
+                store.get_blob(&hash).expect("read stored blob"),
+                Some(sample.to_vec())
+            );
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn upload_blob_replicates_to_configured_blossom_target() {
         let _lock = test_env_lock().lock().await;
@@ -4202,6 +4248,29 @@ mod tests {
                 "Data not encrypted. Unique: 139 (min: 140)".to_string(),
             ))
         );
+    }
+
+    #[test]
+    fn small_and_empty_chk_uploads_are_accepted() {
+        for sample in [&[][..], b"x", b"APPL????", &[0u8; 12]] {
+            for content_type in ["application/octet-stream", ""] {
+                for can_upload_author in [true, false] {
+                    for require_random in [true, false] {
+                        assert_eq!(
+                            validate_upload_payload(
+                                sample,
+                                content_type,
+                                can_upload_author,
+                                require_random,
+                            ),
+                            Ok(()),
+                            "len={} ct={content_type:?} author={can_upload_author} random={require_random}",
+                            sample.len()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
