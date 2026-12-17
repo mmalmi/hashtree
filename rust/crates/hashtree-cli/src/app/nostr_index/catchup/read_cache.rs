@@ -1,6 +1,7 @@
 //! Positive-only immutable read reuse for the append-only, single-writer catch-up run.
 //! Writes still pass through the guarded store; misses and failures are never cached.
 use std::{
+    collections::HashSet,
     num::NonZeroUsize,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -26,6 +27,7 @@ pub(in crate::app::nostr_index) struct CatchupReadCache<S: Store> {
     base: Arc<S>,
     maximum_bytes: usize,
     cache: Mutex<Cache>,
+    written_hashes: Mutex<Option<HashSet<Hash>>>,
     hits: AtomicU64,
     misses: AtomicU64,
     write_calls: AtomicU64,
@@ -51,6 +53,7 @@ impl<S: Store> CatchupReadCache<S> {
                 bytes: 0,
                 max_entries,
             }),
+            written_hashes: Mutex::new(None),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             write_calls: AtomicU64::new(0),
@@ -83,7 +86,26 @@ impl<S: Store> CatchupReadCache<S> {
             .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
-    fn forget(&self, hashes: &[Hash]) {
+    pub(in crate::app::nostr_index) fn begin_write_tracking(&self) {
+        *self.written_hashes.lock().unwrap() = Some(HashSet::new());
+    }
+
+    pub(in crate::app::nostr_index) fn take_written_hashes(&self) -> HashSet<Hash> {
+        self.written_hashes
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_default()
+    }
+
+    fn record_written_hashes(&self, hashes: &[Hash]) {
+        let mut guard = self.written_hashes.lock().unwrap();
+        if let Some(set) = guard.as_mut() {
+            set.extend(hashes.iter().copied());
+        }
+    }
+
+    pub(in crate::app::nostr_index) fn forget(&self, hashes: &[Hash]) {
         let mut cache = self.cache.lock().unwrap();
         for hash in hashes {
             if let Some(bytes) = cache.entries.pop(hash) {
@@ -292,6 +314,7 @@ impl<S: Store> Store for CatchupReadCache<S> {
     }
     async fn put(&self, hash: Hash, data: Vec<u8>) -> Result<bool, StoreError> {
         self.record_write(data.len());
+        self.record_written_hashes(&[hash]);
         let cached = if self.maximum_bytes > 0
             && data.len() <= self.maximum_bytes.min(MAX_WRITE_THROUGH_ITEM_BYTES)
             && verify(&hash, &data)
@@ -320,6 +343,7 @@ impl<S: Store> Store for CatchupReadCache<S> {
     async fn put_many(&self, items: Vec<(Hash, Vec<u8>)>) -> Result<usize, StoreError> {
         self.record_write(items.iter().map(|(_, data)| data.len()).sum());
         let hashes: Vec<Hash> = items.iter().map(|(hash, _)| *hash).collect();
+        self.record_written_hashes(&hashes);
         let candidates = self.collect_write_through_candidates(&items);
         let result = self.base.put_many(items).await;
         match result {
@@ -337,6 +361,7 @@ impl<S: Store> Store for CatchupReadCache<S> {
     async fn put_many_optimistic(&self, items: Vec<(Hash, Vec<u8>)>) -> Result<usize, StoreError> {
         self.record_write(items.iter().map(|(_, data)| data.len()).sum());
         let hashes: Vec<Hash> = items.iter().map(|(hash, _)| *hash).collect();
+        self.record_written_hashes(&hashes);
         let candidates = self.collect_write_through_candidates(&items);
         let result = self.base.put_many_optimistic(items).await;
         match result {

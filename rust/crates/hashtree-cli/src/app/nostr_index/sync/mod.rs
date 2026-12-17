@@ -22,6 +22,7 @@ use super::{
 
 pub(in crate::app::nostr_index) mod hydrate;
 pub(in crate::app::nostr_index) mod live_buffer;
+pub(in crate::app::nostr_index) mod prune;
 pub(in crate::app::nostr_index) mod publisher;
 pub(in crate::app::nostr_index) mod verifier;
 
@@ -34,6 +35,7 @@ use hydrate::{
 use live_buffer::{
     unix_now_secs, AuthorAllowlist, IntakeSignal, LiveRelayIntake, LiveSubscriptionConfig,
 };
+use prune::{SupersededNodePruner, DEFAULT_LIVE_PRUNE_GRACE_SECS};
 use publisher::{load_publisher_keys, publish_root_pointer, PublishConfig, PublishedHead};
 use verifier::{verify_published_root, VerifyReport};
 
@@ -134,6 +136,10 @@ pub(crate) struct SyncArgs {
     /// Maximum missing referenced targets fetched per commit batch.
     #[arg(long, default_value_t = DEFAULT_HYDRATE_MAX_TARGETS)]
     pub(crate) hydrate_max_targets: usize,
+    /// Delay (seconds) before reclaiming superseded copy-on-write B-tree nodes
+    /// from the primary local store after a newer root is published (`0` disables).
+    #[arg(long, default_value_t = DEFAULT_LIVE_PRUNE_GRACE_SECS, value_parser = clap::value_parser!(u64).range(0..=86_400))]
+    pub(crate) prune_grace_secs: u64,
     /// Perform one bounded pass (wait for relay EOSE or `--once-timeout-secs`), commit/verify/publish, and exit.
     #[arg(long)]
     pub(crate) once: bool,
@@ -498,6 +504,7 @@ async fn run_with_store(
         compact_max_depth: usize::from(args.compact_max_depth),
         publish_setup: publish_setup.as_ref(),
     };
+    let mut pruner = SupersededNodePruner::new(args.prune_grace_secs);
 
     loop {
         let should_stop_for_commits = args.max_commits.is_some_and(|max| commits_this_run >= max);
@@ -544,8 +551,16 @@ async fn run_with_store(
                 if !buffered.is_empty() {
                     let batch = std::mem::take(&mut buffered);
                     buffered_ids.clear();
-                    if flush_batch(&flush_ctx, batch, hydrator.as_mut(), &mut current_root, &mut state, &mut last_verify).await? {
+                    if flush_batch(&flush_ctx, batch, hydrator.as_mut(), &mut pruner, &mut current_root, &mut state, &mut last_verify).await? {
                         commits_this_run += 1;
+                    }
+                } else if pruner.pending_nodes() > 0 {
+                    if let Some(live_root) = current_root.as_ref() {
+                        let _ = pruner
+                            .prune_expired_local(Instant::now(), live_root, &store, |hashes| {
+                                read_cache.forget(hashes)
+                            })
+                            .await;
                     }
                 }
             }
@@ -558,7 +573,7 @@ async fn run_with_store(
                         if buffered.len() >= args.commit_max_events {
                             let batch = std::mem::take(&mut buffered);
                             buffered_ids.clear();
-                            if flush_batch(&flush_ctx, batch, hydrator.as_mut(), &mut current_root, &mut state, &mut last_verify).await? {
+                            if flush_batch(&flush_ctx, batch, hydrator.as_mut(), &mut pruner, &mut current_root, &mut state, &mut last_verify).await? {
                                 commits_this_run += 1;
                             }
                             if args.once {
@@ -599,6 +614,7 @@ async fn run_with_store(
             &flush_ctx,
             batch,
             hydrator.as_mut(),
+            &mut pruner,
             &mut current_root,
             &mut state,
             &mut last_verify,
@@ -635,7 +651,7 @@ async fn run_with_store(
 }
 
 struct FlushContext<'a, S: hashtree_core::Store> {
-    store: &'a HashtreeStore,
+    store: &'a Arc<HashtreeStore>,
     event_store: &'a NostrEventStore<CatchupReadCache<S>>,
     read_cache: &'a CatchupReadCache<S>,
     state_file: &'a Path,
@@ -651,6 +667,7 @@ async fn flush_batch<S: hashtree_core::Store>(
     ctx: &FlushContext<'_, S>,
     mut batch: Vec<StoredNostrEvent>,
     hydrator: Option<&mut ReferenceHydrator>,
+    pruner: &mut SupersededNodePruner,
     current_root: &mut Option<Cid>,
     state: &mut SyncState,
     last_verify: &mut Option<VerifyReport>,
@@ -689,11 +706,19 @@ async fn flush_batch<S: hashtree_core::Store>(
         }
     }
 
-    let report = ctx
+    if pruner.is_enabled() {
+        ctx.read_cache.begin_write_tracking();
+    }
+    let build_res = ctx
         .event_store
         .build_with_superseded_nodes(current_root.as_ref(), batch.clone())
-        .await
-        .context("append live sync events to NostrEventStore")?;
+        .await;
+    let written_hashes = if pruner.is_enabled() {
+        ctx.read_cache.take_written_hashes()
+    } else {
+        HashSet::new()
+    };
+    let report = build_res.context("append live sync events to NostrEventStore")?;
     let Some(next_root) = report.root else {
         return Ok(false);
     };
@@ -750,14 +775,30 @@ async fn flush_batch<S: hashtree_core::Store>(
     persist_json_atomic(ctx.state_file, state, "nostr-index sync state")?;
     write_latest_root_atomic(ctx.index_dir, &next_root_text)?;
 
+    let prune_now = Instant::now();
+    let live_root_ref = current_root.as_ref().expect("just set current_root");
+    pruner.record_commit(
+        prune_now,
+        &report.superseded_nodes,
+        &written_hashes,
+        live_root_ref,
+    );
+    let prune_report = pruner
+        .prune_expired_local(prune_now, live_root_ref, ctx.store, |hashes| {
+            ctx.read_cache.forget(hashes)
+        })
+        .await;
+
     let (hits, misses, cache_bytes, cache_entries) = ctx.read_cache.read_stats();
     eprintln!(
-        "Nostr sync commit: commits={} batch_events={} hydrated_events={} hydrated_profiles={} hydrate_ms={} total_events={} elapsed_ms={} read_cache_hits={} read_cache_misses={} read_cache_bytes={} read_cache_entries={} verified={} published={}",
+        "Nostr sync commit: commits={} batch_events={} hydrated_events={} hydrated_profiles={} hydrate_ms={} pruned_nodes={} pending_prune_nodes={} total_events={} elapsed_ms={} read_cache_hits={} read_cache_misses={} read_cache_bytes={} read_cache_entries={} verified={} published={}",
         state.commits,
         batch_len,
         hydrated_len,
         hydrate_report.profiles_fetched,
         hydrate_report.elapsed_ms,
+        prune_report.pruned_nodes,
+        prune_report.pending_nodes,
         state.events_indexed,
         started.elapsed().as_millis(),
         hits,

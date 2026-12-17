@@ -366,6 +366,7 @@ fn base_sync_args(relays: Vec<String>) -> SyncArgs {
         skip_quote_hydration: false,
         hydrate_timeout_secs: 5,
         hydrate_max_targets: 256,
+        prune_grace_secs: 900,
         once: true,
         once_timeout_secs: 5,
         max_commits: None,

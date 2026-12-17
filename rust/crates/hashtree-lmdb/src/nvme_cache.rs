@@ -300,32 +300,45 @@ impl<S: Store> NvmeBlobCache<S> {
         }
         Self::cleanup_stale_gen_dirs(&config.cache_dir, state.active_gen, state.warm_gen);
         let map_size = config.per_gen_map_size();
-        let active = GenEnv::open(
-            state.active_gen,
-            gen_dir(&config.cache_dir, state.active_gen),
-            map_size,
-        )?;
-        let warm = GenEnv::open(
-            state.warm_gen,
-            gen_dir(&config.cache_dir, state.warm_gen),
-            map_size,
-        )?;
+        let active_dir = gen_dir(&config.cache_dir, state.active_gen);
+        let warm_dir = gen_dir(&config.cache_dir, state.warm_gen);
+        // If the configured cache budget was lowered below the size of an
+        // existing generation file on disk, fail `try_open_existing` so
+        // `open_or_reset` wipes the oversized generations and reclaims space.
+        for dir in [&active_dir, &warm_dir] {
+            if let Ok(meta) = fs::metadata(dir.join("data.mdb")) {
+                if meta.len() > map_size as u64 {
+                    return Err(StoreError::Other(
+                        "nvme cache generation exceeds configured max_bytes".into(),
+                    ));
+                }
+            }
+        }
+        let active = GenEnv::open(state.active_gen, active_dir, map_size)?;
+        let warm = GenEnv::open(state.warm_gen, warm_dir, map_size)?;
         Ok(CacheGenerations { active, warm })
     }
 
     fn reset_clean(config: &NvmeBlobCacheConfig) -> Result<CacheGenerations, StoreError> {
+        let mut max_seen_gen = 0u64;
         if let Ok(entries) = fs::read_dir(&config.cache_dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                if name.to_string_lossy().starts_with("gen-") {
+                let name_str = name.to_string_lossy();
+                if let Some(suffix) = name_str.strip_prefix("gen-") {
+                    if let Ok(id) = suffix.parse::<u64>() {
+                        max_seen_gen = max_seen_gen.max(id);
+                    }
                     let _ = fs::remove_dir_all(entry.path());
                 }
             }
         }
+        let warm_gen = max_seen_gen.saturating_add(1);
+        let active_gen = warm_gen.saturating_add(1);
         let map_size = config.per_gen_map_size();
-        let active = GenEnv::open(2, gen_dir(&config.cache_dir, 2), map_size)?;
-        let warm = GenEnv::open(1, gen_dir(&config.cache_dir, 1), map_size)?;
-        Self::write_state(&config.cache_dir, 2, 1)?;
+        let active = GenEnv::open(active_gen, gen_dir(&config.cache_dir, active_gen), map_size)?;
+        let warm = GenEnv::open(warm_gen, gen_dir(&config.cache_dir, warm_gen), map_size)?;
+        Self::write_state(&config.cache_dir, active_gen, warm_gen)?;
         Ok(CacheGenerations { active, warm })
     }
 
@@ -1035,5 +1048,45 @@ mod tests {
                 .unwrap(),
             vec![true, true]
         );
+    }
+
+    #[tokio::test]
+    async fn shrinking_max_bytes_resets_oversized_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Arc::new(CountingStore::new());
+        let data = b"cached-before-shrink".to_vec();
+        let hash = sha256(&data);
+        base.put(hash, data.clone()).await.unwrap();
+
+        let big_cfg = NvmeBlobCacheConfig::new(dir.path(), 512 * 1024 * 1024);
+        {
+            let cache = NvmeBlobCache::open_or_reset(Arc::clone(&base), big_cfg.clone()).unwrap();
+            cache.insert_preverified_batch_sync(vec![(hash, data.clone())]);
+            assert_eq!(cache.has_many_cached_sync(&[hash]).unwrap(), vec![true]);
+        }
+        // Simulate an oversized existing generation file larger than the new
+        // smaller budget's `per_gen_map_size()`.
+        let small_cfg = NvmeBlobCacheConfig::new(dir.path(), 128 * 1024 * 1024);
+        let state: CacheStateFile =
+            serde_json::from_slice(&fs::read(dir.path().join(STATE_FILE_NAME)).unwrap()).unwrap();
+        let active_mdb = gen_dir(dir.path(), state.active_gen).join("data.mdb");
+        let oversized_len = small_cfg.per_gen_map_size() as u64 + 65_536;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&active_mdb)
+            .unwrap()
+            .set_len(oversized_len)
+            .unwrap();
+
+        let cache = NvmeBlobCache::open_or_reset(Arc::clone(&base), small_cfg.clone()).unwrap();
+        let reset_state: CacheStateFile =
+            serde_json::from_slice(&fs::read(dir.path().join(STATE_FILE_NAME)).unwrap()).unwrap();
+        let reset_mdb = gen_dir(dir.path(), reset_state.active_gen).join("data.mdb");
+        assert!(
+            fs::metadata(&reset_mdb).unwrap().len() <= small_cfg.per_gen_map_size() as u64,
+            "oversized generation must be reset to fit the smaller budget"
+        );
+        // Reads still succeed transparently from base after reset.
+        assert_eq!(cache.get(&hash).await.unwrap(), Some(data));
     }
 }

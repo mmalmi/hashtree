@@ -1073,6 +1073,7 @@ pub(crate) async fn run(data_dir: PathBuf, args: CatchupArgs) -> Result<()> {
                     .run_live_loop(
                         &store,
                         &event_store,
+                        read_cache.as_ref(),
                         &index_dir,
                         &state_file,
                         root,

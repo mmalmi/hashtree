@@ -4,12 +4,13 @@
 use std::collections::{BTreeSet, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 use anyhow::{bail, Context, Result};
 use hashtree_cli::HashtreeStore;
-use hashtree_core::{Cid, Store};
+use hashtree_core::{Cid, Hash, Store};
 use hashtree_nostr::catchup::{CatchupPolicy, CatchupState};
 use hashtree_nostr::{NostrEventStore, StoredNostrEvent};
 use nostr::Keys;
@@ -17,6 +18,7 @@ use sha2::{Digest, Sha256};
 
 pub(super) const LIVE_SYNC_STATE_FILE: &str = "live-sync-state.json";
 
+use super::read_cache::CatchupReadCache;
 use super::super::sync::hydrate::{
     HydrateConfig, HydrateReport, ReferenceHydrator, DEFAULT_HYDRATE_MAX_TARGETS,
     DEFAULT_HYDRATE_TIMEOUT_SECS,
@@ -24,11 +26,42 @@ use super::super::sync::hydrate::{
 use super::super::sync::live_buffer::{
     unix_now_secs, AuthorAllowlist, IntakeSignal, LiveRelayIntake, LiveSubscriptionConfig,
 };
+use super::super::sync::prune::{SupersededNodePruner, DEFAULT_LIVE_PRUNE_GRACE_SECS};
 use super::super::sync::publisher::{
     load_publisher_keys, publish_root_pointer, PublishConfig, PublishedHead,
 };
 use super::super::sync::verifier::{verify_published_root, HttpVerifyStore};
 use super::super::{cid_to_nhash, persist_json_atomic, LATEST_ROOT_FILE};
+
+pub(super) trait LiveReadCacheHooks {
+    fn begin_write_tracking(&self);
+    fn take_written_hashes(&self) -> HashSet<Hash>;
+    fn forget_hashes(&self, hashes: &[Hash]);
+}
+
+impl<S: Store> LiveReadCacheHooks for CatchupReadCache<S> {
+    fn begin_write_tracking(&self) {
+        CatchupReadCache::begin_write_tracking(self);
+    }
+
+    fn take_written_hashes(&self) -> HashSet<Hash> {
+        CatchupReadCache::take_written_hashes(self)
+    }
+
+    fn forget_hashes(&self, hashes: &[Hash]) {
+        CatchupReadCache::forget(self, hashes);
+    }
+}
+
+impl LiveReadCacheHooks for () {
+    fn begin_write_tracking(&self) {}
+
+    fn take_written_hashes(&self) -> HashSet<Hash> {
+        HashSet::new()
+    }
+
+    fn forget_hashes(&self, _hashes: &[Hash]) {}
+}
 
 #[derive(clap::Args, Debug, Clone, Default)]
 pub(crate) struct ContinuousPublishArgs {
@@ -89,6 +122,10 @@ pub(crate) struct ContinuousPublishArgs {
     /// Maximum missing referenced targets fetched per commit batch.
     #[arg(long, default_value_t = DEFAULT_HYDRATE_MAX_TARGETS)]
     pub(crate) hydrate_max_targets: usize,
+    /// Delay (seconds) before reclaiming superseded copy-on-write B-tree nodes
+    /// from the primary local store during post-backfill live sync (`0` disables).
+    #[arg(long, default_value_t = DEFAULT_LIVE_PRUNE_GRACE_SECS, value_parser = clap::value_parser!(u64).range(0..=86_400))]
+    pub(crate) live_prune_grace_secs: u64,
     /// Optional path to atomically maintain a compatible publication JSON pointer
     /// (e.g. `outbox/current.json`) for downstream readers and restart continuity.
     #[arg(long)]
@@ -238,6 +275,7 @@ pub(super) struct ContinuousRuntime {
     hydrator: Option<ReferenceHydrator>,
     live_commit_interval_secs: u64,
     live_commit_max_events: usize,
+    live_prune_grace_secs: u64,
     verify_endpoint: Option<String>,
     verify_sample_events: usize,
     canary_ids: Vec<String>,
@@ -358,6 +396,7 @@ impl ContinuousRuntime {
             hydrator,
             live_commit_interval_secs: args.live_commit_interval_secs,
             live_commit_max_events: args.live_commit_max_events,
+            live_prune_grace_secs: args.live_prune_grace_secs,
             verify_endpoint: args.verify_endpoint.clone(),
             verify_sample_events: args.verify_sample_events,
             canary_ids,
@@ -518,10 +557,11 @@ impl ContinuousRuntime {
     }
 
     /// Post-backfill steady-state live sync loop using the already-warm store & caches.
-    pub(super) async fn run_live_loop<S: Store>(
+    pub(super) async fn run_live_loop<S: Store, C: LiveReadCacheHooks>(
         &mut self,
-        store: &HashtreeStore,
+        store: &Arc<HashtreeStore>,
         event_store: &NostrEventStore<S>,
+        cache_hooks: &C,
         index_dir: &Path,
         state_file: &Path,
         mut root: Cid,
@@ -533,15 +573,17 @@ impl ContinuousRuntime {
         };
         let mut buffered: Vec<StoredNostrEvent> = Vec::new();
         let mut buffered_ids: HashSet<String> = HashSet::new();
+        let mut pruner = SupersededNodePruner::new(self.live_prune_grace_secs);
         let mut ticker = tokio::time::interval(Duration::from_secs(self.live_commit_interval_secs));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
 
         eprintln!(
-            "Nostr catchup backfill complete (authors={}/{}); entering continuous live sync (interval={}s)",
+            "Nostr catchup backfill complete (authors={}/{}); entering continuous live sync (interval={}s, prune_grace={}s)",
             state.next_author,
             state.policy.author_count,
-            self.live_commit_interval_secs
+            self.live_commit_interval_secs,
+            self.live_prune_grace_secs
         );
 
         let loop_res: Result<()> = async {
@@ -571,6 +613,19 @@ impl ContinuousRuntime {
                 }
 
                 if buffered.is_empty() {
+                    if pruner.pending_nodes() > 0 {
+                        let prune_report = pruner
+                            .prune_expired_local(Instant::now(), &root, store, |hashes| {
+                                cache_hooks.forget_hashes(hashes)
+                            })
+                            .await;
+                        if prune_report.pruned_nodes > 0 {
+                            eprintln!(
+                                "Nostr live sync prune: pruned_nodes={} pending_prune_nodes={}",
+                                prune_report.pruned_nodes, prune_report.pending_nodes
+                            );
+                        }
+                    }
                     continue;
                 }
                 let mut batch = std::mem::take(&mut buffered);
@@ -583,10 +638,18 @@ impl ContinuousRuntime {
                 if hydrated_len > 0 {
                     batch.extend(hydrate_report.events);
                 }
-                let report = event_store
+                if pruner.is_enabled() {
+                    cache_hooks.begin_write_tracking();
+                }
+                let build_res = event_store
                     .build_with_superseded_nodes(Some(&root), batch.clone())
-                    .await
-                    .context("append live events in post-backfill sync")?;
+                    .await;
+                let written_hashes = if pruner.is_enabled() {
+                    cache_hooks.take_written_hashes()
+                } else {
+                    HashSet::new()
+                };
+                let report = build_res.context("append live events in post-backfill sync")?;
                 let Some(next_root) = report.root else {
                     continue;
                 };
@@ -616,12 +679,21 @@ impl ContinuousRuntime {
                     &batch,
                 )
                 .await?;
+                let prune_now = Instant::now();
+                pruner.record_commit(prune_now, &report.superseded_nodes, &written_hashes, &root);
+                let prune_report = pruner
+                    .prune_expired_local(prune_now, &root, store, |hashes| {
+                        cache_hooks.forget_hashes(hashes)
+                    })
+                    .await;
                 eprintln!(
-                    "Nostr live sync commit: events={} hydrated_events={} hydrated_profiles={} hydrate_ms={} elapsed_ms={}",
+                    "Nostr live sync commit: events={} hydrated_events={} hydrated_profiles={} hydrate_ms={} pruned_nodes={} pending_prune_nodes={} elapsed_ms={}",
                     batch.len(),
                     hydrated_len,
                     hydrate_report.profiles_fetched,
                     hydrate_report.elapsed_ms,
+                    prune_report.pruned_nodes,
+                    prune_report.pending_nodes,
                     started.elapsed().as_millis()
                 );
                 // Space subsequent commits by a full commit interval after work
@@ -757,8 +829,9 @@ mod tests {
         let index_dir = data_dir.join("nostr-index");
         std::fs::create_dir_all(&index_dir).unwrap();
 
-        let store = HashtreeStore::new(&data_dir).unwrap();
-        let event_store = NostrEventStore::new(store.store_arc());
+        let store = Arc::new(HashtreeStore::new(&data_dir).unwrap());
+        let read_cache = Arc::new(CatchupReadCache::new(store.store_arc(), 4 * 1024 * 1024));
+        let event_store = NostrEventStore::new(Arc::clone(&read_cache));
 
         let now = unix_now_secs();
         let in_graph = Keys::generate();
@@ -880,6 +953,7 @@ mod tests {
             min_confirmed_relays: 1,
             hydrate_timeout_secs: 5,
             hydrate_max_targets: 64,
+            live_prune_grace_secs: 1,
             ..Default::default()
         };
         let mut rt = ContinuousRuntime::start(&args, &[relay_url], &[], None, false)
@@ -893,9 +967,13 @@ mod tests {
         let live_state_file = index_dir.join(LIVE_SYNC_STATE_FILE);
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let seed_hash = seed_root.hash;
         let stopper = async {
+            let raw_store = store.store_arc();
             for _ in 0..200 {
-                if live_state_file.exists() {
+                if live_state_file.exists()
+                    && raw_store.get(&seed_hash).await.ok().flatten().is_none()
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -907,6 +985,7 @@ mod tests {
             rt.run_live_loop(
                 &store,
                 &event_store,
+                read_cache.as_ref(),
                 &index_dir,
                 &state_file,
                 seed_root,
@@ -920,6 +999,14 @@ mod tests {
         relay_task.abort();
 
         assert!(final_state.events_received >= 4);
+        assert!(
+            store.store_arc().get(&seed_hash).await.unwrap().is_none(),
+            "superseded seed root must be pruned after grace window"
+        );
+        event_store
+            .validate_index_root(Some(&final_root))
+            .await
+            .expect("final root valid after live pruning");
         assert!(event_store
             .get_by_id(Some(&final_root), &live_quoting.id.to_hex())
             .await
