@@ -2828,12 +2828,33 @@ fn test_git_commit_graph_creates_verified_split_chain_without_mutating_local_obj
     let _cwd = CwdGuard::set(repo.path());
 
     let peeled = RemoteHelper::peel_local_commit_tips(&[
-        tag_oid,
-        tree_oid,
+        tag_oid.clone(),
+        tree_oid.clone(),
         "0000000000000000000000000000000000000000".to_string(),
     ])
     .expect("peel commit tips");
-    assert_eq!(peeled, vec![tip1]);
+    assert_eq!(peeled, vec![tip1.clone()]);
+
+    assert!(git(
+        repo.path(),
+        &["tag", "-a", "v-nested", "-m", "nested", &tag_oid]
+    )
+    .status
+    .success());
+    let nested_tag_oid =
+        String::from_utf8_lossy(&git(repo.path(), &["rev-parse", "refs/tags/v-nested"]).stdout)
+            .trim()
+            .to_string();
+    let peeled_tags = RemoteHelper::peel_local_tag_targets(&[
+        tip1.clone(),
+        tag_oid.clone(),
+        nested_tag_oid.clone(),
+        "0000000000000000000000000000000000000000".to_string(),
+    ])
+    .expect("peel local tag targets");
+    assert_eq!(peeled_tags.get(&tag_oid), Some(&tip1));
+    assert_eq!(peeled_tags.get(&nested_tag_oid), Some(&tip1));
+    assert!(!peeled_tags.contains_key(&tip1));
     assert!(RemoteHelper::reachable_commits_at_least(&peeled, 16).unwrap());
     assert!(!RemoteHelper::reachable_commits_at_least(&peeled, 19).unwrap());
 

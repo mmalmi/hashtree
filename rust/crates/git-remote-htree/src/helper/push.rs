@@ -1220,7 +1220,33 @@ impl RemoteHelper {
         }
     }
 
+    fn populate_storage_peeled_tag_targets(&self) {
+        let Ok(refs) = self.storage.list_refs() else {
+            return;
+        };
+        let tag_oids: Vec<String> = refs
+            .into_iter()
+            .filter_map(|(name, value)| {
+                name.starts_with("refs/tags/")
+                    .then(|| value.trim().to_string())
+            })
+            .collect();
+        if tag_oids.is_empty() {
+            let _ = self.storage.set_peeled_tag_targets(HashMap::new());
+            return;
+        }
+        match Self::peel_local_tag_targets(&tag_oids) {
+            Ok(peeled) => {
+                let _ = self.storage.set_peeled_tag_targets(peeled);
+            }
+            Err(err) => {
+                debug!("Local tag peeling skipped before tree build: {}", err);
+            }
+        }
+    }
+
     pub(super) fn build_tree_with_progress(&self, label: &str) -> Result<hashtree_core::Cid> {
+        self.populate_storage_peeled_tag_targets();
         let progress = RepoTreeBuildProgress::new();
         let reporter = RepoTreeProgressReporter::start(label, progress.clone());
         let result = self.storage.build_tree_with_progress(&progress);
@@ -1235,6 +1261,7 @@ impl RemoteHelper {
         base_root: Option<&hashtree_core::Cid>,
         base_tree_sha: Option<&str>,
     ) -> Result<hashtree_core::Cid> {
+        self.populate_storage_peeled_tag_targets();
         let progress = RepoTreeBuildProgress::new();
         let reporter = RepoTreeProgressReporter::start(label, progress.clone());
         let result = self.storage.build_tree_with_base_objects_with_progress(
@@ -4084,6 +4111,73 @@ impl RemoteHelper {
         }
         self.storage.set_commit_graph_files(Some(graph_files))?;
         Ok(true)
+    }
+
+    pub(super) fn peel_local_tag_targets(candidates: &[String]) -> Result<HashMap<String, String>> {
+        let mut unique: Vec<String> = candidates
+            .iter()
+            .filter(|sha| Self::is_hex_object_id(sha))
+            .map(|sha| sha.to_ascii_lowercase())
+            .collect();
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut child = Command::new("git")
+            .args(["cat-file", "--batch-check=%(objectname) %(objecttype)"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("spawn git cat-file to peel tags")?;
+
+        {
+            let mut stdin = child
+                .stdin
+                .take()
+                .context("open git cat-file stdin for tag peeling")?;
+            for sha in &unique {
+                writeln!(stdin, "{sha}^{{}}")?;
+            }
+        }
+
+        let output = child
+            .wait_with_output()
+            .context("wait for git cat-file while peeling tags")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            bail!(
+                "git cat-file failed while peeling tags{}",
+                if stderr.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {stderr}")
+                }
+            );
+        }
+
+        let mut peeled = HashMap::new();
+        for (source, line) in unique
+            .iter()
+            .zip(String::from_utf8_lossy(&output.stdout).lines())
+        {
+            let mut parts = line.split_whitespace();
+            let Some(oid) = parts.next() else {
+                continue;
+            };
+            let Some(kind) = parts.next() else {
+                continue;
+            };
+            if matches!(kind, "commit" | "tree" | "blob") && Self::is_hex_object_id(oid) {
+                let target = oid.to_ascii_lowercase();
+                if target != *source {
+                    peeled.insert(source.clone(), target);
+                }
+            }
+        }
+        Ok(peeled)
     }
 
     pub(super) fn peel_local_commit_tips(candidates: &[String]) -> Result<Vec<String>> {

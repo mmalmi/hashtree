@@ -364,6 +364,7 @@ pub struct GitStorage {
     /// In-memory state for the current session
     objects: std::sync::RwLock<HashMap<String, Vec<u8>>>,
     refs: std::sync::RwLock<HashMap<String, String>>,
+    peeled_tag_targets: std::sync::RwLock<HashMap<String, String>>,
     pack_files: std::sync::RwLock<BTreeMap<String, Vec<u8>>>,
     packed_object_ids: std::sync::RwLock<HashSet<String>>,
     commit_graph_files: std::sync::RwLock<Option<BTreeMap<String, Vec<u8>>>>,
@@ -423,6 +424,7 @@ impl GitStorage {
             runtime,
             objects: std::sync::RwLock::new(HashMap::new()),
             refs: std::sync::RwLock::new(HashMap::new()),
+            peeled_tag_targets: std::sync::RwLock::new(HashMap::new()),
             pack_files: std::sync::RwLock::new(BTreeMap::new()),
             packed_object_ids: std::sync::RwLock::new(HashSet::new()),
             commit_graph_files: std::sync::RwLock::new(None),
@@ -694,6 +696,15 @@ impl GitStorage {
             *root = None;
         }
 
+        Ok(())
+    }
+
+    pub fn set_peeled_tag_targets(&self, targets: HashMap<String, String>) -> Result<()> {
+        let mut guard = self
+            .peeled_tag_targets
+            .write()
+            .map_err(|e| Error::StorageError(format!("lock: {}", e)))?;
+        *guard = targets;
         Ok(())
     }
 
@@ -1036,30 +1047,120 @@ impl GitStorage {
         Box::pin(self.import_object_from_base(oid, objects, base_tree, base_objects_cid))
     }
 
-    fn peel_tag_target(&self, oid: &str, objects: &HashMap<String, Vec<u8>>) -> Option<String> {
-        let (obj_type, content) = self.get_object_content(oid, objects)?;
-        if obj_type != ObjectType::Tag {
-            return Some(oid.to_string());
+    fn parse_tag_header(content: &[u8]) -> Option<(String, Option<&str>)> {
+        let text = std::str::from_utf8(content).ok()?;
+        let mut target = None;
+        let mut target_type = None;
+        for line in text.lines() {
+            if line.is_empty() {
+                break;
+            }
+            if target.is_none() {
+                if let Some(oid) = line.strip_prefix("object ").map(str::trim) {
+                    if let Some(parsed) = ObjectId::from_hex(oid) {
+                        target = Some(parsed.to_hex());
+                    }
+                }
+            } else if target_type.is_none() {
+                if let Some(kind) = line.strip_prefix("type ").map(str::trim) {
+                    target_type = Some(kind);
+                }
+            }
         }
-
-        let target = std::str::from_utf8(&content)
-            .ok()?
-            .lines()
-            .find_map(|line| line.strip_prefix("object "))
-            .map(str::trim)?
-            .to_string();
-
-        match self.get_object_content(&target, objects)?.0 {
-            ObjectType::Tag => self.peel_tag_target(&target, objects),
-            _ => Some(target),
-        }
+        Some((target?, target_type))
     }
 
-    fn build_info_refs_content(
+    async fn peel_tag_target_from_sources<S: Store>(
+        &self,
+        oid: &str,
+        objects: &HashMap<String, Vec<u8>>,
+        base_tree: Option<&HashTree<S>>,
+        base_objects_cid: Option<&Cid>,
+    ) -> Option<String> {
+        let mut current = oid.to_string();
+        for depth in 0..16 {
+            let (obj_type, content) = match self.get_object_content(&current, objects) {
+                Some(object) => object,
+                None => {
+                    let (Some(base_tree), Some(base_objects_cid)) = (base_tree, base_objects_cid)
+                    else {
+                        return if depth > 0 { Some(current) } else { None };
+                    };
+                    match self
+                        .get_object_content_from_base(&current, base_tree, base_objects_cid)
+                        .await
+                        .ok()
+                        .flatten()
+                    {
+                        Some(object) => object,
+                        None => return if depth > 0 { Some(current) } else { None },
+                    }
+                }
+            };
+            if obj_type != ObjectType::Tag {
+                return Some(current);
+            }
+            let (target, target_type) = Self::parse_tag_header(&content)?;
+            if matches!(target_type, Some("commit" | "tree" | "blob")) {
+                return Some(target);
+            }
+            current = target;
+        }
+        None
+    }
+
+    async fn load_base_info_refs_tags<S: Store>(
+        base_tree: &HashTree<S>,
+        base_root: &Cid,
+    ) -> (HashMap<String, String>, HashMap<String, String>) {
+        let mut base_refs = HashMap::new();
+        let mut base_peeled = HashMap::new();
+        let Ok(Some(info_cid)) = base_tree.resolve_path(base_root, ".git/info/refs").await else {
+            return (base_refs, base_peeled);
+        };
+        let Ok(Some(bytes)) = base_tree.get(&info_cid, None).await else {
+            return (base_refs, base_peeled);
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return (base_refs, base_peeled);
+        };
+        for line in text.lines() {
+            let Some((oid, name)) = line.split_once('\t') else {
+                continue;
+            };
+            if !name.starts_with("refs/tags/") {
+                continue;
+            }
+            let Some(parsed) = ObjectId::from_hex(oid.trim()) else {
+                continue;
+            };
+            let normalized = parsed.to_hex();
+            if let Some(tag_ref) = name.strip_suffix("^{}") {
+                base_peeled.insert(tag_ref.to_string(), normalized);
+            } else {
+                base_refs.insert(name.to_string(), normalized);
+            }
+        }
+        (base_refs, base_peeled)
+    }
+
+    async fn build_info_refs_content<S: Store>(
         &self,
         refs: &HashMap<String, String>,
         objects: &HashMap<String, Vec<u8>>,
+        peeled_tag_targets: &HashMap<String, String>,
+        base_tree: Option<&HashTree<S>>,
+        base_root: Option<&Cid>,
+        base_objects_cid: Option<&Cid>,
     ) -> String {
+        let has_tags = refs.keys().any(|name| name.starts_with("refs/tags/"));
+        let (base_tag_refs, base_tag_peeled) = match (has_tags, base_tree, base_root) {
+            (true, Some(base_tree), Some(base_root)) => {
+                Self::load_base_info_refs_tags(base_tree, base_root).await
+            }
+            _ => (HashMap::new(), HashMap::new()),
+        };
+
         let mut lines = Vec::new();
 
         for (name, value) in refs {
@@ -1071,7 +1172,24 @@ impl GitStorage {
             lines.push((name.clone(), oid.clone()));
 
             if name.starts_with("refs/tags/") {
-                if let Some(peeled) = self.peel_tag_target(&oid, objects) {
+                let peeled = peeled_tag_targets.get(&oid).cloned().or_else(|| {
+                    (base_tag_refs.get(name) == Some(&oid))
+                        .then(|| base_tag_peeled.get(name).cloned())
+                        .flatten()
+                });
+                let peeled = match peeled {
+                    Some(target) => Some(target),
+                    None => {
+                        self.peel_tag_target_from_sources(
+                            &oid,
+                            objects,
+                            base_tree,
+                            base_objects_cid,
+                        )
+                        .await
+                    }
+                };
+                if let Some(peeled) = peeled {
                     if peeled != oid {
                         lines.push((format!("{}^{{}}", name), peeled));
                     }
@@ -1091,12 +1209,25 @@ impl GitStorage {
         content
     }
 
-    async fn build_info_dir(
+    async fn build_info_dir<S: Store>(
         &self,
         refs: &HashMap<String, String>,
         objects: &HashMap<String, Vec<u8>>,
+        peeled_tag_targets: &HashMap<String, String>,
+        base_tree: Option<&HashTree<S>>,
+        base_root: Option<&Cid>,
+        base_objects_cid: Option<&Cid>,
     ) -> Result<Cid> {
-        let info_refs = self.build_info_refs_content(refs, objects);
+        let info_refs = self
+            .build_info_refs_content(
+                refs,
+                objects,
+                peeled_tag_targets,
+                base_tree,
+                base_root,
+                base_objects_cid,
+            )
+            .await;
         let (info_refs_cid, info_refs_size) = self
             .tree
             .put(info_refs.as_bytes())
@@ -1416,6 +1547,10 @@ impl GitStorage {
         // Objects seeded from the base root go into a private copy, made only
         // when the first one is needed.
         let mut seeded_objects: Option<HashMap<String, Vec<u8>>> = None;
+        let peeled_tag_targets = self
+            .peeled_tag_targets
+            .read()
+            .map_err(|e| Error::StorageError(format!("lock: {}", e)))?;
         let pack_files = self
             .pack_files
             .read()
@@ -1537,7 +1672,16 @@ impl GitStorage {
                 if let Some(progress) = progress {
                     progress.start_phase(RepoTreeBuildPhase::Info, Some(1));
                 }
-                let info_cid = self.build_info_dir(&refs, objects_clone).await?;
+                let info_cid = self
+                    .build_info_dir(
+                        &refs,
+                        objects_clone,
+                        &peeled_tag_targets,
+                        base_tree,
+                        base_root,
+                        base_objects_cid.as_ref(),
+                    )
+                    .await?;
                 if let Some(progress) = progress {
                     progress.increment_processed();
                 }
@@ -3021,6 +3165,10 @@ impl GitStorage {
             .refs
             .write()
             .map_err(|e| Error::StorageError(format!("lock: {}", e)))?;
+        let mut peeled_tag_targets = self
+            .peeled_tag_targets
+            .write()
+            .map_err(|e| Error::StorageError(format!("lock: {}", e)))?;
         let mut commit_graph = self
             .commit_graph_files
             .write()
@@ -3032,6 +3180,7 @@ impl GitStorage {
 
         objects.clear();
         refs.clear();
+        peeled_tag_targets.clear();
         *commit_graph = None;
         *root = None;
         Ok(())
@@ -3632,6 +3781,134 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(packs.is_empty(), "objects/info/packs should be empty");
+    }
+
+    #[test]
+    fn test_build_tree_info_refs_peels_tags_across_packed_commits_nested_tags_and_base_roots() {
+        let (base_storage, _base_temp) = create_test_storage();
+        let commit_oid = write_test_commit(&base_storage);
+        let packed_target = ObjectId::from_hex("1111111111111111111111111111111111111111").unwrap();
+
+        // Loose annotated tag pointing to a commit not present in loose `objects` (e.g. packed).
+        let packed_commit_tag_content = format!(
+            "object {}\ntype commit\ntag v-packed-commit\ntagger Test User <test@example.com> 0 +0000\n\nmsg\n",
+            packed_target.to_hex()
+        );
+        let packed_commit_tag_oid = base_storage
+            .write_raw_object(ObjectType::Tag, packed_commit_tag_content.as_bytes())
+            .unwrap();
+
+        // Nested annotated tag (outer -> inner -> commit).
+        let inner_tag_content = format!(
+            "object {}\ntype commit\ntag v-inner\ntagger Test User <test@example.com> 0 +0000\n\ninner\n",
+            commit_oid.to_hex()
+        );
+        let inner_tag_oid = base_storage
+            .write_raw_object(ObjectType::Tag, inner_tag_content.as_bytes())
+            .unwrap();
+        let outer_tag_content = format!(
+            "object {}\ntype tag\ntag v-outer\ntagger Test User <test@example.com> 0 +0000\n\nouter\n",
+            inner_tag_oid.to_hex()
+        );
+        let outer_tag_oid = base_storage
+            .write_raw_object(ObjectType::Tag, outer_tag_content.as_bytes())
+            .unwrap();
+
+        // Packed tag whose object isn't loose at all, resolved via pre-peeled hint.
+        let packed_only_tag_oid =
+            ObjectId::from_hex("2222222222222222222222222222222222222222").unwrap();
+
+        base_storage
+            .write_ref("refs/heads/main", &Ref::Direct(commit_oid))
+            .unwrap();
+        base_storage
+            .write_ref(
+                "refs/tags/v-packed-commit",
+                &Ref::Direct(packed_commit_tag_oid),
+            )
+            .unwrap();
+        base_storage
+            .write_ref("refs/tags/v-outer", &Ref::Direct(outer_tag_oid))
+            .unwrap();
+        base_storage
+            .write_ref("refs/tags/v-packed-tag", &Ref::Direct(packed_only_tag_oid))
+            .unwrap();
+        base_storage
+            .write_ref("HEAD", &Ref::Symbolic("refs/heads/main".to_string()))
+            .unwrap();
+        base_storage
+            .set_peeled_tag_targets(HashMap::from([(
+                packed_only_tag_oid.to_hex(),
+                commit_oid.to_hex(),
+            )]))
+            .unwrap();
+
+        let base_root_cid = base_storage.build_tree().unwrap();
+        let read_info_refs = |storage: &GitStorage, root: &Cid| -> String {
+            let cid = storage
+                .runtime
+                .block_on(storage.tree.resolve_path(root, ".git/info/refs"))
+                .unwrap()
+                .expect("info/refs exists");
+            let bytes = storage
+                .runtime
+                .block_on(storage.tree.get(&cid, None))
+                .unwrap()
+                .unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+
+        let base_info = read_info_refs(&base_storage, &base_root_cid);
+        assert!(
+            base_info.contains(&format!(
+                "{}\trefs/tags/v-packed-commit^{{}}\n",
+                packed_target.to_hex()
+            )),
+            "expected loose tag targeting packed commit to peel: {base_info}"
+        );
+        assert!(
+            base_info.contains(&format!(
+                "{}\trefs/tags/v-outer^{{}}\n",
+                commit_oid.to_hex()
+            )),
+            "expected nested tag to peel: {base_info}"
+        );
+        assert!(
+            base_info.contains(&format!(
+                "{}\trefs/tags/v-packed-tag^{{}}\n",
+                commit_oid.to_hex()
+            )),
+            "expected pre-peeled packed tag to peel: {base_info}"
+        );
+
+        // Delta build on top of base_root without re-importing any tag objects or hints:
+        // all peeled entries must survive via base `.git/info/refs` and base loose objects.
+        let (delta_storage, _delta_temp) = create_test_storage();
+        delta_storage
+            .write_ref("refs/heads/main", &Ref::Direct(commit_oid))
+            .unwrap();
+        delta_storage
+            .write_ref(
+                "refs/tags/v-packed-commit",
+                &Ref::Direct(packed_commit_tag_oid),
+            )
+            .unwrap();
+        delta_storage
+            .write_ref("refs/tags/v-outer", &Ref::Direct(outer_tag_oid))
+            .unwrap();
+        delta_storage
+            .write_ref("refs/tags/v-packed-tag", &Ref::Direct(packed_only_tag_oid))
+            .unwrap();
+        delta_storage
+            .write_ref("HEAD", &Ref::Symbolic("refs/heads/main".to_string()))
+            .unwrap();
+
+        let base_tree = HashTree::new(HashTreeConfig::new(base_storage.store().clone()));
+        let delta_root_cid = delta_storage
+            .build_tree_with_base_objects(Some(&base_tree), Some(&base_root_cid), None)
+            .unwrap();
+        let delta_info = read_info_refs(&delta_storage, &delta_root_cid);
+        assert_eq!(delta_info, base_info);
     }
 
     #[test]
