@@ -42,6 +42,7 @@ export declare class AuthorBlossomServerTracker {
     isOwnDiscoveryEnabled(): boolean;
     allowsLoopbackHttp(): boolean;
     setOwnPubkey(pubkeyHex: string | null): AuthorBlossomUpdateResult;
+    setDiscoverOwnServers(enabled: boolean): AuthorBlossomUpdateResult;
     setAuthorTrustFilter(isAuthorTrusted?: (pubkeyHex: string) => boolean): AuthorBlossomUpdateResult;
     refresh(): AuthorBlossomUpdateResult;
     setConfiguredServers(servers: readonly BlossomServerConfig[]): AuthorBlossomUpdateResult;
@@ -50,6 +51,7 @@ export declare class AuthorBlossomServerTracker {
     handleEvent(event: SignedEvent): AuthorBlossomUpdateResult;
     getCachedServers(pubkeyHex: string): string[];
     getOwnServers(): string[];
+    getCachedOwnServers(): string[];
     getEffectiveServers(): BlossomServerConfig[];
     reset(): void;
     private unchanged;

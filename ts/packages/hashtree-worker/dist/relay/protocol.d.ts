@@ -198,6 +198,7 @@ export type WorkerRequest = {
     type: 'setBlossomServers';
     id: string;
     servers: BlossomServerConfig[];
+    discoverOwnServers?: boolean;
 } | {
     type: 'setStorageMaxBytes';
     id: string;
@@ -421,6 +422,9 @@ export type WorkerResponse = {
 } | {
     type: 'blossomBandwidth';
     stats: BlossomBandwidthStats;
+} | {
+    type: 'ownBlossomServers';
+    servers: string[];
 } | {
     type: 'blossomReadError';
     server: string;

@@ -191,4 +191,34 @@ describe('AuthorBlossomServerTracker', () => {
       { url: 'https://untrusted.example.com', read: true, write: false },
     ]);
   });
+
+  it('toggles own BUD-03 discovery live via setDiscoverOwnServers while retaining cached list for UI display', () => {
+    const tracker = new AuthorBlossomServerTracker();
+    tracker.configure({
+      enabled: true,
+      discoverOwnServers: true,
+      ownPubkey: AUTHOR_A,
+      configuredServers: [{ url: 'https://upload.iris.to', read: false, write: true }],
+    });
+    tracker.handleEvent(makeBlossomEvent(AUTHOR_A, [['server', 'https://my-blossom.example.com']], { created_at: 100 }));
+    expect(tracker.getEffectiveServers()).toEqual([
+      { url: 'https://upload.iris.to', read: false, write: true },
+      { url: 'https://my-blossom.example.com', read: true, write: true },
+    ]);
+
+    const disabled = tracker.setDiscoverOwnServers(false);
+    expect(disabled.changed).toBe(true);
+    expect(disabled.effectiveServers).toEqual([
+      { url: 'https://upload.iris.to', read: false, write: true },
+    ]);
+    expect(tracker.getOwnServers()).toEqual([]);
+    expect(tracker.getCachedOwnServers()).toEqual(['https://my-blossom.example.com']);
+
+    const reenabled = tracker.setDiscoverOwnServers(true);
+    expect(reenabled.changed).toBe(true);
+    expect(reenabled.effectiveServers).toEqual([
+      { url: 'https://upload.iris.to', read: false, write: true },
+      { url: 'https://my-blossom.example.com', read: true, write: true },
+    ]);
+  });
 });

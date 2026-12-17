@@ -123,7 +123,7 @@ export type WorkerRequest =
   | { type: 'getStorageStats'; id: string }
 
   // Blossom configuration
-  | { type: 'setBlossomServers'; id: string; servers: BlossomServerConfig[] }
+  | { type: 'setBlossomServers'; id: string; servers: BlossomServerConfig[]; discoverOwnServers?: boolean }
 
   // Storage configuration
   | { type: 'setStorageMaxBytes'; id: string; maxBytes: number }
@@ -244,6 +244,7 @@ export type WorkerResponse =
 
   // Blossom notifications
   | { type: 'blossomBandwidth'; stats: BlossomBandwidthStats }
+  | { type: 'ownBlossomServers'; servers: string[] }
   | { type: 'blossomReadError'; server: string; error: string }
   | { type: 'blossomUploadError'; hash: string; error: string }
   | { type: 'blossomUploadProgress'; progress: BlossomUploadProgress }

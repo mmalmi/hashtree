@@ -86,6 +86,12 @@ export class AuthorBlossomServerTracker {
     return this.computeUpdate();
   }
 
+  setDiscoverOwnServers(enabled: boolean): AuthorBlossomUpdateResult {
+    if (this.discoverOwnServers === enabled) return this.unchanged();
+    this.discoverOwnServers = enabled;
+    return this.computeUpdate();
+  }
+
   setAuthorTrustFilter(isAuthorTrusted?: (pubkeyHex: string) => boolean): AuthorBlossomUpdateResult {
     this.isAuthorTrusted = isAuthorTrusted ?? null;
     return this.computeUpdate();
@@ -167,6 +173,11 @@ export class AuthorBlossomServerTracker {
 
   getOwnServers(): string[] {
     if (!this.discoverOwnServers || !this.ownPubkey) return [];
+    return this.getCachedServers(this.ownPubkey);
+  }
+
+  getCachedOwnServers(): string[] {
+    if (!this.ownPubkey) return [];
     return this.getCachedServers(this.ownPubkey);
   }
 

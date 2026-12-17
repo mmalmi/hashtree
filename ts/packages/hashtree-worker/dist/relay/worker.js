@@ -71,7 +71,16 @@ const treeRootSubscriptionRefs = new Map();
 const authorBlossomTracker = new AuthorBlossomServerTracker();
 const OWN_BLOSSOM_SUB_ID = 'own-blossom-servers';
 let ownBlossomSubscribedPubkey = null;
+let lastEmittedOwnBlossomServersHash = '';
 const blossomUploadListeners = new Set();
+function emitOwnBlossomServers(force = false) {
+    const servers = authorBlossomTracker.getCachedOwnServers();
+    const hash = JSON.stringify(servers);
+    if (!force && hash === lastEmittedOwnBlossomServersHash)
+        return;
+    lastEmittedOwnBlossomServersHash = hash;
+    respond({ type: 'ownBlossomServers', servers });
+}
 function syncOwnBlossomSubscription(pubkey) {
     const normalized = pubkey ? pubkey.trim().toLowerCase() || null : null;
     const shouldSubscribe = authorBlossomTracker.isOwnDiscoveryEnabled() && normalized !== null;
@@ -805,9 +814,17 @@ self.onmessage = async (e) => {
             case 'setBlossomServers': {
                 if (_config) {
                     _config.blossomServers = msg.servers;
+                    if (msg.discoverOwnServers !== undefined) {
+                        _config.discoverOwnBlossomServers = msg.discoverOwnServers;
+                    }
+                }
+                if (msg.discoverOwnServers !== undefined) {
+                    authorBlossomTracker.setDiscoverOwnServers(msg.discoverOwnServers);
+                    syncOwnBlossomSubscription(_config?.pubkey ?? null);
                 }
                 const { effectiveServers } = authorBlossomTracker.setConfiguredServers(msg.servers ?? []);
                 applyEffectiveBlossomServers(effectiveServers, 'updated');
+                emitOwnBlossomServers();
                 respond({ type: 'void', id: msg.id });
                 break;
             }
@@ -1004,6 +1021,7 @@ async function handleInit(id, cfg, hasP2PProvider, peerListSupported = true, agg
                 if (update.changed) {
                     applyEffectiveBlossomServers(update.effectiveServers, 'updated with author BUD-03 servers');
                 }
+                emitOwnBlossomServers();
             }
             // Route to SocialGraph handler (all socialgraph-* subscriptions)
             if (subId.startsWith('socialgraph-') && (event.kind === KIND_CONTACTS || event.kind === 10000)) {
@@ -1039,6 +1057,7 @@ async function handleInit(id, cfg, hasP2PProvider, peerListSupported = true, agg
         console.log('[Worker] FIPS mesh provider bridge ready');
         // Subscribe to the signed-in user's own BUD-03 kind 10063 Blossom server list
         syncOwnBlossomSubscription(cfg.pubkey);
+        emitOwnBlossomServers(true);
         // Initialize SocialGraph with user's pubkey as root
         socialGraph = new SocialGraph(cfg.pubkey);
         console.log('[Worker] SocialGraph initialized with root:', cfg.pubkey.slice(0, 16) + '...');
@@ -1109,6 +1128,7 @@ async function handleSetIdentity(id, pubkey, nsec) {
     // Reinitialize Blossom with new signer, own kind 10063 subscription, and progress callback
     authorBlossomTracker.setOwnPubkey(pubkey);
     syncOwnBlossomSubscription(pubkey);
+    emitOwnBlossomServers(true);
     const effectiveServers = authorBlossomTracker.getEffectiveServers();
     if (effectiveServers.length > 0) {
         blossomStore = createTrackedBlossomStore(effectiveServers);
@@ -1228,6 +1248,7 @@ async function handleClose(id) {
     blossomStore = null;
     treeRootSubscriptionRefs.clear();
     ownBlossomSubscribedPubkey = null;
+    lastEmittedOwnBlossomServersHash = '';
     blossomUploadListeners.clear();
     authorBlossomTracker.reset();
     p2pPeerRoutes.setEnabled(false);

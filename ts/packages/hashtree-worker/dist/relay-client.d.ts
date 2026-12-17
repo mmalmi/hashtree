@@ -26,6 +26,7 @@ export declare class RelayWorkerClient {
     private defaultNostrSourceId;
     private treeRootListeners;
     private blossomBandwidthListeners;
+    private ownBlossomServersListeners;
     constructor(workerFactory: WorkerFactory, config: RelayWorkerClientConfig);
     init(): Promise<void>;
     private spawnWorker;
@@ -58,7 +59,9 @@ export declare class RelayWorkerClient {
     setNamedNostrSource(sourceId: string, source: RuntimeSource | null): Promise<void>;
     setP2PProvider(provider: WorkerP2PProvider | null): void;
     private notifyP2PProviderState;
-    setBlossomServers(servers: BlossomServerConfig[]): Promise<void>;
+    setBlossomServers(servers: BlossomServerConfig[], options?: {
+        discoverOwnServers?: boolean;
+    }): Promise<void>;
     setStorageMaxBytes(maxBytes: number): Promise<void>;
     /** Relay changes revoke fixed HTTP bootstrap unless explicitly allowed again. */
     setRelays(relays: string[], policy?: {
@@ -68,6 +71,7 @@ export declare class RelayWorkerClient {
     unsubscribeTreeRoots(pubkey: string): Promise<void>;
     onTreeRootUpdate(listener: (update: TreeRootUpdate) => void): () => void;
     onBlossomBandwidth(listener: (stats: BlossomBandwidthStats) => void): () => void;
+    onOwnBlossomServers(listener: (servers: string[]) => void): () => void;
     close(): Promise<void>;
 }
 //# sourceMappingURL=relay-client.d.ts.map

@@ -82,6 +82,7 @@ export class RelayWorkerClient {
   private defaultNostrSourceId: string | null = null;
   private treeRootListeners = new Set<(update: TreeRootUpdate) => void>();
   private blossomBandwidthListeners = new Set<(stats: BlossomBandwidthStats) => void>();
+  private ownBlossomServersListeners = new Set<(servers: string[]) => void>();
 
   constructor(workerFactory: WorkerFactory, config: RelayWorkerClientConfig) {
     this.workerFactory = workerFactory;
@@ -179,6 +180,13 @@ export class RelayWorkerClient {
       if (message.type === 'blossomBandwidth') {
         for (const listener of this.blossomBandwidthListeners) {
           listener(message.stats);
+        }
+        return;
+      }
+
+      if (message.type === 'ownBlossomServers') {
+        for (const listener of this.ownBlossomServersListeners) {
+          listener(message.servers);
         }
         return;
       }
@@ -608,8 +616,15 @@ export class RelayWorkerClient {
     } satisfies RelayWorkerRequest);
   }
 
-  async setBlossomServers(servers: BlossomServerConfig[]): Promise<void> {
-    const res = await this.request({ type: 'setBlossomServers', servers });
+  async setBlossomServers(
+    servers: BlossomServerConfig[],
+    options?: { discoverOwnServers?: boolean },
+  ): Promise<void> {
+    const res = await this.request({
+      type: 'setBlossomServers',
+      servers,
+      ...(options?.discoverOwnServers !== undefined ? { discoverOwnServers: options.discoverOwnServers } : {}),
+    });
     if (res.type !== 'void') {
       throw new Error('Unexpected setBlossomServers response');
     }
@@ -675,6 +690,13 @@ export class RelayWorkerClient {
     };
   }
 
+  onOwnBlossomServers(listener: (servers: string[]) => void): () => void {
+    this.ownBlossomServersListeners.add(listener);
+    return () => {
+      this.ownBlossomServersListeners.delete(listener);
+    };
+  }
+
   async close(): Promise<void> {
     for (const [id, rev] of this.sourceRevisions) this.sourceRevisions.set(id, rev + 1);
     for (const bridge of this.sourceBridges.values()) bridge.close();
@@ -691,6 +713,7 @@ export class RelayWorkerClient {
     }
 
     this.blossomBandwidthListeners.clear();
+    this.ownBlossomServersListeners.clear();
     this.treeRootListeners.clear();
     this.cancelAllP2PFetches(new Error('Worker closed'));
     this.p2pProvider = null;

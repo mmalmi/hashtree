@@ -97,7 +97,16 @@ const treeRootSubscriptionRefs = new Map<string, number>();
 const authorBlossomTracker = new AuthorBlossomServerTracker();
 const OWN_BLOSSOM_SUB_ID = 'own-blossom-servers';
 let ownBlossomSubscribedPubkey: string | null = null;
+let lastEmittedOwnBlossomServersHash = '';
 const blossomUploadListeners = new Set<(serverUrl: string, status: 'uploaded' | 'skipped' | 'failed') => void>();
+
+function emitOwnBlossomServers(force = false): void {
+  const servers = authorBlossomTracker.getCachedOwnServers();
+  const hash = JSON.stringify(servers);
+  if (!force && hash === lastEmittedOwnBlossomServersHash) return;
+  lastEmittedOwnBlossomServersHash = hash;
+  respond({ type: 'ownBlossomServers', servers });
+}
 
 function syncOwnBlossomSubscription(pubkey: string | null): void {
   const normalized = pubkey ? pubkey.trim().toLowerCase() || null : null;
@@ -848,9 +857,17 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
       case 'setBlossomServers': {
         if (_config) {
           _config.blossomServers = msg.servers;
+          if (msg.discoverOwnServers !== undefined) {
+            _config.discoverOwnBlossomServers = msg.discoverOwnServers;
+          }
+        }
+        if (msg.discoverOwnServers !== undefined) {
+          authorBlossomTracker.setDiscoverOwnServers(msg.discoverOwnServers);
+          syncOwnBlossomSubscription(_config?.pubkey ?? null);
         }
         const { effectiveServers } = authorBlossomTracker.setConfiguredServers(msg.servers ?? []);
         applyEffectiveBlossomServers(effectiveServers, 'updated');
+        emitOwnBlossomServers();
         respond({ type: 'void', id: msg.id });
         break;
       }
@@ -1070,6 +1087,7 @@ async function handleInit(id: string, cfg: WorkerConfig, hasP2PProvider: boolean
         if (update.changed) {
           applyEffectiveBlossomServers(update.effectiveServers, 'updated with author BUD-03 servers');
         }
+        emitOwnBlossomServers();
       }
 
       // Route to SocialGraph handler (all socialgraph-* subscriptions)
@@ -1109,6 +1127,7 @@ async function handleInit(id: string, cfg: WorkerConfig, hasP2PProvider: boolean
 
     // Subscribe to the signed-in user's own BUD-03 kind 10063 Blossom server list
     syncOwnBlossomSubscription(cfg.pubkey);
+    emitOwnBlossomServers(true);
 
     // Initialize SocialGraph with user's pubkey as root
     socialGraph = new SocialGraph(cfg.pubkey);
@@ -1180,6 +1199,7 @@ async function handleSetIdentity(id: string, pubkey: string, nsec?: string) {
   // Reinitialize Blossom with new signer, own kind 10063 subscription, and progress callback
   authorBlossomTracker.setOwnPubkey(pubkey);
   syncOwnBlossomSubscription(pubkey);
+  emitOwnBlossomServers(true);
   const effectiveServers = authorBlossomTracker.getEffectiveServers();
   if (effectiveServers.length > 0) {
     blossomStore = createTrackedBlossomStore(effectiveServers);
@@ -1302,6 +1322,7 @@ async function handleClose(id: string) {
   blossomStore = null;
   treeRootSubscriptionRefs.clear();
   ownBlossomSubscribedPubkey = null;
+  lastEmittedOwnBlossomServersHash = '';
   blossomUploadListeners.clear();
   authorBlossomTracker.reset();
   p2pPeerRoutes.setEnabled(false);

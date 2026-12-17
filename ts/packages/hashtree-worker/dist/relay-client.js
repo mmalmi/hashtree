@@ -19,6 +19,7 @@ export class RelayWorkerClient {
     defaultNostrSourceId = null;
     treeRootListeners = new Set();
     blossomBandwidthListeners = new Set();
+    ownBlossomServersListeners = new Set();
     constructor(workerFactory, config) {
         this.workerFactory = workerFactory;
         this.config = config;
@@ -108,6 +109,12 @@ export class RelayWorkerClient {
             if (message.type === 'blossomBandwidth') {
                 for (const listener of this.blossomBandwidthListeners) {
                     listener(message.stats);
+                }
+                return;
+            }
+            if (message.type === 'ownBlossomServers') {
+                for (const listener of this.ownBlossomServersListeners) {
+                    listener(message.servers);
                 }
                 return;
             }
@@ -511,8 +518,12 @@ export class RelayWorkerClient {
             aggregateRouting,
         });
     }
-    async setBlossomServers(servers) {
-        const res = await this.request({ type: 'setBlossomServers', servers });
+    async setBlossomServers(servers, options) {
+        const res = await this.request({
+            type: 'setBlossomServers',
+            servers,
+            ...(options?.discoverOwnServers !== undefined ? { discoverOwnServers: options.discoverOwnServers } : {}),
+        });
         if (res.type !== 'void') {
             throw new Error('Unexpected setBlossomServers response');
         }
@@ -571,6 +582,12 @@ export class RelayWorkerClient {
             this.blossomBandwidthListeners.delete(listener);
         };
     }
+    onOwnBlossomServers(listener) {
+        this.ownBlossomServersListeners.add(listener);
+        return () => {
+            this.ownBlossomServersListeners.delete(listener);
+        };
+    }
     async close() {
         for (const [id, rev] of this.sourceRevisions)
             this.sourceRevisions.set(id, rev + 1);
@@ -589,6 +606,7 @@ export class RelayWorkerClient {
             // Ignore close errors and always terminate locally.
         }
         this.blossomBandwidthListeners.clear();
+        this.ownBlossomServersListeners.clear();
         this.treeRootListeners.clear();
         this.cancelAllP2PFetches(new Error('Worker closed'));
         this.p2pProvider = null;
