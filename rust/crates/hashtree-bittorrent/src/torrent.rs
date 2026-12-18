@@ -46,7 +46,25 @@ impl Metadata {
         })
     }
     /// Hash a snapshot without opening network sockets or writing a second copy.
-    pub async fn create(snapshot: Snapshot, format: Format, piece_length: usize) -> Result<Self> {
+    pub async fn create(
+        mut snapshot: Snapshot,
+        format: Format,
+        piece_length: impl Into<Option<usize>>,
+    ) -> Result<Self> {
+        let piece_length = piece_length.into();
+        if matches!(format, Format::Hybrid) && piece_length.is_none() {
+            let packed =
+                crate::create_torrent_from_snapshot(&snapshot, crate::PureFormat::Hybrid, None)
+                    .await?;
+            let raw = RawMetadata::parse(packed.torrent_bytes()?)?;
+            // libtorrent reads real files by their full path, even a lone file
+            // inside a multi-file torrent. Keep the underlying source index.
+            if snapshot.files().len() == 1 && !snapshot.files()[0].path.contains('/') {
+                snapshot.set_single_path(&packed.files[0].path);
+            }
+            return Self::from_raw(raw, Some(snapshot));
+        }
+        let piece_length = piece_length.unwrap_or(262144);
         if !(16 * 1024..=MAX_READ_BYTES).contains(&piece_length) || !piece_length.is_power_of_two()
         {
             return Err(Error::Invalid(

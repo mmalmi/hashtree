@@ -95,9 +95,14 @@ async fn snapshot() -> Snapshot {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ordinary_clients_download_hashtree_snapshots_in_all_formats() {
-    for format in [Format::V1, Format::V2, Format::Hybrid] {
+    for (format, size) in [
+        (Format::V1, Some(32768)),
+        (Format::V2, Some(32768)),
+        (Format::Hybrid, Some(32768)),
+        (Format::Hybrid, None),
+    ] {
         let dir = tempfile::tempdir().unwrap();
-        let meta = Metadata::create(snapshot().await, format, 32768)
+        let meta = Metadata::create(snapshot().await, format, size)
             .await
             .unwrap();
         let file = dir.path().join("snapshot.torrent");

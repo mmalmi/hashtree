@@ -62,7 +62,9 @@ htree torrent seed <nhash> --name collection --listen 0.0.0.0:6881
 
 Encrypted roots or descendants require `--allow-plaintext`. This publishes their decrypted file bytes to torrent peers. The adapter never places hashtree decryption keys or read capabilities in the torrent metadata or magnet. Without the flag, a public parent cannot silently expose an encrypted child. A keyless ciphertext blob can instead be exported as an opaque file.
 
-Hybrid torrents are the default. Choose `--format v1` or `--format v2` explicitly if needed. `--piece-size` defaults to 256 KiB. Creation reads and verifies the content once to compute torrent hashes; it does not write a second complete copy to disk. Names, file sizes and content determine the torrent; local filesystem paths, timestamps, identities and keys are not added.
+Hybrid export and seeding use [Packing Standard v1.1](https://github.com/pirateface/pirateface_cli/blob/main/docs/PACKING_SPEC.md) by default. To reproduce an Iris Torrents release, use the same folder name, relative paths and file bytes. For a pinned repository, pass `--name org/repo@<commit>` with a 40-digit commit ID or its first 12 hex digits. The root becomes `org--repo@<first-12>`. This names the snapshot without fetching or verifying a remote revision.
+
+Every hybrid uses a folder layout, even with one file. Local snapshots include all files except reserved top-level `.pad` entries. The builder sorts UTF-8 path components, chooses a piece size from 256 KiB to 256 MiB using the unpadded size, and numbers padding entries in multi-file sets. Check the selected files before sharing. Explicit `--piece-size` uses the previous layout for rebuilding existing torrents. The separate `--format v1` and `--format v2` modes retain the 256 KiB default.
 
 `seed` pins and indexes the selected snapshot before opening its session. Existing pins and tree metadata are preserved. Stopping a seed does not unpin content. Each new immutable snapshot produces its own torrent. A snapshot consisting entirely of empty files is not a valid export; empty files inside nonempty torrents are supported.
 

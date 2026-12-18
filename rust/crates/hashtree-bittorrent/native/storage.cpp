@@ -164,14 +164,22 @@ public:
             lt::sha1_hash hash;
             lt::storage_error error;
             try {
-                auto bytes = st->read({p, 0, st->files.piece_size(p)});
-                if (flags & lt::disk_interface::v1_hash) hash = lt::hasher(bytes).final();
-                int const size = st->files.piece_size2(p);
-                for (int i = 0; i < st->files.blocks_in_piece2(p) && i < v2.size(); ++i) {
-                    int const begin = i * lt::default_block_size;
-                    v2[i] = lt::hasher256(lt::span<char const>{bytes.data() + begin,
-                        std::min(lt::default_block_size, size - begin)}).final();
+                // Standard hybrid pieces can exceed the snapshot read limit.
+                // Keep each request block-aligned and hash the v1 stream incrementally.
+                lt::hasher sha1;
+                int const size = st->files.piece_size(p);
+                int const v2_size = st->files.piece_size2(p);
+                for (int offset = 0; offset < size; offset += max_piece) {
+                    auto bytes = st->read({p, offset, std::min(max_piece, size - offset)});
+                    if (flags & lt::disk_interface::v1_hash) sha1.update(bytes);
+                    for (int pos = 0; pos < int(bytes.size()) && offset + pos < v2_size; pos += lt::default_block_size) {
+                        int const i = (offset + pos) / lt::default_block_size;
+                        if (i >= v2.size()) break;
+                        v2[i] = lt::hasher256(lt::span<char const>{bytes.data() + pos,
+                            std::min(lt::default_block_size, v2_size - offset - pos)}).final();
+                    }
                 }
+                if (flags & lt::disk_interface::v1_hash) hash = sha1.final();
             } catch (...) { error = io_error(); }
             boost::asio::post(io, [done, p, hash, error] { done(p, hash, error); });
         });

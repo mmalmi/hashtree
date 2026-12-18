@@ -505,9 +505,14 @@ pub fn parse_info_dict(
         .and_then(BencodeValue::as_u64)
         .ok_or_else(|| Error::Invalid("torrent info missing piece length".into()))?
         as usize;
-    if !(MERKLE_BLOCK_SIZE..=MAX_READ_BYTES).contains(&piece_length) {
+    let max_piece = if has_v2 {
+        MAX_PACKED_PIECE
+    } else {
+        MAX_READ_BYTES
+    };
+    if !(MERKLE_BLOCK_SIZE..=max_piece).contains(&piece_length) {
         return Err(Error::Invalid(format!(
-            "piece length {piece_length} outside 16 KiB..=16 MiB"
+            "piece length {piece_length} outside 16 KiB..={max_piece} bytes"
         )));
     }
     if has_v2 && !piece_length.is_power_of_two() {
@@ -924,51 +929,102 @@ fn insert_v2_file_tree_entry(
     }
 }
 
-/// Create canonical v1, v2, or hybrid `.torrent` metadata from a local Hashtree `Snapshot`
-/// in pure Rust (zero `libtorrent` dependency).
+/// Model Packing Standard v1.1 uses the same layout for any local folder.
+/// A pinned repository is explicit. Never infer a revision from file contents.
+pub fn packing_name(input: &str) -> String {
+    let Some((repo, commit)) = input.rsplit_once('@') else {
+        return input.to_owned();
+    };
+    if !matches!(commit.len(), 12 | 40)
+        || !commit.bytes().all(|c| c.is_ascii_hexdigit())
+        || repo.split('/').count() > 2
+        || !repo.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && !part.ends_with('.')
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        })
+    {
+        return input.to_owned();
+    }
+    format!(
+        "{}@{}",
+        repo.replace('/', "--"),
+        commit[..12].to_ascii_lowercase()
+    )
+}
+
+const MAX_PACKED_PIECE: usize = 1 << 28;
+
+fn packing_piece_length(total: u64) -> usize {
+    let mut size = 1u64 << 18;
+    while size < 1 << 26 && total > 2000 * size {
+        size *= 2;
+    }
+    while size < MAX_PACKED_PIECE as u64 && total > 57_000 * size {
+        size *= 2;
+    }
+    size as usize
+}
+
+/// Create v1, v2 or hybrid metadata. Pass None for standard hybrid packing.
+/// Explicit piece sizes preserve the previous layout for rebuilding existing swarms.
 pub async fn create_torrent_from_snapshot(
     snapshot: &Snapshot,
     format: PureFormat,
-    piece_length: usize,
+    piece_length: impl Into<Option<usize>>,
 ) -> Result<PureMetadata> {
-    if !(MERKLE_BLOCK_SIZE..=MAX_READ_BYTES).contains(&piece_length)
-        || !piece_length.is_power_of_two()
+    let piece_length = piece_length.into();
+    let packed = format == PureFormat::Hybrid && piece_length.is_none();
+    let mut files: Vec<_> = snapshot.files().iter().collect();
+    let loose = files.len() == 1 && !files[0].path.contains('/');
+    if packed {
+        files.retain(|file| file.path.split('/').nth(1) != Some(".pad"));
+        files.sort_by(|a, b| a.path.split('/').cmp(b.path.split('/')));
+    }
+    let total = files
+        .iter()
+        .try_fold(0u64, |sum, f| sum.checked_add(f.size))
+        .ok_or_else(|| Error::Invalid("torrent total size overflow".into()))?;
+    if total == 0 {
+        return Err(Error::Invalid(
+            "cannot export an empty snapshot or one containing only empty files".into(),
+        ));
+    }
+    let piece_length = piece_length.unwrap_or_else(|| {
+        if packed {
+            packing_piece_length(total)
+        } else {
+            262144
+        }
+    });
+    if !packed
+        && (!(MERKLE_BLOCK_SIZE..=MAX_READ_BYTES).contains(&piece_length)
+            || !piece_length.is_power_of_two())
     {
         return Err(Error::Invalid(
             "piece size must be a power of two between 16 KiB and 16 MiB".into(),
         ));
     }
-    let files = snapshot.files();
-    if files.is_empty() || files.iter().all(|f| f.size == 0) {
-        return Err(Error::Invalid(
-            "cannot export an empty snapshot or one containing only empty files".into(),
-        ));
-    }
-
-    let is_single = files.len() == 1 && !files[0].path.contains('/');
-    let root_name = if is_single {
-        files[0].path.clone()
-    } else {
-        files[0]
-            .path
-            .split('/')
-            .next()
-            .unwrap_or("torrent")
-            .to_string()
-    };
+    let is_single = loose && !packed;
+    let root_name = files[0].path.split('/').next().unwrap().to_string();
 
     let want_v1 = matches!(format, PureFormat::V1 | PureFormat::Hybrid);
     let want_v2 = matches!(format, PureFormat::V2 | PureFormat::Hybrid);
     let align_files_to_piece = matches!(format, PureFormat::Hybrid);
 
     let mut v1_pieces = Vec::new();
-    let mut v1_buf = Vec::with_capacity(piece_length);
+    let mut sha1 = Sha1::new();
+    let mut filled = 0usize;
+    let mut pad_index = 0;
     let mut v1_file_dicts = Vec::new();
     let mut v2_file_tree: BTreeMap<Vec<u8>, BencodeValue> = BTreeMap::new();
     let mut piece_layers: BTreeMap<Vec<u8>, BencodeValue> = BTreeMap::new();
 
     for (idx, f) in files.iter().enumerate() {
-        let rel_path = if is_single {
+        let rel_path = if loose {
             f.path.as_str()
         } else {
             f.path
@@ -981,7 +1037,7 @@ pub async fn create_torrent_from_snapshot(
         let mut v2_blocks = Vec::new();
         let mut pos = 0u64;
         while pos < f.size {
-            let chunk_len = ((f.size - pos).min(piece_length as u64)) as usize;
+            let chunk_len = ((f.size - pos).min(piece_length.min(1024 * 1024) as u64)) as usize;
             let bytes = snapshot.source.read(f.index, pos, chunk_len).await?;
             if bytes.len() != chunk_len {
                 return Err(Error::Content);
@@ -995,15 +1051,15 @@ pub async fn create_torrent_from_snapshot(
                 }
             }
             if want_v1 {
-                let mut off = 0;
-                while off < bytes.len() {
-                    let need = piece_length - v1_buf.len();
-                    let take = need.min(bytes.len() - off);
-                    v1_buf.extend_from_slice(&bytes[off..off + take]);
-                    off += take;
-                    if v1_buf.len() == piece_length {
-                        v1_pieces.extend_from_slice(&Sha1::digest(&v1_buf));
-                        v1_buf.clear();
+                let mut rest = bytes.as_slice();
+                while !rest.is_empty() {
+                    let take = (piece_length - filled).min(rest.len());
+                    sha1.update(&rest[..take]);
+                    rest = &rest[take..];
+                    filled += take;
+                    if filled == piece_length {
+                        v1_pieces.extend_from_slice(&sha1.finalize_reset());
+                        filled = 0;
                     }
                 }
             }
@@ -1036,13 +1092,28 @@ pub async fn create_torrent_from_snapshot(
             );
             v1_file_dicts.push(BencodeValue::Dict(fd));
 
-            // Hybrid multi-file torrents require BEP 47 padding after non-final files not ending on piece boundary.
-            if align_files_to_piece && !v1_buf.is_empty() && idx + 1 < files.len() {
-                let pad_len = piece_length - v1_buf.len();
-                v1_buf.resize(piece_length, 0);
-                v1_pieces.extend_from_slice(&Sha1::digest(&v1_buf));
-                v1_buf.clear();
-
+            // Standard packing pads every unaligned file (including the last)
+            // in a multi-file set. Only pads get a consecutive number.
+            if align_files_to_piece
+                && filled > 0
+                && (idx + 1 < files.len() || (packed && files.len() > 1))
+            {
+                let pad_len = piece_length - filled;
+                let mut remaining = pad_len;
+                const ZEROES: [u8; MERKLE_BLOCK_SIZE] = [0; MERKLE_BLOCK_SIZE];
+                while remaining > 0 {
+                    let take = remaining.min(ZEROES.len());
+                    sha1.update(&ZEROES[..take]);
+                    remaining -= take;
+                }
+                v1_pieces.extend_from_slice(&sha1.finalize_reset());
+                filled = 0;
+                pad_index += 1;
+                let pad_name = if packed {
+                    format!("{pad_index}-{pad_len}")
+                } else {
+                    pad_len.to_string()
+                };
                 let mut pad_fd = BTreeMap::new();
                 pad_fd.insert(b"attr".to_vec(), BencodeValue::Bytes(b"p".to_vec()));
                 pad_fd.insert(b"length".to_vec(), BencodeValue::Int(pad_len as i64));
@@ -1050,7 +1121,7 @@ pub async fn create_torrent_from_snapshot(
                     b"path".to_vec(),
                     BencodeValue::List(vec![
                         BencodeValue::Bytes(b".pad".to_vec()),
-                        BencodeValue::Bytes(pad_len.to_string().into_bytes()),
+                        BencodeValue::Bytes(pad_name.into_bytes()),
                     ]),
                 );
                 v1_file_dicts.push(BencodeValue::Dict(pad_fd));
@@ -1058,9 +1129,8 @@ pub async fn create_torrent_from_snapshot(
         }
     }
 
-    if want_v1 && !v1_buf.is_empty() {
-        v1_pieces.extend_from_slice(&Sha1::digest(&v1_buf));
-        v1_buf.clear();
+    if want_v1 && filled > 0 {
+        v1_pieces.extend_from_slice(&sha1.finalize());
     }
 
     let mut info = BTreeMap::new();
@@ -1099,6 +1169,97 @@ mod tests {
     use super::*;
     use hashtree_core::{HashTree, HashTreeConfig, MemoryStore};
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn standard_packing_matches_pirateface_and_preserves_source_paths() {
+        use hashtree_core::{DirEntry, LinkType};
+        let store = Arc::new(MemoryStore::new());
+        let tree = HashTree::new(HashTreeConfig::new(store.clone()).public());
+        let (x, _) = tree.put_file(&vec![b'x'; 16385]).await.unwrap();
+        let (hello, _) = tree.put_file(b"hello").await.unwrap();
+        let a = tree
+            .put_directory(vec![DirEntry::from_cid("b", &x).with_size(16385)])
+            .await
+            .unwrap();
+        let root = tree
+            .put_directory(vec![
+                DirEntry::from_cid("a.txt", &hello).with_size(5),
+                DirEntry::from_cid("a", &a)
+                    .with_size(16385)
+                    .with_link_type(LinkType::Dir),
+            ])
+            .await
+            .unwrap();
+        let name =
+            packing_name("unsloth/Qwen4-35B-A3B-GGUF@3EF64303ABD0e81681d257437fc35d1ab0d49519");
+        assert_eq!(name, "unsloth--Qwen4-35B-A3B-GGUF@3ef64303abd0");
+        let snap = Snapshot::new(store.clone(), root, &name, false)
+            .await
+            .unwrap();
+        let meta = create_torrent_from_snapshot(&snap, PureFormat::Hybrid, None)
+            .await
+            .unwrap();
+        assert_eq!(meta.raw_info_bytes.len(), 477);
+        assert_eq!(
+            hex::encode(meta.info_hash_v1.unwrap()),
+            "74315edc8eadb7c1473b4d10134190175f932a36"
+        );
+        assert_eq!(
+            hex::encode(meta.info_hash_v2.unwrap()),
+            "d0ec013e7d72f63c5e181f81e1d0defffdb2a0343fb1d72621c678af412d0815"
+        );
+        crate::store_v2_torrent_from_snapshot(store.as_ref(), &snap, &meta)
+            .await
+            .unwrap();
+        #[cfg(feature = "libtorrent")]
+        {
+            let native = crate::Metadata::create(snap, crate::Format::Hybrid, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                native.torrent_bytes().unwrap(),
+                meta.torrent_bytes().unwrap()
+            );
+        }
+        let single = Snapshot::new(store.clone(), hello, "hello.txt", false)
+            .await
+            .unwrap();
+        let one = create_torrent_from_snapshot(&single, PureFormat::Hybrid, None)
+            .await
+            .unwrap();
+        assert!(one.is_multi_file);
+        assert_eq!(one.files[0].path, "hello.txt/hello.txt");
+        assert_eq!(one.total_length, 5);
+        assert_eq!(one.raw_span_files.len(), 1);
+        crate::store_v2_torrent_from_snapshot(store.as_ref(), &single, &one)
+            .await
+            .unwrap();
+        #[cfg(feature = "libtorrent")]
+        {
+            let native = crate::Metadata::create(single, crate::Format::Hybrid, None)
+                .await
+                .unwrap();
+            assert_eq!(native.files()[0].path, one.files[0].path);
+        }
+    }
+
+    #[test]
+    fn canonical_piece_lengths_and_names() {
+        for (limit, shift) in [
+            (2000u64, 18),
+            (2000, 24),
+            (2000, 25),
+            (57000, 26),
+            (57000, 27),
+        ] {
+            let n = limit << shift;
+            assert_eq!(packing_piece_length(n), 1 << shift);
+            assert_eq!(packing_piece_length(n + 1), 2 << shift);
+        }
+        assert_eq!(packing_piece_length(u64::MAX), 1 << 28);
+        assert_eq!(packing_name("Music - Live"), "Music - Live");
+        assert_eq!(packing_name("org/repo@main"), "org/repo@main");
+    }
 
     #[test]
     fn parses_v1_v2_and_hybrid_magnets() {

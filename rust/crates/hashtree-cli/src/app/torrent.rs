@@ -258,13 +258,20 @@ pub(crate) async fn run(data_dir: PathBuf, command: TorrentCommand) -> Result<()
             paid,
         } => {
             #[cfg(feature = "bittorrent")]
-            if !nvpn.enabled() && should_use_libtorrent(&network, &paid) {
-                return run_libtorrent_get(
-                    data_dir, source, file, offset, length, output, network, paid,
-                )
-                .await;
-            }
-            if !network.no_hashtree {
+            let native = !nvpn.enabled() && should_use_libtorrent(&network, &paid);
+            let lookup = !network.no_hashtree;
+            // A bare hybrid/v2 magnet has a deterministic Hashtree lookup even
+            // when the native client has no peers or discovery configured.
+            #[cfg(feature = "bittorrent")]
+            let lookup = lookup
+                && (!native
+                    || (!paid.pay
+                        && network.peer.is_empty()
+                        && !network.dht
+                        && !network.trackers
+                        && hashtree_bittorrent::parse_magnet(&source)
+                            .is_ok_and(|m| m.info_hash_v2.is_some() && m.peers.is_empty())));
+            if lookup {
                 if try_hashtree_get(
                     &data_dir,
                     &source,
@@ -278,6 +285,13 @@ pub(crate) async fn run(data_dir: PathBuf, command: TorrentCommand) -> Result<()
                 {
                     return Ok(());
                 }
+            }
+            #[cfg(feature = "bittorrent")]
+            if native {
+                return run_libtorrent_get(
+                    data_dir, source, file, offset, length, output, network, paid,
+                )
+                .await;
             }
             run_pure_get(
                 &data_dir, &source, &file, offset, length, output, &network, &nvpn,
@@ -978,7 +992,7 @@ async fn prepare_pure_export(
     let snapshot = Snapshot::new(
         store.store_arc(),
         cid.clone(),
-        &args.name,
+        &args.root_name(),
         args.allow_plaintext,
     )
     .await?;
@@ -1199,7 +1213,7 @@ async fn prepare_libtorrent(
     let snapshot = Snapshot::new(
         store.store_arc(),
         cid.clone(),
-        &args.name,
+        &args.root_name(),
         args.allow_plaintext,
     )
     .await?;

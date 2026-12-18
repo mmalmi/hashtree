@@ -24,7 +24,7 @@ void save_error() noexcept {
 void validate(lt::torrent_info const& ti) {
     if (ti.num_files() <= 0 || ti.num_files() > max_files
         || ti.num_pieces() <= 0 || ti.num_pieces() > max_pieces
-        || ti.piece_length() < 16384 || ti.piece_length() > max_piece)
+        || ti.piece_length() < 16384 || ti.piece_length() > (ti.v2() ? (1 << 28) : max_piece))
         throw failure("torrent exceeds file, piece-count or piece-size limits");
     std::set<std::string> paths;
     auto const& fs = ti.layout();

@@ -254,6 +254,12 @@ impl Snapshot {
         })
     }
 
+    #[cfg(feature = "libtorrent")]
+    pub(crate) fn set_single_path(&mut self, path: &str) {
+        debug_assert_eq!(self.files.len(), 1);
+        Arc::make_mut(&mut self.files)[0].path = path.to_owned();
+    }
+
     pub fn files(&self) -> &[File] {
         &self.files
     }

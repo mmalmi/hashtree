@@ -176,7 +176,7 @@ pub(crate) enum TorrentFormat {
 pub(crate) struct SnapshotArgs {
     /// Immutable nhash or raw hash; mutable names must first be resolved explicitly
     pub cid: String,
-    /// Public torrent file/directory name
+    /// Public file/folder name, or org/repo@commit for a pinned hybrid release
     #[arg(long)]
     pub name: String,
     /// Explicitly publish decrypted bytes from encrypted content
@@ -184,8 +184,19 @@ pub(crate) struct SnapshotArgs {
     pub allow_plaintext: bool,
     #[arg(long, value_enum, default_value = "hybrid")]
     pub format: TorrentFormat,
-    #[arg(long, default_value_t = 262144)]
-    pub piece_size: usize,
+    /// Override automatic sizing and use the legacy layout to reproduce older exports
+    #[arg(long)]
+    pub piece_size: Option<usize>,
+}
+
+impl SnapshotArgs {
+    pub fn root_name(&self) -> String {
+        if matches!(self.format, TorrentFormat::Hybrid) && self.piece_size.is_none() {
+            hashtree_bittorrent::metainfo::packing_name(&self.name)
+        } else {
+            self.name.clone()
+        }
+    }
 }
 
 #[derive(Args, Clone, Debug)]

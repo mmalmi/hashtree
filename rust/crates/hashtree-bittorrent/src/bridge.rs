@@ -248,11 +248,28 @@ pub async fn store_v2_torrent_from_snapshot<S: Store>(
     meta: &PureMetadata,
 ) -> Result<[u8; 32]> {
     let v2 = store_v2_info(store, meta).await?;
+    // A snapshot may be sorted by joined path while a hybrid uses path components.
+    let by_path: HashMap<_, _> = meta.files.iter().map(|f| (f.path.as_str(), f)).collect();
     for snap_file in snapshot.files() {
         if snap_file.size == 0 {
             continue;
         }
-        let expected_root = meta.files.get(snap_file.index).and_then(|f| f.pieces_root);
+        if snap_file.path.split('/').nth(1) == Some(".pad") {
+            continue;
+        }
+        let file = by_path
+            .get(snap_file.path.as_str())
+            .copied()
+            .or_else(|| {
+                if snapshot.files().len() == 1 && meta.files.len() == 1 {
+                    meta.files.first()
+                } else {
+                    None
+                }
+            })
+            .filter(|f| f.length == snap_file.size)
+            .ok_or_else(|| Error::Invalid("snapshot file does not match torrent".into()))?;
+        let expected_root = file.pieces_root;
         store_v2_file_from_snapshot(store, snapshot, snap_file.index, expected_root).await?;
     }
     Ok(v2)
