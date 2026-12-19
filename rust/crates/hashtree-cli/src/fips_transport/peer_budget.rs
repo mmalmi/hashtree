@@ -180,7 +180,6 @@ impl PeerResourceBudget {
         let sharing = Arc::new(PeerSharing::new(SharingLimits {
             bytes_per_second: policy.shared_bytes_per_sec,
             packets_per_second: policy.shared_admissions_per_sec,
-            free_daily_bytes: policy.free_daily_bytes,
             free_peer_rate: rate(policy.baseline_upload_bytes_per_sec),
             free_peer_burst: policy
                 .baseline_burst_bytes

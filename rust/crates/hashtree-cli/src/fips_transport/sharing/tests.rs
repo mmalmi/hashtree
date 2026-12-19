@@ -11,7 +11,7 @@ fn shared_vectors() {
             let n = v.as_u64().unwrap();
             match k.as_str() {
                 "freeTotalBurst" => l.free_total_burst = n,
-                "freeDailyBytes" => l.free_daily_bytes = n,
+                "freePeerBurst" => l.free_peer_burst = n,
                 "bytesPerSecond" => l.bytes_per_second = n,
                 "packetsPerSecond" => l.packets_per_second = n,
                 "freePeerRate" => l.free_peer_rate = n,
@@ -45,7 +45,7 @@ fn shared_vectors() {
 #[test]
 fn native_and_application_share_verified_ingress_credit() {
     let sharing = PeerSharing::new(SharingLimits {
-        free_daily_bytes: 0,
+        free_total_burst: 0,
         ..Default::default()
     });
     let ingress = Identity::generate();

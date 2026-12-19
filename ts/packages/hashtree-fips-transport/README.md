@@ -146,7 +146,7 @@ create connectivity when every first adjacency is unavailable.
 
 The browser provider shares a single FIPS budget between third-party transit
 and inbound blob service. The default allows 8 KiB/s per new peer, 32 KiB/s
-across new peers and 100 MiB free per rolling day. Verified downloads earn one
+across new peers. Both limits refill continuously. Verified downloads earn one
 byte of priority service per byte. Priority can use available capacity up to
 the aggregate limit. A paying-peer check applies to the application's uploads
 only. A local controller can use `provider.peerResourceBudget.sharing.setCredit`

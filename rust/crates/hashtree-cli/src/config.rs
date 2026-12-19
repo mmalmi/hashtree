@@ -185,7 +185,6 @@ pub struct PeerResourcePolicyConfig {
     /// Combined ceiling for transit and file replies, in payload bytes/s.
     pub shared_bytes_per_sec: u64,
     pub shared_admissions_per_sec: u64,
-    pub free_daily_bytes: u64,
     /// Share a single budget across FIPS transit and blob serving.
     pub enabled: bool,
     /// Max free upload rate to a non-helpful stranger peer (bytes/sec; 0 = shared ceiling only).
@@ -228,7 +227,6 @@ impl Default for PeerResourcePolicyConfig {
             enabled: false,
             shared_bytes_per_sec: 16 << 20,
             shared_admissions_per_sec: 16_384,
-            free_daily_bytes: 100 << 20,
             baseline_upload_bytes_per_sec: 8192,
             baseline_burst_bytes: 512 * 1024,
             baseline_max_concurrent: 1,

@@ -21,7 +21,6 @@ pub struct SharingLimits {
     pub free_peer_burst: u64,
     pub free_total_rate: u64,
     pub free_total_burst: u64,
-    pub free_daily_bytes: u64,
 }
 
 impl Default for SharingLimits {
@@ -33,7 +32,6 @@ impl Default for SharingLimits {
             free_peer_burst: 16_384,
             free_total_rate: 32_768,
             free_total_burst: 65_536,
-            free_daily_bytes: 100 << 20,
         }
     }
 }
@@ -87,10 +85,7 @@ struct Account {
 struct Ledger {
     peers: HashMap<NodeAddr, Account>,
     epoch: Option<u64>,
-    hour: u64,
-    hours: [u64; 25],
     pool: Bucket,
-    daily: u64,
     bytes: u64,
     packets: u64,
     paused: bool,
@@ -101,12 +96,6 @@ impl Ledger {
         let epoch = now / WINDOW;
         if self.epoch == Some(epoch) {
             return;
-        }
-        let hour = now / HOUR;
-        self.hour = self.hour.max(hour.saturating_sub(25));
-        while self.hour < hour {
-            self.hour += 1;
-            self.daily -= std::mem::take(&mut self.hours[(self.hour % 25) as usize]);
         }
         let capacity = limits.bytes_per_second / 4;
         let (mut total, mut competing, mut slack) = (0, 0, capacity);
@@ -194,9 +183,6 @@ impl Ledger {
             return Err(Duration::from_millis(WINDOW - now % WINDOW));
         }
         if free > 0 {
-            if free > l.free_daily_bytes.saturating_sub(self.daily) {
-                return Err(Duration::MAX);
-            }
             let delay = a
                 .free
                 .delay(now, l.free_peer_rate, l.free_peer_burst, free)
@@ -209,8 +195,6 @@ impl Ledger {
             }
             a.free.tokens -= free * 1000;
             self.pool.tokens -= free * 1000;
-            self.daily += free;
-            self.hours[(self.hour % 25) as usize] += free;
         }
         if !paid {
             let earned = a.earned.min(priority);
@@ -245,10 +229,7 @@ impl PeerSharing {
             ledger: Mutex::new(Ledger {
                 peers: HashMap::new(),
                 epoch: None,
-                hour: 0,
-                hours: [0; 25],
                 pool: Bucket::new(limits.free_total_burst, 0),
-                daily: 0,
                 bytes: 0,
                 packets: 0,
                 paused: false,

@@ -1,10 +1,10 @@
 {
   "upstream": "fips/src",
-  "commit": "15e236489995ca0eed17a95f6c64a415c2e54e35",
+  "commit": "ea7e876caa5d4580bb8492529bd986b2d6917113",
   "license": "MIT",
   "sha256": {
-    "sharing.rs": "cec9b45e96a0678c75c6125d65eb27b5beee90ac205f9d95eb826504e84fbfbb",
-    "sharing/tests.rs": "7b1ea5376e92087eb84551815069671dadc683c10e28bf02a462281fe34ccd25",
-    "sharing/vectors.json": "e676d15fc3756baac08bfe55c5a3a234a0e08669ea0e531a1109eb3907258645"
+    "sharing.rs": "18afa37cb226b64d1892e13cf47c3f25be66caead1f36b35340f4eb92d06ebfd",
+    "sharing/tests.rs": "457c87c3883a44fca2736701e9fcf8b91a086236b07d5c53285e90890ad8ee5c",
+    "sharing/vectors.json": "68245fc2413f88a7e87767bf40d6ce65ee84120ef9aa607fd67a96f12b3ef39f"
   }
 }
