@@ -102,9 +102,10 @@ describe('PeerResourceBudget', () => {
     h1?.release();
     h2?.release();
 
-    // Exceeding reciprocity allowance demotes back to baseline until more verified bytes arrive.
+    // The last 64 KiB exhausts the explicit two-for-one grant plus grace. No oversized final request.
     nowMs += 2_000;
-    expect(budget.reserveUpload(stranger, 128 * 1024)).toMatchObject({ allowed: true, tier: 'helpful' });
+    expect(budget.reserveUpload(stranger, 128 * 1024).allowed).toBe(false);
+    expect(budget.reserveUpload(stranger, 64 * 1024)).toMatchObject({ allowed: true, tier: 'helpful' });
     expect(budget.classifyPeer(stranger)).toBe('baseline');
 
     const snap = budget.snapshot();
@@ -112,6 +113,23 @@ describe('PeerResourceBudget', () => {
     expect(snap.payingPeers).toBe(1);
     expect(snap.concurrencyRejected).toBe(2);
     expect(snap.baselineThrottled).toBe(1);
+  });
+
+  it('shares one donation and earned balance with opaque transit, including partial writes', () => {
+    const budget = new PeerResourceBudget({ policy: true, now: () => 0 });
+    const id = 'ab'.repeat(32);
+    expect(budget.sharing.reserve(id, 16384).delayMs).toBe(0);
+    expect(budget.reserveUpload(id, 1).allowed).toBe(false);
+    budget.recordVerifiedDownload(id, 128 * 1024);
+    expect(budget.sharing.reserve('02' + id, 65536).delayMs).toBe(0);
+    const upload = budget.reserveUpload(id, 65536);
+    expect(upload.allowed).toBe(true);
+    upload.refund?.(512);
+    upload.refund?.(512);
+    expect(budget.sharing.balance(id)).toBe(512);
+    expect(budget.sharing.reserve(id, 513).delayMs).toBeGreaterThan(0);
+    expect(budget.sharing.reserve(id, 512).delayMs).toBe(0);
+    expect(budget.classifyPeer(id)).toBe('baseline');
   });
 
   it('queues parallel inbound permits cleanly and wakes waiting slots in order', async () => {

@@ -61,10 +61,24 @@ async function createBrowserProvider(options, { relays, webSocketTransport }) {
         allowIncomingPeer: options.allowIncomingPeer,
         logger: options.logger,
     });
+    const peerResourceBudget = options.peerResourceBudget ?? new PeerResourceBudget({
+        policy: options.peerResourcePolicy ?? {
+            sharing: { paused: () => {
+                    const network = globalThis.navigator?.connection;
+                    return network?.saveData === true || network?.type === 'cellular';
+                } },
+        },
+        defaultEnabled: true,
+        isPayingPeer: options.isPayingPeer,
+    });
+    if (options.peerResourceBudget && options.isPayingPeer) {
+        peerResourceBudget.setPayingPeerChecker(options.isPayingPeer);
+    }
     const node = new FipsNode({
         identity,
         transports: webSocketTransport ? [webSocketTransport, webRtcTransport] : [webRtcTransport],
         forwarding: options.forwarding ?? true,
+        sharing: peerResourceBudget.enabled ? peerResourceBudget.sharing : undefined,
         routingMode: 'reply_learned',
         logger: options.logger,
     });
@@ -76,14 +90,6 @@ async function createBrowserProvider(options, { relays, webSocketTransport }) {
                 peers.set(peerId, address);
         }
         return [...peers.values()];
-    }
-    const peerResourceBudget = options.peerResourceBudget ?? new PeerResourceBudget({
-        policy: options.peerResourcePolicy,
-        defaultEnabled: true,
-        isPayingPeer: options.isPayingPeer,
-    });
-    if (options.peerResourceBudget && options.isPayingPeer) {
-        peerResourceBudget.setPayingPeerChecker(options.isPayingPeer);
     }
     const router = new P2PBlobRouter({
         localStore: options.localStore,

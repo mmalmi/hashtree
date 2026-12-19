@@ -9,22 +9,23 @@
  * All token buckets refill lazily on demand with a bounded peer table, adding
  * zero background timers or idle CPU wakeups.
  */
+import { PeerSharing } from '@fips/core';
 const MAX_TRACKED_PEERS = 256;
 export const DEFAULT_BROWSER_PEER_RESOURCE_POLICY = {
     enabled: true,
-    baselineUploadBytesPerSecond: 512 * 1024,
-    baselineBurstBytes: 2 * 1024 * 1024,
+    baselineUploadBytesPerSecond: 8 * 1024,
+    baselineBurstBytes: 16 * 1024,
     baselineMaxConcurrent: 2,
     baselineAllowForwarding: true,
-    globalBaselineUploadBytesPerSecond: 1024 * 1024,
-    helpfulUploadBytesPerSecond: 4 * 1024 * 1024,
+    globalBaselineUploadBytesPerSecond: 32 * 1024,
+    helpfulUploadBytesPerSecond: 0,
     helpfulBurstBytes: 8 * 1024 * 1024,
     helpfulMaxConcurrent: 6,
     helpfulAllowForwarding: true,
     helpfulMinReceivedBytes: 64 * 1024,
-    reciprocityMultiplier: 4,
-    helpfulGraceBytes: 2 * 1024 * 1024,
-    payingUploadBytesPerSecond: 16 * 1024 * 1024,
+    reciprocityMultiplier: 1,
+    helpfulGraceBytes: 0,
+    payingUploadBytesPerSecond: 0,
     payingBurstBytes: 32 * 1024 * 1024,
     payingMaxConcurrent: 12,
     payingAllowForwarding: true,
@@ -118,7 +119,7 @@ export class PeerResourceBudget {
     policy;
     now;
     peers = new Map();
-    globalBaselineBucket;
+    sharing;
     payingPeerChecker;
     totalVerifiedReceivedBytes = 0;
     totalServedBytes = 0;
@@ -129,7 +130,15 @@ export class PeerResourceBudget {
         this.policy = resolvePeerResourcePolicy(options.policy, options.defaultEnabled ?? false);
         this.now = options.now ?? (() => performance.now());
         this.payingPeerChecker = options.isPayingPeer;
-        this.globalBaselineBucket = new LazyTokenBucket(this.globalBaselineBurst(), this.now());
+        const limits = typeof options.policy === 'object' ? options.policy.sharing : undefined;
+        const ceiling = limits?.bytesPerSecond ?? 16 * 1024 * 1024;
+        this.sharing = new PeerSharing({
+            freePeerRate: this.policy.baselineUploadBytesPerSecond || ceiling,
+            freePeerBurst: this.policy.baselineUploadBytesPerSecond ? this.policy.baselineBurstBytes : ceiling,
+            freeTotalRate: this.policy.globalBaselineUploadBytesPerSecond || ceiling,
+            freeTotalBurst: this.policy.globalBaselineUploadBytesPerSecond ? this.globalBaselineBurst() : ceiling,
+            ...limits, now: options.now ?? limits?.now,
+        });
     }
     get enabled() {
         return this.policy.enabled;
@@ -138,12 +147,17 @@ export class PeerResourceBudget {
         this.payingPeerChecker = checker;
     }
     recordVerifiedDownload(peerId, bytes) {
-        if (!peerId || bytes <= 0)
+        if (!peerId || !Number.isSafeInteger(bytes) || bytes <= 0)
             return;
         const nowMs = this.now();
         this.totalVerifiedReceivedBytes += bytes;
         const entry = this.getOrCreateEntry(peerId, 'baseline', nowMs);
+        if (!entry)
+            return;
+        const first = entry.receivedBytes === 0;
         entry.receivedBytes += bytes;
+        this.sharing.recordContribution(entry.peerId, bytes * this.policy.reciprocityMultiplier
+            + (first ? this.policy.helpfulGraceBytes : 0));
         entry.lastSeenMs = nowMs;
         if (this.isHelpfulEntry(entry) && tierRank(entry.lastTier) < tierRank('helpful')) {
             const [, burst] = this.rateAndBurstFor('helpful');
@@ -179,6 +193,8 @@ export class PeerResourceBudget {
         }
         const nowMs = this.now();
         const entry = this.getOrCreateEntry(peerId, tier, nowMs);
+        if (!entry)
+            return null;
         entry.lastSeenMs = nowMs;
         const resolvedTier = this.resolveTier(peerId, entry);
         if (tierRank(resolvedTier) > tierRank(entry.lastTier)) {
@@ -207,6 +223,8 @@ export class PeerResourceBudget {
         }
         const nowMs = this.now();
         const entry = this.getOrCreateEntry(peerId, tier, nowMs);
+        if (!entry)
+            return Promise.resolve(null);
         entry.lastSeenMs = nowMs;
         const resolvedTier = this.resolveTier(peerId, entry);
         if (tierRank(resolvedTier) > tierRank(entry.lastTier)) {
@@ -297,7 +315,7 @@ export class PeerResourceBudget {
             const globalCap = Math.max(1024, Math.min(this.policy.globalBaselineUploadBytesPerSecond, this.globalBaselineBurst()));
             cap = cap === null ? globalCap : Math.min(cap, globalCap);
         }
-        return cap;
+        return Math.min(cap ?? Infinity, this.sharing.chunkLimit(normalizeBudgetPeerKey(peerId), tier === 'paying'));
     }
     reserveUpload(peerId, byteLength) {
         const tier = this.classifyPeer(peerId);
@@ -306,6 +324,8 @@ export class PeerResourceBudget {
         }
         const nowMs = this.now();
         const entry = this.getOrCreateEntry(peerId, tier, nowMs);
+        if (!entry)
+            return { allowed: false, delayMs: Infinity, tier };
         entry.lastSeenMs = nowMs;
         const resolvedTier = this.resolveTier(peerId, entry);
         const [rate, burst] = this.rateAndBurstFor(resolvedTier);
@@ -314,42 +334,38 @@ export class PeerResourceBudget {
             entry.bucket.lastRefillMs = nowMs;
         }
         entry.lastTier = resolvedTier;
-        const peerDelay = entry.bucket.delayFor(rate, burst, byteLength, nowMs);
-        const globalDelay = resolvedTier === 'baseline' && this.policy.globalBaselineUploadBytesPerSecond > 0
-            ? this.globalBaselineBucket.delayFor(this.policy.globalBaselineUploadBytesPerSecond, this.globalBaselineBurst(), byteLength, nowMs)
-            : 0;
-        const delayMs = Math.max(peerDelay, globalDelay);
-        if (delayMs > 0) {
-            if (resolvedTier === 'baseline') {
+        // Explicit per-tier ceilings remain optional. The shared ledger owns free
+        // limits and the balance, including concurrent transit from this neighbor.
+        if (resolvedTier !== 'baseline' && rate > 0) {
+            const delayMs = entry.bucket.delayFor(rate, burst, byteLength, nowMs);
+            if (delayMs)
+                return { allowed: false, delayMs, tier: resolvedTier };
+        }
+        const charge = this.sharing.reserve(entry.peerId, byteLength, resolvedTier === 'paying', true);
+        if (charge.delayMs) {
+            if (resolvedTier === 'baseline')
                 this.baselineThrottled += 1;
-            }
-            return { allowed: false, delayMs, tier: resolvedTier };
+            return { allowed: false, delayMs: charge.delayMs, tier: resolvedTier };
         }
-        if (rate > 0) {
+        const capped = resolvedTier !== 'baseline' && rate > 0;
+        if (capped)
             entry.bucket.consume(byteLength);
-        }
-        if (resolvedTier === 'baseline' && this.policy.globalBaselineUploadBytesPerSecond > 0) {
-            this.globalBaselineBucket.consume(byteLength);
-        }
         entry.servedBytes += byteLength;
         this.totalServedBytes += byteLength;
-        return { allowed: true, delayMs: 0, tier: resolvedTier };
-    }
-    refundUpload(peerId, tier, unusedBytes) {
-        if (!this.policy.enabled || unusedBytes <= 0)
-            return;
-        const nowMs = this.now();
-        const key = normalizeBudgetPeerKey(peerId);
-        const entry = this.peers.get(key);
-        if (entry) {
-            const [rate, burst] = this.rateAndBurstFor(tier);
-            entry.bucket.refund(rate, burst, unusedBytes, nowMs);
-            entry.servedBytes = Math.max(0, entry.servedBytes - unusedBytes);
-        }
-        this.totalServedBytes = Math.max(0, this.totalServedBytes - unusedBytes);
-        if (tier === 'baseline' && this.policy.globalBaselineUploadBytesPerSecond > 0) {
-            this.globalBaselineBucket.refund(this.policy.globalBaselineUploadBytesPerSecond, this.globalBaselineBurst(), unusedBytes, nowMs);
-        }
+        let refunded = false;
+        return {
+            allowed: true, delayMs: 0, tier: resolvedTier,
+            refund: unused => {
+                if (refunded || !Number.isSafeInteger(unused) || unused <= 0 || unused > byteLength)
+                    return;
+                refunded = true;
+                charge.refund?.(unused);
+                if (capped)
+                    entry.bucket.refund(rate, burst, unused, this.now());
+                entry.servedBytes -= unused;
+                this.totalServedBytes -= unused;
+            },
+        };
     }
     snapshot() {
         let helpfulPeers = 0;
@@ -391,8 +407,7 @@ export class PeerResourceBudget {
         const minReceived = Math.max(1, this.policy.helpfulMinReceivedBytes);
         if (entry.receivedBytes < minReceived)
             return false;
-        const allowance = entry.receivedBytes * this.policy.reciprocityMultiplier + this.policy.helpfulGraceBytes;
-        return entry.servedBytes <= allowance;
+        return this.sharing.balance(entry.peerId) > 0;
     }
     resolveTier(peerId, entry) {
         const key = normalizeBudgetPeerKey(peerId);
@@ -437,9 +452,9 @@ export class PeerResourceBudget {
                     victimKey = candidateKey;
                 }
             }
-            if (victimKey !== undefined) {
-                this.peers.delete(victimKey);
-            }
+            if (victimKey === undefined)
+                return;
+            this.peers.delete(victimKey);
         }
         const [, initialBurst] = this.rateAndBurstFor(initialTier);
         const entry = {

@@ -141,3 +141,20 @@ owner-scoped store and apply the application's existing replay admission.
 An empty relay list is supported by the persistent provider. A reachable FIPS
 carrier is still needed for new WebRTC signaling; stored advertisements cannot
 create connectivity when every first adjacency is unavailable.
+
+### Sharing capacity
+
+The browser provider shares a single FIPS budget between third-party transit
+and inbound blob service. The default allows 8 KiB/s per new peer, 32 KiB/s
+across new peers and 100 MiB free per rolling day. Verified downloads earn one
+byte of priority service per byte. Priority can use available capacity up to
+the aggregate limit. A paying-peer check applies to the application's uploads
+only. A local controller can use `provider.peerResourceBudget.sharing.setCredit`
+to replace the remaining byte grant for an authenticated neighbor. Grants are
+volatile. No payment is requested or sent by the allocator.
+
+Set `peerResourcePolicy.sharing` to configure the aggregate byte and packet
+limits, free allowances and pause callback. A larger free allowance lets peers
+make one-way transfers without contributing. When no policy is supplied, the
+browser provider pauses sharing if the browser reports cellular or data saver.
+Private endpoint roles are unchanged.

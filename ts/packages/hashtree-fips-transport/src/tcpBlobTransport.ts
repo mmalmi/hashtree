@@ -637,7 +637,7 @@ export class TcpBlobTransport {
     allowed: true;
     size: number;
     reservedGlobal: boolean;
-    budgetTier: 'baseline' | 'helpful' | 'paying' | null;
+    refund?: (unused: number) => void;
   } | { allowed: false; delayMs: number } {
     const limited = response && this.options.getUploadLimitBytesPerSecond !== undefined;
     if (limited) this.uploadRateLimiter.setBytesPerSecond(this.options.getUploadLimitBytesPerSecond!());
@@ -650,16 +650,16 @@ export class TcpBlobTransport {
       const reservation = this.uploadRateLimiter.reserve(size);
       if (!reservation.allowed) return { allowed: false, delayMs: reservation.delayMs };
     }
-    let budgetTier: 'baseline' | 'helpful' | 'paying' | null = null;
+    let refund: ((unused: number) => void) | undefined;
     if (budgetEnabled) {
       const reservation = this.peerResourceBudget.reserveUpload(peerKey, size);
       if (!reservation.allowed) {
         if (limited) this.uploadRateLimiter.refund(size);
         return { allowed: false, delayMs: reservation.delayMs };
       }
-      budgetTier = reservation.tier;
+      refund = reservation.refund;
     }
-    return { allowed: true, size, reservedGlobal: limited, budgetTier };
+    return { allowed: true, size, reservedGlobal: limited, refund };
   }
 
   private async writeAll(
@@ -681,10 +681,11 @@ export class TcpBlobTransport {
       signal?.throwIfAborted();
       const reservation = this.reserveUploadChunk(response, peerKey, data.byteLength - offset);
       if (!reservation.allowed) {
-        await sleep(Math.min(reservation.delayMs, POLL_INTERVAL_MS, Math.max(1, currentDeadline - Date.now())), this.lifetime.signal, signal);
+        if (!Number.isFinite(reservation.delayMs)) throw new Error('FIPS sharing allowance unavailable');
+        await sleep(Math.min(reservation.delayMs, Math.max(1, currentDeadline - Date.now())), this.lifetime.signal, signal);
         continue;
       }
-      const { size, reservedGlobal, budgetTier } = reservation;
+      const { size, reservedGlobal, refund } = reservation;
       const seq = this.peerActivitySeq.get(peerKey) ?? 0;
       let accepted = 0;
       try {
@@ -692,7 +693,7 @@ export class TcpBlobTransport {
       } finally {
         const unused = size - accepted;
         if (reservedGlobal) this.uploadRateLimiter.refund(unused);
-        if (budgetTier !== null) this.peerResourceBudget.refundUpload(peerKey, budgetTier, unused);
+        refund?.(unused);
       }
       offset += accepted;
       if (accepted > 0 && idleTimeoutMs !== undefined) {

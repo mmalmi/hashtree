@@ -16,10 +16,10 @@
       "esbuild"
     ],
     "overrides": {
-      "@fips/core": "https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz",
+      "@fips/core": "https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.74/fips-core-0.0.69.tgz",
       "@fips/tcp": "https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.10/fips-tcp-0.2.10.tgz",
-      "@fips/transport-webrtc": "https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-webrtc-0.0.72.tgz",
-      "@fips/transport-websocket": "https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-websocket-0.0.26.tgz",
+      "@fips/transport-webrtc": "https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.74/fips-transport-webrtc-0.0.73.tgz",
+      "@fips/transport-websocket": "https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.74/fips-transport-websocket-0.0.27.tgz",
       "@hashtree/bittorrent": "link:packages/hashtree-bittorrent",
       "@hashtree/collection": "link:packages/hashtree-collection",
       "@hashtree/core": "link:packages/hashtree",

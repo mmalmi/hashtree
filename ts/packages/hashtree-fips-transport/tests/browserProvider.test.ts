@@ -9,8 +9,10 @@ const fake = vi.hoisted(() => ({
   webSocketOptions: [] as Record<string, unknown>[],
 }));
 
-vi.mock('@fips/core', () => ({
+vi.mock('@fips/core', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@fips/core')>(),
   FipsNode: class {
+    constructor(readonly options: Record<string, unknown>) {}
     on(_event: string, listener: (event: unknown) => void): () => void {
       fake.emitPeer = listener;
       return () => { fake.emitPeer = undefined; };
@@ -87,6 +89,7 @@ describe('browser Hashtree FIPS provider', () => {
     const provider = await createBrowserHashtreeFipsProvider({
       relays: ['wss://relay.example'], localStore: new MemoryStore(), identity: identity(),
     });
+    expect(Reflect.get(provider.node, 'options').sharing).toBe(provider.peerResourceBudget.sharing);
     const peerId = '11'.repeat(32);
     const rtc = { peerId, remotePubkey: `02${peerId}`, remoteAddr: { transport: 'webrtc', addr: 'rtc' } };
     const ws = { remotePubkey: `03${peerId}`, remoteAddr: { transport: 'websocket', addr: 'ws' } };

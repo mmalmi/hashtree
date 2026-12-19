@@ -9,11 +9,14 @@
  * All token buckets refill lazily on demand with a bounded peer table, adding
  * zero background timers or idle CPU wakeups.
  */
+import { PeerSharing, type SharingOptions } from '@fips/core';
 export type PeerResourceTier = 'baseline' | 'helpful' | 'paying';
 export type PayingPeerChecker = (peerId: string) => boolean;
 export interface PeerResourcePolicy {
     /** Enforce bounded background limits on inbound FIPS blob serving. */
     enabled?: boolean;
+    /** Aggregate limits and host pause signal for the same node's transit and blob uploads. */
+    sharing?: SharingOptions;
     /** Max free upload rate to a non-helpful stranger peer (bytes/sec; 0 = unlimited). */
     baselineUploadBytesPerSecond?: number;
     /** Max token-bucket burst for a stranger peer (bytes). */
@@ -34,7 +37,7 @@ export interface PeerResourcePolicy {
     helpfulAllowForwarding?: boolean;
     /** Verified bytes a peer must deliver to us before entering the helpful tier. */
     helpfulMinReceivedBytes?: number;
-    /** Peer stays helpful while `served <= received * reciprocityMultiplier + helpfulGraceBytes`. */
+    /** Local service bytes earned per verified byte received. */
     reciprocityMultiplier?: number;
     /** Extra grace bytes above the exact reciprocity multiple. */
     helpfulGraceBytes?: number;
@@ -84,6 +87,7 @@ export interface InboundPeerPermit {
 }
 export interface PeerUploadReservation {
     readonly allowed: boolean;
+    readonly refund?: (unused: number) => void;
     readonly delayMs: number;
     readonly tier: PeerResourceTier;
 }
@@ -100,7 +104,7 @@ export declare class PeerResourceBudget {
     readonly policy: ResolvedPeerResourcePolicy;
     private readonly now;
     private readonly peers;
-    private readonly globalBaselineBucket;
+    readonly sharing: PeerSharing;
     private payingPeerChecker?;
     private totalVerifiedReceivedBytes;
     private totalServedBytes;
@@ -125,7 +129,6 @@ export declare class PeerResourceBudget {
     noteForwardingClamped(): void;
     maxChunkBytesFor(peerId: string): number | null;
     reserveUpload(peerId: string, byteLength: number): PeerUploadReservation;
-    refundUpload(peerId: string, tier: PeerResourceTier, unusedBytes: number): void;
     snapshot(): PeerResourceBudgetSnapshot;
     private globalBaselineBurst;
     private isPaying;
