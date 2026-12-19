@@ -300,7 +300,9 @@ mod tests {
         wait_links(ep_a.clone(), 2).await;
         wait_links(ep_b2.clone(), 2).await;
 
-        // Two gossip rounds propagate C -> B2 -> A over real FIPS port 39022!
+        // Drive the changed generations outward. A may already have sent its
+        // unchanged advertisement at startup, and B2 may visit A before C.
+        svc_c.sync_now(&ep_c).await;
         svc_b2.sync_now(&ep_b2).await;
         svc_a.sync_now(&ep_a).await;
 

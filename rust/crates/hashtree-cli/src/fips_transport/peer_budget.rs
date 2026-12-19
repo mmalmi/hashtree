@@ -8,6 +8,7 @@
 //! All token buckets refill lazily on demand with a bounded peer table, adding
 //! zero background tasks or idle CPU wakeups.
 
+use super::sharing::{PeerSharing, SharingLimits};
 use crate::config::PeerResourcePolicyConfig;
 use hashtree_fips_transport::PeerIdentity;
 use std::collections::HashMap;
@@ -122,7 +123,6 @@ struct PeerLedgerEntry {
 
 struct BudgetState {
     peers: HashMap<[u8; 32], PeerLedgerEntry>,
-    global_baseline_bucket: TokenBucket,
     total_verified_received_bytes: u64,
     total_served_bytes: u64,
     baseline_throttled: u64,
@@ -158,6 +158,7 @@ impl Drop for InboundPeerPermit {
 }
 
 pub struct PeerResourceBudget {
+    pub sharing: Arc<PeerSharing>,
     policy: PeerResourcePolicyConfig,
     state: Mutex<BudgetState>,
     paying_peer_checker: RwLock<Option<PayingPeerChecker>>,
@@ -165,16 +166,33 @@ pub struct PeerResourceBudget {
 
 impl PeerResourceBudget {
     pub fn new(policy: PeerResourcePolicyConfig) -> Self {
-        let now = Instant::now();
         let global_burst = policy
             .global_baseline_upload_bytes_per_sec
             .saturating_mul(2)
             .max(policy.baseline_burst_bytes);
+        let rate = |value| {
+            if value == 0 {
+                policy.shared_bytes_per_sec
+            } else {
+                value
+            }
+        };
+        let sharing = Arc::new(PeerSharing::new(SharingLimits {
+            bytes_per_second: policy.shared_bytes_per_sec,
+            packets_per_second: policy.shared_admissions_per_sec,
+            free_daily_bytes: policy.free_daily_bytes,
+            free_peer_rate: rate(policy.baseline_upload_bytes_per_sec),
+            free_peer_burst: policy
+                .baseline_burst_bytes
+                .max(rate(policy.baseline_upload_bytes_per_sec)),
+            free_total_rate: rate(policy.global_baseline_upload_bytes_per_sec),
+            free_total_burst: global_burst.max(rate(policy.global_baseline_upload_bytes_per_sec)),
+        }));
         Self {
+            sharing,
             policy,
             state: Mutex::new(BudgetState {
                 peers: HashMap::new(),
-                global_baseline_bucket: TokenBucket::new(global_burst, now),
                 total_verified_received_bytes: 0,
                 total_served_bytes: 0,
                 baseline_throttled: 0,
@@ -210,7 +228,20 @@ impl PeerResourceBudget {
         state.total_verified_received_bytes = state
             .total_verified_received_bytes
             .saturating_add(bytes as u64);
-        let entry = self.entry_mut(&mut state.peers, peer, PeerTier::Baseline, now);
+        let Some(entry) = self.entry_mut(&mut state.peers, peer, PeerTier::Baseline, now) else {
+            return;
+        };
+        let grace = if entry.received_bytes == 0 {
+            self.policy.helpful_grace_bytes
+        } else {
+            0
+        };
+        self.sharing.record_contribution(
+            *peer.node_addr(),
+            (bytes as u64)
+                .saturating_mul(self.policy.reciprocity_multiplier)
+                .saturating_add(grace),
+        );
         entry.received_bytes = entry.received_bytes.saturating_add(bytes as u64);
         entry.last_seen = now;
         if self.is_helpful_entry(entry) && entry.last_tier < PeerTier::Helpful {
@@ -248,7 +279,7 @@ impl PeerResourceBudget {
         } else {
             PeerTier::Baseline
         };
-        let entry = self.entry_mut(&mut state.peers, peer, initial_tier, now);
+        let entry = self.entry_mut(&mut state.peers, peer, initial_tier, now)?;
         entry.last_seen = now;
         let tier = if is_paying {
             PeerTier::Paying
@@ -294,56 +325,34 @@ impl PeerResourceBudget {
             return UploadAdmission::Allow;
         }
         let now = Instant::now();
+        // Recheck local authorization after the asynchronous store read.
+        let paid = tier == PeerTier::Paying && self.is_paying_peer(&peer);
         let Ok(mut state) = self.state.lock() else {
-            return UploadAdmission::Allow;
+            return UploadAdmission::DropOverBudget;
         };
         let (rate, burst) = self.rate_and_burst_for(tier);
-        let global_admission =
-            if tier == PeerTier::Baseline && self.policy.global_baseline_upload_bytes_per_sec > 0 {
-                let global_burst = self
-                    .policy
-                    .global_baseline_upload_bytes_per_sec
-                    .saturating_mul(2)
-                    .max(self.policy.baseline_burst_bytes);
-                state.global_baseline_bucket.consume(
-                    self.policy.global_baseline_upload_bytes_per_sec,
-                    global_burst,
-                    bytes,
-                    now,
-                )
-            } else {
-                UploadAdmission::Allow
-            };
-        if global_admission == UploadAdmission::DropOverBudget {
-            state.baseline_throttled = state.baseline_throttled.saturating_add(1);
+        let Some(entry) = self.entry_mut(&mut state.peers, peer, tier, now) else {
             return UploadAdmission::DropOverBudget;
-        }
-
-        let entry = self.entry_mut(&mut state.peers, peer, tier, now);
-        entry.last_seen = now;
-        if tier > entry.last_tier {
-            entry.bucket.tokens = entry.bucket.tokens.max(burst as f64);
-            entry.bucket.last_refill = now;
-        }
-        entry.last_tier = tier;
-        let peer_admission = entry.bucket.consume(rate, burst, bytes, now);
-        let combined = match (peer_admission, global_admission) {
-            (UploadAdmission::DropOverBudget, _) | (_, UploadAdmission::DropOverBudget) => {
-                UploadAdmission::DropOverBudget
-            }
-            (UploadAdmission::Delay(a), UploadAdmission::Delay(b)) => {
-                UploadAdmission::Delay(a.max(b))
-            }
-            (UploadAdmission::Delay(d), UploadAdmission::Allow)
-            | (UploadAdmission::Allow, UploadAdmission::Delay(d)) => UploadAdmission::Delay(d),
-            (UploadAdmission::Allow, UploadAdmission::Allow) => UploadAdmission::Allow,
         };
-        if combined == UploadAdmission::DropOverBudget {
+        entry.last_seen = now;
+        let mut bucket = entry.bucket.clone();
+        let combined = if tier != PeerTier::Baseline && rate > 0 {
+            bucket.consume(rate, burst, bytes, now)
+        } else {
+            UploadAdmission::Allow
+        };
+        if combined == UploadAdmission::DropOverBudget
+            || self
+                .sharing
+                .reserve(*peer.node_addr(), bytes, paid)
+                .is_err()
+        {
             if tier == PeerTier::Baseline {
                 state.baseline_throttled = state.baseline_throttled.saturating_add(1);
             }
             return UploadAdmission::DropOverBudget;
         }
+        entry.bucket = bucket;
         entry.served_bytes = entry.served_bytes.saturating_add(bytes as u64);
         state.total_served_bytes = state.total_served_bytes.saturating_add(bytes as u64);
         combined
@@ -393,11 +402,7 @@ impl PeerResourceBudget {
         if entry.received_bytes < min_received {
             return false;
         }
-        let allowance = entry
-            .received_bytes
-            .saturating_mul(self.policy.reciprocity_multiplier.max(1))
-            .saturating_add(self.policy.helpful_grace_bytes);
-        entry.served_bytes <= allowance
+        self.sharing.balance(*entry.peer.node_addr()) > 0
     }
 
     fn max_concurrent_for(&self, tier: PeerTier) -> usize {
@@ -439,20 +444,18 @@ impl PeerResourceBudget {
         peer: PeerIdentity,
         initial_tier: PeerTier,
         now: Instant,
-    ) -> &'a mut PeerLedgerEntry {
+    ) -> Option<&'a mut PeerLedgerEntry> {
         let key = peer.pubkey_bytes();
         if !peers.contains_key(&key) && peers.len() >= MAX_TRACKED_PEERS {
             let victim = peers
                 .iter()
                 .filter(|(_, entry)| entry.in_flight == 0)
                 .min_by_key(|(_, entry)| entry.last_seen)
-                .map(|(k, _)| *k);
-            if let Some(victim) = victim {
-                peers.remove(&victim);
-            }
+                .map(|(k, _)| *k)?;
+            peers.remove(&victim);
         }
         let (_, initial_burst) = self.rate_and_burst_for(initial_tier);
-        peers.entry(key).or_insert_with(|| PeerLedgerEntry {
+        Some(peers.entry(key).or_insert_with(|| PeerLedgerEntry {
             peer,
             received_bytes: 0,
             served_bytes: 0,
@@ -460,7 +463,7 @@ impl PeerResourceBudget {
             last_seen: now,
             last_tier: initial_tier,
             bucket: TokenBucket::new(initial_burst, now),
-        })
+        }))
     }
 }
 
@@ -469,6 +472,20 @@ mod tests {
     use super::*;
     use nostr::nips::nip19::ToBech32;
     use nostr::Keys;
+
+    #[test]
+    fn busy_ledger_rejects_new_identities_without_invalidating_permits() {
+        let budget = Arc::new(PeerResourceBudget::new(Default::default()));
+        let mut permits: Vec<_> = (0..MAX_TRACKED_PEERS)
+            .map(|_| budget.try_acquire_inbound(random_peer()).unwrap())
+            .collect();
+        let other = random_peer();
+        assert!(budget.try_acquire_inbound(other).is_none());
+        budget.record_verified_download(other, 8192);
+        assert_eq!(budget.state.lock().unwrap().peers.len(), MAX_TRACKED_PEERS);
+        permits.pop();
+        assert!(budget.try_acquire_inbound(other).is_some());
+    }
 
     fn random_peer() -> PeerIdentity {
         let keys = Keys::generate();
@@ -495,6 +512,7 @@ mod tests {
             paying_burst_bytes: 16 * 1024 * 1024,
             paying_max_concurrent: 8,
             paying_allow_forwarding: true,
+            ..Default::default()
         }
     }
 
@@ -539,7 +557,14 @@ mod tests {
         drop((h1, h2));
 
         // If peer keeps leaching past reciprocity_multiplier * received + grace, it demotes.
-        let _ = budget.consume_upload_budget(stranger, PeerTier::Helpful, 256 * 1024);
+        assert_eq!(
+            budget.consume_upload_budget(stranger, PeerTier::Helpful, 256 * 1024),
+            UploadAdmission::DropOverBudget
+        );
+        assert_eq!(
+            budget.consume_upload_budget(stranger, PeerTier::Helpful, 192 * 1024),
+            UploadAdmission::Allow
+        );
         assert_eq!(budget.classify_peer(&stranger), PeerTier::Baseline);
     }
 

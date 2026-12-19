@@ -63,6 +63,8 @@ pub struct FipsEndpointOptions {
     pub webrtc_max_connections: usize,
     pub open_discovery_max_pending: usize,
     pub packet_channel_capacity: usize,
+    /// Optional host policy for opaque transit, independent of local services.
+    pub forwarding_policy: Option<Arc<dyn fips_core::node::ForwardingPolicy>>,
 }
 
 impl FipsEndpointOptions {
@@ -85,6 +87,7 @@ impl FipsEndpointOptions {
             webrtc_max_connections: DEFAULT_FIPS_WEBRTC_MAX_CONNECTIONS,
             open_discovery_max_pending: 0,
             packet_channel_capacity: 1024,
+            forwarding_policy: None,
         }
     }
 }
@@ -131,6 +134,7 @@ async fn bind_fips_endpoint_inner(
     } else {
         options.discovery_scope.trim().to_string()
     };
+    let policy = options.forwarding_policy.clone();
     let packet_channel_capacity = options.packet_channel_capacity;
     let enable_local_rendezvous = options.enable_local_rendezvous;
     let config =
@@ -141,6 +145,10 @@ async fn bind_fips_endpoint_inner(
         .discovery_scope(discovery_scope.clone())
         .without_system_tun()
         .packet_channel_capacity(packet_channel_capacity);
+    let builder = match policy {
+        Some(policy) => builder.forwarding_policy(policy),
+        None => builder,
+    };
     let builder = if enable_local_rendezvous {
         builder.local_rendezvous()
     } else {

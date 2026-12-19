@@ -8,6 +8,7 @@ mod durable_cache;
 pub mod peer_budget;
 mod retained_provider;
 pub mod root_bloom_service;
+pub mod sharing;
 pub(crate) use blob_resolver::{read_daemon_blob, BlockingStoreRoute};
 use blob_resolver::{DaemonInboundBlobRoute, NoFreeBlobs};
 pub use peer_budget::{PeerBudgetSnapshot, PeerResourceBudget, PeerTier};
@@ -171,6 +172,10 @@ pub async fn start_daemon_fips_transport(
     );
     options.open_discovery_max_pending = config.server.fips_open_discovery_max_pending;
     options.packet_channel_capacity = 1024;
+    let peer_budget = Arc::new(PeerResourceBudget::new(config.server.peer_budget.clone()));
+    if peer_budget.is_enabled() {
+        options.forwarding_policy = Some(peer_budget.sharing.clone());
+    }
     let endpoint = if let Some(raw) = config.server.fips_local_rendezvous_addr.as_deref() {
         let rendezvous_addr = raw
             .parse()
@@ -236,7 +241,6 @@ pub async fn start_daemon_fips_transport(
             .await
             .context("Failed to configure FIPS peers")?;
     }
-    let peer_budget = Arc::new(PeerResourceBudget::new(config.server.peer_budget.clone()));
     let (blob_resolver, blob_transport) = bind_daemon_blob_resolver(
         &endpoint,
         store.store_arc(),

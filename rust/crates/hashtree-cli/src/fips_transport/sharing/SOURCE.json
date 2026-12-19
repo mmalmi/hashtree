@@ -1,0 +1,10 @@
+{
+  "upstream": "fips/src",
+  "commit": "15e236489995ca0eed17a95f6c64a415c2e54e35",
+  "license": "MIT",
+  "sha256": {
+    "sharing.rs": "cec9b45e96a0678c75c6125d65eb27b5beee90ac205f9d95eb826504e84fbfbb",
+    "sharing/tests.rs": "7b1ea5376e92087eb84551815069671dadc683c10e28bf02a462281fe34ccd25",
+    "sharing/vectors.json": "e676d15fc3756baac08bfe55c5a3a234a0e08669ea0e531a1109eb3907258645"
+  }
+}

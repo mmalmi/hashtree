@@ -1,0 +1,9 @@
+[
+  {"name":"free burst and refill","options":{},"steps":[[0,"send","a",16384,1],[0,"send","a",1,0],[125,"send","a",1024,1],[125,"send","a",1,0]]},
+  {"name":"shared cap under identity rotation","options":{"freeTotalBurst":2048},"steps":[[0,"send","a",2048,1],[0,"send","b",1,0],[0,"credit","c",1000],[0,"send","c",1000,1],[0,"send","c",1,0]]},
+  {"name":"one-way transfer uses saved work then credit","options":{"freeDailyBytes":1},"steps":[[0,"earn","a",5000],[3600000,"credit","a",1500],[3600000,"send","a",6000,1],[3600000,"balance","a",500],[3600000,"send","a",502,0],[3600000,"send","a",501,1],[3600000,"balance","a",0],[3600000,"send","b",1,0]]},
+  {"name":"bounded altruism without reciprocal demand","options":{"freePeerRate":32768,"freeTotalRate":32768,"bytesPerSecond":32768},"steps":[[0,"send","a",8192,1],[0,"send","b",1,0],[250,"send","a",4096,1],[250,"send","a",1,0],[250,"send","b",4096,1],[750,"send","b",8192,1]]},
+  {"name":"weighted contention and idle recovery","options":{"bytesPerSecond":65536},"steps":[[0,"earn","a",65536],[0,"earn","b",196608],[0,"send","a",1,1],[0,"send","b",1,1],[250,"send","a",4096,1],[250,"send","a",1,0],[250,"send","b",12288,1],[750,"send","a",16384,1]]},
+  {"name":"packet ceiling includes credit","options":{"packetsPerSecond":4},"steps":[[0,"credit","a",100],[0,"send","a",1,1],[0,"send","a",1,0],[250,"send","a",1,1],[250,"credit","a",0],[250,"balance","a",0]]},
+  {"name":"rolling free quota","options":{"freeDailyBytes":100},"steps":[[0,"send","a",100,1],[86399999,"send","b",1,0],[90000000,"send","b",100,1]]}
+]

@@ -182,9 +182,13 @@ pub struct ServerConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PeerResourcePolicyConfig {
-    /// Enforce bounded background limits on inbound free FIPS blob serving.
+    /// Combined ceiling for transit and file replies, in payload bytes/s.
+    pub shared_bytes_per_sec: u64,
+    pub shared_admissions_per_sec: u64,
+    pub free_daily_bytes: u64,
+    /// Share a single budget across FIPS transit and blob serving.
     pub enabled: bool,
-    /// Max free upload rate to a non-helpful stranger peer (bytes/sec; 0 = unlimited).
+    /// Max free upload rate to a non-helpful stranger peer (bytes/sec; 0 = shared ceiling only).
     pub baseline_upload_bytes_per_sec: u64,
     /// Max token-bucket burst for a stranger peer (bytes).
     pub baseline_burst_bytes: u64,
@@ -192,9 +196,9 @@ pub struct PeerResourcePolicyConfig {
     pub baseline_max_concurrent: usize,
     /// Whether strangers may trigger multihop forwarding (false = local cache only).
     pub baseline_allow_forwarding: bool,
-    /// Aggregate free background upload cap across all stranger peers (bytes/sec; 0 = unlimited).
+    /// Aggregate free background upload cap across all stranger peers (bytes/sec; 0 = shared ceiling only).
     pub global_baseline_upload_bytes_per_sec: u64,
-    /// Max upload rate for mutually helpful peers (bytes/sec; 0 = unlimited).
+    /// Max upload rate for mutually helpful peers (bytes/sec; 0 = shared ceiling only).
     pub helpful_upload_bytes_per_sec: u64,
     /// Max token-bucket burst for mutually helpful peers (bytes).
     pub helpful_burst_bytes: u64,
@@ -204,11 +208,11 @@ pub struct PeerResourcePolicyConfig {
     pub helpful_allow_forwarding: bool,
     /// Verified bytes a peer must deliver to us before entering the helpful tier.
     pub helpful_min_received_bytes: u64,
-    /// Peer stays helpful while `served <= received * reciprocity_multiplier + helpful_grace_bytes`.
+    /// Service bytes earned per verified received byte.
     pub reciprocity_multiplier: u64,
     /// Extra grace bytes above the exact reciprocity multiple.
     pub helpful_grace_bytes: u64,
-    /// Max upload rate for paying/credited peers (bytes/sec; 0 = unlimited).
+    /// Max upload rate for paying/credited peers (bytes/sec; 0 = shared ceiling only).
     pub paying_upload_bytes_per_sec: u64,
     /// Max token-bucket burst for paying/credited peers (bytes).
     pub paying_burst_bytes: u64,
@@ -222,19 +226,22 @@ impl Default for PeerResourcePolicyConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            baseline_upload_bytes_per_sec: 128 * 1024,
+            shared_bytes_per_sec: 16 << 20,
+            shared_admissions_per_sec: 16_384,
+            free_daily_bytes: 100 << 20,
+            baseline_upload_bytes_per_sec: 8192,
             baseline_burst_bytes: 512 * 1024,
             baseline_max_concurrent: 1,
             baseline_allow_forwarding: false,
-            global_baseline_upload_bytes_per_sec: 256 * 1024,
-            helpful_upload_bytes_per_sec: 2 * 1024 * 1024,
+            global_baseline_upload_bytes_per_sec: 32 * 1024,
+            helpful_upload_bytes_per_sec: 0,
             helpful_burst_bytes: 4 * 1024 * 1024,
             helpful_max_concurrent: 4,
             helpful_allow_forwarding: true,
             helpful_min_received_bytes: 64 * 1024,
-            reciprocity_multiplier: 4,
-            helpful_grace_bytes: 2 * 1024 * 1024,
-            paying_upload_bytes_per_sec: 8 * 1024 * 1024,
+            reciprocity_multiplier: 1,
+            helpful_grace_bytes: 0,
+            paying_upload_bytes_per_sec: 0,
             paying_burst_bytes: 16 * 1024 * 1024,
             paying_max_concurrent: 8,
             paying_allow_forwarding: true,
