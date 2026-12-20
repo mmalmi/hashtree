@@ -266,6 +266,12 @@ class WindowsEnvironmentProfileTests(unittest.TestCase):
                 "msvc_tools_version": "14.44.35207",
                 "windows_sdk_version": "10.0.26100.0",
             }, profiles)
+        self.assertIn({
+            "image_version": "20261213.394.1",
+            "visual_studio_version": "17.14.37930.15",
+            "msvc_tools_version": "14.44.35207",
+            "windows_sdk_version": "10.0.26100.0",
+        }, profiles)
         self.assertEqual(len(profiles), len({profile["image_version"] for profile in profiles}))
         for profile in profiles:
             with self.subTest(image=profile["image_version"]):

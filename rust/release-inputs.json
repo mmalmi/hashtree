@@ -14,6 +14,7 @@
     "windows_20261129": "https://github.com/mmalmi/hashtree/actions/runs/47100467833/job/144240049509",
     "windows_20261129_official": "https://github.com/actions/runner-images/blob/bc889a9db478c307d0469a706810ef7b5d551f89/images/windows/Windows2022-Readme.md",
     "windows_20261207_official": "https://github.com/actions/runner-images/blob/ed99e2712bf5831f5b4f5a6f6746e1725e01bdd4/images/windows/Windows2022-Readme.md",
+    "windows_20261213_official": "https://github.com/actions/runner-images/blob/6a900da5c7de879848137a7db24fffb050e9598e/images/windows/Windows2022-Readme.md",
     "macos15_20261207_official": "https://github.com/actions/runner-images/blob/db02e46481895f6c34604448a2792b826e363536/images/macos/macos-15-Readme.md",
     "macos15_arm64_20261207_official": "https://github.com/actions/runner-images/blob/e34fc6de1f34c8543c72a9130c3a6cad1d53400c/images/macos/macos-15-arm64-Readme.md"
   },
@@ -191,11 +192,11 @@
         },
         {
           "name": "libffi",
-          "version": "3.8.2-r0",
-          "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64/libffi-3.8.2-r0.apk",
-          "sha256": "e29da42c85b8c3cbc4dfd08c9926b23c2e7ee98a84be6724b50b22208da3109a",
-          "size": 19068,
-          "filename": "libffi-3.8.2-r0.apk"
+          "version": "3.8.3-r0",
+          "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64/libffi-3.8.3-r0.apk",
+          "sha256": "15e5b21fb91a80fca9c42101dc8289bc58ce9e176353b8c030f9aac45320575c",
+          "size": 20705,
+          "filename": "libffi-3.8.3-r0.apk"
         },
         {
           "name": "libidn2",
@@ -564,11 +565,11 @@
         },
         {
           "name": "libffi",
-          "version": "3.8.2-r0",
-          "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/libffi-3.8.2-r0.apk",
-          "sha256": "182529c1b7bac25527fcc1ac2f74209ededa60c37b508328426a9f746faebcfe",
-          "size": 21338,
-          "filename": "libffi-3.8.2-r0.apk"
+          "version": "3.8.3-r0",
+          "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/libffi-3.8.3-r0.apk",
+          "sha256": "07432867f650c9b5b39120175f1713be372d5cd3887cf0e3f007d61068068b63",
+          "size": 23023,
+          "filename": "libffi-3.8.3-r0.apk"
         },
         {
           "name": "libidn2",
@@ -858,6 +859,12 @@
             "windows_sdk_version": "10.0.26100.0",
             "visual_studio_version": "17.14.37906.3",
             "image_version": "20261207.389.1"
+          },
+          {
+            "msvc_tools_version": "14.44.35207",
+            "windows_sdk_version": "10.0.26100.0",
+            "visual_studio_version": "17.14.37930.15",
+            "image_version": "20261213.394.1"
           }
         ]
       },
