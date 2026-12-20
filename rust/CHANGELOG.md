@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.5.34 - 2026-12-20
+
+- Git pushes now work with cache-only Blossom writers for public, link-visible and private repositories. No owner list or configuration change is required. The helper checks root readability and still supports optional full readback for public mirrors. Caches can evict data, so keep another copy.
+- `git-remote-htree 0.4.24` also resolves annotated tags in packed and base refs.
+- Since the previous binary release, the CLI adds paid-demand caching, deterministic hybrid torrent packing and shared rate limits for FIPS transit and file uploads.
+
 ## 0.5.31 - 2026-12-17
 
 - **Multihop paid HTL forwarding, attenuated neighbor Bloom routing, zero-copy torrent seedbox, and Node Control API (`hashtree-network 0.4.8`, `hashtree-paid-retrieval 0.1.10`, `hashtree-cli 0.5.31`):** Add balance- and credit-gated multihop HTL forwarding for Cashu (`hashtree.paid-blob/1`) and peer-credit (`peer-payments/v1`) with cycle suppression, SHA-256 verification, local hit caching, and 24–1,000 node network simulations; add split-horizon 16 KiB attenuated per-hop Bloom filter routing (`hashtree.bloom/1`, `HTB2`, FIPS port `39022`, native `u64` words, generation-gated idle suppression) so cold lookups steer down shortest-path hop gradients privately without public seeder announcements; add lock-free zero-copy watch-folder seeding (`FsSeedStore`), daemon `[torrent_seeder]` with revenue-aware eviction, `htree torrent watch` / `htree torrent seedbox`, authenticated `/api/node/*` + `/api/umbrel/widget` endpoints, and optional `HTREE_UI_STATIC_DIR` SPA serving.
