@@ -62,28 +62,18 @@ repository. If the helper observes a restricted root it cannot open, the push
 stops, including with `--force` or `force_upload`. Always check the remote URL
 before pushing. A relay may not return an existing root.
 
-When a push updates a ref, configure at least one Blossom write server that keeps
-blobs for your signing identity and supports the authenticated BUD-02 owner
-list. The helper checks that one server has retained the entire reachable
-repository before it publishes the new root. A server configured for public
-caching can accept an upload without granting ownership. The helper reports an
-error if it cannot verify the required claims on any configured writer.
+When a push updates a ref, the helper checks each writer for existing
+blocks and sends signed uploads for the rest. Writers without a batch
+inventory receive every reachable block. Before announcing the new root,
+the helper requires one writer to accept the entire repository and serve
+its root. A failed push leaves the previously announced refs in place.
 
-Ref updates send signed repository blocks, including shared history. An
-unchanged ref uses the ordinary Git no-op path. Writers that paginate by whole
-seconds can return at most 1,000 owner records from a single second. The helper
-paces groups of new claims at that boundary. A writer with older or concurrent
-records hidden by that limit can still refuse verification. A failed retention
-check leaves the previously announced refs in place.
-
-For a public repository on a writer that serves content without recording
-any ownership claims for this publisher, run
-`git config --local htree.verifyReadback true`. The helper then permits a push
-after downloading and hash-checking every reachable block on a single writer.
-This can transfer an entire repository and proves current availability only.
-The writer can evict cached blocks. Keep another copy of the source.
-Private and link-visible pushes still require retention. Partial ownership,
-failed uploads, unreadable blocks and corrupt responses still stop the push.
+Public, link-visible and private pushes work without an owner list. A cache
+can evict blocks later, so keep another copy or use a writer that retains
+your data. For an additional integrity check on a public mirror, run
+`git config --local htree.verifyReadback true`. Each push that updates refs
+then downloads and hash-checks every reachable block from the same writer.
+This can transfer the entire repository.
 
 Each pusher should use their own identity-specific remote instead of sharing one private key. If multiple people push with the same key and their local refs are not in sync, a later push can overwrite refs published by someone else.
 

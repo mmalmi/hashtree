@@ -380,7 +380,7 @@ pub(super) fn ensure_blossom_publish_ready(result: &BlossomResult) -> Result<()>
             result.failed.join(", ")
         };
         bail!(
-            "no Blossom write server confirmed ownership of the complete repository ({}); not publishing root",
+            "no Blossom write server accepted the complete repository ({}); not publishing root",
             failed
         );
     }
@@ -785,27 +785,9 @@ async fn archive_hashes(
 }
 
 const GIT_BATCH_MAX_PACK_SIZE: &str = "16m";
-const UNTRACKED_OWNER_PROBE_MAX_BLOBS: usize = 16;
-const UNTRACKED_OWNER_PROBE_MAX_BYTES: usize = 256 * 1024;
 type PackCheckpointBundle = (BTreeMap<String, Vec<u8>>, HashSet<String>);
 
-fn untracked_owner_list_error(server: &str, uploaded: usize, total: usize) -> String {
-    if uploaded < total {
-        format!(
-            "owner list did not confirm any of the first {} uploaded blobs ({} required); {} accepted the uploads but does not appear to track ownership for your key (configure a Blossom write server that tracks your key in `blossom.write_servers` in ~/.hashtree/config.toml)",
-            uploaded, total, server
-        )
-    } else {
-        format!(
-            "owner list did not confirm any of the {} required blobs; {} accepted the uploads but does not appear to track ownership for your key (configure a Blossom write server that tracks your key in `blossom.write_servers` in ~/.hashtree/config.toml)",
-            total, server
-        )
-    }
-}
-
-// A public writer may serve the entire tree without indexing any claims for
-// this author. Check actual bytes on that one writer, never the reader pool.
-// This proves present availability only. Private/link pushes stay strict.
+// Public mirrors can opt into a full integrity check on the writer itself.
 fn allow_public_readback(private: bool, link: bool) -> bool {
     !private
         && !link
@@ -879,214 +861,43 @@ async fn upload_archive_to_writer(
     force_upload: bool,
     readback: bool,
 ) -> Result<()> {
-    let plan = blossom.plan_owner_uploads(server, hashes).await?;
+    // Inventory is only an optimization. Plain BUD-02 writers get all blocks.
+    let mut to_upload: Vec<_> = hashes.iter().copied().collect();
+    if !force_upload {
+        let ids = to_upload.iter().map(hex::encode).collect::<Vec<_>>();
+        if let Some(present) = blossom.check_uploads_on_server(&ids, server).await {
+            to_upload.retain(|hash| !present.contains(&hex::encode(hash)));
+            record_batch_upload_result(counters, hashes.len() - to_upload.len(), 0);
+        }
+    }
+    to_upload.sort_unstable();
     let mut batch_supported = true;
     let mut window = Vec::new();
     let mut bytes = 0usize;
-    // Only skip the strict early abort when the repository has opted
-    // into full readback for an otherwise untracked public writer.
-    let mut probe_checked = readback;
-    let mut uploaded_so_far = 0usize;
-
-    const UPLOAD_READ_CHUNK: usize = 256;
-
-    let had_zero_confirmed_before = match &plan {
-        hashtree_blossom::OwnerUploadPlan::BatchChecked { unconfirmed }
-        | hashtree_blossom::OwnerUploadPlan::PagedList { unconfirmed, .. } => {
-            !hashes.is_empty() && unconfirmed.len() == hashes.len()
-        }
-    };
-
-    match plan {
-        hashtree_blossom::OwnerUploadPlan::BatchChecked { unconfirmed } => {
-            if !force_upload {
-                let confirmed = hashes.len().saturating_sub(unconfirmed.len());
-                if confirmed > 0 {
-                    record_batch_upload_result(counters, confirmed, 0);
-                }
-            }
-            let mut to_upload: Vec<[u8; 32]> = hashes
-                .iter()
-                .copied()
-                .filter(|hash| force_upload || unconfirmed.contains(hash))
-                .collect();
-            to_upload.sort_unstable();
-            let total_to_upload = to_upload.len();
-            for chunk in to_upload.chunks(UPLOAD_READ_CHUNK) {
-                let blobs = store.get_many(chunk).await?;
-                for (&hash, blob) in chunk.iter().zip(blobs) {
-                    let data = blob.with_context(|| {
-                        format!(
-                            "required archive block {} disappeared before upload",
-                            hex::encode(hash)
-                        )
-                    })?;
-                    bytes = bytes.saturating_add(data.len());
-                    window.push(PendingUpload { hash, data });
-                    let flush_for_probe = had_zero_confirmed_before
-                        && !probe_checked
-                        && (bytes >= UNTRACKED_OWNER_PROBE_MAX_BYTES
-                            || window.len() >= UNTRACKED_OWNER_PROBE_MAX_BLOBS);
-                    if flush_for_probe
-                        || bytes >= PENDING_UPLOAD_FLUSH_BYTES
-                        || window.len() >= hashtree_blossom::BATCH_UPLOAD_MAX_BLOBS
-                    {
-                        let batch = std::mem::take(&mut window);
-                        let batch_len = batch.len();
-                        let should_probe = had_zero_confirmed_before
-                            && !probe_checked
-                            && uploaded_so_far + batch_len < total_to_upload;
-                        let probe_hashes: HashSet<[u8; 32]> = if should_probe {
-                            batch.iter().map(|item| item.hash).collect()
-                        } else {
-                            HashSet::new()
-                        };
-                        upload_window_to_writer(
-                            batch,
-                            blossom,
-                            server,
-                            counters,
-                            concurrency,
-                            &mut batch_supported,
-                        )
-                        .await?;
-                        bytes = 0;
-                        uploaded_so_far += batch_len;
-                        if should_probe {
-                            probe_checked = true;
-                            let missing = blossom
-                                .unconfirmed_owners_on_server(server, &probe_hashes)
-                                .await?;
-                            if missing.len() == probe_hashes.len() {
-                                anyhow::bail!(
-                                    "{}",
-                                    untracked_owner_list_error(
-                                        server,
-                                        probe_hashes.len(),
-                                        hashes.len()
-                                    )
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        hashtree_blossom::OwnerUploadPlan::PagedList {
-            unconfirmed,
-            occupied_in_latest_second: mut new_claims,
-        } => {
-            // A repeat need not be paced: submitting an already owned blob does
-            // not create another dated owner record. The signed writes and the final
-            // ownership check still run for the entire tree.
-            let mut sorted_hashes: Vec<[u8; 32]> = hashes.iter().copied().collect();
-            sorted_hashes.sort_unstable();
-            let total_to_upload = sorted_hashes.len();
-            for chunk in sorted_hashes.chunks(UPLOAD_READ_CHUNK) {
-                let blobs = store.get_many(chunk).await?;
-                for (&hash, blob) in chunk.iter().zip(blobs) {
-                    if unconfirmed.contains(&hash) {
-                        if new_claims == hashtree_blossom::OWNER_LIST_PAGE_SIZE {
-                            let batch = std::mem::take(&mut window);
-                            let batch_len = batch.len();
-                            let should_probe = had_zero_confirmed_before
-                                && !probe_checked
-                                && batch_len > 0
-                                && uploaded_so_far + batch_len < total_to_upload;
-                            let probe_hashes: HashSet<[u8; 32]> = if should_probe {
-                                batch.iter().map(|item| item.hash).collect()
-                            } else {
-                                HashSet::new()
-                            };
-                            upload_window_to_writer(
-                                batch,
-                                blossom,
-                                server,
-                                counters,
-                                concurrency,
-                                &mut batch_supported,
-                            )
-                            .await?;
-                            bytes = 0;
-                            uploaded_so_far += batch_len;
-                            if should_probe {
-                                probe_checked = true;
-                                let missing = blossom
-                                    .unconfirmed_owners_on_server(server, &probe_hashes)
-                                    .await?;
-                                if missing.len() == probe_hashes.len() {
-                                    anyhow::bail!(
-                                        "{}",
-                                        untracked_owner_list_error(
-                                            server,
-                                            probe_hashes.len(),
-                                            hashes.len()
-                                        )
-                                    );
-                                }
-                            }
-                            // BUD-02 can only page by timestamp. Separate a full wave
-                            // of new owner claims from the next by one server second.
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                            new_claims = 0;
-                        }
-                        new_claims += 1;
-                    }
-                    let data = blob.with_context(|| {
-                        format!(
-                            "required archive block {} disappeared before upload",
-                            hex::encode(hash)
-                        )
-                    })?;
-                    bytes = bytes.saturating_add(data.len());
-                    window.push(PendingUpload { hash, data });
-                    let flush_for_probe = had_zero_confirmed_before
-                        && !probe_checked
-                        && (bytes >= UNTRACKED_OWNER_PROBE_MAX_BYTES
-                            || window.len() >= UNTRACKED_OWNER_PROBE_MAX_BLOBS);
-                    if flush_for_probe
-                        || bytes >= PENDING_UPLOAD_FLUSH_BYTES
-                        || window.len() >= hashtree_blossom::BATCH_UPLOAD_MAX_BLOBS
-                    {
-                        let batch = std::mem::take(&mut window);
-                        let batch_len = batch.len();
-                        let should_probe = had_zero_confirmed_before
-                            && !probe_checked
-                            && uploaded_so_far + batch_len < total_to_upload;
-                        let probe_hashes: HashSet<[u8; 32]> = if should_probe {
-                            batch.iter().map(|item| item.hash).collect()
-                        } else {
-                            HashSet::new()
-                        };
-                        upload_window_to_writer(
-                            batch,
-                            blossom,
-                            server,
-                            counters,
-                            concurrency,
-                            &mut batch_supported,
-                        )
-                        .await?;
-                        bytes = 0;
-                        uploaded_so_far += batch_len;
-                        if should_probe {
-                            probe_checked = true;
-                            let missing = blossom
-                                .unconfirmed_owners_on_server(server, &probe_hashes)
-                                .await?;
-                            if missing.len() == probe_hashes.len() {
-                                anyhow::bail!(
-                                    "{}",
-                                    untracked_owner_list_error(
-                                        server,
-                                        probe_hashes.len(),
-                                        hashes.len()
-                                    )
-                                );
-                            }
-                        }
-                    }
-                }
+    for chunk in to_upload.chunks(256) {
+        let blobs = store.get_many(chunk).await?;
+        for (&hash, blob) in chunk.iter().zip(blobs) {
+            let data = blob.with_context(|| {
+                format!(
+                    "required archive block {} disappeared before upload",
+                    hex::encode(hash)
+                )
+            })?;
+            bytes = bytes.saturating_add(data.len());
+            window.push(PendingUpload { hash, data });
+            if bytes >= PENDING_UPLOAD_FLUSH_BYTES
+                || window.len() >= hashtree_blossom::BATCH_UPLOAD_MAX_BLOBS
+            {
+                upload_window_to_writer(
+                    std::mem::take(&mut window),
+                    blossom,
+                    server,
+                    counters,
+                    concurrency,
+                    &mut batch_supported,
+                )
+                .await?;
+                bytes = 0;
             }
         }
     }
@@ -1099,28 +910,17 @@ async fn upload_archive_to_writer(
         &mut batch_supported,
     )
     .await?;
-    let missing = blossom.unconfirmed_owners_on_server(server, hashes).await?;
-    if !missing.is_empty() {
-        if had_zero_confirmed_before && missing.len() == hashes.len() {
-            if readback {
-                verify_archive_readback(blossom, server, hashes, concurrency).await?;
-                eprintln!("  Verified all {} public Git blocks by readback. The writer did not confirm retention.", hashes.len());
-                return Ok(());
-            }
-            anyhow::bail!(
-                "{}",
-                untracked_owner_list_error(server, hashes.len(), hashes.len())
-            );
-        }
-        anyhow::bail!(
-            "owner list did not confirm {} required blobs",
-            missing.len()
-        );
-    }
     if blossom.check_on_server(root_hash, server).await
         != hashtree_blossom::BlobAvailability::Present
     {
-        anyhow::bail!("confirmed repository root is not readable on its writer");
+        anyhow::bail!("repository root is not readable on its writer");
+    }
+    if readback {
+        verify_archive_readback(blossom, server, hashes, concurrency).await?;
+        eprintln!(
+            "  Verified all {} public Git blocks by readback.",
+            hashes.len()
+        );
     }
     Ok(())
 }
@@ -4977,8 +4777,7 @@ impl RemoteHelper {
                     let succeeded = upload.is_ok();
                     completed[idx] = Some((server, upload));
                     if succeeded && grace_deadline.is_none() && !tasks.is_empty() {
-                        grace_deadline =
-                            Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                        grace_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(3));
                     }
                 }
             }

@@ -85,65 +85,58 @@ write_servers = ["{}"]
 }
 
 #[test]
-fn cache_only_writer_requires_verified_public_readback_opt_in() {
+fn cache_only_writer_accepts_every_visibility_without_owner_confirmation() {
     if skip_if_no_binary() {
         return;
     }
-
     let relay = TestRelay::new();
     let server = TestServer::new().expect("cache-only test needs the real htree daemon");
-    // The server enables public writes. This independent author can upload cache
-    // entries but has no permission to retain them.
+    // This independent author can upload to the public cache but cannot pin blocks.
     let writer = TestEnv::new(Some(&server.base_url()), Some(&relay.url()));
-    let repo = create_test_repo();
-    let mut push = Command::new("git");
-    push.args(["push", "htree://self/cache-only-retention", "master"])
-        .current_dir(repo.path())
-        .envs(writer.env());
-
-    let result = command_output_with_timeout(&mut push, Duration::from_secs(50))
-        .expect("git push must finish");
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    let events = relay.stored_events();
-    let published = events
-        .iter()
-        .filter(|event| matches!(event["kind"].as_u64(), Some(30064 | 30078 | 30617 | 30618)))
-        .count();
-
-    assert_eq!(
-        published, 0,
-        "cache-only push advertised repository state: {stderr}"
-    );
-    assert!(
-        !result.status.success(),
-        "cache-only push reported success: {stderr}"
-    );
-    assert!(
-        stderr.contains("no Blossom write server confirmed ownership of the complete repository"),
-        "expected a storage error before relay publication: {stderr}"
-    );
-    assert!(
-        stderr.contains("does not appear to track ownership")
-            && stderr.contains("blossom.write_servers"),
-        "expected actionable untracked-key explanation in stderr: {stderr}"
-    );
-
-    // Opting in is a local decision. The public writer must still serve every byte.
-    let configured = Command::new("git")
-        .args(["config", "--local", "htree.verifyReadback", "true"])
-        .current_dir(repo.path())
-        .envs(writer.env())
-        .status()
-        .unwrap();
-    assert!(configured.success());
-    let result = command_output_with_timeout(&mut push, Duration::from_secs(50)).unwrap();
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(result.status.success(), "public readback failed: {stderr}");
-    assert!(
-        stderr.contains("by readback"),
-        "missing retention warning: {stderr}"
-    );
+    let link = format!("link#k={}", hex::encode([42; 32]));
+    for name in ["public", "private#private", &link, "readback"] {
+        let repo = create_test_repo();
+        if name == "readback" {
+            assert!(Command::new("git")
+                .args(["config", "--local", "htree.verifyReadback", "true"])
+                .current_dir(repo.path())
+                .envs(writer.env())
+                .status()
+                .unwrap()
+                .success());
+        }
+        let mut push = Command::new("git");
+        push.args(["push", &format!("htree://self/cache-{name}"), "master"])
+            .current_dir(repo.path())
+            .envs(writer.env());
+        let result = command_output_with_timeout(&mut push, Duration::from_secs(50)).unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            result.status.success(),
+            "cache-only {name} push failed: {stderr}"
+        );
+        assert_eq!(stderr.contains("by readback"), name == "readback");
+    }
     assert!(relay.stored_events().iter().any(|e| e["kind"] == 30064));
+
+    let reader = TestEnv::new(Some(&server.base_url()), Some(&relay.url()));
+    let dest = tempfile::tempdir().unwrap();
+    let mut clone = Command::new("git");
+    clone
+        .args([
+            "clone",
+            &format!("htree://{}/cache-public", writer.npub),
+            ".",
+        ])
+        .current_dir(dest.path())
+        .envs(reader.env());
+    let result = command_output_with_timeout(&mut clone, Duration::from_secs(50)).unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(dest.path().join("README.md").is_file());
 }
 
 #[test]

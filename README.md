@@ -95,12 +95,10 @@ git remote add htree htree://self/<repo>
 git push htree master                       # Public by default
 ```
 
-By default, Git publishes a new root only after one Blossom server confirms
-ownership of every reachable blob for your signing key. A public cache can
-accept uploads without recording ownership. If the check fails, set
-`write_servers` under `[blossom]` in `~/.hashtree/config.toml` to a server
-that retains your blobs and supports authenticated owner lists. For public
-mirrors, see [verified readback and its retention limits](rust/crates/git-remote-htree/README.md#usage).
+Git can push to a Blossom cache without an owner list. One write server
+must accept the complete repository and serve its root. Caches can evict
+blocks, so keep another copy. Public mirrors can also enable
+[full readback](rust/crates/git-remote-htree/README.md#usage).
 
 Visibility fragments on remote URLs: no fragment = **public**;
 `#link-visible` = encrypted (first push prints a secret `#k=…` URL — set the

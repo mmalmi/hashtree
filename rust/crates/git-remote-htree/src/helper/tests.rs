@@ -83,7 +83,6 @@ impl Store for TransientMissingStore {
 #[derive(Default)]
 struct CountingBlossomState {
     claims: OwnerClaims,
-    unretained_hash: Option<String>,
     drop_all_claims: bool,
     blobs: HashMap<String, Vec<u8>>,
     get_requests: usize,
@@ -293,7 +292,9 @@ async fn list_claims(
     axum::extract::Query(query): axum::extract::Query<ListQuery>,
     headers: HeaderMap,
 ) -> Response<Body> {
-    state.lock().unwrap().claims.list(&headers, &owner, &query)
+    let mut state = state.lock().unwrap();
+    state.owner_check_requests += 1;
+    state.claims.list(&headers, &owner, &query)
 }
 
 #[derive(serde::Serialize)]
@@ -414,7 +415,7 @@ async fn upload_blob(
     }
 
     let mut state = state.lock().expect("state lock");
-    if !state.drop_all_claims && state.unretained_hash.as_ref() != Some(&computed_hash) {
+    if !state.drop_all_claims {
         state
             .claims
             .record(signed_author(&headers, "upload").as_deref(), &computed_hash);
@@ -593,7 +594,7 @@ async fn upload_blob_batch_binary(
                 .body(Body::empty())
                 .unwrap();
         }
-        if !state.drop_all_claims && state.unretained_hash.as_ref() != Some(&expected_hash) {
+        if !state.drop_all_claims {
             state.claims.record(author.as_deref(), &expected_hash);
         }
         if state.blobs.insert(expected_hash.clone(), data).is_none() {
@@ -3219,7 +3220,7 @@ fn test_push_claims_all_cached_hashes_through_plain_bud02() {
         new_hashes.len(),
         "plain BUD-02 writer should receive every cached input"
     );
-    assert_eq!(fake_blossom.get_upload_check_request_count(), 0);
+    assert_eq!(fake_blossom.get_upload_check_request_count(), 1);
     let state = fake_blossom.state.lock().unwrap();
     for hash in &new_hashes {
         assert!(
@@ -3230,7 +3231,7 @@ fn test_push_claims_all_cached_hashes_through_plain_bud02() {
 }
 
 #[test]
-fn test_push_claims_old_subtrees_stored_by_another_author() {
+fn test_push_reuses_old_subtrees_stored_by_another_author() {
     let _env_lock = ENV_LOCK.lock().expect("env lock");
     let home = TempDir::new().expect("temp home");
     let _home_guard = HomeGuard::set(home.path());
@@ -3312,11 +3313,11 @@ fn test_push_claims_old_subtrees_stored_by_another_author() {
     );
     let state = fake_blossom.state.lock().unwrap();
     for hash in &new_hashes {
-        assert!(
-            state.claims.contains(&helper.pubkey, &hex::encode(hash)),
-            "new writer must retain {hash:?}"
-        );
+        assert!(state.blobs.contains_key(&hex::encode(hash)));
     }
+    assert!(state
+        .claims
+        .contains(&helper.pubkey, &hex::encode(new_cid.hash)));
     assert!(
         !state
             .claims
@@ -3326,7 +3327,7 @@ fn test_push_claims_old_subtrees_stored_by_another_author() {
 }
 
 #[test]
-fn test_push_claims_reused_children_without_reuploading_obsolete_root() {
+fn test_push_reuses_children_without_reuploading_obsolete_root() {
     let _env_lock = ENV_LOCK.lock().expect("env lock");
     let home = TempDir::new().expect("temp home");
     let _home_guard = HomeGuard::set(home.path());
@@ -3404,11 +3405,11 @@ fn test_push_claims_reused_children_without_reuploading_obsolete_root() {
     );
     let state = fake_blossom.state.lock().unwrap();
     for hash in &new_hashes {
-        assert!(
-            state.claims.contains(&helper.pubkey, &hex::encode(hash)),
-            "new writer must retain {hash:?}"
-        );
+        assert!(state.blobs.contains_key(&hex::encode(hash)));
     }
+    assert!(state
+        .claims
+        .contains(&helper.pubkey, &hex::encode(new_cid.hash)));
     assert!(
         !state
             .claims
@@ -3536,7 +3537,7 @@ fn test_push_uses_one_complete_writer_when_optional_replica_refuses() {
 }
 
 #[test]
-fn test_separate_writers_cannot_combine_partial_owner_lists() {
+fn test_separate_writers_cannot_combine_partial_archives() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let home = TempDir::new().unwrap();
     let _home = HomeGuard::set(home.path());
@@ -3561,21 +3562,18 @@ fn test_separate_writers_cannot_combine_partial_owner_lists() {
         Ok((root, left, right))
     })
     .unwrap();
-    first.state.lock().unwrap().unretained_hash = Some(hex::encode(left.hash));
-    second.state.lock().unwrap().unretained_hash = Some(hex::encode(right.hash));
+    for (server, child) in [(&first, left), (&second, right)] {
+        for hash in [root.hash, child.hash] {
+            let data =
+                block_on_result(async { Ok(helper.storage.store().get(&hash).await?.unwrap()) })
+                    .unwrap();
+            server.insert_blob(data);
+        }
+        server.state.lock().unwrap().fail_uploads = true;
+    }
 
     let result = helper.push_to_file_servers(&hex::encode(root.hash), root.key.as_ref());
-    for (server, retained, cached) in [
-        (&first, right.hash, left.hash),
-        (&second, left.hash, right.hash),
-    ] {
-        assert!(server.has_blob(&root.hash) && server.has_blob(&cached));
-        let state = server.state.lock().unwrap();
-        assert!(state
-            .claims
-            .contains(&helper.pubkey, &hex::encode(retained)));
-        assert!(!state.claims.contains(&helper.pubkey, &hex::encode(cached)));
-    }
+    assert_eq!(result.failed.len(), 2);
     assert!(result.succeeded.is_empty());
     assert!(super::push::ensure_blossom_publish_ready(&result).is_err());
 }
@@ -4051,7 +4049,7 @@ fn test_periodic_reporter_finishes_promptly_without_losing_cancel() {
 }
 
 #[test]
-fn test_untracked_blossom_writer_fails_fast_with_actionable_error() {
+fn test_cache_only_writer_accepts_full_push_without_owner_queries() {
     let _env_lock = ENV_LOCK.lock().expect("env lock");
     let home = TempDir::new().expect("temp home");
     let _home_guard = HomeGuard::set(home.path());
@@ -4066,9 +4064,6 @@ fn test_untracked_blossom_writer_fails_fast_with_actionable_error() {
     config.blossom.upload_concurrency = 1;
 
     let helper = create_signed_test_helper(config);
-    // Create > UNTRACKED_OWNER_PROBE_MAX_BLOBS (16) distinct files so uploading
-    // exercises the fail-fast probe after the initial small wave instead of
-    // uploading the entire tree to an untracked writer.
     let total_files = 80;
     let root = crate::runtime::block_on(async {
         let store = helper.storage.store().clone();
@@ -4087,14 +4082,12 @@ fn test_untracked_blossom_writer_fails_fast_with_actionable_error() {
     .unwrap();
 
     let result = helper.push_to_file_servers(&hex::encode(root.hash), root.key.as_ref());
-    assert!(result.succeeded.is_empty());
-    assert_eq!(result.failed, vec![server.base_url().to_string()]);
-    assert!(super::push::ensure_blossom_publish_ready(&result).is_err());
-    let uploaded_blobs = server.state.lock().unwrap().blobs.len();
-    assert!(
-        uploaded_blobs <= 16,
-        "should fail fast after initial 16-blob probe instead of uploading all {total_files} blobs (uploaded {uploaded_blobs})"
-    );
+    super::push::ensure_blossom_publish_ready(&result).expect("cache-only upload");
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.blobs.len(), total_files + 1);
+    assert_eq!(state.owner_check_requests, 0);
+    assert_eq!(state.get_requests + state.batch_download_requests, 0);
+    assert_eq!(state.head_requests, 1);
 }
 
 #[test]
