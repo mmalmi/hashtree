@@ -301,8 +301,14 @@ async fn multihop_credit_forwarding_quotes_delivers_caches_and_earns_margin() {
         fault: AtomicUsize::new(0),
     });
     let route_bc = Arc::new(
-        CreditBlobRoute::new(acc_b.clone(), pk_c.clone(), link_bc.clone(), 4, store_b.clone())
-            .unwrap(),
+        CreditBlobRoute::new(
+            acc_b.clone(),
+            pk_c.clone(),
+            link_bc.clone(),
+            4,
+            store_b.clone(),
+        )
+        .unwrap(),
     );
 
     // B sells locally at 1 sat and forwards misses to C with 1 sat relay margin (total = 2 sat).
@@ -318,9 +324,14 @@ async fn multihop_credit_forwarding_quotes_delivers_caches_and_earns_margin() {
         frames: AtomicUsize::new(0),
         fault: AtomicUsize::new(0),
     });
-    let route_ab =
-        CreditBlobRoute::new(acc_a.clone(), pk_b.clone(), link_ab.clone(), 4, store_a.clone())
-            .unwrap();
+    let route_ab = CreditBlobRoute::new(
+        acc_a.clone(),
+        pk_b.clone(),
+        link_ab.clone(),
+        4,
+        store_a.clone(),
+    )
+    .unwrap();
 
     // HTL 0 cannot reach C through B -> Miss, zero spend anywhere.
     assert_eq!(

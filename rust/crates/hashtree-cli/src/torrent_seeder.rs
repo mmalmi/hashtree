@@ -218,7 +218,10 @@ impl DaemonTorrentSeeder {
             }
         }
 
-        let paid_cache = Arc::new(PaidDemandCache::open(data_dir, settings.retain_paid_hashes)?);
+        let paid_cache = Arc::new(PaidDemandCache::open(
+            data_dir,
+            settings.retain_paid_hashes,
+        )?);
         if let Some(fips) = &fips {
             fs_seeds.populate_bloom(&fips.root_bloom);
             paid_cache.attach_bloom(Arc::clone(&fips.root_bloom), fips.bloom_notifier());
@@ -329,7 +332,12 @@ impl DaemonTorrentSeeder {
     }
 
     pub async fn shutdown(&self) {
-        if let Some(task) = self.bg_task.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        if let Some(task) = self
+            .bg_task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
             task.abort();
         }
         let _ = self.paid_cache.flush_if_dirty();
@@ -380,7 +388,12 @@ impl DaemonTorrentSeeder {
         if let Some(path_str) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let mut rec = self
                 .fs_seeds
-                .index_path_zero_copy(&self.store, Path::new(path_str), SeedSourceKind::Manual, bloom)
+                .index_path_zero_copy(
+                    &self.store,
+                    Path::new(path_str),
+                    SeedSourceKind::Manual,
+                    bloom,
+                )
                 .await?;
             if let Some(name) = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 rec.name = name.to_string();
@@ -443,9 +456,8 @@ impl DaemonTorrentSeeder {
             .unwrap_or("manual");
         let id = format!("node:{}", &to_hex(&sha256(id_seed.as_bytes()))[..16]);
 
-        let has_torrent_fields = infohash_clean.is_some()
-            || infohash_v2_clean.is_some()
-            || magnet_clean.is_some();
+        let has_torrent_fields =
+            infohash_clean.is_some() || infohash_v2_clean.is_some() || magnet_clean.is_some();
         let content_kind = req.content_kind.unwrap_or(if has_torrent_fields {
             SeedContentKind::Torrent
         } else {
@@ -641,7 +653,10 @@ impl DaemonTorrentSeeder {
         Ok(removed)
     }
 
-    pub fn update_settings(self: &Arc<Self>, patch: NodeSettingsPatch) -> Result<NodeSeederSettings> {
+    pub fn update_settings(
+        self: &Arc<Self>,
+        patch: NodeSettingsPatch,
+    ) -> Result<NodeSeederSettings> {
         let updated = {
             let mut s = self.settings.write().unwrap_or_else(|p| p.into_inner());
             if let Some(v) = patch.enabled {
@@ -712,7 +727,10 @@ impl DaemonTorrentSeeder {
             None => 0,
         };
         let (bloom_local_roots, bloom_neighbors) = match &self.fips {
-            Some(f) => (f.root_bloom.local_root_count(), f.root_bloom.neighbor_count()),
+            Some(f) => (
+                f.root_bloom.local_root_count(),
+                f.root_bloom.neighbor_count(),
+            ),
             None => (0, 0),
         };
         let npub = self.fips.as_ref().map(|f| f.endpoint_npub.clone());
@@ -727,19 +745,25 @@ impl DaemonTorrentSeeder {
         let fs_bytes_served = self.fs_seeds.total_bytes_served();
         let cache_stats = self.paid_cache.stats();
 
-        let (paid_status_accounts, paid_held_msat, paid_metrics, credit_claims, credit_debts, credit_metrics) =
-            match &self.paid {
-                Some(p) => {
-                    let st = p.status();
-                    let accounts = st["provider"]["accounts"].as_u64().unwrap_or(0);
-                    let held = st["provider"]["held_msat"].as_i64().unwrap_or(0);
-                    let pm = p.provider_metrics().unwrap_or_default();
-                    let (claims, debts) = p.credit_balances_sat();
-                    let cm = p.credit_metrics().unwrap_or_default();
-                    (accounts, held, pm, claims, debts, cm)
-                }
-                None => (0, 0, Default::default(), 0, 0, Default::default()),
-            };
+        let (
+            paid_status_accounts,
+            paid_held_msat,
+            paid_metrics,
+            credit_claims,
+            credit_debts,
+            credit_metrics,
+        ) = match &self.paid {
+            Some(p) => {
+                let st = p.status();
+                let accounts = st["provider"]["accounts"].as_u64().unwrap_or(0);
+                let held = st["provider"]["held_msat"].as_i64().unwrap_or(0);
+                let pm = p.provider_metrics().unwrap_or_default();
+                let (claims, debts) = p.credit_balances_sat();
+                let cm = p.credit_metrics().unwrap_or_default();
+                (accounts, held, pm, claims, debts, cm)
+            }
+            None => (0, 0, Default::default(), 0, 0, Default::default()),
+        };
 
         let cashu_earned_sats = paid_metrics.charged_msat_total / 1_000;
         let earned_sats = cashu_earned_sats.saturating_add(credit_metrics.earned_sat_total);

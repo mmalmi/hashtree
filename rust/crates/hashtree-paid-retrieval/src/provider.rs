@@ -169,7 +169,11 @@ impl ForwardingState {
                 return Err(ForwardAcquireError::Cycle);
             }
         }
-        let inflight = inner.per_account_inflight.get(&account).copied().unwrap_or(0);
+        let inflight = inner
+            .per_account_inflight
+            .get(&account)
+            .copied()
+            .unwrap_or(0);
         if inflight >= max_per_peer.max(1) {
             return Err(ForwardAcquireError::Busy);
         }
@@ -728,7 +732,14 @@ impl PaidBlobProvider {
 
         if !local_miss {
             let source_htl = if self.forwarding.is_some() { 0 } else { htl };
-            match self.source.route(BlobRequest { hash, htl: source_htl }).await {
+            match self
+                .source
+                .route(BlobRequest {
+                    hash,
+                    htl: source_htl,
+                })
+                .await
+            {
                 Ok(BlobReply::Data(data)) if data.len() <= BLOB_MAX_BYTES => {
                     let price_msat = self.seller.config().tariff.price_msat(data.len() as u64);
                     return self

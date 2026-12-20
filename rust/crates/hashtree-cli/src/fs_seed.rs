@@ -280,7 +280,11 @@ impl FsSeedStore {
                 snap
             })
             .collect();
-        out.sort_by(|a, b| b.added_at.cmp(&a.added_at).then_with(|| a.name.cmp(&b.name)));
+        out.sort_by(|a, b| {
+            b.added_at
+                .cmp(&a.added_at)
+                .then_with(|| a.name.cmp(&b.name))
+        });
         out
     }
 
@@ -293,7 +297,11 @@ impl FsSeedStore {
         Some(snap)
     }
 
-    pub fn upsert_source(&self, record: SeededTorrentRecord, bloom: Option<&RootBloomTable>) -> Result<()> {
+    pub fn upsert_source(
+        &self,
+        record: SeededTorrentRecord,
+        bloom: Option<&RootBloomTable>,
+    ) -> Result<()> {
         if let Some(bloom) = bloom {
             register_record_in_bloom(&record, bloom);
         }
@@ -458,9 +466,7 @@ impl FsSeedStore {
             counter
                 .bytes_served
                 .fetch_add(chunk_ref.length, Ordering::Relaxed);
-            counter
-                .last_served_at
-                .store(now_secs(), Ordering::Relaxed);
+            counter.last_served_at.store(now_secs(), Ordering::Relaxed);
         }
         Some(buf)
     }
@@ -484,9 +490,7 @@ impl FsSeedStore {
             .and_then(|inner| inner.counters.get(source_id).cloned());
         if let Some(counter) = counter {
             counter.earned_msat.fetch_add(msat, Ordering::Relaxed);
-            counter
-                .last_served_at
-                .store(now_secs(), Ordering::Relaxed);
+            counter.last_served_at.store(now_secs(), Ordering::Relaxed);
         }
     }
 
@@ -507,9 +511,7 @@ impl FsSeedStore {
         });
         if let Some(counter) = counter {
             counter.earned_msat.fetch_add(msat, Ordering::Relaxed);
-            counter
-                .last_served_at
-                .store(now_secs(), Ordering::Relaxed);
+            counter.last_served_at.store(now_secs(), Ordering::Relaxed);
             true
         } else {
             false
@@ -545,10 +547,10 @@ impl FsSeedStore {
         source_kind: SeedSourceKind,
         bloom: Option<&RootBloomTable>,
     ) -> Result<SeededTorrentRecord> {
-        let canonical = fs::canonicalize(path)
-            .with_context(|| format!("resolve path {}", path.display()))?;
-        let meta = fs::metadata(&canonical)
-            .with_context(|| format!("stat {}", canonical.display()))?;
+        let canonical =
+            fs::canonicalize(path).with_context(|| format!("resolve path {}", path.display()))?;
+        let meta =
+            fs::metadata(&canonical).with_context(|| format!("stat {}", canonical.display()))?;
         let name = canonical
             .file_name()
             .and_then(|n| n.to_str())
@@ -634,7 +636,9 @@ impl FsSeedStore {
             content_kind,
             size_bytes: total_bytes,
             chunk_count,
-            pinned: prev.as_ref().map_or(source_kind != SeedSourceKind::AutoCurated, |p| p.pinned),
+            pinned: prev
+                .as_ref()
+                .map_or(source_kind != SeedSourceKind::AutoCurated, |p| p.pinned),
             status: "seeding".to_string(),
             error: None,
             added_at: prev.as_ref().map_or(now, |p| p.added_at),
@@ -699,7 +703,12 @@ impl FsSeedStore {
                     continue;
                 }
                 match self
-                    .index_path_zero_copy(metadata_store, &canonical, SeedSourceKind::WatchDir, bloom)
+                    .index_path_zero_copy(
+                        metadata_store,
+                        &canonical,
+                        SeedSourceKind::WatchDir,
+                        bloom,
+                    )
                     .await
                 {
                     Ok(_) => newly_indexed += 1,
@@ -749,17 +758,17 @@ impl FsSeedStore {
                 .filter(|s| s.source_kind == SeedSourceKind::AutoCurated && !s.pinned)
                 .map(|s| {
                     let size_gb = (s.size_bytes as f64 / 1_000_000_000.0).max(0.01);
-                    let age_days =
-                        (now.saturating_sub(s.added_at) as f64 / 86_400.0).max(0.1);
-                    let (earned_msat, bytes_served) = inner
-                        .counters
-                        .get(&s.id)
-                        .map_or((s.earned_msat, s.bytes_served), |c| {
-                            (
-                                c.earned_msat.load(Ordering::Relaxed),
-                                c.bytes_served.load(Ordering::Relaxed),
-                            )
-                        });
+                    let age_days = (now.saturating_sub(s.added_at) as f64 / 86_400.0).max(0.1);
+                    let (earned_msat, bytes_served) =
+                        inner
+                            .counters
+                            .get(&s.id)
+                            .map_or((s.earned_msat, s.bytes_served), |c| {
+                                (
+                                    c.earned_msat.load(Ordering::Relaxed),
+                                    c.bytes_served.load(Ordering::Relaxed),
+                                )
+                            });
                     let value = earned_msat as f64 + (bytes_served as f64 / 1024.0) + 1.0;
                     (s.id.clone(), value / (size_gb * age_days), s.size_bytes)
                 })
@@ -793,10 +802,7 @@ impl FsSeedStore {
     }
 }
 
-fn register_record_hashes_in_map(
-    record: &SeededTorrentRecord,
-    map: &mut HashMap<Hash, String>,
-) {
+fn register_record_hashes_in_map(record: &SeededTorrentRecord, map: &mut HashMap<Hash, String>) {
     for hex_opt in [
         &record.root_hash_hex,
         &record.infohash_v2,
@@ -921,7 +927,9 @@ impl<S: Store> BuildLinksExt for HashTree<S> {
             let mut next_level = Vec::new();
             for chunk in links.chunks(MAX_LINKS) {
                 let size: u64 = chunk.iter().map(|l| l.size).sum();
-                let cid = self.put_directory_raw(chunk.to_vec(), LinkType::File).await?;
+                let cid = self
+                    .put_directory_raw(chunk.to_vec(), LinkType::File)
+                    .await?;
                 next_level.push(hashtree_core::Link {
                     hash: cid.hash,
                     name: None,
@@ -1130,13 +1138,34 @@ mod tests {
         };
 
         fs_seeds
-            .upsert_source(mk("watch-1", SeedSourceKind::WatchDir, 5_000_000_000, 0, true), Some(&bloom))
+            .upsert_source(
+                mk("watch-1", SeedSourceKind::WatchDir, 5_000_000_000, 0, true),
+                Some(&bloom),
+            )
             .unwrap();
         fs_seeds
-            .upsert_source(mk("cold-auto", SeedSourceKind::AutoCurated, 2_000_000_000, 0, false), Some(&bloom))
+            .upsert_source(
+                mk(
+                    "cold-auto",
+                    SeedSourceKind::AutoCurated,
+                    2_000_000_000,
+                    0,
+                    false,
+                ),
+                Some(&bloom),
+            )
             .unwrap();
         fs_seeds
-            .upsert_source(mk("hot-auto", SeedSourceKind::AutoCurated, 2_000_000_000, 50_000, false), Some(&bloom))
+            .upsert_source(
+                mk(
+                    "hot-auto",
+                    SeedSourceKind::AutoCurated,
+                    2_000_000_000,
+                    50_000,
+                    false,
+                ),
+                Some(&bloom),
+            )
             .unwrap();
 
         // Cap auto-curated to 2.5 GB -> cold-auto evicted, hot-auto & watch-1 kept!

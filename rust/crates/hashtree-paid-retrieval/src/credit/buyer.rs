@@ -171,10 +171,7 @@ impl CreditBlobRoute {
     }
 
     fn take_cached_offer(&self, hash: &Hash, max_sat: u64) -> Option<(Signed<Agreement>, u64)> {
-        let mut guard = self
-            .cached_offers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.cached_offers.lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
         let entry = guard.remove(hash)?;
         if entry.expires_at > now && entry.offer.payload.price_sat <= max_sat {
@@ -185,10 +182,7 @@ impl CreditBlobRoute {
     }
 
     fn store_cached_offer(&self, hash: Hash, offer: Signed<Agreement>, created_at: u64) {
-        let mut guard = self
-            .cached_offers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.cached_offers.lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
         if guard.len() >= MAX_CACHED_OFFERS {
             guard.retain(|_, v| v.expires_at > now);
@@ -224,8 +218,7 @@ impl CreditBlobRoute {
             }
             return Err(failed("invalid cached blob"));
         }
-        let max = max_sat_override
-            .map_or(self.max_sat, |m| m.min(self.max_sat));
+        let max = max_sat_override.map_or(self.max_sat, |m| m.min(self.max_sat));
         if max == 0 {
             return Ok(BlobReply::NoResult);
         }

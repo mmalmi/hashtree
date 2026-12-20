@@ -175,9 +175,7 @@ impl DaemonPaidRetrieval {
     }
 
     pub fn credit_balances_sat(&self) -> (u64, u64) {
-        self.credit
-            .as_ref()
-            .map_or((0, 0), |c| c.balances_sat())
+        self.credit.as_ref().map_or((0, 0), |c| c.balances_sat())
     }
 
     pub fn credit_metrics(

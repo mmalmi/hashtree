@@ -240,8 +240,11 @@ pub fn detect_haps_install(path: &Path) -> Option<HapsInstallInfo> {
 #[must_use]
 pub fn current_haps_install() -> Option<HapsInstallInfo> {
     let exe = std::env::current_exe().ok()?;
-    detect_haps_install(&exe)
-        .or_else(|| exe.canonicalize().ok().and_then(|p| detect_haps_install(&p)))
+    detect_haps_install(&exe).or_else(|| {
+        exe.canonicalize()
+            .ok()
+            .and_then(|p| detect_haps_install(&p))
+    })
 }
 
 /// Extract the signed Haps `kind 30078` release event ID from an `UpdateCheck`,
@@ -422,7 +425,9 @@ fn parse_haps_update_output(
 ) -> Result<HapsManagedUpdateResult, UpdateError> {
     let trimmed = stdout.trim();
     let parsed: HapsCliInstallEnvelope = serde_json::from_str(trimmed).map_err(|err| {
-        UpdateError::Install(format!("failed to parse `haps update --json` output: {err}"))
+        UpdateError::Install(format!(
+            "failed to parse `haps update --json` output: {err}"
+        ))
     })?;
     if !parsed.status.is_empty() && parsed.status != "installed" && parsed.status != "current" {
         return Err(UpdateError::Install(format!(

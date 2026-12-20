@@ -499,7 +499,10 @@ async fn set_chain_peers(ep: &FipsEndpoint, peers: &[(&FipsEndpoint, &str)]) {
         .iter()
         .map(|(target, addr)| fips_core::config::PeerConfig {
             npub: target.npub().to_owned(),
-            addresses: vec![fips_core::config::PeerAddress::new("udp", (*addr).to_owned())],
+            addresses: vec![fips_core::config::PeerAddress::new(
+                "udp",
+                (*addr).to_owned(),
+            )],
             ..Default::default()
         })
         .collect();
@@ -770,14 +773,19 @@ async fn three_node_peer_credit_multihop_over_fips_quotes_forwards_and_caches() 
         .with_on_sale(Arc::new(move |h, msat| {
             c_credit_sales_hook.lock().unwrap().push((*h, msat));
         }));
-    let svc_c = FipsPaidBlobService::credit(ep_c.clone(), Some(prov_c.clone()), FipsPaidConfig::default())
-        .await
-        .unwrap();
+    let svc_c = FipsPaidBlobService::credit(
+        ep_c.clone(),
+        Some(prov_c.clone()),
+        FipsPaidConfig::default(),
+    )
+    .await
+    .unwrap();
 
     let peer_c = wait_peer_connected(&ep_b, &ep_c).await;
 
     // Bind B's credit service, wiring B -> C forwarding with 1 sat margin (total = 2 sat).
-    let bc_slot: Arc<std::sync::OnceLock<Arc<CreditBlobRoute>>> = Arc::new(std::sync::OnceLock::new());
+    let bc_slot: Arc<std::sync::OnceLock<Arc<CreditBlobRoute>>> =
+        Arc::new(std::sync::OnceLock::new());
     struct DeferredCredit(Arc<std::sync::OnceLock<Arc<CreditBlobRoute>>>);
     #[async_trait::async_trait]
     impl hashtree_paid_retrieval::credit::CreditForwardRoute for DeferredCredit {
@@ -821,9 +829,13 @@ async fn three_node_peer_credit_multihop_over_fips_quotes_forwards_and_caches() 
         .with_on_cached_forward(Arc::new(move |h| {
             b_credit_cached_hook.lock().unwrap().push(*h);
         }));
-    let svc_b = FipsPaidBlobService::credit(ep_b.clone(), Some(prov_b.clone()), FipsPaidConfig::default())
-        .await
-        .unwrap();
+    let svc_b = FipsPaidBlobService::credit(
+        ep_b.clone(),
+        Some(prov_b.clone()),
+        FipsPaidConfig::default(),
+    )
+    .await
+    .unwrap();
     let route_bc = Arc::new(
         CreditBlobRoute::new(
             acc_b.clone(),
@@ -854,7 +866,10 @@ async fn three_node_peer_credit_multihop_over_fips_quotes_forwards_and_caches() 
     assert_eq!(
         timeout(
             Duration::from_secs(15),
-            route_ab.route(BlobRequest { hash: missing, htl: 2 })
+            route_ab.route(BlobRequest {
+                hash: missing,
+                htl: 2
+            })
         )
         .await
         .unwrap()

@@ -1103,7 +1103,11 @@ mod tests {
             Some("https://mint.minibits.cash/Bitcoin")
         );
         assert!(cfg.paid_retrieval.cache_ciphertext_only);
-        assert!(cfg.paid_retrieval.provider.as_ref().is_some_and(|p| p.forward));
+        assert!(cfg
+            .paid_retrieval
+            .provider
+            .as_ref()
+            .is_some_and(|p| p.forward));
         assert!(cfg.torrent_seeder.enabled);
         assert!(cfg.torrent_seeder.retain_paid_hashes);
         assert_eq!(cfg.torrent_seeder.max_disk_gb, 25);

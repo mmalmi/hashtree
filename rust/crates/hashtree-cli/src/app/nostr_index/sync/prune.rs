@@ -167,10 +167,9 @@ impl SupersededNodePruner {
         for chunk in expired.chunks(DELETE_CHUNK_SIZE) {
             let chunk_vec = chunk.to_vec();
             let raw_store = store.store_arc();
-            let res = tokio::task::spawn_blocking(move || {
-                raw_store.delete_many_local_only(&chunk_vec)
-            })
-            .await;
+            let res =
+                tokio::task::spawn_blocking(move || raw_store.delete_many_local_only(&chunk_vec))
+                    .await;
             match res {
                 Ok(Ok(deleted)) => {
                     total_deleted = total_deleted.saturating_add(deleted);
@@ -238,7 +237,9 @@ mod tests {
         assert_eq!(pruner.pending_nodes(), 2);
 
         // Before grace expires, nothing drains.
-        assert!(pruner.drain_expired(t0 + Duration::from_secs(30), &root1).is_empty());
+        assert!(pruner
+            .drain_expired(t0 + Duration::from_secs(30), &root1)
+            .is_empty());
 
         // Subsequent commit recreates `h1` (e.g. kind-5 delete reverts a leaf)
         // and supersedes `h3`. `h1` must be scrubbed from the earlier batch.
@@ -320,7 +321,12 @@ mod tests {
             .unwrap();
         let w3 = read_cache.take_written_hashes();
         let root3 = r3.root.unwrap();
-        pruner.record_commit(t0 + Duration::from_secs(10), &r3.superseded_nodes, &w3, &root3);
+        pruner.record_commit(
+            t0 + Duration::from_secs(10),
+            &r3.superseded_nodes,
+            &w3,
+            &root3,
+        );
 
         // Before grace elapses, old root1 is still readable for in-flight readers.
         let early = pruner
@@ -337,7 +343,10 @@ mod tests {
                 read_cache.forget(h)
             })
             .await;
-        assert!(pruned.pruned_nodes > 0, "expected superseded nodes to be pruned");
+        assert!(
+            pruned.pruned_nodes > 0,
+            "expected superseded nodes to be pruned"
+        );
         assert_eq!(pruned.pending_nodes, 0);
         assert!(store.store_arc().get(&root1.hash).await.unwrap().is_none());
 

@@ -744,13 +744,13 @@ fn run_command(
             let social_plaintext_bucket =
                 if config.blossom.social_plaintext.enabled && !pool_audit_read_only {
                     Some(Arc::new(
-                        hashtree_cli::social_plaintext_bucket::SocialPlaintextBucket::open_from_config(
-                            &data_dir,
-                            &config.blossom.social_plaintext,
-                            social_graph.clone(),
-                        )
-                        .context("Failed to initialize social plaintext bucket")?,
-                    ))
+                    hashtree_cli::social_plaintext_bucket::SocialPlaintextBucket::open_from_config(
+                        &data_dir,
+                        &config.blossom.social_plaintext,
+                        social_graph.clone(),
+                    )
+                    .context("Failed to initialize social plaintext bucket")?,
+                ))
                 } else {
                     None
                 };
@@ -977,8 +977,8 @@ fn run_command(
             }
 
             let background_shutdown = Arc::new(tokio::sync::Notify::new());
-            let social_plaintext_handles = server
-                .spawn_social_plaintext_background_tasks(Arc::clone(&background_shutdown));
+            let social_plaintext_handles =
+                server.spawn_social_plaintext_background_tasks(Arc::clone(&background_shutdown));
             let listener = tokio::net::TcpListener::bind(&bind_address)
                 .await
                 .with_context(|| format!("Failed to bind daemon listener {}", bind_address))?;
@@ -1000,16 +1000,14 @@ fn run_command(
                 );
                 None
             } else {
-                Some(
-                    hashtree_cli::eviction::spawn_background_eviction_task_full(
-                        Arc::clone(&store),
-                        buckets.clone(),
-                        social_plaintext_bucket.clone(),
-                        BACKGROUND_EVICTION_INTERVAL,
-                        "daemon",
-                        Arc::clone(&background_shutdown),
-                    ),
-                )
+                Some(hashtree_cli::eviction::spawn_background_eviction_task_full(
+                    Arc::clone(&store),
+                    buckets.clone(),
+                    social_plaintext_bucket.clone(),
+                    BACKGROUND_EVICTION_INTERVAL,
+                    "daemon",
+                    Arc::clone(&background_shutdown),
+                ))
             };
 
             match server_handle.await {

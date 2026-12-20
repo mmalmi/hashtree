@@ -887,16 +887,14 @@ pub async fn start_embedded(opts: EmbeddedDaemonOptions) -> Result<EmbeddedDaemo
         );
         None
     } else {
-        Some(
-            crate::eviction::spawn_background_eviction_task_full(
-                Arc::clone(&store),
-                buckets.clone(),
-                social_plaintext_bucket.clone(),
-                BACKGROUND_EVICTION_INTERVAL,
-                "embedded daemon",
-                Arc::clone(&server_shutdown),
-            ),
-        )
+        Some(crate::eviction::spawn_background_eviction_task_full(
+            Arc::clone(&store),
+            buckets.clone(),
+            social_plaintext_bucket.clone(),
+            BACKGROUND_EVICTION_INTERVAL,
+            "embedded daemon",
+            Arc::clone(&server_shutdown),
+        ))
     };
     let server_shutdown_for_task = Arc::clone(&server_shutdown);
     let server_join = tokio::spawn(async move {

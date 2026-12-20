@@ -44,8 +44,11 @@ pub struct DaemonRootBloomService {
 
 impl DaemonRootBloomService {
     pub async fn start(endpoint: Arc<FipsEndpoint>) -> anyhow::Result<Self> {
-        Self::start_with_table(endpoint, Arc::new(RootBloomTable::new(DEFAULT_ROOT_BLOOM_BITS)))
-            .await
+        Self::start_with_table(
+            endpoint,
+            Arc::new(RootBloomTable::new(DEFAULT_ROOT_BLOOM_BITS)),
+        )
+        .await
     }
 
     pub async fn start_with_table(
@@ -53,13 +56,15 @@ impl DaemonRootBloomService {
         table: Arc<RootBloomTable>,
     ) -> anyhow::Result<Self> {
         let handler_table = Arc::clone(&table);
-        let handler = Arc::new(move |peer: hashtree_fips_transport::PeerIdentity, req: &[u8]| {
-            let peer_npub = peer.npub();
-            if let Ok(layers) = RootBloomFilter::decode_layers(req) {
-                handler_table.update_neighbor_layers(peer_npub.clone(), layers);
-            }
-            handler_table.encode_advertised_for(Some(&peer_npub), DEFAULT_MAX_MERGE_HOPS)
-        });
+        let handler = Arc::new(
+            move |peer: hashtree_fips_transport::PeerIdentity, req: &[u8]| {
+                let peer_npub = peer.npub();
+                if let Ok(layers) = RootBloomFilter::decode_layers(req) {
+                    handler_table.update_neighbor_layers(peer_npub.clone(), layers);
+                }
+                handler_table.encode_advertised_for(Some(&peer_npub), DEFAULT_MAX_MERGE_HOPS)
+            },
+        );
         let service = FipsPaidBlobService::raw_service(
             Arc::clone(&endpoint),
             ROOT_BLOOM_SERVICE_PORT,
@@ -69,7 +74,9 @@ impl DaemonRootBloomService {
             },
         )
         .await
-        .map_err(|err| anyhow::anyhow!("bind hashtree.bloom/1 on port {ROOT_BLOOM_SERVICE_PORT}: {err}"))?;
+        .map_err(|err| {
+            anyhow::anyhow!("bind hashtree.bloom/1 on port {ROOT_BLOOM_SERVICE_PORT}: {err}")
+        })?;
 
         let factory = service.transport_factory();
         let notify = Arc::new(Notify::new());
@@ -235,7 +242,11 @@ mod tests {
         opts.enable_lan_discovery = false;
         opts.share_local_candidates = false;
         let bound = bind_fips_endpoint(opts).await.unwrap();
-        let addrs = bound.native_endpoint.bound_udp_listen_addrs().await.unwrap();
+        let addrs = bound
+            .native_endpoint
+            .bound_udp_listen_addrs()
+            .await
+            .unwrap();
         (bound.native_endpoint, addrs[0].to_string())
     }
 

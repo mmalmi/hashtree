@@ -162,10 +162,7 @@ impl CreditForwardState {
             return Err(CreditForwardAcquireError::Busy);
         }
         let prev_htl = inner.active_hashes.insert(hash, htl);
-        *inner
-            .per_peer_inflight
-            .entry(peer.to_owned())
-            .or_insert(0) += 1;
+        *inner.per_peer_inflight.entry(peer.to_owned()).or_insert(0) += 1;
         Ok(CreditForwardGuard {
             state: Arc::clone(self),
             _permit: permit,
@@ -280,9 +277,7 @@ impl CreditBlobProvider {
 
     /// Enable credit-gated multihop HTL forwarding for local misses (`htl > 0`).
     pub fn with_forwarding(mut self, forwarding: CreditForwarding) -> Self {
-        let state = Arc::new(CreditForwardState::new(
-            forwarding.max_concurrent_forwards,
-        ));
+        let state = Arc::new(CreditForwardState::new(forwarding.max_concurrent_forwards));
         self.forwarding = Some(CreditForwardRuntime {
             config: forwarding,
             state,
@@ -343,23 +338,22 @@ impl CreditBlobProvider {
         if upstream_budget == 0 {
             return Ok(Reply::Miss);
         }
-        let _guard = match fwd.state.try_acquire(
-            hash,
-            effective_htl,
-            peer,
-            fwd.config.max_per_peer_forwards,
-        ) {
-            Ok(g) => g,
-            Err(CreditForwardAcquireError::Cycle) => {
-                self.metrics
-                    .forwarded_cycles_suppressed
-                    .fetch_add(1, Ordering::Relaxed);
-                return Ok(Reply::Miss);
-            }
-            Err(CreditForwardAcquireError::Busy) => {
-                return Ok(Reply::Refused);
-            }
-        };
+        let _guard =
+            match fwd
+                .state
+                .try_acquire(hash, effective_htl, peer, fwd.config.max_per_peer_forwards)
+            {
+                Ok(g) => g,
+                Err(CreditForwardAcquireError::Cycle) => {
+                    self.metrics
+                        .forwarded_cycles_suppressed
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(Reply::Miss);
+                }
+                Err(CreditForwardAcquireError::Busy) => {
+                    return Ok(Reply::Refused);
+                }
+            };
 
         let next_htl = effective_htl.saturating_sub(1);
         let route_count = fwd.config.routes.len();

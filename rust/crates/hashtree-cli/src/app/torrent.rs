@@ -454,7 +454,9 @@ pub(crate) async fn run(data_dir: PathBuf, command: TorrentCommand) -> Result<()
                     if json {
                         println!("{}", serde_json::to_string_pretty(&list)?);
                     } else if list.is_empty() {
-                        println!("No seeded torrents indexed yet. Run `htree torrent watch <dir>`.");
+                        println!(
+                            "No seeded torrents indexed yet. Run `htree torrent watch <dir>`."
+                        );
                     } else {
                         for item in list {
                             println!(

@@ -160,9 +160,7 @@ pub(crate) enum SeedboxCommand {
         json: bool,
     },
     /// Remove a torrent entry from the seedbox index (never deletes user files on disk)
-    Remove {
-        id: String,
-    },
+    Remove { id: String },
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]

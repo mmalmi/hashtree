@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use futures::stream::{self, StreamExt};
 use hashtree_blossom::{BatchUploadItem, BlossomClient, BATCH_UPLOAD_MAX_BLOBS};
-use hashtree_core::{from_hex, to_hex, Cid, HashTree, HashTreeConfig, HashTreeError, Link, TreeNode};
+use hashtree_core::{
+    from_hex, to_hex, Cid, HashTree, HashTreeConfig, HashTreeError, Link, TreeNode,
+};
 use hashtree_resolver::nostr::merge_write_blossom_servers;
 use hashtree_resolver::RootResolver;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -234,7 +236,11 @@ async fn resolve_effective_write_servers_with_cache(
         }
     };
     let fetched = resolver
-        .resolve_own_blossom_snapshot_with_options(pubkey_hex, effective_timeout, allow_loopback_http)
+        .resolve_own_blossom_snapshot_with_options(
+            pubkey_hex,
+            effective_timeout,
+            allow_loopback_http,
+        )
         .await;
     let _ = resolver.stop().await;
 
@@ -997,10 +1003,7 @@ async fn upload_cids_with_client_with_grace(
         }
         completed[idx] = Some((summary, outcomes));
 
-        if grace_deadline.is_none()
-            && covered_hashes.len() >= total
-            && !tasks.is_empty()
-        {
+        if grace_deadline.is_none() && covered_hashes.len() >= total && !tasks.is_empty() {
             grace_deadline = Some(tokio::time::Instant::now() + secondary_grace);
         }
     }

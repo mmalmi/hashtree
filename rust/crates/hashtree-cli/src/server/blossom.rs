@@ -2926,7 +2926,11 @@ pub async fn list_blobs(
                     blobs.push(item);
                 }
             }
-            blobs.sort_by(|a, b| b.uploaded.cmp(&a.uploaded).then_with(|| a.sha256.cmp(&b.sha256)));
+            blobs.sort_by(|a, b| {
+                b.uploaded
+                    .cmp(&a.uploaded)
+                    .then_with(|| a.sha256.cmp(&b.sha256))
+            });
             blobs.truncate(limit);
         }
         Ok::<_, anyhow::Error>(blobs)

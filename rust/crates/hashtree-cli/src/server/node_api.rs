@@ -17,7 +17,9 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{auth::AppState, local_access::is_direct_loopback, mime, INTERNAL_JSON_BODY_LIMIT_BYTES};
+use super::{
+    auth::AppState, local_access::is_direct_loopback, mime, INTERNAL_JSON_BODY_LIMIT_BYTES,
+};
 use crate::torrent_seeder::{AddNodeTorrentRequest, NodeSettingsPatch};
 
 pub const ENV_UI_STATIC_DIR: &str = "HTREE_UI_STATIC_DIR";
@@ -32,9 +34,12 @@ pub struct NodeApiAccess {
 
 impl NodeApiAccess {
     pub fn from_env() -> Self {
-        let behind_trusted_proxy = std::env::var(ENV_NODE_API_TRUSTED_PROXY)
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        let behind_trusted_proxy =
+            std::env::var(ENV_NODE_API_TRUSTED_PROXY)
+                .ok()
+                .is_some_and(|v| {
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                });
         let bearer_token = std::env::var(ENV_NODE_API_TOKEN)
             .ok()
             .map(|v| v.trim().to_string())
@@ -47,7 +52,10 @@ impl NodeApiAccess {
 
     fn is_authorized(&self, peer_ip: std::net::IpAddr, headers: &HeaderMap) -> bool {
         if let Some(expected) = &self.bearer_token {
-            if let Some(raw) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+            if let Some(raw) = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+            {
                 if let Some(token) = raw.strip_prefix("Bearer ").map(str::trim) {
                     if constant_time_eq(token.as_bytes(), expected.as_bytes()) {
                         return true;
@@ -108,17 +116,12 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 fn is_private_or_loopback_ip(ip: std::net::IpAddr) -> bool {
     match ip {
-        std::net::IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_private() || v4.is_link_local()
-        }
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
         std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
     }
 }
 
-async fn node_cors_preflight(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+async fn node_cors_preflight(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if state.node_api_access.bearer_token.is_none() {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -136,7 +139,10 @@ async fn node_cors_preflight(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static("Authorization, Content-Type"),
     );
-    h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("3600"));
+    h.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("3600"),
+    );
     h.insert(header::VARY, HeaderValue::from_static("Origin"));
     resp
 }
@@ -151,7 +157,10 @@ async fn require_node_api_access(
         return next.run(request).await;
     }
     let origin = request.headers().get(header::ORIGIN).cloned();
-    if state.node_api_access.is_authorized(peer.ip(), request.headers()) {
+    if state
+        .node_api_access
+        .is_authorized(peer.ip(), request.headers())
+    {
         let mut resp = next.run(request).await;
         if state.node_api_access.bearer_token.is_some() {
             if let Some(origin) = origin {
@@ -182,7 +191,10 @@ async fn require_node_api_access(
 pub(super) fn routes(state: AppState) -> Router<AppState> {
     let gate = middleware::from_fn_with_state(state, require_node_api_access);
     Router::new()
-        .route("/api/node/status", get(node_status).options(node_cors_preflight))
+        .route(
+            "/api/node/status",
+            get(node_status).options(node_cors_preflight),
+        )
         .route(
             "/api/node/torrents",
             get(list_node_torrents)
@@ -462,10 +474,7 @@ pub(super) fn serve_ui_static(ui_dir: &Path, req_path: &str, head_only: bool) ->
             HeaderValue::from_static("public, max-age=31536000, immutable"),
         );
     } else {
-        builder = builder.header(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("no-cache"),
-        );
+        builder = builder.header(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     }
     let body = if head_only {
         Body::empty()
@@ -520,8 +529,11 @@ mod tests {
         std::fs::create_dir_all(&watch_dir).unwrap();
         std::fs::create_dir_all(&ui_dir).unwrap();
         std::fs::write(watch_dir.join("movie-sample.mkv"), vec![7u8; 128 * 1024]).unwrap();
-        std::fs::write(ui_dir.join("index.html"), b"<html><body>Iris Torrents Node</body></html>")
-            .unwrap();
+        std::fs::write(
+            ui_dir.join("index.html"),
+            b"<html><body>Iris Torrents Node</body></html>",
+        )
+        .unwrap();
 
         let store = Arc::new(HashtreeStore::new(&data_dir).unwrap());
         let seeder = DaemonTorrentSeeder::open(
@@ -554,7 +566,14 @@ mod tests {
         let base = format!("http://127.0.0.1:{port}");
 
         // 1. Static UI served at / and SPA routes.
-        let html = client.get(format!("{base}/")).send().await.unwrap().text().await.unwrap();
+        let html = client
+            .get(format!("{base}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
         assert!(html.contains("Iris Torrents Node"));
         let spa = client
             .get(format!("{base}/settings/node"))

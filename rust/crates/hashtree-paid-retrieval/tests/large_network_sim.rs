@@ -51,7 +51,11 @@ struct CashuNodeLink {
 }
 
 impl CashuNodeLink {
-    fn new(caller_peer: String, exchanges: Arc<AtomicUsize>, corrupt_data: Arc<AtomicBool>) -> Self {
+    fn new(
+        caller_peer: String,
+        exchanges: Arc<AtomicUsize>,
+        corrupt_data: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             provider: OnceLock::new(),
             caller_peer,
@@ -204,11 +208,11 @@ async fn run_48_node_cashu_sim(steered: bool) -> CashuSimResult {
     let upstream_probes = Arc::new(AtomicUsize::new(0));
 
     let stores: Vec<Arc<MemoryStore>> = (0..N).map(|_| Arc::new(MemoryStore::new())).collect();
-    let blooms: Vec<Arc<RootBloomTable>> =
-        (0..N).map(|_| Arc::new(RootBloomTable::new(16_384))).collect();
-    let wallets: Vec<Arc<FakeWallet>> = (0..N)
-        .map(|_| FakeWallet::funded(&mint, 100_000))
+    let blooms: Vec<Arc<RootBloomTable>> = (0..N)
+        .map(|_| Arc::new(RootBloomTable::new(16_384)))
         .collect();
+    let wallets: Vec<Arc<FakeWallet>> =
+        (0..N).map(|_| FakeWallet::funded(&mint, 100_000)).collect();
     let receivers: Vec<Arc<FakeReceiver>> = (0..N).map(|_| FakeReceiver::new(&mint)).collect();
 
     // Populate 40 popular blobs across the 4 seedboxes (10 per seedbox).
@@ -431,7 +435,9 @@ async fn run_48_node_cashu_sim(steered: bool) -> CashuSimResult {
             htl: 4,
             payment: None,
         };
-        let _ = relay_prov.handle(Some("unfunded-griefer"), &req.encode()).await;
+        let _ = relay_prov
+            .handle(Some("unfunded-griefer"), &req.encode())
+            .await;
     }
     let grief_upstream_probes = upstream_probes.load(Ordering::Relaxed) - grief_before;
 
@@ -589,7 +595,8 @@ impl PaidBlobTransport for CreditNodeLink {
             .get()
             .ok_or_else(|| StoreError::Other("unwired credit link".into()))?;
         let mut reply = provider.handle(&self.caller_pubkey, &request).await;
-        if self.corrupt_data.load(Ordering::Relaxed) && reply.ends_with(b"HCD1") && reply.len() > 8 {
+        if self.corrupt_data.load(Ordering::Relaxed) && reply.ends_with(b"HCD1") && reply.len() > 8
+        {
             reply[0] ^= 0xff;
         }
         Ok(reply)
@@ -689,8 +696,9 @@ async fn sim_32_node_peer_credit_cyclic_mesh_double_entry_and_bloom_steering() {
     }
 
     let stores: Vec<Arc<MemoryStore>> = (0..N).map(|_| Arc::new(MemoryStore::new())).collect();
-    let blooms: Vec<Arc<RootBloomTable>> =
-        (0..N).map(|_| Arc::new(RootBloomTable::new(8_192))).collect();
+    let blooms: Vec<Arc<RootBloomTable>> = (0..N)
+        .map(|_| Arc::new(RootBloomTable::new(8_192)))
+        .collect();
     let frames = Arc::new(AtomicUsize::new(0));
 
     let mut catalog = Vec::new();
@@ -790,13 +798,22 @@ async fn sim_32_node_peer_credit_cyclic_mesh_double_entry_and_bloom_steering() {
                 stores[b].clone(),
             )
             .unwrap();
-            if let Ok(BlobReply::Data(data)) = route.route(BlobRequest { hash: *hash, htl: 4 }).await
+            if let Ok(BlobReply::Data(data)) = route
+                .route(BlobRequest {
+                    hash: *hash,
+                    htl: 4,
+                })
+                .await
             {
                 got = Some(data);
                 break;
             }
         }
-        assert_eq!(got.as_ref(), Some(expected), "failed for catalog item {idx}");
+        assert_eq!(
+            got.as_ref(),
+            Some(expected),
+            "failed for catalog item {idx}"
+        );
         delivered += 1;
     }
     assert_eq!(delivered, catalog.len());
@@ -1084,10 +1101,19 @@ async fn sim_24_node_cross_rail_cashu_to_credit_and_byzantine_corrupt_relays() {
             wallet,
             client_policy.clone(),
         );
-        let reply = route.route(BlobRequest { hash: *hash, htl: 3 }).await.unwrap();
+        let reply = route
+            .route(BlobRequest {
+                hash: *hash,
+                htl: 3,
+            })
+            .await
+            .unwrap();
         assert_eq!(reply, BlobReply::Data(expected.clone()));
         // Confirm border relay cached ONLY valid bytes!
-        assert_eq!(stores[border_id].get(hash).await.unwrap(), Some(expected.clone()));
+        assert_eq!(
+            stores[border_id].get(hash).await.unwrap(),
+            Some(expected.clone())
+        );
         verified_deliveries += 1;
         seen_hashes.insert(*hash);
     }
@@ -1096,12 +1122,20 @@ async fn sim_24_node_cross_rail_cashu_to_credit_and_byzantine_corrupt_relays() {
 
     // Confirm corrupt relays 2 and 3 earned ZERO sats (buyers refused to sign receipts for corrupt bytes!).
     assert_eq!(
-        credit_providers[2].as_ref().unwrap().metrics().earned_sat_total,
+        credit_providers[2]
+            .as_ref()
+            .unwrap()
+            .metrics()
+            .earned_sat_total,
         0,
         "Byzantine corrupt relay 2 must earn 0 sat"
     );
     assert_eq!(
-        credit_providers[3].as_ref().unwrap().metrics().earned_sat_total,
+        credit_providers[3]
+            .as_ref()
+            .unwrap()
+            .metrics()
+            .earned_sat_total,
         0,
         "Byzantine corrupt relay 3 must earn 0 sat"
     );
@@ -1188,9 +1222,8 @@ async fn sim_100_node_bloom_saturation_and_steered_cashu_scale() {
     let mint = Arc::new(FakeMint::default());
     let exchanges = Arc::new(AtomicUsize::new(0));
     let probes = Arc::new(AtomicUsize::new(0));
-    let wallets: Vec<Arc<FakeWallet>> = (0..N)
-        .map(|_| FakeWallet::funded(&mint, 100_000))
-        .collect();
+    let wallets: Vec<Arc<FakeWallet>> =
+        (0..N).map(|_| FakeWallet::funded(&mint, 100_000)).collect();
     let receivers: Vec<Arc<FakeReceiver>> = (0..N).map(|_| FakeReceiver::new(&mint)).collect();
 
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); N];
@@ -1211,7 +1244,11 @@ async fn sim_100_node_bloom_saturation_and_steered_cashu_scale() {
         );
         links.insert(
             (v, u),
-            Arc::new(CashuNodeLink::new(format!("node-{v}"), exchanges.clone(), c)),
+            Arc::new(CashuNodeLink::new(
+                format!("node-{v}"),
+                exchanges.clone(),
+                c,
+            )),
         );
     }
 
@@ -1447,7 +1484,8 @@ impl BlobRoute for ScaleCashuUpstream {
             if n == 0 {
                 Vec::new()
             } else {
-                let start = (u32::from_le_bytes(request.hash[0..4].try_into().unwrap()) as usize) % n;
+                let start =
+                    (u32::from_le_bytes(request.hash[0..4].try_into().unwrap()) as usize) % n;
                 (0..n).map(|i| (start + i) % n).collect()
             }
         };
@@ -1551,13 +1589,18 @@ async fn sim_1000_node_zipf_diameter_bloom_saturation_and_churn() {
         }
     }
     buyer_to_seed_dists.sort_unstable();
-    let avg_b2s = buyer_to_seed_dists.iter().sum::<usize>() as f64 / buyer_to_seed_dists.len() as f64;
+    let avg_b2s =
+        buyer_to_seed_dists.iter().sum::<usize>() as f64 / buyer_to_seed_dists.len() as f64;
     let p95_b2s = buyer_to_seed_dists[(buyer_to_seed_dists.len() * 95) / 100];
     let max_b2s = *buyer_to_seed_dists.last().unwrap();
 
     // Populate 1,000 RootBloomTables (16 KiB default) + MemoryStores.
     let blooms: Vec<Arc<RootBloomTable>> = (0..N)
-        .map(|_| Arc::new(RootBloomTable::new(hashtree_network::DEFAULT_ROOT_BLOOM_BITS)))
+        .map(|_| {
+            Arc::new(RootBloomTable::new(
+                hashtree_network::DEFAULT_ROOT_BLOOM_BITS,
+            ))
+        })
         .collect();
     let stores: Vec<Arc<MemoryStore>> = (0..N).map(|_| Arc::new(MemoryStore::new())).collect();
 
@@ -1599,7 +1642,8 @@ async fn sim_1000_node_zipf_diameter_bloom_saturation_and_churn() {
     let mut layer_max_fills = [0.0f64; 4];
     let mut fills: Vec<f64> = Vec::with_capacity(N);
     for i in 0..N {
-        let layers = blooms[i].advertised_layers_for(None, hashtree_network::DEFAULT_MAX_MERGE_HOPS);
+        let layers =
+            blooms[i].advertised_layers_for(None, hashtree_network::DEFAULT_MAX_MERGE_HOPS);
         let mut node_max = 0.0f64;
         for (depth, filter) in &layers {
             let f = filter.fill_ratio();
@@ -1644,12 +1688,12 @@ async fn sim_1000_node_zipf_diameter_bloom_saturation_and_churn() {
     let probes = Arc::new(AtomicUsize::new(0));
     let hinted_probes = Arc::new(AtomicUsize::new(0));
 
-    let wallets: Vec<Arc<FakeWallet>> = (0..N)
-        .map(|_| FakeWallet::funded(&mint, 500_000))
-        .collect();
+    let wallets: Vec<Arc<FakeWallet>> =
+        (0..N).map(|_| FakeWallet::funded(&mint, 500_000)).collect();
     let receivers: Vec<Arc<FakeReceiver>> = (0..N).map(|_| FakeReceiver::new(&mint)).collect();
 
-    let mut links: HashMap<(usize, usize), Arc<CashuNodeLink>> = HashMap::with_capacity(edges.len() * 2);
+    let mut links: HashMap<(usize, usize), Arc<CashuNodeLink>> =
+        HashMap::with_capacity(edges.len() * 2);
     let no_corrupt = Arc::new(AtomicBool::new(false));
     for &(u, v) in &edges {
         links.insert(

@@ -18,7 +18,6 @@ use sha2::{Digest, Sha256};
 
 pub(super) const LIVE_SYNC_STATE_FILE: &str = "live-sync-state.json";
 
-use super::read_cache::CatchupReadCache;
 use super::super::sync::hydrate::{
     HydrateConfig, HydrateReport, ReferenceHydrator, DEFAULT_HYDRATE_MAX_TARGETS,
     DEFAULT_HYDRATE_TIMEOUT_SECS,
@@ -32,6 +31,7 @@ use super::super::sync::publisher::{
 };
 use super::super::sync::verifier::{verify_published_root, HttpVerifyStore};
 use super::super::{cid_to_nhash, persist_json_atomic, LATEST_ROOT_FILE};
+use super::read_cache::CatchupReadCache;
 
 pub(super) trait LiveReadCacheHooks {
     fn begin_write_tracking(&self);

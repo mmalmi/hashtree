@@ -268,7 +268,8 @@ pub fn channel_needs_renewal(
     if delivered_bytes == 0 || price_msat_per_gb == 0 {
         return false;
     }
-    let due_msat = crate::control::price_due_msat(delivered_bytes, free_probe_units, price_msat_per_gb);
+    let due_msat =
+        crate::control::price_due_msat(delivered_bytes, free_probe_units, price_msat_per_gb);
     due_msat >= capacity_msat.div_ceil(2)
 }
 
@@ -298,9 +299,7 @@ pub fn recommended_channel_capacity_sat(
     wallet_balance_sat: Option<u64>,
     max_auto_cap_sat: u64,
 ) -> u64 {
-    let max_cap = max_channel_capacity_sat
-        .max(1)
-        .min(max_auto_cap_sat.max(1));
+    let max_cap = max_channel_capacity_sat.max(1).min(max_auto_cap_sat.max(1));
     let horizon = CHANNEL_TARGET_SECS.min(
         paid_route_collection_after_secs(if channel_expiry_secs > 0 {
             channel_expiry_secs
@@ -2336,25 +2335,85 @@ mod tests {
 
         let cutoff = start + 12 * hour;
         // 10 sat @ 20 sat/GB = 500 MB capacity -> renews at 50% (250 MB) or 60s before cutoff.
-        assert!(!channel_needs_renewal(start, start + 24 * hour, 10, 20_000, 0, 0, start + 10));
-        assert!(!channel_needs_renewal(start, start + 24 * hour, 10, 20_000, 0, 200_000_000, start + 10));
-        assert!(channel_needs_renewal(start, start + 24 * hour, 10, 20_000, 0, 250_000_000, start + 10));
-        assert!(!channel_needs_renewal(start, start + 24 * hour, 10, 20_000, 0, 0, cutoff - 61));
-        assert!(channel_needs_renewal(start, start + 24 * hour, 10, 20_000, 0, 0, cutoff - 60));
+        assert!(!channel_needs_renewal(
+            start,
+            start + 24 * hour,
+            10,
+            20_000,
+            0,
+            0,
+            start + 10
+        ));
+        assert!(!channel_needs_renewal(
+            start,
+            start + 24 * hour,
+            10,
+            20_000,
+            0,
+            200_000_000,
+            start + 10
+        ));
+        assert!(channel_needs_renewal(
+            start,
+            start + 24 * hour,
+            10,
+            20_000,
+            0,
+            250_000_000,
+            start + 10
+        ));
+        assert!(!channel_needs_renewal(
+            start,
+            start + 24 * hour,
+            10,
+            20_000,
+            0,
+            0,
+            cutoff - 61
+        ));
+        assert!(channel_needs_renewal(
+            start,
+            start + 24 * hour,
+            10,
+            20_000,
+            0,
+            0,
+            cutoff - 60
+        ));
 
-        assert!(!offer_terms_worsened(20_000, 0, 262_144, 20_000, 86_400, 0, 262_144));
-        assert!(offer_terms_worsened(20_000, 0, 262_144, 25_000, 86_400, 0, 262_144));
-        assert!(offer_terms_worsened(20_000, 0, 262_144, 20_000, 120, 0, 262_144));
+        assert!(!offer_terms_worsened(
+            20_000, 0, 262_144, 20_000, 86_400, 0, 262_144
+        ));
+        assert!(offer_terms_worsened(
+            20_000, 0, 262_144, 25_000, 86_400, 0, 262_144
+        ));
+        assert!(offer_terms_worsened(
+            20_000, 0, 262_144, 20_000, 120, 0, 262_144
+        ));
 
         // Cold-start & steady-state sizing vectors shared with TS:
-        assert_eq!(recommended_channel_capacity_sat(100_000, 1_000, 86_400, 0, 0, None, 100), 11);
-        assert_eq!(recommended_channel_capacity_sat(20_000, 1_000, 86_400, 0, 0, None, 100), 3);
+        assert_eq!(
+            recommended_channel_capacity_sat(100_000, 1_000, 86_400, 0, 0, None, 100),
+            11
+        );
+        assert_eq!(
+            recommended_channel_capacity_sat(20_000, 1_000, 86_400, 0, 0, None, 100),
+            3
+        );
         assert_eq!(
             recommended_channel_capacity_sat(20_000, 1_000, 86_400, 500_000_000, 600, None, 100),
             60
         );
         assert_eq!(
-            recommended_channel_capacity_sat(20_000, 1_000, 86_400, 500_000_000, 600, Some(25), 100),
+            recommended_channel_capacity_sat(
+                20_000,
+                1_000,
+                86_400,
+                500_000_000,
+                600,
+                Some(25),
+                100
+            ),
             25
         );
 
@@ -2375,8 +2434,7 @@ mod tests {
         let sender_sk_hex = hex::encode(sender_sk.secret_bytes());
         let secret = compute_channel_secret_hex(&sender_sk_hex, &recv_pk).unwrap();
         assert_eq!(
-            secret,
-            "1f5ebc03195cd09bb7595e34cac1f67d5569f6d6c565663879462a5e8580cd24",
+            secret, "1f5ebc03195cd09bb7595e34cac1f67d5569f6d6c565663879462a5e8580cd24",
             "Spilman channel_secret_hex must match TypeScript @hashtree/nvpn-exit bit-for-bit"
         );
         let params = SpilmanChannelParams {
@@ -2395,8 +2453,7 @@ mod tests {
         };
         let channel_id = params.channel_id(&secret);
         assert_eq!(
-            channel_id,
-            "ed24eaff139c71698ff4dae8021833c7cbad3d582ffc6c5583ffd3a0bcdf1474",
+            channel_id, "ed24eaff139c71698ff4dae8021833c7cbad3d582ffc6c5583ffd3a0bcdf1474",
             "Spilman v2 channel_id must match TypeScript @hashtree/nvpn-exit bit-for-bit"
         );
         let rec = SpilmanReclaimRecord {

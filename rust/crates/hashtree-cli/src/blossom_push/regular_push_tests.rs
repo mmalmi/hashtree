@@ -563,10 +563,7 @@ async fn resolve_effective_write_servers_merges_own_bud03_and_respects_opt_out()
     .await;
     assert_eq!(
         merged,
-        vec![
-            "https://upload.iris.to".to_string(),
-            own_server.to_string(),
-        ]
+        vec!["https://upload.iris.to".to_string(), own_server.to_string(),]
     );
 
     // Fresh cache serves immediately even with relays cleared (stale-while-revalidate).
@@ -583,10 +580,7 @@ async fn resolve_effective_write_servers_merges_own_bud03_and_respects_opt_out()
     .await;
     assert_eq!(
         cached,
-        vec![
-            "https://upload.iris.to".to_string(),
-            own_server.to_string(),
-        ]
+        vec!["https://upload.iris.to".to_string(), own_server.to_string(),]
     );
 
     // Opt-out ignores both relays and cache.
@@ -635,8 +629,8 @@ async fn regular_push_does_not_block_on_hung_secondary_blossom_server() {
         axum::serve(hung_listener, hung_app).await.unwrap();
     });
 
-    let client = BlossomClient::new_empty(keys)
-        .with_write_servers(vec![hung_url.clone(), good_url.clone()]);
+    let client =
+        BlossomClient::new_empty(keys).with_write_servers(vec![hung_url.clone(), good_url.clone()]);
     let started = std::time::Instant::now();
     let (uploaded, skipped, summaries) = upload_cids_with_client_with_grace(
         source,

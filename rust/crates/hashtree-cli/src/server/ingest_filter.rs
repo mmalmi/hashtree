@@ -115,7 +115,7 @@ pub fn has_known_unencrypted_header(data: &[u8]) -> bool {
     // Every signature here is >=4 bytes so accidental match probability on
     // uniform AES-256-GCM ciphertext is < 2^-32 (~2.3e-10).
     const PREFIXES: &[&[u8]] = &[
-        b"\x89PNG\r\n\x1a\n",      // PNG
+        b"\x89PNG\r\n\x1a\n",       // PNG
         b"GIF87a",                  // GIF87a
         b"GIF89a",                  // GIF89a
         b"%PDF-",                   // PDF
@@ -150,7 +150,9 @@ pub fn has_known_unencrypted_header(data: &[u8]) -> bool {
     // ISO Base Media (MP4 / MOV / M4A / M4V / AVIF): `????ftyp<4 ASCII brand>`.
     if data.len() >= 12
         && &data[4..8] == b"ftyp"
-        && data[8..12].iter().all(|b| b.is_ascii_alphanumeric() || *b == b' ' || *b == b'_')
+        && data[8..12]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b' ' || *b == b'_')
     {
         return true;
     }
@@ -164,7 +166,12 @@ pub fn has_known_unencrypted_header(data: &[u8]) -> bool {
     }
 
     // GZIP with standard deflate method (1F 8B 08) and valid flags byte (reserved bits 5..7 zero).
-    if data.len() >= 10 && data[0] == 0x1f && data[1] == 0x8b && data[2] == 0x08 && (data[3] & 0xe0) == 0 {
+    if data.len() >= 10
+        && data[0] == 0x1f
+        && data[1] == 0x8b
+        && data[2] == 0x08
+        && (data[3] & 0xe0) == 0
+    {
         return true;
     }
 
@@ -176,7 +183,10 @@ pub fn has_known_unencrypted_header(data: &[u8]) -> bool {
         }
         if idx > 1 && idx + 3 < data.len() && data[idx] == b':' {
             let key_preview = &data[idx + 1..data.len().min(idx + 5)];
-            if key_preview.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+            if key_preview
+                .iter()
+                .all(|b| b.is_ascii_graphic() || *b == b' ')
+            {
                 return true;
             }
         }
@@ -186,7 +196,10 @@ pub fn has_known_unencrypted_header(data: &[u8]) -> bool {
     // catches plaintext JSON, text, bencode, scripts, etc. Probability on uniform
     // ciphertext is (98/256)^16 < 3e-7 and (98/256)^32 < 1e-13.
     let ascii_check_len = if data.len() < 64 { data.len() } else { 32 };
-    if data[..ascii_check_len].iter().all(|&b| is_printable_ascii_byte(b)) {
+    if data[..ascii_check_len]
+        .iter()
+        .all(|&b| is_printable_ascii_byte(b))
+    {
         return true;
     }
 

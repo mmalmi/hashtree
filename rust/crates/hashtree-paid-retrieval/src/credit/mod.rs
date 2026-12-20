@@ -43,17 +43,12 @@ impl CreditAccount {
 
     /// Read-only snapshot of available claims and debts in sat for this account.
     pub fn balance_sat(&self) -> Result<(u64, u64), StoreError> {
-        let db = self.journal.lock().map_err(|_| failed("journal poisoned"))?;
-        let claims: u64 = db
-            .book()
-            .available_claims()
-            .map(|(_, amt)| amt)
-            .sum();
-        let debts: u64 = db
-            .book()
-            .available_debts()
-            .map(|(_, amt)| amt)
-            .sum();
+        let db = self
+            .journal
+            .lock()
+            .map_err(|_| failed("journal poisoned"))?;
+        let claims: u64 = db.book().available_claims().map(|(_, amt)| amt).sum();
+        let debts: u64 = db.book().available_debts().map(|(_, amt)| amt).sum();
         Ok((claims, debts))
     }
 

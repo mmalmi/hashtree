@@ -280,11 +280,7 @@ impl RootBloomFilter {
 
     /// Encode multiple attenuated hop layers into a single `HTB2` frame.
     /// Empty layers are omitted; an empty slice encodes a compact 12-byte frame.
-    pub fn encode_layers(
-        bit_len: usize,
-        k: u8,
-        layers: &[(u8, RootBloomFilter)],
-    ) -> Vec<u8> {
+    pub fn encode_layers(bit_len: usize, k: u8, layers: &[(u8, RootBloomFilter)]) -> Vec<u8> {
         let non_empty: Vec<&(u8, RootBloomFilter)> = layers
             .iter()
             .filter(|(_, f)| f.bit_len == bit_len && f.k == k && !f.is_empty())
@@ -579,11 +575,9 @@ impl RootBloomTable {
             None => !normalized.is_empty(),
             Some(prev) => {
                 prev.layers.len() != normalized.len()
-                    || prev
-                        .layers
-                        .iter()
-                        .zip(normalized.iter())
-                        .any(|(a, b)| a.depth != b.depth || a.ones != b.ones || a.filter != b.filter)
+                    || prev.layers.iter().zip(normalized.iter()).any(|(a, b)| {
+                        a.depth != b.depth || a.ones != b.ones || a.filter != b.filter
+                    })
             }
         };
         inner.neighbors.insert(
@@ -827,7 +821,11 @@ mod tests {
         assert_eq!(depth_a, 2);
 
         // Ranking puts hinted peers first.
-        let peers = vec!["peer-c".to_string(), "peer-b".to_string(), "peer-a".to_string()];
+        let peers = vec![
+            "peer-c".to_string(),
+            "peer-b".to_string(),
+            "peer-a".to_string(),
+        ];
         let ranked = t.rank_peers(&peer_a_h, &peers);
         assert_eq!(ranked[0], "peer-a");
     }

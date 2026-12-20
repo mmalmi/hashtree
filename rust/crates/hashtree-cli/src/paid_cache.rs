@@ -324,7 +324,10 @@ impl PaidDemandCache {
                 for (hash, _) in survivors {
                     if !table.insert_local_if_below_fill(hash, MAX_PAID_CACHE_BLOOM_FILL) {
                         // Already present or at cap; keep scanning only if already present.
-                        if table.local_root_count() > 0 && table.advertised_for(None, 0).0.fill_ratio() >= MAX_PAID_CACHE_BLOOM_FILL {
+                        if table.local_root_count() > 0
+                            && table.advertised_for(None, 0).0.fill_ratio()
+                                >= MAX_PAID_CACHE_BLOOM_FILL
+                        {
                             break;
                         }
                     }

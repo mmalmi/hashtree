@@ -438,10 +438,7 @@ impl NostrRootResolver {
 
         self.client.unsubscribe(&id).await;
         Ok(match latest {
-            Some((verified, urls)) => (
-                urls,
-                Some((verified.created_at(), verified.id().to_hex())),
-            ),
+            Some((verified, urls)) => (urls, Some((verified.created_at(), verified.id().to_hex()))),
             None => (Vec::new(), None),
         })
     }

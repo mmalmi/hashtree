@@ -1,10 +1,10 @@
 //! Local, bounded sharing across native transit and application uploads.
 //! No payment or delivery claims travel on the wire. See docs/design/sharing.md.
 
-use fips_core::NodeAddr;
 use fips_core::node::{
     ForwardingAdmission, ForwardingClass, ForwardingOutcome, ForwardingPolicy, ForwardingRequest,
 };
+use fips_core::NodeAddr;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

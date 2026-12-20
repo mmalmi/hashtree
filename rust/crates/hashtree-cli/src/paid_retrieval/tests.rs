@@ -1729,7 +1729,8 @@ async fn ciphertext_only_cache_store_admits_chk_and_rejects_plaintext_and_bencod
     let guarded = CiphertextOnlyCacheStore::new(inner.clone());
 
     // 1. Plaintext and BEP 52 bencode must be rejected from cache writes.
-    let plain = b"Hello world! Plaintext content must never land on a ciphertext-only cache.".to_vec();
+    let plain =
+        b"Hello world! Plaintext content must never land on a ciphertext-only cache.".to_vec();
     let plain_hash = hashtree_core::sha256(&plain);
     assert!(guarded.put(plain_hash, plain).await.is_err());
     assert!(!inner.has(&plain_hash).await.unwrap());

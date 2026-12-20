@@ -797,7 +797,8 @@ fn detects_haps_install_slots_and_delegates_updates() {
         let err = apply_haps_managed_update_for_executable(&app_exe, Some(&new_release))
             .expect_err("expected error");
         assert!(
-            err.to_string().contains("release requires audit attestation"),
+            err.to_string()
+                .contains("release requires audit attestation"),
             "unexpected error: {err}"
         );
     }

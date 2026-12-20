@@ -2350,7 +2350,10 @@ impl StorageRouter {
     }
 
     fn fs_seed_arc(&self) -> Option<Arc<crate::fs_seed::FsSeedStore>> {
-        self.fs_seed.read().unwrap_or_else(|p| p.into_inner()).clone()
+        self.fs_seed
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     pub fn set_paid_cache(&self, cache: Option<Arc<crate::paid_cache::PaidDemandCache>>) {
@@ -2358,7 +2361,10 @@ impl StorageRouter {
     }
 
     fn paid_cache_arc(&self) -> Option<Arc<crate::paid_cache::PaidDemandCache>> {
-        self.paid_cache.read().unwrap_or_else(|p| p.into_inner()).clone()
+        self.paid_cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     pub fn fs_seed_owns(&self, hash: &Hash) -> bool {

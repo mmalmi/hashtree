@@ -709,9 +709,13 @@ impl NostrClient {
             local_daemon_only,
             discover_author_servers: config.blossom.discover_author_servers,
             discover_own_servers: config.blossom.discover_own_servers,
-            allow_loopback_author_blossom_servers: std::env::var("HTREE_ALLOW_LOOPBACK_BLOSSOM_LIST")
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")),
+            allow_loopback_author_blossom_servers: std::env::var(
+                "HTREE_ALLOW_LOOPBACK_BLOSSOM_LIST",
+            )
+            .ok()
+            .is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            }),
             daemon_http,
             root_lookup,
             #[cfg(test)]
