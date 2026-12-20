@@ -477,7 +477,8 @@ impl RemoteHelper {
                     if name == "progress" || name == "verbosity" {
                         return Ok(Some(vec!["ok".to_string()]));
                     }
-                    if name == "object-format" && value == "true" {
+                    // Git 2.39 sends the option without a value.
+                    if name == "object-format" && matches!(value, "" | "true") {
                         self.advertise_object_format = true;
                         return Ok(Some(vec!["ok".to_string()]));
                     }

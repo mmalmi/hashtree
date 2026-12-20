@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.5.35 - 2026-12-20
+
+- Push public, link-visible and private Git repositories to cache-only Blossom writers without owner confirmation. Keep another copy because caches can evict data.
+- `git-remote-htree 0.4.25` accepts both forms of Git’s object format request. This restores remote listing and cloning with Git 2.39.5, including Debian Bookworm.
+
 ## 0.5.34 - 2026-12-20
 
 - Git pushes now work with cache-only Blossom writers for public, link-visible and private repositories. No owner list or configuration change is required. The helper checks root readability and still supports optional full readback for public mirrors. Caches can evict data, so keep another copy.

@@ -1777,6 +1777,26 @@ fn test_handle_option_command() {
 }
 
 #[test]
+fn test_object_format_option_with_and_without_value() {
+    let home = TempDir::new().unwrap();
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _home = HomeGuard::set(home.path());
+    let mut helper = create_test_helper().expect("test helper");
+    for option in ["option object-format", "option object-format true"] {
+        helper.advertise_object_format = false;
+        assert_eq!(helper.handle_command(option).unwrap().unwrap(), ["ok"]);
+        assert!(helper.advertise_object_format);
+    }
+    assert_eq!(
+        helper
+            .handle_command("option object-format unknown")
+            .unwrap()
+            .unwrap(),
+        ["unsupported"]
+    );
+}
+
+#[test]
 fn test_handle_unknown_command() {
     let Some(mut helper) = create_test_helper() else {
         return;
