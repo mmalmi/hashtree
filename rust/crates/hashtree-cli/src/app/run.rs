@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use super::add::{run_add, AddOptions};
 use super::args::{
     BlossomCommands, Cli, Commands, MirrorCommands, NostrIndexCommands, PoolCommands, PwaCommands,
-    ReleaseCommands, StorageCommands,
+    ReleaseCommands, StorageCommands, UserCommands,
 };
 use super::blossom::{list_blossom_servers, publish_blossom_servers, push_to_blossom};
 use super::cashu_delegate::run_cashu_helper;
@@ -332,10 +332,73 @@ pub(crate) fn should_spawn_background_update(cli: &Cli) -> bool {
     !skip_nostr_index && !skip_pool
 }
 
-pub(crate) fn run() -> Result<futures::future::LocalBoxFuture<'static, Result<()>>> {
-    // Install rustls crypto provider (required for TLS connections)
-    let _ = rustls::crypto::ring::default_provider().install_default();
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RuntimeTier {
+    Sync,
+    CurrentThread,
+    MultiThread { max_default_workers: Option<usize> },
+}
 
+pub(crate) enum CommandExecution {
+    Sync(Box<dyn FnOnce() -> Result<()>>),
+    CurrentThread(futures::future::LocalBoxFuture<'static, Result<()>>),
+    MultiThread {
+        max_default_workers: Option<usize>,
+        future: futures::future::LocalBoxFuture<'static, Result<()>>,
+    },
+}
+
+pub(crate) fn runtime_tier_for_command(command: &Commands) -> RuntimeTier {
+    match command {
+        Commands::User {
+            command: None | Some(UserCommands::List { .. } | UserCommands::Add { .. }),
+            ..
+        }
+        | Commands::Add {
+            only_hash: true, ..
+        }
+        | Commands::Stop { .. }
+        | Commands::Reload { .. }
+        | Commands::Pins
+        | Commands::Gc
+        | Commands::Mounts { .. }
+        | Commands::Mirror { .. }
+        | Commands::Cashu { .. } => RuntimeTier::Sync,
+        Commands::User {
+            command: Some(UserCommands::SignerSocket { .. }),
+            ..
+        }
+        | Commands::Status { .. }
+        | Commands::Peer { .. }
+        | Commands::Update { .. }
+        | Commands::BgCheck
+        | Commands::Install { .. }
+        | Commands::Profile { .. }
+        | Commands::Follow { .. }
+        | Commands::Unfollow { .. }
+        | Commands::Following
+        | Commands::Mute { .. }
+        | Commands::Unmute { .. }
+        | Commands::Muted
+        | Commands::Blossom { .. } => RuntimeTier::CurrentThread,
+        Commands::Start { .. }
+        | Commands::Torrent { .. }
+        | Commands::NostrIndex { .. }
+        | Commands::Socialgraph { .. }
+        | Commands::Paid { .. } => RuntimeTier::MultiThread {
+            max_default_workers: None,
+        },
+        #[cfg(feature = "fuse")]
+        Commands::Mount { .. } => RuntimeTier::MultiThread {
+            max_default_workers: None,
+        },
+        _ => RuntimeTier::MultiThread {
+            max_default_workers: Some(4),
+        },
+    }
+}
+
+pub(crate) fn run() -> Result<CommandExecution> {
     // Initialize tracing (respects RUST_LOG env var)
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -382,9 +445,130 @@ pub(crate) fn run() -> Result<futures::future::LocalBoxFuture<'static, Result<()
         super::add::apply_local_add_env(&data_dir);
     }
 
+    let tier = runtime_tier_for_command(&cli.command);
+    if tier == RuntimeTier::Sync {
+        return Ok(CommandExecution::Sync(Box::new(move || {
+            run_sync_command(cli, data_dir)
+        })));
+    }
+
+    // Install rustls crypto provider (required for TLS connections)
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     // Parse before constructing the selected command future to keep those stack
     // frames separate.
-    Ok(run_command(cli, data_dir))
+    let future = run_command(cli, data_dir);
+    Ok(match tier {
+        RuntimeTier::Sync => unreachable!(),
+        RuntimeTier::CurrentThread => CommandExecution::CurrentThread(future),
+        RuntimeTier::MultiThread {
+            max_default_workers,
+        } => CommandExecution::MultiThread {
+            max_default_workers,
+            future,
+        },
+    })
+}
+
+fn run_sync_command(cli: Cli, data_dir: PathBuf) -> Result<()> {
+    match cli.command {
+        Commands::User { command, identity } => user::run_sync(command, identity),
+        Commands::Add {
+            path,
+            only_hash,
+            unencrypted,
+            legacy_keys,
+            no_ignore,
+            publish,
+            chunk_size,
+            local,
+            cache,
+        } => super::add::run_add_only_hash(
+            path,
+            AddOptions {
+                only_hash,
+                unencrypted,
+                no_ignore,
+                publish,
+                chunk_size,
+                local,
+                cache,
+                legacy_keys,
+            },
+        ),
+        Commands::Stop { pid_file } => stop_daemon(pid_file.as_ref()),
+        Commands::Reload { pid_file } => reload_daemon(pid_file.as_ref()),
+        Commands::Mounts { json } => print_active_mounts(&data_dir, json),
+        Commands::Cashu { command } => run_cashu_helper(&data_dir, &command),
+        Commands::Pins => {
+            let store = HashtreeStore::new(&data_dir)?;
+            let pins = store.list_pins_with_names()?;
+            if pins.is_empty() {
+                println!("No pinned CIDs");
+            } else {
+                println!("Pinned items ({}):", pins.len());
+                for pin in pins {
+                    let icon = if pin.is_directory { "dir" } else { "file" };
+                    println!(
+                        "  [{}] {} - {} ({})",
+                        icon,
+                        pin.name,
+                        format_bytes(pin.size_bytes),
+                        pin.cid
+                    );
+                }
+            }
+            Ok(())
+        }
+        Commands::Gc => {
+            let store = HashtreeStore::new(&data_dir)?;
+            println!("Running garbage collection...");
+            let gc_stats = store.gc()?;
+            println!("Deleted {} DAGs", gc_stats.deleted_dags);
+            println!(
+                "Freed {} bytes ({:.2} KB)",
+                gc_stats.freed_bytes,
+                gc_stats.freed_bytes as f64 / 1024.0
+            );
+            Ok(())
+        }
+        Commands::Mirror { command } => match command {
+            MirrorCommands::Add { npub } => {
+                parse_npub(&npub).context("Invalid npub")?;
+                let store = HashtreeStore::new(&data_dir)?;
+                if store.add_tracked_author(&npub)? {
+                    println!("Mirroring author: {}", npub);
+                } else {
+                    println!("Already mirroring author: {}", npub);
+                }
+                Ok(())
+            }
+            MirrorCommands::Rm { npub } => {
+                parse_npub(&npub).context("Invalid npub")?;
+                let store = HashtreeStore::new(&data_dir)?;
+                if store.remove_tracked_author(&npub)? {
+                    println!("Stopped mirroring author: {}", npub);
+                } else {
+                    println!("Not mirroring author: {}", npub);
+                }
+                Ok(())
+            }
+            MirrorCommands::Ls => {
+                let store = HashtreeStore::new(&data_dir)?;
+                let authors = store.list_tracked_authors()?;
+                if authors.is_empty() {
+                    println!("No mirrored authors");
+                } else {
+                    println!("Mirrored authors ({}):", authors.len());
+                    for npub in authors {
+                        println!("  {}", npub);
+                    }
+                }
+                Ok(())
+            }
+        },
+        _ => unreachable!("non-sync command routed to run_sync_command"),
+    }
 }
 
 // Give each selected command its own poll frame, so daemon startup does not

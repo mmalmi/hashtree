@@ -47,6 +47,7 @@ pub(crate) mod pool_migration_run;
 pub(crate) mod pool_migration_teardown;
 #[cfg(feature = "ops")]
 pub(crate) mod pool_migration_terminal_publication;
+#[cfg(feature = "ops")]
 pub(crate) mod post_search_sync;
 pub(crate) mod pr;
 pub(crate) mod pwa;
@@ -69,7 +70,7 @@ pub(crate) mod util;
 
 mod run;
 
-pub(crate) use run::run;
+pub(crate) use run::{run, CommandExecution};
 
 #[cfg(test)]
 mod tests;

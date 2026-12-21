@@ -610,3 +610,27 @@ async fn test_cid_to_string_encrypted() {
     assert_eq!(s.len(), 131);
     assert!(s.contains(':'));
 }
+
+#[tokio::test]
+async fn test_read_chunk_bounded_never_overallocates_past_chunk_size() {
+    let chunk_size = 2 * 1024 * 1024;
+    let payload = vec![0xABu8; chunk_size + 1234];
+    let mut cursor = futures::io::Cursor::new(payload.as_slice());
+
+    let first = read_chunk_bounded(&mut cursor, chunk_size, 64 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(first.len(), chunk_size);
+    assert_eq!(first.capacity(), chunk_size);
+
+    let second = read_chunk_bounded(&mut cursor, chunk_size, chunk_size)
+        .await
+        .unwrap();
+    assert_eq!(second.len(), 1234);
+    assert!(second.capacity() <= chunk_size);
+
+    let eof = read_chunk_bounded(&mut cursor, chunk_size, chunk_size)
+        .await
+        .unwrap();
+    assert!(eof.is_empty());
+}

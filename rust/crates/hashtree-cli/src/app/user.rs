@@ -139,6 +139,7 @@ fn uses_saved_signer(cli: &Cli) -> Result<bool> {
             }
         ),
         Commands::Socialgraph { command } => {
+            #[cfg(feature = "ops")]
             // Validate after parsing so global --as/--nsec-file works on either side of the subcommand.
             let explicit = |has_file: bool| -> Result<bool> {
                 ensure!(
@@ -151,9 +152,11 @@ fn uses_saved_signer(cli: &Cli) -> Result<bool> {
                 SocialGraphCommands::PublishProfileIndexes | SocialGraphCommands::Index { .. } => {
                     true
                 }
+                #[cfg(feature = "ops")]
                 SocialGraphCommands::SyncPostSearch { options } => {
                     explicit(options.identity_key_file.is_some())?
                 }
+                #[cfg(feature = "ops")]
                 SocialGraphCommands::PrunePostSearch { options } => {
                     explicit(options.identity_key_file.is_some())?
                 }
@@ -397,7 +400,7 @@ async fn run_signer_socket(socket: Option<PathBuf>) -> Result<()> {
     signer_socket::serve(&path, Arc::new(keyring)).await
 }
 
-pub(super) async fn run(command: Option<UserCommands>, identity: Option<String>) -> Result<()> {
+pub(super) fn run_sync(command: Option<UserCommands>, identity: Option<String>) -> Result<()> {
     ensure!(
         identity.is_none(),
         "Use 'htree user add' for a hidden prompt or 'htree user add --stdin' for a pipe"
@@ -410,7 +413,9 @@ pub(super) async fn run(command: Option<UserCommands>, identity: Option<String>)
             keychain,
             from_keychain,
         }) => add(alias, stdin, keychain, from_keychain),
-        Some(UserCommands::SignerSocket { socket }) => run_signer_socket(socket).await,
+        Some(UserCommands::SignerSocket { .. }) => {
+            bail!("signer-socket requires an async runtime")
+        }
         None => {
             if let Some(keys) = command_signer() {
                 println!("{}", keys.public_key().to_bech32()?);
@@ -427,11 +432,23 @@ pub(super) async fn run(command: Option<UserCommands>, identity: Option<String>)
     }
 }
 
+pub(super) async fn run(command: Option<UserCommands>, identity: Option<String>) -> Result<()> {
+    if let Some(UserCommands::SignerSocket { socket }) = command {
+        ensure!(
+            identity.is_none(),
+            "Use 'htree user add' for a hidden prompt or 'htree user add --stdin' for a pipe"
+        );
+        return run_signer_socket(socket).await;
+    }
+    run_sync(command, identity)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
 
+    #[cfg(feature = "ops")]
     #[test]
     fn post_search_requires_one_explicit_signer_source() {
         let args = [

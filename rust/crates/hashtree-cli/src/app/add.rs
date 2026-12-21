@@ -6,7 +6,8 @@ use hashtree_cli::{
     LOCAL_ADD_EXTERNAL_BLOB_DIR_NAME, PRIORITY_OWN,
 };
 use hashtree_core::{
-    from_hex, nhash_encode_full, Cid, HashTree, HashTreeConfig, NHashData, ObjectKey,
+    from_hex, nhash_encode_full, Cid, Hash, HashTree, HashTreeConfig, NHashData, ObjectKey, Store,
+    StoreError,
 };
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
@@ -117,9 +118,120 @@ pub(crate) fn render_add_output(
     output
 }
 
-pub(crate) async fn run_add(data_dir: PathBuf, path: PathBuf, options: AddOptions) -> Result<()> {
+/// Discard-only store for `htree add --only-hash`.
+///
+/// Streaming file/directory hashing never reads chunks back from the store, so
+/// discarding blobs keeps memory O(chunk_size) instead of buffering the entire
+/// input tree in RAM.
+struct NullStore;
+
+#[async_trait::async_trait]
+impl Store for NullStore {
+    async fn put(&self, _hash: Hash, _data: Vec<u8>) -> std::result::Result<bool, StoreError> {
+        Ok(true)
+    }
+
+    async fn put_many(
+        &self,
+        items: Vec<(Hash, Vec<u8>)>,
+    ) -> std::result::Result<usize, StoreError> {
+        Ok(items.len())
+    }
+
+    async fn get(&self, _hash: &Hash) -> std::result::Result<Option<Vec<u8>>, StoreError> {
+        Ok(None)
+    }
+
+    async fn has(&self, _hash: &Hash) -> std::result::Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    async fn delete(&self, _hash: &Hash) -> std::result::Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    fn prefers_unbatched_puts(&self) -> bool {
+        true
+    }
+}
+
+pub(crate) fn run_add_only_hash(path: PathBuf, options: AddOptions) -> Result<()> {
+    use futures::executor::block_on as sync_block_on;
+    use futures::io::AllowStdIo;
+
     let AddOptions {
-        only_hash,
+        unencrypted,
+        no_ignore,
+        chunk_size,
+        cache,
+        legacy_keys,
+        ..
+    } = options;
+    let is_dir = path.is_dir();
+    anyhow::ensure!(cache.is_none() || is_dir, "add cache requires a directory");
+    let show_progress = add_progress_enabled();
+
+    let store = Arc::new(NullStore);
+    let mut config = if unencrypted {
+        HashTreeConfig::new(store).public()
+    } else {
+        HashTreeConfig::new(store)
+    };
+    if let Some(chunk_size) = chunk_size {
+        config = config.with_chunk_size(chunk_size);
+    }
+    let tree =
+        HashTree::new(config).with_encryption_mode(hashtree_cli::storage::key_mode(legacy_keys));
+    let progress = Arc::new(AddProgress::new());
+
+    if is_dir {
+        let cid = run_with_add_progress("Hashing", Arc::clone(&progress), || {
+            if show_progress {
+                discover_add_input(&path, !no_ignore, progress.as_ref())?;
+            }
+            sync_block_on(add_directory_with_progress(
+                &tree,
+                &path,
+                !no_ignore,
+                Some(progress.as_ref()),
+            ))
+        })?;
+        println!("hash: {}", hashtree_core::to_hex(&cid.hash));
+        if let Some(key) = cid.key {
+            println!("key:  {}", hashtree_core::to_hex(&key));
+        }
+    } else {
+        let cid = run_with_add_progress("Hashing", Arc::clone(&progress), || {
+            if show_progress {
+                discover_add_input(&path, !no_ignore, progress.as_ref())?;
+            }
+            let file = std::fs::File::open(&path)
+                .with_context(|| format!("Failed to open file for hashing: {}", path.display()))?;
+            let (cid, _size) = sync_block_on(async {
+                tree.put_stream_with_progress(AllowStdIo::new(file), |bytes| {
+                    progress.record_bytes(bytes);
+                })
+                .await
+            })
+            .map_err(|e| anyhow::anyhow!("Failed to hash file: {}", e))?;
+            progress.record_file_finished();
+            Ok(cid)
+        })?;
+        println!("hash: {}", hashtree_core::to_hex(&cid.hash));
+        if let Some(key) = cid.key {
+            println!("key:  {}", hashtree_core::to_hex(&key));
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) async fn run_add(data_dir: PathBuf, path: PathBuf, options: AddOptions) -> Result<()> {
+    if options.only_hash {
+        return run_add_only_hash(path, options);
+    }
+    let AddOptions {
+        only_hash: _,
         unencrypted,
         no_ignore,
         publish,
@@ -131,67 +243,6 @@ pub(crate) async fn run_add(data_dir: PathBuf, path: PathBuf, options: AddOption
     let is_dir = path.is_dir();
     anyhow::ensure!(cache.is_none() || is_dir, "add cache requires a directory");
     let show_progress = add_progress_enabled();
-
-    if only_hash {
-        use futures::executor::block_on as sync_block_on;
-        use futures::io::AllowStdIo;
-        use hashtree_core::store::MemoryStore;
-
-        let store = Arc::new(MemoryStore::new());
-        let mut config = if unencrypted {
-            HashTreeConfig::new(store.clone()).public()
-        } else {
-            HashTreeConfig::new(store.clone())
-        };
-        if let Some(chunk_size) = chunk_size {
-            config = config.with_chunk_size(chunk_size);
-        }
-        let tree = HashTree::new(config)
-            .with_encryption_mode(hashtree_cli::storage::key_mode(legacy_keys));
-        let progress = Arc::new(AddProgress::new());
-
-        if is_dir {
-            let cid = run_with_add_progress("Hashing", Arc::clone(&progress), || {
-                if show_progress {
-                    discover_add_input(&path, !no_ignore, progress.as_ref())?;
-                }
-                sync_block_on(add_directory_with_progress(
-                    &tree,
-                    &path,
-                    !no_ignore,
-                    Some(progress.as_ref()),
-                ))
-            })?;
-            println!("hash: {}", hashtree_core::to_hex(&cid.hash));
-            if let Some(key) = cid.key {
-                println!("key:  {}", hashtree_core::to_hex(&key));
-            }
-        } else {
-            let cid = run_with_add_progress("Hashing", Arc::clone(&progress), || {
-                if show_progress {
-                    discover_add_input(&path, !no_ignore, progress.as_ref())?;
-                }
-                let file = std::fs::File::open(&path).with_context(|| {
-                    format!("Failed to open file for hashing: {}", path.display())
-                })?;
-                let (cid, _size) = sync_block_on(async {
-                    tree.put_stream_with_progress(AllowStdIo::new(file), |bytes| {
-                        progress.record_bytes(bytes);
-                    })
-                    .await
-                })
-                .map_err(|e| anyhow::anyhow!("Failed to hash file: {}", e))?;
-                progress.record_file_finished();
-                Ok(cid)
-            })?;
-            println!("hash: {}", hashtree_core::to_hex(&cid.hash));
-            if let Some(key) = cid.key {
-                println!("key:  {}", hashtree_core::to_hex(&key));
-            }
-        }
-
-        return Ok(());
-    }
 
     let store = Arc::new(HashtreeStore::new(&data_dir)?);
     let site_entry = detect_site_entry_for_path(&path, is_dir);
@@ -742,5 +793,40 @@ pub(crate) fn detect_site_entry_for_path(path: &Path, is_dir: bool) -> Option<St
     match name.to_ascii_lowercase().rsplit_once('.') {
         Some((_, "html" | "htm")) => Some(name),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::executor::block_on as sync_block_on;
+    use futures::io::Cursor;
+    use hashtree_core::store::MemoryStore;
+
+    #[test]
+    fn null_store_hashes_identically_to_memory_store() {
+        let payload: Vec<u8> = (0..(128 * 1024 + 37)).map(|i| (i % 251) as u8).collect();
+        for public in [true, false] {
+            let mut mem_cfg =
+                HashTreeConfig::new(Arc::new(MemoryStore::new())).with_chunk_size(32 * 1024);
+            let mut null_cfg = HashTreeConfig::new(Arc::new(NullStore)).with_chunk_size(32 * 1024);
+            if public {
+                mem_cfg = mem_cfg.public();
+                null_cfg = null_cfg.public();
+            }
+            let mem_tree = HashTree::new(mem_cfg);
+            let null_tree = HashTree::new(null_cfg);
+
+            let (mem_cid, mem_size) = sync_block_on(
+                mem_tree.put_stream_with_progress(Cursor::new(payload.clone()), |_| {}),
+            )
+            .unwrap();
+            let (null_cid, null_size) = sync_block_on(
+                null_tree.put_stream_with_progress(Cursor::new(payload.clone()), |_| {}),
+            )
+            .unwrap();
+            assert_eq!(null_size, mem_size);
+            assert_eq!(null_cid, mem_cid);
+        }
     }
 }

@@ -30,8 +30,8 @@ use super::run::{
 };
 use super::run::{
     format_cid_for_display, pin_input_target, resolve_cat_target_cid, resolve_info_target,
-    resolve_load_target_cid, root_daemon_override_enabled, should_spawn_background_update,
-    stored_published_pin_hash, web_ui_line,
+    resolve_load_target_cid, root_daemon_override_enabled, runtime_tier_for_command,
+    should_spawn_background_update, stored_published_pin_hash, web_ui_line, RuntimeTier,
 };
 use super::storage_stats::{
     classify_storage_bucket, render_storage_inventory, AuthorSummary, PinnedDetail, StorageBucket,
@@ -89,6 +89,61 @@ fn ops_workflows_are_strictly_feature_gated() {
             "nostr-index {sub} should be gated behind --features ops"
         );
     }
+    let socialgraph = SocialGraphCommands::augment_subcommands(clap::Command::new("socialgraph"));
+    for sub in ["sync-post-search", "prune-post-search"] {
+        assert_eq!(
+            socialgraph.find_subcommand(sub).is_some(),
+            cfg!(feature = "ops"),
+            "socialgraph {sub} should be gated behind --features ops"
+        );
+    }
+}
+
+#[test]
+fn runtime_tier_avoids_multithread_pool_for_sync_and_lightweight_commands() {
+    let tier =
+        |argv: &[&str]| runtime_tier_for_command(&Cli::try_parse_from(argv).unwrap().command);
+
+    for sync_argv in [
+        &["htree", "user"][..],
+        &["htree", "user", "list", "--json"][..],
+        &["htree", "add", "--only-hash", "file.bin"][..],
+        &["htree", "stop"][..],
+        &["htree", "pins"][..],
+        &["htree", "gc"][..],
+        &["htree", "mounts"][..],
+    ] {
+        assert_eq!(
+            tier(sync_argv),
+            RuntimeTier::Sync,
+            "expected Sync for {sync_argv:?}"
+        );
+    }
+
+    for ct_argv in [
+        &["htree", "user", "signer-socket"][..],
+        &["htree", "status"][..],
+        &["htree", "peer"][..],
+    ] {
+        assert_eq!(
+            tier(ct_argv),
+            RuntimeTier::CurrentThread,
+            "expected CurrentThread for {ct_argv:?}"
+        );
+    }
+
+    assert_eq!(
+        tier(&["htree", "start"]),
+        RuntimeTier::MultiThread {
+            max_default_workers: None
+        }
+    );
+    assert_eq!(
+        tier(&["htree", "pr", "list"]),
+        RuntimeTier::MultiThread {
+            max_default_workers: Some(4)
+        }
+    );
 }
 
 #[test]

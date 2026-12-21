@@ -1809,12 +1809,14 @@ pub(crate) enum SocialGraphCommands {
         options: Box<SocialGraphIndexArgs>,
     },
     /// Continuously or one-shot build, compact, upload, pin, and publish a routed post-search catalog
+    #[cfg(feature = "ops")]
     #[command(hide = true)]
     SyncPostSearch {
         #[command(flatten)]
         options: Box<super::post_search_sync::PostSearchSyncArgs>,
     },
     /// Remove excluded authors from local routed post-search runs, update state.sqlite, and republish
+    #[cfg(feature = "ops")]
     #[command(hide = true)]
     PrunePostSearch {
         #[command(flatten)]

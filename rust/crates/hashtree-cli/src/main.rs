@@ -63,19 +63,37 @@ fn run_main() -> Result<()> {
     }
 
     // Parse arguments and apply process-wide settings first, before starting
-    // the Tokio worker threads: some commands adjust environment variables.
-    let command = app::run()?;
+    // any Tokio worker threads: some commands adjust environment variables,
+    // and purely synchronous commands need no async runtime at all.
+    match app::run()? {
+        app::CommandExecution::Sync(run_sync) => run_sync(),
+        app::CommandExecution::CurrentThread(command) => {
+            let mut runtime = tokio::runtime::Builder::new_current_thread();
+            runtime.enable_all();
+            runtime.build()?.block_on(command)
+        }
+        app::CommandExecution::MultiThread {
+            max_default_workers,
+            future: command,
+        } => {
+            let mut runtime = tokio::runtime::Builder::new_multi_thread();
+            runtime.enable_all();
+            runtime.thread_stack_size(MAIN_STACK_SIZE_BYTES);
 
-    let mut runtime = tokio::runtime::Builder::new_multi_thread();
-    runtime.enable_all();
-    runtime.thread_stack_size(MAIN_STACK_SIZE_BYTES);
+            if let Some(worker_threads) = env_usize(WORKER_THREADS_ENV) {
+                runtime.worker_threads(worker_threads);
+            } else if let Some(cap) = max_default_workers {
+                let workers = std::thread::available_parallelism()
+                    .map_or(2, |n| n.get())
+                    .min(cap)
+                    .max(1);
+                runtime.worker_threads(workers);
+            }
+            runtime.max_blocking_threads(
+                hashtree_cli::runtime_config::runtime_capacity().max_blocking_threads,
+            );
 
-    if let Some(worker_threads) = env_usize(WORKER_THREADS_ENV) {
-        runtime.worker_threads(worker_threads);
+            runtime.build()?.block_on(command)
+        }
     }
-    runtime.max_blocking_threads(
-        hashtree_cli::runtime_config::runtime_capacity().max_blocking_threads,
-    );
-
-    runtime.build()?.block_on(command)
 }

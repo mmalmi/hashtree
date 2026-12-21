@@ -104,6 +104,13 @@ pub trait Store: Send + Sync {
         self.flush_pending().await
     }
 
+    /// Whether streaming writers should pass each chunk directly to `put`
+    /// instead of buffering a multi-megabyte batch in memory (for example,
+    /// discard-only hashing stores).
+    fn prefers_unbatched_puts(&self) -> bool {
+        false
+    }
+
     /// Retrieve data by hash
     /// Returns data or None if not found
     async fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, StoreError>;

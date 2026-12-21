@@ -264,15 +264,14 @@ impl<S: Store> HashTree<S> {
         let mut pending_store_items = Vec::new();
         let mut pending_store_bytes = 0usize;
         let batch_target_bytes = stream_put_batch_target_bytes();
+        let unbatched = self.store.prefers_unbatched_puts();
         let mut chunk_capacity = self.chunk_size.min(STREAM_PUT_INITIAL_CHUNK_CAPACITY);
 
         loop {
-            // Read one chunk straight into its own buffer. The buffer grows with
-            // the data, so a small file costs a small allocation, not chunk_size.
-            let mut chunk = Vec::with_capacity(chunk_capacity);
-            (&mut reader)
-                .take(self.chunk_size as u64)
-                .read_to_end(&mut chunk)
+            // Read up to one chunk without ever letting `Vec` double past
+            // `self.chunk_size` (unlike `AsyncReadExt::read_to_end`, which
+            // reserves extra capacity before observing `.take(chunk_size)` EOF).
+            let chunk = read_chunk_bounded(&mut reader, self.chunk_size, chunk_capacity)
                 .await
                 .map_err(|e| HashTreeError::Store(format!("read error: {}", e)))?;
 
@@ -287,7 +286,7 @@ impl<S: Store> HashTree<S> {
             let chunk_len = chunk.len() as u64;
             total_size += chunk_len;
 
-            let (hash, data, key) = self.prepare_chunk_for_store(&chunk)?;
+            let (hash, data, key) = self.prepare_chunk_owned(chunk)?;
 
             // Track consistent key for single-key result
             if links.is_empty() {
@@ -304,6 +303,15 @@ impl<S: Store> HashTree<S> {
                 link_type: LinkType::Blob, // Leaf chunk (raw blob)
                 meta: None,
             });
+
+            if unbatched {
+                self.store
+                    .put(hash, data)
+                    .await
+                    .map_err(|e| HashTreeError::Store(e.to_string()))?;
+                progress(chunk_len);
+                continue;
+            }
 
             pending_store_bytes = pending_store_bytes.saturating_add(data.len());
             pending_store_items.push((hash, data, chunk_len));
@@ -356,6 +364,21 @@ impl<S: Store> HashTree<S> {
             .await
             .map_err(|e| HashTreeError::Store(e.to_string()))?;
         Ok((hash, key))
+    }
+
+    fn prepare_chunk_owned(
+        &self,
+        data: Vec<u8>,
+    ) -> Result<(Hash, Vec<u8>, Option<ObjectKey>), HashTreeError> {
+        if self.encrypted {
+            let (encrypted, key) = crate::encryption::encrypt_object(&data, self.encryption_mode)
+                .map_err(|e| HashTreeError::Encryption(e.to_string()))?;
+            let hash = sha256(&encrypted);
+            Ok((hash, encrypted, Some(key)))
+        } else {
+            let hash = sha256(&data);
+            Ok((hash, data, None))
+        }
     }
 
     fn prepare_chunk_for_store(
@@ -1973,6 +1996,36 @@ impl<S: Store> HashTree<S> {
     pub fn max_links(&self) -> usize {
         self.max_links
     }
+}
+
+async fn read_chunk_bounded<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+    initial_capacity: usize,
+) -> std::io::Result<Vec<u8>> {
+    let cap = initial_capacity.min(max_len);
+    let mut chunk = Vec::with_capacity(cap);
+    let mut step = cap.max(8 * 1024).min(max_len);
+    while chunk.len() < max_len {
+        let old_len = chunk.len();
+        let target_len = (old_len + step).min(max_len);
+        if target_len > chunk.capacity() {
+            let new_cap = chunk
+                .capacity()
+                .saturating_mul(2)
+                .max(target_len)
+                .min(max_len);
+            chunk.reserve_exact(new_cap - old_len);
+        }
+        chunk.resize(target_len, 0);
+        let n = reader.read(&mut chunk[old_len..target_len]).await?;
+        chunk.truncate(old_len + n);
+        if n == 0 {
+            break;
+        }
+        step = (step * 2).min(256 * 1024).min(max_len);
+    }
+    Ok(chunk)
 }
 
 fn stream_put_batch_target_bytes() -> usize {
