@@ -43,6 +43,7 @@
 //!
 //! Then use: `htree://work/myrepo` or `htree://npub1.../myrepo`
 
+pub mod ci;
 mod identity;
 pub mod nip34;
 mod repo_metadata;

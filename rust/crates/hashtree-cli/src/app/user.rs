@@ -1,6 +1,6 @@
 use super::args::{
-    BlossomCommands, Cli, Commands, IssueCommands, LeaseCommands, NostrIndexCommands, PrCommands,
-    SocialGraphCommands, StorageCommands, UserCommands,
+    BlossomCommands, CiCommands, Cli, Commands, IssueCommands, LeaseCommands, NostrIndexCommands,
+    PrCommands, SocialGraphCommands, StorageCommands, UserCommands,
 };
 use super::torrent_args::TorrentCommand;
 use anyhow::{bail, ensure, Context, Result};
@@ -107,6 +107,7 @@ fn uses_saved_signer(cli: &Cli) -> Result<bool> {
             command,
             IssueCommands::List { .. } | IssueCommands::View { .. }
         ),
+        Commands::Ci { command } => matches!(command, CiCommands::Trigger { .. }),
         Commands::Storage { command } => matches!(
             command.0,
             StorageCommands::Lease {

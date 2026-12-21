@@ -23,9 +23,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::add::{run_add, AddOptions};
 use super::args::{
-    BlossomCommands, CacheCommands, Cli, Commands, GrantCommands, IssueCommands, LeaseCommands,
-    MirrorCommands, NostrIndexCommands, PoolCommands, PoolMigrationControllerArgs, PrCommands,
-    PwaCommands, ReleaseCommands, SocialGraphCommands, SocialGraphIndexArgs, StorageCommands,
+    BlossomCommands, CacheCommands, CiCommands, Cli, Commands, GrantCommands, IssueCommands,
+    LeaseCommands, MirrorCommands, NostrIndexCommands, PoolCommands, PoolMigrationControllerArgs,
+    PrCommands, PwaCommands, ReleaseCommands, SocialGraphCommands, SocialGraphIndexArgs,
+    StorageCommands,
 };
 use super::blossom::{list_blossom_servers, publish_blossom_servers, push_to_blossom};
 use super::cashu_delegate::run_cashu_helper;
@@ -2954,15 +2955,19 @@ fn run_command(
                 id,
                 merge_commit,
                 reason,
+                require_ci,
+                require_ci_trust,
                 repo,
                 relays,
                 json,
             } => {
-                super::issue::set_pr_state(
+                super::issue::merge_pr(
+                    &data_dir,
                     &id,
-                    git_remote_htree::nostr_client::PullRequestState::Applied,
                     merge_commit.as_deref(),
                     reason.as_deref(),
+                    require_ci,
+                    require_ci_trust.map(|t| t.to_floor()),
                     repo.as_deref(),
                     &relays,
                     json,
@@ -3136,6 +3141,58 @@ fn run_command(
                     git_remote_htree::nostr_client::IssueState::Open,
                     reason.as_deref(),
                     repo.as_deref(),
+                    &relays,
+                    json,
+                )
+                .await?;
+            }
+        }),
+        Commands::Ci { command } => command_future!(match command {
+            CiCommands::Status {
+                target,
+                repo,
+                relays,
+                require_ci_trust,
+                max_distance,
+                all,
+                json,
+            } => {
+                super::ci::status(
+                    &data_dir,
+                    target.as_deref(),
+                    repo.as_deref(),
+                    &relays,
+                    require_ci_trust.map(|t| t.to_floor()),
+                    super::collab_filter::CollabSocialFilterOptions { max_distance, all },
+                    json,
+                )
+                .await?;
+            }
+            CiCommands::Inspect {
+                target,
+                repo,
+                relays,
+                json,
+            } => {
+                super::ci::inspect(&data_dir, &target, repo.as_deref(), &relays, json).await?;
+            }
+            CiCommands::Trigger {
+                workflow,
+                repo,
+                commit,
+                git_ref,
+                pr,
+                coordinator,
+                relays,
+                json,
+            } => {
+                super::ci::trigger(
+                    &workflow,
+                    repo.as_deref(),
+                    commit.as_deref(),
+                    git_ref.as_deref(),
+                    pr.as_deref(),
+                    coordinator.as_deref(),
                     &relays,
                     json,
                 )

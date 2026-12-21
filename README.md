@@ -120,8 +120,9 @@ htree pr list --json
 htree pr view <id|nevent> --json
 git fetch htree://<author-npub>/<fork-repo> <branch>
 htree pr comment <id|nevent> --body "Review feedback"
-htree pr merge <id|nevent> --merge-commit <sha>   # also: apply, close, reopen, draft
+htree pr merge <id|nevent> --merge-commit <sha>   # also: --require-ci, apply, close, reopen, draft
 htree issue list --json                           # also: view, create, comment, resolve, close, reopen
+htree ci status [commit|pr] --json                # also: inspect, trigger, --require-ci-trust
 
 # NIP-34 extras beyond htree (labels, kind 1617 patches, nostr:// repos)
 ngit --repo "nostr://<owner-npub>/<repo>" pr list --json

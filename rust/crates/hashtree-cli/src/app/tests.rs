@@ -3515,3 +3515,114 @@ fn test_select_publish_server_inputs_prefers_explicit_otherwise_write_servers() 
         vec!["https://custom.example.com".to_string()]
     );
 }
+
+#[test]
+fn test_cli_parses_ci_and_pr_merge_ci_gate() {
+    use super::args::{CiCommands, CiTrustFloorArg, PrCommands};
+
+    match Cli::parse_from([
+        "htree",
+        "ci",
+        "status",
+        "deadbeef",
+        "--relay",
+        "wss://relay.ngit.dev",
+        "--require-ci-trust",
+        "maintainer-directed",
+        "--json",
+    ])
+    .command
+    {
+        Commands::Ci {
+            command:
+                CiCommands::Status {
+                    target,
+                    relays,
+                    require_ci_trust,
+                    json,
+                    ..
+                },
+        } => {
+            assert_eq!(target.as_deref(), Some("deadbeef"));
+            assert_eq!(relays, vec!["wss://relay.ngit.dev".to_string()]);
+            assert_eq!(require_ci_trust, Some(CiTrustFloorArg::MaintainerDirected));
+            assert!(json);
+        }
+        _ => panic!("expected ci status"),
+    }
+
+    match Cli::parse_from(["htree", "ci", "inspect", "nevent1example", "--json"]).command {
+        Commands::Ci {
+            command: CiCommands::Inspect { target, json, .. },
+        } => {
+            assert_eq!(target, "nevent1example");
+            assert!(json);
+        }
+        _ => panic!("expected ci inspect"),
+    }
+
+    match Cli::parse_from([
+        "htree",
+        "ci",
+        "trigger",
+        ".ngit/act/workflows/ci.yml",
+        "--commit",
+        "0123456789abcdef0123456789abcdef01234567",
+        "--ref",
+        "refs/heads/master",
+        "--coordinator",
+        "npub1coord",
+        "--json",
+    ])
+    .command
+    {
+        Commands::Ci {
+            command:
+                CiCommands::Trigger {
+                    workflow,
+                    commit,
+                    git_ref,
+                    coordinator,
+                    json,
+                    ..
+                },
+        } => {
+            assert_eq!(workflow, ".ngit/act/workflows/ci.yml");
+            assert_eq!(
+                commit.as_deref(),
+                Some("0123456789abcdef0123456789abcdef01234567")
+            );
+            assert_eq!(git_ref.as_deref(), Some("refs/heads/master"));
+            assert_eq!(coordinator.as_deref(), Some("npub1coord"));
+            assert!(json);
+        }
+        _ => panic!("expected ci trigger"),
+    }
+
+    match Cli::parse_from([
+        "htree",
+        "pr",
+        "merge",
+        "abcdef123456",
+        "--require-ci",
+        "--require-ci-trust",
+        "seen-in-your-network",
+    ])
+    .command
+    {
+        Commands::Pr {
+            command:
+                PrCommands::Merge {
+                    id,
+                    require_ci,
+                    require_ci_trust,
+                    ..
+                },
+        } => {
+            assert_eq!(id, "abcdef123456");
+            assert!(require_ci);
+            assert_eq!(require_ci_trust, Some(CiTrustFloorArg::Network));
+        }
+        _ => panic!("expected pr merge with CI gate"),
+    }
+}

@@ -47,6 +47,7 @@ Publishing & Git Commands:
   repos        List published git repositories for yourself or another user
   pr           Pull request management
   issue        Issue management
+  ci           Inspect and trigger Nostr CI checks
 
 Update Commands:
   install      Install or upgrade an app from a hashtree release
@@ -108,6 +109,7 @@ Publishing & Git Commands:
   repos        List published git repositories for yourself or another user
   pr           Pull request management
   issue        Issue management
+  ci           Inspect and trigger Nostr CI checks
 
 Update Commands:
   install      Install or upgrade an app from a hashtree release
@@ -528,6 +530,12 @@ pub(crate) enum Commands {
         command: IssueCommands,
     },
 
+    /// Inspect and trigger Nostr CI checks
+    Ci {
+        #[command(subcommand)]
+        command: CiCommands,
+    },
+
     // ── Identity & Social ───────────────────────────────────
     /// Show your default identity (generate if absent), list saved identities or add one
     User {
@@ -813,6 +821,12 @@ pub(crate) enum PrCommands {
         /// Optional merge note
         #[arg(long)]
         reason: Option<String>,
+        /// Require passing maintainer-directed CI checks before merging
+        #[arg(long = "require-ci")]
+        require_ci: bool,
+        /// Require passing CI checks at or above this trust level before merging
+        #[arg(long = "require-ci-trust", value_enum)]
+        require_ci_trust: Option<CiTrustFloorArg>,
         /// Target repository (optional for exact IDs; used to resolve hex prefixes)
         repo: Option<String>,
         /// Override Nostr relay URL(s) (repeatable)
@@ -1001,6 +1015,92 @@ pub(crate) enum IssueCommands {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum CiCommands {
+    /// Show Nostr CI status for HEAD, a commit SHA/ref, or a pull request
+    Status {
+        /// Target (commit SHA/ref or PR event ID/nevent; defaults to HEAD)
+        target: Option<String>,
+        /// Target repository (git remote alias, npub/reponame, or htree:// URL)
+        repo: Option<String>,
+        /// Override Nostr relay URL(s) to query (repeatable)
+        #[arg(long = "relay")]
+        relays: Vec<String>,
+        /// Exit non-zero unless CI passed at or above this trust floor
+        #[arg(long = "require-ci-trust", value_enum)]
+        require_ci_trust: Option<CiTrustFloorArg>,
+        /// Social graph max follow distance for seen-in-your-network classification
+        #[arg(long)]
+        max_distance: Option<u32>,
+        /// Include all signers regardless of follow distance
+        #[arg(long, conflicts_with = "max_distance")]
+        all: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect detailed jobs, logs, artifacts, outputs, and trust evidence for a CI event or target
+    Inspect {
+        /// CI event ID (nevent1..., note1..., 64-char hex), commit SHA/ref, or PR ID
+        target: String,
+        /// Target repository (git remote alias, npub/reponame, or htree:// URL)
+        repo: Option<String>,
+        /// Override Nostr relay URL(s) to query (repeatable)
+        #[arg(long = "relay")]
+        relays: Vec<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Publish a maintainer manual workflow trigger (kind 9840)
+    Trigger {
+        /// Workflow path (e.g. .ngit/act/workflows/ci.yml)
+        workflow: String,
+        /// Target repository (git remote alias, npub/reponame, or htree:// URL)
+        repo: Option<String>,
+        /// Commit SHA or git ref to run against (defaults to PR tip or HEAD)
+        #[arg(long)]
+        commit: Option<String>,
+        /// Optional git ref (e.g. refs/heads/master)
+        #[arg(long = "ref")]
+        git_ref: Option<String>,
+        /// Optional pull request event ID to replay
+        #[arg(long)]
+        pr: Option<String>,
+        /// Optional target coordinator npub, alias, or hex pubkey
+        #[arg(long)]
+        coordinator: Option<String>,
+        /// Override Nostr relay URL(s) to publish to (repeatable)
+        #[arg(long = "relay")]
+        relays: Vec<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum CiTrustFloorArg {
+    #[value(name = "maintainer-directed")]
+    MaintainerDirected,
+    #[value(name = "network", alias = "seen-in-your-network")]
+    Network,
+    #[value(name = "any")]
+    Any,
+}
+
+impl CiTrustFloorArg {
+    pub(crate) fn to_floor(self) -> git_remote_htree::nostr_client::ci::CiTrustFloor {
+        match self {
+            Self::MaintainerDirected => {
+                git_remote_htree::nostr_client::ci::CiTrustFloor::MaintainerDirected
+            }
+            Self::Network => git_remote_htree::nostr_client::ci::CiTrustFloor::Network,
+            Self::Any => git_remote_htree::nostr_client::ci::CiTrustFloor::Any,
+        }
+    }
 }
 
 #[derive(Subcommand)]

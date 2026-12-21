@@ -921,6 +921,69 @@ pub(crate) async fn comment_pr(
     Ok(())
 }
 
+/// Publish a NIP-34 merged/applied status (kind 1631), optionally enforcing a Nostr CI gate.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn merge_pr(
+    data_dir: &Path,
+    id: &str,
+    merge_commit: Option<&str>,
+    reason: Option<&str>,
+    require_ci: bool,
+    require_ci_trust: Option<git_remote_htree::nostr_client::ci::CiTrustFloor>,
+    repo: Option<&str>,
+    explicit_relays: &[String],
+    json: bool,
+) -> Result<()> {
+    let trust_floor = require_ci_trust.or_else(|| {
+        require_ci.then_some(git_remote_htree::nostr_client::ci::CiTrustFloor::MaintainerDirected)
+    });
+    let (event_id, relays, owner_pubkey) = resolve_pr_event_id(id, repo, explicit_relays).await?;
+    let Some(detail) = fetch_pr_detail(&relays, &event_id, owner_pubkey.as_deref()).await? else {
+        anyhow::bail!("Pull request '{}' not found on configured relays", id);
+    };
+
+    if let Some(floor) = trust_floor {
+        super::ci::verify_pr_merge_ci_gate(data_dir, &detail, &relays, floor).await?;
+    }
+
+    let keys = load_self_keys()?;
+    let event = build_status_event_with_merge_commit(
+        &keys,
+        &detail.pr.event_id,
+        &detail.pr.author_pubkey,
+        detail.repo_address.as_deref(),
+        PullRequestState::Applied.to_status_kind(),
+        reason.unwrap_or(""),
+        merge_commit,
+    )?;
+    let confirmed = publish_event_to_relays(&relays, &event).await?;
+    let status_id = event.id.to_hex();
+    let nevent = encode_nevent(&status_id, &confirmed);
+
+    if json {
+        let mut payload = serde_json::json!({
+            "event_id": status_id,
+            "nevent": nevent,
+            "pr_id": detail.pr.event_id,
+            "state": PullRequestState::Applied,
+            "confirmed_relays": confirmed,
+        });
+        if let Some(commit) = merge_commit.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["merge_commit"] = serde_json::json!(commit.to_ascii_lowercase());
+        }
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    println!(
+        "PR {} marked {}",
+        detail.pr.event_id.get(..12).unwrap_or(&detail.pr.event_id),
+        PullRequestState::Applied.as_str()
+    );
+    println!("  Event: {}", nevent);
+    Ok(())
+}
+
 /// Publish a NIP-34 status transition for a pull request (open / applied / closed / draft).
 pub(crate) async fn set_pr_state(
     id: &str,
