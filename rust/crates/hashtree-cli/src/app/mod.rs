@@ -20,17 +20,32 @@ pub(crate) mod mounts;
 pub(crate) mod nostr_index;
 pub(crate) mod paid;
 pub(crate) mod peers;
+pub(crate) mod pool_cmd;
+#[cfg(feature = "ops")]
 pub(crate) mod pool_migration_checkpoint;
+#[cfg(feature = "ops")]
 pub(crate) mod pool_migration_controller;
+#[cfg(feature = "ops")]
 pub(crate) mod pool_migration_evidence;
+#[cfg(feature = "ops")]
 pub(crate) mod pool_migration_launch;
+#[cfg(feature = "ops")]
 pub(crate) mod pool_migration_mount;
+#[cfg(feature = "ops")]
 pub(crate) mod pool_migration_mount_lifecycle;
+#[cfg(feature = "ops")]
 pub(crate) mod pool_migration_online_audit;
+#[cfg(feature = "ops")]
 pub(crate) mod pool_migration_pinned;
+#[cfg(feature = "ops")]
 pub(crate) mod pool_migration_protocol;
+#[cfg(feature = "ops")]
 pub(crate) mod pool_migration_receipt;
+#[cfg(feature = "ops")]
+pub(crate) mod pool_migration_run;
+#[cfg(feature = "ops")]
 pub(crate) mod pool_migration_teardown;
+#[cfg(feature = "ops")]
 pub(crate) mod pool_migration_terminal_publication;
 pub(crate) mod post_search_sync;
 pub(crate) mod pr;
@@ -40,6 +55,8 @@ pub(crate) mod repos;
 pub(crate) mod resolve;
 pub(crate) mod signer_socket;
 pub(crate) mod socialgraph;
+pub(crate) mod start;
+pub(crate) mod storage_cmd;
 pub(crate) mod storage_stats;
 mod torrent;
 mod torrent_args;

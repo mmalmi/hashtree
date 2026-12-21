@@ -1,5 +1,7 @@
 use super::deferred_subcommand::DeferredSubcommand;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+#[cfg(feature = "ops")]
+use clap::Args;
+use clap::{Parser, Subcommand, ValueEnum};
 use git_remote_htree::nostr_client::{IssueStateFilter, PullRequestStateFilter};
 use std::path::PathBuf;
 
@@ -10,8 +12,19 @@ Options:\n\
 {options}\
 {after-help}";
 
-#[cfg(feature = "fuse")]
-const CLI_GROUPED_COMMANDS: &str = "\
+fn grouped_commands() -> String {
+    let fuse_lines = if cfg!(feature = "fuse") {
+        "\n  mount        Mount a hashtree via FUSE\n  mounts       List active hashtree mounts"
+    } else {
+        "\n  mounts       List active hashtree mounts"
+    };
+    let torrent_section = if cfg!(feature = "bittorrent") {
+        "\n\nOptional Commands:\n  torrent      Import torrents or seed an immutable snapshot"
+    } else {
+        ""
+    };
+    format!(
+        "\
 \nDaemon Commands:
   start        Start the hashtree daemon
   reload       Reload daemon config by restarting with saved launch args
@@ -34,11 +47,9 @@ Storage Commands:
   pin          Pin content
   unpin        Unpin content
   pins         List all pinned content
-  stats        Get storage statistics
-  gc           Run garbage collection
-  storage      Manage storage limits and eviction
-  mount        Mount a hashtree via FUSE
-  mounts       List active hashtree mounts
+  stats        Show local storage and daemon network stats
+  gc           Run garbage collection on unpinned blobs
+  storage      Manage storage limits, compaction, pools, and leases{fuse_lines}
 
 Publishing & Git Commands:
   clone        Find and clone a Git repository
@@ -57,7 +68,7 @@ Identity & Social Commands:
   user         Show, list or add Nostr identities
   profile      Show or update your Nostr profile
   mirror       Manage mirrored authors
-  nostr-index  Query local Nostr event indexes
+  nostr-index  Query and sync local Nostr event indexes
   follow       Follow a user (adds to your contact list)
   unfollow     Unfollow a user (removes from your contact list)
   following    List users you follow
@@ -71,69 +82,9 @@ Wallet Commands:
   paid         Show and settle paid retrieval accounts
 
 General Commands:
-  help         Print this message or the help of the given subcommand(s)";
-
-#[cfg(not(feature = "fuse"))]
-const CLI_GROUPED_COMMANDS: &str = "\
-\nDaemon Commands:
-  start        Start the hashtree daemon
-  reload       Reload daemon config by restarting with saved launch args
-  stop         Stop the hashtree daemon
-  status       Show daemon status (peers, storage, etc.)
-  peer         Show connected P2P peers
-
-Content Commands:
-  add          Add file or directory to hashtree (like ipfs add)
-  pwa          Capture an installable web app into hashtree
-  load         Load/prefetch content into local hashtree storage
-  get          Download content by CID, URL or name
-  search       Find public trees in your social graph
-  cat          Output file content to stdout (like cat)
-  push         Push content to file servers (Blossom)
-  blossom      Inspect or publish BUD-03 (kind 10063) Blossom server lists
-  info         Get information about a CID
-
-Storage Commands:
-  pin          Pin content
-  unpin        Unpin content
-  pins         List all pinned content
-  stats        Get storage statistics
-  gc           Run garbage collection
-  storage      Manage storage limits and eviction
-  mounts       List active hashtree mounts
-
-Publishing & Git Commands:
-  clone        Find and clone a Git repository
-  publish      Publish a hash to Nostr under a ref name
-  release      Manage published release trees
-  repos        List published git repositories for yourself or another user
-  pr           Pull request management
-  issue        Issue management
-  ci           Inspect and trigger Nostr CI checks
-
-Update Commands:
-  install      Install or upgrade an app from a hashtree release
-  update       Self-update the htree binary itself
-
-Identity & Social Commands:
-  user         Show, list or add Nostr identities
-  profile      Show or update your Nostr profile
-  mirror       Manage mirrored authors
-  nostr-index  Query local Nostr event indexes
-  follow       Follow a user (adds to your contact list)
-  unfollow     Unfollow a user (removes from your contact list)
-  following    List users you follow
-  mute         Mute a user (adds to your mute list)
-  unmute       Unmute a user (removes from your mute list)
-  muted        List users you mute
-  socialgraph  Social graph utilities
-
-Wallet Commands:
-  cashu        Manage Cashu wallet and accepted mints
-  paid         Show and settle paid retrieval accounts
-
-General Commands:
-  help         Print this message or the help of the given subcommand(s)";
+  help         Print this message or the help of the given subcommand(s){torrent_section}"
+    )
+}
 
 #[derive(Parser)]
 #[command(name = "htree")]
@@ -156,17 +107,6 @@ pub(crate) struct Cli {
 
     #[command(subcommand)]
     pub(crate) command: Commands,
-}
-
-fn grouped_commands() -> String {
-    #[cfg(feature = "bittorrent")]
-    {
-        format!("{CLI_GROUPED_COMMANDS}\n\nOptional Commands:\n  torrent      Import torrents or seed an immutable snapshot")
-    }
-    #[cfg(not(feature = "bittorrent"))]
-    {
-        CLI_GROUPED_COMMANDS.to_owned()
-    }
 }
 
 impl Cli {
@@ -1200,6 +1140,7 @@ pub(crate) enum StorageCommands {
         keep_backup: bool,
     },
     /// Remove blobs unreachable from the root in a closed, dedicated Nostr index store
+    #[command(hide = true)]
     RetainNostrRoot {
         /// Durable crawl-state JSON whose root is authoritative
         #[arg(long)]
@@ -1209,6 +1150,7 @@ pub(crate) enum StorageCommands {
         apply: bool,
     },
     /// Trim a specific LMDB blob environment down to a logical size limit
+    #[command(hide = true)]
     TrimLmdb {
         /// LMDB environment directory to trim
         #[arg(long = "env-dir")]
@@ -1227,6 +1169,7 @@ pub(crate) enum StorageCommands {
         r2: bool,
     },
     /// Import missing blobs from configured R2/S3 storage into local storage
+    #[command(hide = true)]
     ImportR2 {
         /// Concurrent object downloads for missing blobs
         #[arg(long, default_value_t = 4)]
@@ -1274,6 +1217,7 @@ pub(crate) enum StorageCommands {
         command: PoolCommands,
     },
     /// Manage the disposable persistent NVMe tree-node blob cache
+    #[command(hide = true)]
     Cache {
         #[command(subcommand)]
         command: CacheCommands,
@@ -1431,6 +1375,7 @@ pub(crate) enum PoolCommands {
     /// Show members, placement usage, lifecycle state, and configured limits
     Status,
     /// Durably reject logical deletion while continuing reads and writes
+    #[command(hide = true)]
     ProtectDeletes {
         /// Exact 64-character lowercase SHA-256 lease identity
         #[arg(long)]
@@ -1440,6 +1385,7 @@ pub(crate) enum PoolCommands {
         reason: String,
     },
     /// Release deletion protection using both exact stored identities
+    #[command(hide = true)]
     ReleaseDeleteProtection {
         /// Exact lease identity returned by protect-deletes
         #[arg(long)]
@@ -1514,6 +1460,7 @@ pub(crate) enum PoolCommands {
         batch_items: usize,
     },
     /// Run one bounded automatic temperature-balancing cycle now
+    #[command(hide = true)]
     BalanceTemperature {
         /// Maximum blobs attempted in this cycle
         #[arg(long)]
@@ -1526,6 +1473,7 @@ pub(crate) enum PoolCommands {
         max_concurrency: Option<usize>,
     },
     /// Hash-verified, resumable copy from an existing LMDB into the pool
+    #[cfg(feature = "ops")]
     MigrateLmdb {
         /// Exact v3 controller request to validate and acknowledge before opening the Pool
         #[arg(long)]
@@ -1562,10 +1510,12 @@ pub(crate) enum PoolCommands {
         resume: bool,
     },
     /// Root controller for one invocation-bound Pool migration v3 attempt
+    #[cfg(feature = "ops")]
     LaunchMigrateLmdbV3(Box<PoolMigrationControllerArgs>),
     /// Remove a fully drained member from the manifest
     Remove { id: String },
     /// Export a strictly read-only, SHA-256 verified mirror recovery snapshot
+    #[command(hide = true)]
     ExportMirrorRecovery {
         /// Fresh destination directory on mirrored storage for the snapshot
         #[arg(long)]
@@ -1581,6 +1531,7 @@ pub(crate) enum PoolCommands {
         member_paths: Vec<String>,
     },
     /// Rebuild missing member LMDB(s) and the global catalog LMDB from a mirrored recovery snapshot
+    #[command(hide = true)]
     RebuildFromMirror {
         /// Mirrored recovery snapshot directory created by `export-mirror-recovery`
         #[arg(long)]
@@ -1606,6 +1557,7 @@ pub(crate) enum PoolCommands {
     },
 }
 
+#[cfg(feature = "ops")]
 #[derive(Args)]
 pub(crate) struct PoolMigrationControllerArgs {
     /// Validate every authority without creating files or starting systemd
@@ -1709,6 +1661,7 @@ pub(crate) struct PoolMigrationControllerArgs {
     pub(crate) acknowledgement_wait_seconds: u64,
 }
 
+#[cfg(feature = "ops")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum PoolMigrationControllerPhase {
     OnlineBounded,
@@ -1716,7 +1669,7 @@ pub(crate) enum PoolMigrationControllerPhase {
     FinalStoppedFull,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "ops", target_os = "linux"))]
 impl PoolMigrationControllerPhase {
     pub(crate) fn as_protocol_str(self) -> &'static str {
         match self {
@@ -1856,11 +1809,13 @@ pub(crate) enum SocialGraphCommands {
         options: Box<SocialGraphIndexArgs>,
     },
     /// Continuously or one-shot build, compact, upload, pin, and publish a routed post-search catalog
+    #[command(hide = true)]
     SyncPostSearch {
         #[command(flatten)]
         options: Box<super::post_search_sync::PostSearchSyncArgs>,
     },
     /// Remove excluded authors from local routed post-search runs, update state.sqlite, and republish
+    #[command(hide = true)]
     PrunePostSearch {
         #[command(flatten)]
         options: Box<super::post_search_sync::PostSearchPruneArgs>,
@@ -2040,6 +1995,7 @@ pub(crate) enum NostrIndexCommands {
         out: Option<PathBuf>,
     },
     /// Exhaustively audit a completed bulk projection using read-only live-data views
+    #[cfg(feature = "ops")]
     AuditBulkProjection {
         /// Durable staging directory whose exact frozen state produced the candidate
         #[arg(long = "staging-data-dir")]
@@ -2122,6 +2078,7 @@ pub(crate) enum NostrIndexCommands {
         out: PathBuf,
     },
     /// Repair the complete v2 profile root pair from its exact retained spool
+    #[cfg(feature = "ops")]
     RepairBulkProjectionProfiles {
         /// Durable staging directory whose terminal state produced the spool
         #[arg(long = "staging-data-dir")]
@@ -2179,6 +2136,7 @@ pub(crate) enum NostrIndexCommands {
         out: Option<PathBuf>,
     },
     /// Restore every missing v2 event blob from the exact retained signed spool
+    #[cfg(feature = "ops")]
     RepairBulkProjectionEventBlobs {
         /// Durable staging directory whose terminal state produced the spool
         #[arg(long = "staging-data-dir")]
@@ -2218,6 +2176,7 @@ pub(crate) enum NostrIndexCommands {
         out: Option<PathBuf>,
     },
     /// Pin an audited v2 candidate and rotate into crash-safe v3 append mode
+    #[cfg(feature = "ops")]
     PrepareBulkTranche {
         /// Durable staging directory containing the immutable author segments
         #[arg(long = "staging-data-dir")]
@@ -2275,6 +2234,7 @@ pub(crate) enum NostrIndexCommands {
         out: Option<PathBuf>,
     },
     /// Replay immutable staged segments into the v3 working spool and stores
+    #[cfg(feature = "ops")]
     AppendBulkTranche {
         /// Durable staging directory containing the immutable author segments
         #[arg(long = "staging-data-dir")]
@@ -2290,6 +2250,7 @@ pub(crate) enum NostrIndexCommands {
         out: Option<PathBuf>,
     },
     /// Freeze the exact durable v3 working prefix before index construction
+    #[cfg(feature = "ops")]
     FreezeBulkTranche {
         /// Durable staging directory containing the immutable author segments
         #[arg(long = "staging-data-dir")]
@@ -2305,6 +2266,7 @@ pub(crate) enum NostrIndexCommands {
         out: Option<PathBuf>,
     },
     /// Build a frozen v3 tranche into a crash-resumable canonical candidate
+    #[cfg(feature = "ops")]
     BuildBulkTranche {
         /// Durable staging directory containing the frozen author segments
         #[arg(long = "staging-data-dir")]
@@ -2320,6 +2282,7 @@ pub(crate) enum NostrIndexCommands {
         out: Option<PathBuf>,
     },
     /// Detach damaged derived indexes before closed-store retention and rebuild
+    #[command(hide = true)]
     PrepareTimeRepair {
         /// Durable crawl state whose root will be replaced atomically
         #[arg(long = "state-file")]
@@ -2329,6 +2292,7 @@ pub(crate) enum NostrIndexCommands {
         apply: bool,
     },
     /// Rebuild every derived event index from the authoritative durable index
+    #[command(hide = true)]
     RepairReplaceable {
         /// Durable crawl state whose root will be replaced atomically
         #[arg(long = "state-file")]

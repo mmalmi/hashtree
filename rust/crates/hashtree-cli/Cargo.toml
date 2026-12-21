@@ -18,6 +18,11 @@ name = "git-remote-htree"
 path = "src/git_remote.rs"
 required-features = ["git-remote-wrapper"]
 
+[[test]]
+name = "pool_migration"
+path = "tests/pool_migration.rs"
+required-features = ["ops"]
+
 [dependencies]
 # Git remote helper
 git-remote-htree = { version = "=0.4.25", path = "../git-remote-htree" }
@@ -136,6 +141,8 @@ fuse = ["dep:hashtree-fuse", "dep:fuser"]
 fips-webrtc = ["hashtree-fips-transport/webrtc-endpoint"]
 git-remote-wrapper = []
 experimental-decentralized-pubsub = []
+# Opt-in server operator workflows (controlled LMDB->pool migration, bulk nostr-index projection/repair).
+ops = ["lmdb"]
 # Explicit release gate using a separately built fixed-core transit process.
 public-provider-stress = []
 

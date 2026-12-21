@@ -683,6 +683,156 @@ fn warn_if_branch_not_pushed(branch: &str, commit_tip: &str) {
     );
 }
 
+pub(crate) async fn run(
+    data_dir: &std::path::Path,
+    command: super::args::PrCommands,
+) -> Result<()> {
+    use super::args::PrCommands;
+    match command {
+        PrCommands::Create {
+            repo,
+            title,
+            description,
+            branch,
+            target_branch,
+            clone_url,
+        } => {
+            super::pr::create_pr(
+                repo.as_deref(),
+                &title,
+                description.as_deref(),
+                branch.as_deref(),
+                &target_branch,
+                clone_url.as_deref(),
+            )
+            .await?;
+        }
+        PrCommands::List {
+            repo,
+            state,
+            relays,
+            max_distance,
+            all,
+            json,
+        } => {
+            super::pr::list_prs(
+                data_dir,
+                repo.as_deref(),
+                state,
+                &relays,
+                super::collab_filter::CollabSocialFilterOptions { max_distance, all },
+                json,
+            )
+            .await?;
+        }
+        PrCommands::View {
+            id,
+            repo,
+            relays,
+            max_distance,
+            all,
+            json,
+        } => {
+            super::issue::view_pr(
+                data_dir,
+                &id,
+                repo.as_deref(),
+                &relays,
+                super::collab_filter::CollabSocialFilterOptions { max_distance, all },
+                json,
+            )
+            .await?;
+        }
+        PrCommands::Comment {
+            id,
+            body,
+            repo,
+            relays,
+            json,
+        } => {
+            super::issue::comment_pr(&id, &body, repo.as_deref(), &relays, json).await?;
+        }
+        PrCommands::Merge {
+            id,
+            merge_commit,
+            reason,
+            require_ci,
+            require_ci_trust,
+            repo,
+            relays,
+            json,
+        } => {
+            super::issue::merge_pr(
+                data_dir,
+                &id,
+                merge_commit.as_deref(),
+                reason.as_deref(),
+                require_ci,
+                require_ci_trust.map(|t| t.to_floor()),
+                repo.as_deref(),
+                &relays,
+                json,
+            )
+            .await?;
+        }
+        PrCommands::Close {
+            id,
+            reason,
+            repo,
+            relays,
+            json,
+        } => {
+            super::issue::set_pr_state(
+                &id,
+                git_remote_htree::nostr_client::PullRequestState::Closed,
+                None,
+                reason.as_deref(),
+                repo.as_deref(),
+                &relays,
+                json,
+            )
+            .await?;
+        }
+        PrCommands::Reopen {
+            id,
+            reason,
+            repo,
+            relays,
+            json,
+        } => {
+            super::issue::set_pr_state(
+                &id,
+                git_remote_htree::nostr_client::PullRequestState::Open,
+                None,
+                reason.as_deref(),
+                repo.as_deref(),
+                &relays,
+                json,
+            )
+            .await?;
+        }
+        PrCommands::Draft {
+            id,
+            reason,
+            repo,
+            relays,
+            json,
+        } => {
+            super::issue::set_pr_state(
+                &id,
+                git_remote_htree::nostr_client::PullRequestState::Draft,
+                None,
+                reason.as_deref(),
+                repo.as_deref(),
+                &relays,
+                json,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

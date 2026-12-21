@@ -881,6 +881,66 @@ pub(super) async fn verify_pr_merge_ci_gate(
     Ok(())
 }
 
+pub(crate) async fn run(
+    data_dir: &std::path::Path,
+    command: super::args::CiCommands,
+) -> Result<()> {
+    use super::args::CiCommands;
+    match command {
+        CiCommands::Status {
+            target,
+            repo,
+            relays,
+            require_ci_trust,
+            max_distance,
+            all,
+            json,
+        } => {
+            super::ci::status(
+                data_dir,
+                target.as_deref(),
+                repo.as_deref(),
+                &relays,
+                require_ci_trust.map(|t| t.to_floor()),
+                super::collab_filter::CollabSocialFilterOptions { max_distance, all },
+                json,
+            )
+            .await?;
+        }
+        CiCommands::Inspect {
+            target,
+            repo,
+            relays,
+            json,
+        } => {
+            super::ci::inspect(data_dir, &target, repo.as_deref(), &relays, json).await?;
+        }
+        CiCommands::Trigger {
+            workflow,
+            repo,
+            commit,
+            git_ref,
+            pr,
+            coordinator,
+            relays,
+            json,
+        } => {
+            super::ci::trigger(
+                &workflow,
+                repo.as_deref(),
+                commit.as_deref(),
+                git_ref.as_deref(),
+                pr.as_deref(),
+                coordinator.as_deref(),
+                &relays,
+                json,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

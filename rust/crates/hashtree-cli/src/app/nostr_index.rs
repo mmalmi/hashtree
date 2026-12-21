@@ -29,11 +29,13 @@ use hashtree_cli::config::{ensure_keys, parse_npub};
 use hashtree_cli::socialgraph::{self, SocialGraphBackend, SocialGraphCrawler};
 use hashtree_cli::{Config, HashtreeStore};
 
+#[cfg(feature = "ops")]
 mod bulk_projection;
 pub(crate) mod catchup;
 pub(crate) mod prune_authors;
 pub(crate) mod repair_id;
 pub(crate) mod sync;
+#[cfg(feature = "ops")]
 pub(crate) use bulk_projection::{
     BulkEventBlobRepairOptions, BulkProfileRepairOptions, BulkProjectionAuditOptions,
     BulkTrancheAppendOptions, BulkTrancheBuildOptions, BulkTrancheFreezeOptions,
@@ -69,6 +71,7 @@ thread_local! {
 }
 
 #[cfg(test)]
+#[cfg_attr(not(feature = "ops"), allow(dead_code))]
 fn note_stage_segment_directory_scan() {
     STAGE_SEGMENT_IO_COUNTS.with(|counts| {
         let (directory_scans, file_reads) = counts.get();
@@ -77,6 +80,7 @@ fn note_stage_segment_directory_scan() {
 }
 
 #[cfg(not(test))]
+#[cfg_attr(not(feature = "ops"), allow(dead_code))]
 fn note_stage_segment_directory_scan() {}
 
 #[cfg(test)]
@@ -306,10 +310,12 @@ impl CrawlStateLock {
         Self::acquire_in(data_dir, STAGE_DIR, STAGE_LOCK_FILE)
     }
 
+    #[cfg_attr(not(feature = "ops"), allow(dead_code))]
     fn acquire_shared(data_dir: &Path) -> Result<Self> {
         Self::acquire_shared_in(data_dir, INDEX_DIR, CRAWL_LOCK_FILE)
     }
 
+    #[cfg_attr(not(feature = "ops"), allow(dead_code))]
     fn acquire_stage_shared(data_dir: &Path) -> Result<Self> {
         Self::acquire_shared_in(data_dir, STAGE_DIR, STAGE_LOCK_FILE)
     }
@@ -349,6 +355,7 @@ impl CrawlStateLock {
         Ok(Self { file })
     }
 
+    #[cfg_attr(not(feature = "ops"), allow(dead_code))]
     fn acquire_shared_in(data_dir: &Path, state_dir: &str, lock_file: &str) -> Result<Self> {
         let path = data_dir.join(state_dir).join(lock_file);
         let file = OpenOptions::new()
@@ -416,6 +423,7 @@ pub(crate) struct NostrIndexQueryOutput {
     pub(crate) events: Vec<StoredNostrEvent>,
 }
 
+#[cfg(feature = "ops")]
 pub(crate) async fn run_nostr_bulk_projection_audit(
     data_dir: PathBuf,
     options: BulkProjectionAuditOptions,
@@ -429,6 +437,7 @@ pub(crate) async fn run_nostr_bulk_projection_audit(
     Ok(())
 }
 
+#[cfg(feature = "ops")]
 pub(crate) fn run_nostr_bulk_tranche_prepare(
     data_dir: PathBuf,
     options: BulkTranchePrepareOptions,
@@ -438,6 +447,7 @@ pub(crate) fn run_nostr_bulk_tranche_prepare(
     bulk_projection::prepare_bulk_tranche(&data_dir, options)
 }
 
+#[cfg(feature = "ops")]
 pub(crate) async fn run_nostr_bulk_tranche_append(
     data_dir: PathBuf,
     options: BulkTrancheAppendOptions,
@@ -479,6 +489,7 @@ pub(crate) async fn run_nostr_bulk_tranche_append(
     bulk_projection::append_bulk_tranche(stores, &data_dir, options).await
 }
 
+#[cfg(feature = "ops")]
 pub(crate) fn run_nostr_bulk_tranche_freeze(
     data_dir: PathBuf,
     options: BulkTrancheFreezeOptions,
@@ -488,6 +499,7 @@ pub(crate) fn run_nostr_bulk_tranche_freeze(
     bulk_projection::freeze_bulk_tranche(&data_dir, options)
 }
 
+#[cfg(feature = "ops")]
 pub(crate) async fn run_nostr_bulk_tranche_build(
     data_dir: PathBuf,
     options: BulkTrancheBuildOptions,
@@ -513,6 +525,7 @@ pub(crate) async fn run_nostr_bulk_tranche_build(
     bulk_projection::build_bulk_tranche(&durable_store, graph.as_ref(), &data_dir, options).await
 }
 
+#[cfg(feature = "ops")]
 pub(crate) async fn run_nostr_bulk_profile_repair(
     data_dir: PathBuf,
     options: BulkProfileRepairOptions,
@@ -585,6 +598,7 @@ pub(crate) async fn run_nostr_bulk_profile_repair(
     bulk_projection::repair_bulk_projection_profiles(&data_dir, options, open_writer).await
 }
 
+#[cfg(feature = "ops")]
 pub(crate) async fn run_nostr_bulk_event_blob_repair(
     data_dir: PathBuf,
     options: BulkEventBlobRepairOptions,
@@ -607,6 +621,7 @@ pub(crate) async fn run_nostr_bulk_event_blob_repair(
     bulk_projection::repair_bulk_projection_event_blobs(&data_dir, options).await
 }
 
+#[cfg(feature = "ops")]
 fn require_durable_profile_repair_lmdb_value(
     variable: &str,
     value: Option<&std::ffi::OsStr>,
@@ -623,6 +638,7 @@ fn require_durable_profile_repair_lmdb_value(
     Ok(())
 }
 
+#[cfg(feature = "ops")]
 fn require_durable_external_blob_sync_value(
     variable: &str,
     value: Option<&std::ffi::OsStr>,
@@ -640,6 +656,7 @@ fn require_durable_external_blob_sync_value(
     Ok(())
 }
 
+#[cfg(feature = "ops")]
 fn require_writable_profile_repair_pool_value(
     variable: &str,
     value: Option<&std::ffi::OsStr>,
@@ -1262,9 +1279,17 @@ pub(crate) async fn run_socialgraph_index(
     } else {
         None
     };
-    if options.project_staged && bulk_projection::load_bulk_tranche_progress(&data_dir)?.is_some() {
+    #[cfg(feature = "ops")]
+    let has_v3_tranche_state = bulk_projection::load_bulk_tranche_progress(&data_dir)?.is_some();
+    #[cfg(not(feature = "ops"))]
+    let has_v3_tranche_state = data_dir
+        .join(INDEX_DIR)
+        .join("bulk-projection-v3")
+        .join("state.json")
+        .exists();
+    if options.project_staged && has_v3_tranche_state {
         anyhow::bail!(
-            "legacy staged projection is disabled after v3 tranche state exists; use `htree nostr-index append-bulk-tranche`"
+            "legacy staged projection is disabled after v3 tranche state exists; use `htree nostr-index append-bulk-tranche` (requires `--features ops`)"
         );
     }
 
@@ -1435,16 +1460,25 @@ pub(crate) async fn run_socialgraph_index(
                 graph: graph_store.as_ref(),
             };
             if options.bulk_project_staged {
-                bulk_projection::project_staged_allowlist_bulk(
-                    stores,
-                    &data_dir,
-                    &staging_data_dir,
-                    &options,
-                    authors,
-                    &projection_policy,
-                    &mut state,
-                )
-                .await?
+                #[cfg(feature = "ops")]
+                {
+                    bulk_projection::project_staged_allowlist_bulk(
+                        stores,
+                        &data_dir,
+                        &staging_data_dir,
+                        &options,
+                        authors,
+                        &projection_policy,
+                        &mut state,
+                    )
+                    .await?
+                }
+                #[cfg(not(feature = "ops"))]
+                {
+                    anyhow::bail!(
+                        "--bulk-project-staged requires building hashtree-cli with --features ops"
+                    )
+                }
             } else {
                 project_staged_allowlist(
                     stores,
@@ -1806,7 +1840,10 @@ async fn stage_allowlist_in_checkpoints(
     while state.next_author < authors.len() {
         let mut announced_backpressure = false;
         loop {
+            #[cfg(feature = "ops")]
             let v3_progress = bulk_projection::load_bulk_tranche_progress(paths.projection)?;
+            #[cfg(not(feature = "ops"))]
+            let v3_progress: Option<(usize, u64)> = None;
             let projected = if v3_progress.is_none() {
                 load_crawl_state(paths.projection)?
             } else {
@@ -3471,6 +3508,320 @@ async fn relay_supports_nip(client: &reqwest::Client, relay: &str, nip: u16) -> 
     Ok(info.supported_nips.contains(&nip))
 }
 
+pub(crate) async fn run(data_dir: PathBuf, command: super::args::NostrIndexCommands) -> Result<()> {
+    use super::args::NostrIndexCommands;
+    match command {
+        NostrIndexCommands::AppendForward { options } => {
+            catchup::forward::run(data_dir, options).await?;
+        }
+        NostrIndexCommands::RepairId { options } => {
+            repair_id::run(data_dir, options).await?;
+        }
+        NostrIndexCommands::PruneAuthors { options } => {
+            prune_authors::run(data_dir, options).await?;
+        }
+        NostrIndexCommands::CatchUp { options } => {
+            catchup::run(data_dir, options).await?;
+        }
+        NostrIndexCommands::Sync { options } => {
+            sync::run(data_dir, options).await?;
+        }
+        NostrIndexCommands::Import {
+            root,
+            events_file,
+            out,
+        } => {
+            run_nostr_index_import(
+                data_dir,
+                NostrIndexImportOptions {
+                    root,
+                    events_file,
+                    out,
+                },
+            )
+            .await?;
+        }
+        NostrIndexCommands::Query {
+            root,
+            filter,
+            filter_file,
+            limit,
+            out,
+        } => {
+            let filter_json = match (filter, filter_file) {
+                (Some(filter), None) => filter,
+                (None, Some(path)) => std::fs::read_to_string(&path)
+                    .with_context(|| format!("read Nostr filter JSON from {}", path.display()))?,
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("--filter and --filter-file cannot be used together")
+                }
+                (None, None) => anyhow::bail!("missing --filter or --filter-file"),
+            };
+            run_nostr_index_query(
+                data_dir,
+                NostrIndexQueryOptions {
+                    root,
+                    filter_json,
+                    limit,
+                    out,
+                },
+            )
+            .await?;
+        }
+        #[cfg(feature = "ops")]
+        NostrIndexCommands::AuditBulkProjection {
+            staging_data_dir,
+            expected_state_sha256,
+            v3_candidate,
+            expected_stage_state_sha256,
+            expected_policy_sha256,
+            expected_profile_distance_seal_sha256,
+            profile_rank_decisions_file,
+            expected_profile_rank_decisions_file_sha256,
+            profile_rank_decisions_report,
+            expected_profile_rank_decisions_report_sha256,
+            expected_full_author_count,
+            allow_recovery_tranche,
+            btree_order,
+            page_size,
+            query_limit,
+            out,
+        } => {
+            run_nostr_bulk_projection_audit(
+                data_dir,
+                BulkProjectionAuditOptions {
+                    staging_data_dir,
+                    expected_state_sha256,
+                    v3_candidate,
+                    expected_stage_state_sha256,
+                    expected_policy_sha256,
+                    expected_profile_distance_seal_sha256,
+                    profile_rank_decisions_file,
+                    expected_profile_rank_decisions_file_sha256,
+                    profile_rank_decisions_report,
+                    expected_profile_rank_decisions_report_sha256,
+                    expected_full_author_count,
+                    allow_recovery_tranche,
+                    btree_order,
+                    page_size,
+                    query_limit,
+                    out,
+                },
+            )
+            .await?;
+        }
+        #[cfg(feature = "ops")]
+        NostrIndexCommands::RepairBulkProjectionProfiles {
+            staging_data_dir,
+            expected_state_sha256,
+            expected_stage_state_sha256,
+            expected_policy_sha256,
+            expected_spool_data_sha256,
+            event_blob_repair_receipt,
+            expected_event_blob_repair_receipt_sha256,
+            profile_rank_decisions_file,
+            expected_profile_rank_decisions_file_sha256,
+            profile_rank_decisions_report,
+            expected_profile_rank_decisions_report_sha256,
+            expected_replayed_author_count,
+            expected_full_author_count,
+            expected_profiles_by_pubkey_root_file_sha256,
+            expected_profile_search_root_file_sha256,
+            required_profile_pubkeys,
+            btree_order,
+            out,
+        } => {
+            run_nostr_bulk_profile_repair(
+                data_dir,
+                BulkProfileRepairOptions {
+                    staging_data_dir,
+                    expected_state_sha256,
+                    expected_stage_state_sha256,
+                    expected_policy_sha256,
+                    expected_spool_data_sha256,
+                    event_blob_repair_receipt,
+                    expected_event_blob_repair_receipt_sha256,
+                    profile_rank_decisions_file,
+                    expected_profile_rank_decisions_file_sha256,
+                    profile_rank_decisions_report,
+                    expected_profile_rank_decisions_report_sha256,
+                    expected_replayed_author_count,
+                    expected_full_author_count,
+                    expected_profiles_by_pubkey_root_file_sha256,
+                    expected_profile_search_root_file_sha256,
+                    required_profile_pubkeys,
+                    btree_order,
+                    out,
+                },
+            )
+            .await?;
+        }
+        #[cfg(feature = "ops")]
+        NostrIndexCommands::RepairBulkProjectionEventBlobs {
+            staging_data_dir,
+            expected_state_sha256,
+            expected_stage_state_sha256,
+            expected_policy_sha256,
+            expected_spool_data_sha256,
+            expected_profile_repair_retention_lease_sha256,
+            expected_replayed_author_count,
+            expected_full_author_count,
+            btree_order,
+            page_size,
+            apply,
+            out,
+        } => {
+            run_nostr_bulk_event_blob_repair(
+                data_dir,
+                BulkEventBlobRepairOptions {
+                    staging_data_dir,
+                    expected_state_sha256,
+                    expected_stage_state_sha256,
+                    expected_policy_sha256,
+                    expected_spool_data_sha256,
+                    expected_profile_repair_retention_lease_sha256,
+                    expected_replayed_author_count,
+                    expected_full_author_count,
+                    btree_order,
+                    page_size,
+                    apply,
+                    out,
+                },
+            )
+            .await?;
+        }
+        #[cfg(feature = "ops")]
+        NostrIndexCommands::PrepareBulkTranche {
+            staging_data_dir,
+            eligible_authors,
+            expected_v2_state_sha256,
+            expected_stage_state_sha256,
+            audit_evidence,
+            profile_rank_decisions_file,
+            expected_profile_rank_decisions_file_sha256,
+            profile_rank_decisions_report,
+            expected_profile_rank_decisions_report_sha256,
+            serving_root,
+            serving_event,
+            serving_event_id,
+            serving_publisher_pubkey,
+            serving_tree_name,
+            btree_order,
+            btree_update_concurrency,
+            index_commit_batch_size,
+            out,
+        } => {
+            run_nostr_bulk_tranche_prepare(
+                data_dir,
+                BulkTranchePrepareOptions {
+                    staging_data_dir,
+                    eligible_authors,
+                    expected_v2_state_sha256,
+                    expected_stage_state_sha256,
+                    audit_evidence,
+                    profile_rank_decisions_file,
+                    expected_profile_rank_decisions_file_sha256,
+                    profile_rank_decisions_report,
+                    expected_profile_rank_decisions_report_sha256,
+                    serving_root,
+                    serving_event,
+                    serving_event_id,
+                    serving_publisher_pubkey,
+                    serving_tree_name,
+                    btree_order,
+                    btree_update_concurrency,
+                    index_commit_batch_size,
+                    out,
+                },
+            )?;
+        }
+        #[cfg(feature = "ops")]
+        NostrIndexCommands::AppendBulkTranche {
+            staging_data_dir,
+            expected_state_sha256,
+            max_segments,
+            out,
+        } => {
+            run_nostr_bulk_tranche_append(
+                data_dir,
+                BulkTrancheAppendOptions {
+                    staging_data_dir,
+                    expected_state_sha256,
+                    max_segments,
+                    out,
+                },
+            )
+            .await?;
+        }
+        #[cfg(feature = "ops")]
+        NostrIndexCommands::FreezeBulkTranche {
+            staging_data_dir,
+            expected_state_sha256,
+            through_author,
+            out,
+        } => {
+            run_nostr_bulk_tranche_freeze(
+                data_dir,
+                BulkTrancheFreezeOptions {
+                    staging_data_dir,
+                    expected_state_sha256,
+                    through_author,
+                    out,
+                },
+            )?;
+        }
+        #[cfg(feature = "ops")]
+        NostrIndexCommands::BuildBulkTranche {
+            staging_data_dir,
+            expected_state_sha256,
+            max_indexes,
+            out,
+        } => {
+            run_nostr_bulk_tranche_build(
+                data_dir,
+                BulkTrancheBuildOptions {
+                    staging_data_dir,
+                    expected_state_sha256,
+                    max_indexes,
+                    out,
+                },
+            )
+            .await?;
+        }
+        NostrIndexCommands::PrepareTimeRepair { state_file, apply } => {
+            let output = run_nostr_time_repair_preparation(
+                data_dir,
+                NostrTimeRepairPreparationOptions { state_file, apply },
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&output)?);
+        }
+        NostrIndexCommands::RepairReplaceable {
+            state_file,
+            staging_data_dir,
+            eligible_authors,
+            page_size,
+            btree_order,
+            apply,
+        } => {
+            let output = run_nostr_replaceable_repair(
+                data_dir,
+                NostrReplaceableRepairOptions {
+                    state_file,
+                    staging_data_dir,
+                    eligible_authors,
+                    page_size,
+                    btree_order,
+                    apply,
+                },
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&output)?);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3498,6 +3849,7 @@ mod tests {
         };
     }
 
+    #[cfg(feature = "ops")]
     #[test]
     fn durable_profile_repair_rejects_unsafe_or_ambiguous_lmdb_sync_values() {
         let variable = "HTREE_LMDB_NO_SYNC";
@@ -3553,6 +3905,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ops")]
     #[test]
     fn durable_profile_repair_command_rejects_unsafe_env_before_mutation() {
         const CHILD_ENV: &str = "HTREE_TEST_UNSAFE_PROFILE_REPAIR_CHILD";

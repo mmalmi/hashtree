@@ -663,6 +663,159 @@ pub(crate) async fn run_socialgraph_warm(
     Ok(())
 }
 
+pub(crate) async fn run(
+    data_dir: PathBuf,
+    command: super::args::SocialGraphCommands,
+) -> Result<()> {
+    use super::args::{SocialGraphCommands, SocialGraphIndexArgs};
+    use super::nostr_index::{run_socialgraph_index_from_cli, SocialGraphIndexOptions};
+    match command {
+        SocialGraphCommands::Filter {
+            max_distance,
+            overmute_threshold,
+        } => {
+            run_socialgraph_filter(data_dir, max_distance, overmute_threshold)?;
+        }
+        SocialGraphCommands::Stats => {
+            run_socialgraph_stats(data_dir)?;
+        }
+        SocialGraphCommands::Warm {
+            secs,
+            crawl_depth,
+            full_graph_recrawl,
+            relays,
+            author_batch_size,
+            concurrent_batches,
+        } => {
+            run_socialgraph_warm(
+                data_dir,
+                secs,
+                crawl_depth,
+                full_graph_recrawl,
+                relays,
+                author_batch_size,
+                concurrent_batches,
+            )
+            .await?;
+        }
+        SocialGraphCommands::Snapshot {
+            out,
+            max_nodes,
+            max_edges,
+            max_distance,
+            max_edges_per_node,
+        } => {
+            run_socialgraph_snapshot(
+                data_dir,
+                out,
+                max_nodes,
+                max_edges,
+                max_distance,
+                max_edges_per_node,
+            )?;
+        }
+        SocialGraphCommands::RebuildProfileIndex => {
+            run_socialgraph_rebuild_profile_index(data_dir).await?;
+        }
+        SocialGraphCommands::PublishProfileIndexes => {
+            run_socialgraph_publish_profile_indexes(data_dir).await?;
+        }
+        SocialGraphCommands::RebuildEventIndex => {
+            run_socialgraph_rebuild_event_index(data_dir).await?;
+        }
+        SocialGraphCommands::SyncPostSearch { options } => {
+            super::post_search_sync::run_post_search_sync(*options).await?;
+        }
+        SocialGraphCommands::PrunePostSearch { options } => {
+            super::post_search_sync::run_post_search_prune(*options).await?;
+        }
+        SocialGraphCommands::Index { options } => {
+            let SocialGraphIndexArgs {
+                warm_secs,
+                crawl_depth,
+                full_graph_recrawl,
+                max_follow_distance,
+                max_authors,
+                max_authors_per_run,
+                max_live_mb,
+                per_author_event_limit,
+                per_author_kind_event_limit,
+                per_author_live_bytes,
+                author_batch_size,
+                checkpoint_authors,
+                index_commit_batch_size,
+                stage_only,
+                project_staged,
+                bulk_project_staged,
+                staging_data_dir,
+                projection_authors,
+                projection_event_limit,
+                projection_follow,
+                btree_order,
+                btree_update_concurrency,
+                concurrent_batches,
+                fetch_timeout_secs,
+                relay_event_max_bytes,
+                global_relay_scan,
+                full_author_history,
+                author_allowlist_url,
+                negentropy_only,
+                relay_page_size,
+                max_relay_pages,
+                max_events_seen,
+                kinds,
+                relays,
+            } = *options;
+            let config = Config::load()?;
+            let effective_crawl_depth =
+                crawl_depth.unwrap_or(config.nostr.social_graph_crawl_depth);
+            let effective_max_follow_distance =
+                max_follow_distance.or(Some(config.nostr.social_graph_crawl_depth));
+            run_socialgraph_index_from_cli(
+                data_dir,
+                SocialGraphIndexOptions {
+                    warm_graph_for: Duration::from_secs(warm_secs),
+                    graph_crawl_depth: effective_crawl_depth,
+                    full_graph_recrawl,
+                    max_events_seen,
+                    max_authors,
+                    max_authors_per_run,
+                    max_follow_distance: effective_max_follow_distance,
+                    max_live_bytes: max_live_mb.saturating_mul(1024 * 1024),
+                    author_batch_size,
+                    checkpoint_authors,
+                    index_commit_batch_size,
+                    stage_only,
+                    project_staged,
+                    bulk_project_staged,
+                    staging_data_dir,
+                    projection_authors,
+                    projection_event_limit,
+                    projection_follow,
+                    btree_order,
+                    btree_update_concurrency,
+                    concurrent_batches,
+                    per_author_event_limit,
+                    per_author_kind_event_limit,
+                    per_author_live_bytes,
+                    fetch_timeout: Duration::from_secs(fetch_timeout_secs),
+                    relay_event_max_bytes,
+                    global_relay_scan,
+                    full_author_history,
+                    author_allowlist_url,
+                    negentropy_only,
+                    relay_page_size,
+                    max_relay_pages,
+                    kinds: (!kinds.is_empty()).then_some(kinds),
+                    relays: (!relays.is_empty()).then_some(relays),
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

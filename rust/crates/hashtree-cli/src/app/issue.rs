@@ -1111,6 +1111,132 @@ pub(super) fn format_pr_list_json(
     Ok(serde_json::to_string_pretty(&payload)?)
 }
 
+pub(crate) async fn run(
+    data_dir: &std::path::Path,
+    command: super::args::IssueCommands,
+) -> Result<()> {
+    use super::args::IssueCommands;
+    match command {
+        IssueCommands::List {
+            repo,
+            state,
+            label,
+            relays,
+            max_distance,
+            all,
+            json,
+        } => {
+            super::issue::list_issues(
+                data_dir,
+                repo.as_deref(),
+                state,
+                label.as_deref(),
+                &relays,
+                super::collab_filter::CollabSocialFilterOptions { max_distance, all },
+                json,
+            )
+            .await?;
+        }
+        IssueCommands::View {
+            id,
+            repo,
+            relays,
+            max_distance,
+            all,
+            json,
+        } => {
+            super::issue::view_issue(
+                data_dir,
+                &id,
+                repo.as_deref(),
+                &relays,
+                super::collab_filter::CollabSocialFilterOptions { max_distance, all },
+                json,
+            )
+            .await?;
+        }
+        IssueCommands::Create {
+            repo,
+            title,
+            description,
+            labels,
+            relays,
+            json,
+        } => {
+            super::issue::create_issue(
+                repo.as_deref(),
+                &title,
+                description.as_deref(),
+                &labels,
+                &relays,
+                json,
+            )
+            .await?;
+        }
+        IssueCommands::Comment {
+            id,
+            body,
+            repo,
+            relays,
+            json,
+        } => {
+            super::issue::comment_issue(&id, &body, repo.as_deref(), &relays, json).await?;
+        }
+        IssueCommands::Close {
+            id,
+            reason,
+            repo,
+            relays,
+            json,
+        } => {
+            super::issue::set_issue_state(
+                &id,
+                git_remote_htree::nostr_client::IssueState::Closed,
+                reason.as_deref(),
+                repo.as_deref(),
+                &relays,
+                json,
+            )
+            .await?;
+        }
+        IssueCommands::Resolve {
+            id,
+            reason,
+            repo,
+            relays,
+            json,
+        } => {
+            super::issue::set_issue_state(
+                &id,
+                git_remote_htree::nostr_client::IssueState::Resolved,
+                reason.as_deref(),
+                repo.as_deref(),
+                &relays,
+                json,
+            )
+            .await?;
+        }
+        IssueCommands::Reopen {
+            id,
+            reason,
+            repo,
+            relays,
+            json,
+        } => {
+            super::issue::set_issue_state(
+                &id,
+                git_remote_htree::nostr_client::IssueState::Open,
+                reason.as_deref(),
+                repo.as_deref(),
+                &relays,
+                json,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

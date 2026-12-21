@@ -18,12 +18,12 @@ use super::lists::{
     build_mute_list_event, load_mute_entries, update_hex_list_file,
     update_mute_list_file_with_status, MuteEntry, MuteUpdate,
 };
+#[cfg(all(feature = "ops", unix))]
+use super::pool_migration_run::write_pool_migration_cursor;
 use super::resolve::{
     parse_published_target, resolve_cid_input, resolve_cid_input_with_opts, ResolveOptions,
     ResolvedCid,
 };
-#[cfg(all(feature = "lmdb", unix))]
-use super::run::write_pool_migration_cursor;
 #[cfg(feature = "fuse")]
 use super::run::{
     find_existing_active_mount, is_stale_mount_io_error, should_warn_for_temporary_mountpoint,
@@ -59,6 +59,36 @@ fn args_to_strings(args: Vec<std::ffi::OsString>) -> Vec<String> {
     args.into_iter()
         .map(|arg| arg.to_string_lossy().to_string())
         .collect()
+}
+
+#[test]
+fn ops_workflows_are_strictly_feature_gated() {
+    use clap::Subcommand;
+
+    let pool = PoolCommands::augment_subcommands(clap::Command::new("pool"));
+    for sub in ["migrate-lmdb", "launch-migrate-lmdb-v3"] {
+        assert_eq!(
+            pool.find_subcommand(sub).is_some(),
+            cfg!(feature = "ops"),
+            "storage pool {sub} should be gated behind --features ops"
+        );
+    }
+    let nostr_index = NostrIndexCommands::augment_subcommands(clap::Command::new("nostr-index"));
+    for sub in [
+        "audit-bulk-projection",
+        "repair-bulk-projection-profiles",
+        "repair-bulk-projection-event-blobs",
+        "prepare-bulk-tranche",
+        "append-bulk-tranche",
+        "freeze-bulk-tranche",
+        "build-bulk-tranche",
+    ] {
+        assert_eq!(
+            nostr_index.find_subcommand(sub).is_some(),
+            cfg!(feature = "ops"),
+            "nostr-index {sub} should be gated behind --features ops"
+        );
+    }
 }
 
 #[test]
@@ -310,7 +340,7 @@ fn torrent_paid_cli_args_are_opt_in_and_validated() {
     assert!(paid.prefer_v2_blocks);
 }
 
-#[cfg(all(feature = "lmdb", unix))]
+#[cfg(all(feature = "ops", unix))]
 #[test]
 fn pool_migration_cursor_replacement_is_synced_and_atomic() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -351,7 +381,7 @@ fn pool_migration_cursor_replacement_is_synced_and_atomic() {
     assert_no_cursor_temporary(&parent);
 }
 
-#[cfg(all(feature = "lmdb", unix))]
+#[cfg(all(feature = "ops", unix))]
 fn assert_no_cursor_temporary(parent: &std::path::Path) {
     let names = std::fs::read_dir(parent)
         .expect("read cursor parent")
@@ -482,6 +512,7 @@ fn test_nostr_index_import_args() {
     assert_eq!(out, Some(PathBuf::from("report.json")));
 }
 
+#[cfg(feature = "ops")]
 #[test]
 fn test_nostr_bulk_projection_audit_requires_all_trust_pins_and_output() {
     assert!(Cli::try_parse_from([
@@ -638,6 +669,7 @@ fn test_nostr_bulk_projection_audit_requires_all_trust_pins_and_output() {
     .is_err());
 }
 
+#[cfg(feature = "ops")]
 #[test]
 fn test_nostr_bulk_tranche_build_requires_state_pin_and_parses_bound() {
     assert!(Cli::try_parse_from([
@@ -681,6 +713,7 @@ fn test_nostr_bulk_tranche_build_requires_state_pin_and_parses_bound() {
     assert_eq!(out, Some(PathBuf::from("/evidence/build.json")));
 }
 
+#[cfg(feature = "ops")]
 #[test]
 fn test_nostr_bulk_profile_repair_requires_all_authority_pins() {
     let complete = [
@@ -829,6 +862,7 @@ fn test_nostr_bulk_profile_repair_requires_all_authority_pins() {
     assert_eq!(out, Some(PathBuf::from("/evidence/profile-repair.json")));
 }
 
+#[cfg(feature = "ops")]
 #[test]
 fn test_nostr_bulk_event_blob_repair_requires_all_authority_pins() {
     let complete = [
@@ -1003,187 +1037,190 @@ fn test_storage_pool_add_and_migration_args() {
         }
     ));
 
-    let cli = Cli::try_parse_from([
-        "htree",
-        "storage",
-        "pool",
-        "migrate-lmdb",
-        "--launch-request",
-        "/rollout/attempts-v3/nonce/launch-request.json",
-        "--launch-request-wait-seconds",
-        "30",
-        "--source",
-        "/old/blobs",
-        "--state-file",
-        "/state/legacy.cursor",
-        "--resume",
-    ])
-    .unwrap();
-    assert!(
-        !should_spawn_background_update(&cli),
-        "controlled Pool migration must not launch the generic background updater"
-    );
-    let Commands::Storage {
-        command: DeferredSubcommand(StorageCommands::Pool { command }),
-    } = cli.command
-    else {
-        panic!("expected storage pool command");
-    };
-    assert!(matches!(
-        command,
-        PoolCommands::MigrateLmdb {
-            launch_request,
-            launch_request_wait_seconds: 30,
-            batch_size: 256,
-            max_buffer_mib: 64,
-            reopen_batches: 256,
-            max_items: None,
-            resume: true,
-            ..
-        } if launch_request == std::path::Path::new(
-            "/rollout/attempts-v3/nonce/launch-request.json"
-        )
-    ));
+    #[cfg(feature = "ops")]
+    {
+        let cli = Cli::try_parse_from([
+            "htree",
+            "storage",
+            "pool",
+            "migrate-lmdb",
+            "--launch-request",
+            "/rollout/attempts-v3/nonce/launch-request.json",
+            "--launch-request-wait-seconds",
+            "30",
+            "--source",
+            "/old/blobs",
+            "--state-file",
+            "/state/legacy.cursor",
+            "--resume",
+        ])
+        .unwrap();
+        assert!(
+            !should_spawn_background_update(&cli),
+            "controlled Pool migration must not launch the generic background updater"
+        );
+        let Commands::Storage {
+            command: DeferredSubcommand(StorageCommands::Pool { command }),
+        } = cli.command
+        else {
+            panic!("expected storage pool command");
+        };
+        assert!(matches!(
+            command,
+            PoolCommands::MigrateLmdb {
+                launch_request,
+                launch_request_wait_seconds: 30,
+                batch_size: 256,
+                max_buffer_mib: 64,
+                reopen_batches: 256,
+                max_items: None,
+                resume: true,
+                ..
+            } if launch_request == std::path::Path::new(
+                "/rollout/attempts-v3/nonce/launch-request.json"
+            )
+        ));
 
-    let missing_launch_request = Cli::try_parse_from([
-        "htree",
-        "storage",
-        "pool",
-        "migrate-lmdb",
-        "--source",
-        "/old/blobs",
-        "--launch-request-wait-seconds",
-        "30",
-        "--state-file",
-        "/state/legacy.cursor",
-        "--resume",
-    ]);
-    assert!(
-        missing_launch_request.is_err(),
-        "Pool migration must require a v3 launch request"
-    );
+        let missing_launch_request = Cli::try_parse_from([
+            "htree",
+            "storage",
+            "pool",
+            "migrate-lmdb",
+            "--source",
+            "/old/blobs",
+            "--launch-request-wait-seconds",
+            "30",
+            "--state-file",
+            "/state/legacy.cursor",
+            "--resume",
+        ]);
+        assert!(
+            missing_launch_request.is_err(),
+            "Pool migration must require a v3 launch request"
+        );
 
-    let missing_launch_wait = Cli::try_parse_from([
-        "htree",
-        "storage",
-        "pool",
-        "migrate-lmdb",
-        "--launch-request",
-        "/rollout/attempts-v3/nonce/launch-request.json",
-        "--source",
-        "/old/blobs",
-        "--state-file",
-        "/state/legacy.cursor",
-        "--resume",
-    ]);
-    assert!(
-        missing_launch_wait.is_err(),
-        "Pool migration must require a bounded v3 launch rendezvous"
-    );
+        let missing_launch_wait = Cli::try_parse_from([
+            "htree",
+            "storage",
+            "pool",
+            "migrate-lmdb",
+            "--launch-request",
+            "/rollout/attempts-v3/nonce/launch-request.json",
+            "--source",
+            "/old/blobs",
+            "--state-file",
+            "/state/legacy.cursor",
+            "--resume",
+        ]);
+        assert!(
+            missing_launch_wait.is_err(),
+            "Pool migration must require a bounded v3 launch rendezvous"
+        );
 
-    let zero_launch_wait = Cli::try_parse_from([
-        "htree",
-        "storage",
-        "pool",
-        "migrate-lmdb",
-        "--launch-request",
-        "/rollout/attempts-v3/nonce/launch-request.json",
-        "--launch-request-wait-seconds",
-        "0",
-        "--source",
-        "/old/blobs",
-        "--state-file",
-        "/state/legacy.cursor",
-        "--resume",
-    ]);
-    assert!(
-        zero_launch_wait.is_err(),
-        "Pool migration must reject an unbounded zero-second rendezvous"
-    );
+        let zero_launch_wait = Cli::try_parse_from([
+            "htree",
+            "storage",
+            "pool",
+            "migrate-lmdb",
+            "--launch-request",
+            "/rollout/attempts-v3/nonce/launch-request.json",
+            "--launch-request-wait-seconds",
+            "0",
+            "--source",
+            "/old/blobs",
+            "--state-file",
+            "/state/legacy.cursor",
+            "--resume",
+        ]);
+        assert!(
+            zero_launch_wait.is_err(),
+            "Pool migration must reject an unbounded zero-second rendezvous"
+        );
 
-    let controller = Cli::try_parse_from([
-        "htree",
-        "storage",
-        "pool",
-        "launch-migrate-lmdb-v3",
-        "--preflight",
-        "--rollout-dir",
-        "/authority/rollout-v3",
-        "--rollout-id",
-        "rollout-v3",
-        "--phase",
-        "online-bounded",
-        "--controller-executable",
-        "/authority/htree-controller",
-        "--controller-systemd-unit",
-        "hashtree-pool-migration-controller@rollout-v3.service",
-        "--controller-systemd-fragment",
-        "/etc/systemd/system/hashtree-pool-migration-controller@.service",
-        "--controller-systemd-environment-file",
-        "/etc/hashtree/pool-migration-controller-rollout-v3.env",
-        "--controller-state-input",
-        "/authority/controller-state-input.json",
-        "--source-baseline-input",
-        "/authority/source-baseline-input.manifest",
-        "--pool-topology-input",
-        "/authority/pool-topology-input.json",
-        "--cas",
-        "safety=/authority/safety.cas",
-        "--systemd-unit",
-        "hashtree-pool-migration-worker@rollout-v3.service",
-        "--systemctl",
-        "/usr/bin/systemctl",
-        "--systemd-fragment",
-        "/etc/systemd/system/hashtree-pool-migration-worker@.service",
-        "--systemd-environment-file",
-        "/etc/hashtree/pool-migration-worker-rollout-v3.env",
-        "--service-gid",
-        "123",
-        "--migration-binary",
-        "/usr/local/bin/htree-pool-migration",
-        "--target-data-dir",
-        "/var/lib/hashtree",
-        "--pool",
-        "/var/lib/hashtree/blob-pool-v1",
-        "--source",
-        "/mnt/legacy/blobs",
-        "--source-external-dir",
-        "/mnt/legacy/blob-files-v1",
-        "--state-file",
-        "/var/lib/hashtree/cursors/legacy.cursor",
-        "--batch-size",
-        "256",
-        "--max-buffer-mib",
-        "64",
-        "--source-read-concurrency",
-        "4",
-        "--reopen-batches",
-        "256",
-        "--max-items",
-        "100000",
-        "--launch-request-wait-seconds",
-        "120",
-        "--acknowledgement-wait-seconds",
-        "30",
-    ])
-    .expect("parse explicit Pool migration v3 controller");
-    assert!(
-        !should_spawn_background_update(&controller),
-        "root Pool migration controller must not launch the generic background updater"
-    );
-    let Commands::Storage {
-        command: DeferredSubcommand(StorageCommands::Pool { command }),
-    } = controller.command
-    else {
-        panic!("expected storage pool controller command");
-    };
-    let PoolCommands::LaunchMigrateLmdbV3(arguments) = command else {
-        panic!("expected Pool migration v3 controller");
-    };
-    assert!(arguments.preflight);
-    assert_eq!(arguments.service_gid, 123);
-    assert_eq!(arguments.batch_size, 256);
-    assert_eq!(arguments.max_items, Some(100000));
+        let controller = Cli::try_parse_from([
+            "htree",
+            "storage",
+            "pool",
+            "launch-migrate-lmdb-v3",
+            "--preflight",
+            "--rollout-dir",
+            "/authority/rollout-v3",
+            "--rollout-id",
+            "rollout-v3",
+            "--phase",
+            "online-bounded",
+            "--controller-executable",
+            "/authority/htree-controller",
+            "--controller-systemd-unit",
+            "hashtree-pool-migration-controller@rollout-v3.service",
+            "--controller-systemd-fragment",
+            "/etc/systemd/system/hashtree-pool-migration-controller@.service",
+            "--controller-systemd-environment-file",
+            "/etc/hashtree/pool-migration-controller-rollout-v3.env",
+            "--controller-state-input",
+            "/authority/controller-state-input.json",
+            "--source-baseline-input",
+            "/authority/source-baseline-input.manifest",
+            "--pool-topology-input",
+            "/authority/pool-topology-input.json",
+            "--cas",
+            "safety=/authority/safety.cas",
+            "--systemd-unit",
+            "hashtree-pool-migration-worker@rollout-v3.service",
+            "--systemctl",
+            "/usr/bin/systemctl",
+            "--systemd-fragment",
+            "/etc/systemd/system/hashtree-pool-migration-worker@.service",
+            "--systemd-environment-file",
+            "/etc/hashtree/pool-migration-worker-rollout-v3.env",
+            "--service-gid",
+            "123",
+            "--migration-binary",
+            "/usr/local/bin/htree-pool-migration",
+            "--target-data-dir",
+            "/var/lib/hashtree",
+            "--pool",
+            "/var/lib/hashtree/blob-pool-v1",
+            "--source",
+            "/mnt/legacy/blobs",
+            "--source-external-dir",
+            "/mnt/legacy/blob-files-v1",
+            "--state-file",
+            "/var/lib/hashtree/cursors/legacy.cursor",
+            "--batch-size",
+            "256",
+            "--max-buffer-mib",
+            "64",
+            "--source-read-concurrency",
+            "4",
+            "--reopen-batches",
+            "256",
+            "--max-items",
+            "100000",
+            "--launch-request-wait-seconds",
+            "120",
+            "--acknowledgement-wait-seconds",
+            "30",
+        ])
+        .expect("parse explicit Pool migration v3 controller");
+        assert!(
+            !should_spawn_background_update(&controller),
+            "root Pool migration controller must not launch the generic background updater"
+        );
+        let Commands::Storage {
+            command: DeferredSubcommand(StorageCommands::Pool { command }),
+        } = controller.command
+        else {
+            panic!("expected storage pool controller command");
+        };
+        let PoolCommands::LaunchMigrateLmdbV3(arguments) = command else {
+            panic!("expected Pool migration v3 controller");
+        };
+        assert!(arguments.preflight);
+        assert_eq!(arguments.service_gid, 123);
+        assert_eq!(arguments.batch_size, 256);
+        assert_eq!(arguments.max_items, Some(100000));
+    }
 }
 
 #[test]
