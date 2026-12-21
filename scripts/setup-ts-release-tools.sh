@@ -52,10 +52,10 @@ printf '%s\n' "$root/rust/bin" >> "$GITHUB_PATH"
 # Extract the exact D-Bus headers and shared library without package hooks or
 # changing the runner. pkg-config, the C linker, and browser system libraries
 # come from the Ubuntu 24.04 hosted image; their versions are recorded below.
-fetch libdbus-dev.deb ec30a44d0ae84b15ff5e50c3481b61d21d560626ce52326446135841e4cda1a5 \
-  https://archive.ubuntu.com/ubuntu/pool/main/d/dbus/libdbus-1-dev_1.14.10-4ubuntu4.1_amd64.deb
-fetch libdbus.deb 5d630480f04b4b442300ce847a3fa705ea4d14d80ba6de91f99b51a4e4953b08 \
-  https://archive.ubuntu.com/ubuntu/pool/main/d/dbus/libdbus-1-3_1.14.10-4ubuntu4.1_amd64.deb
+fetch libdbus-dev.deb 1141efd15fba027554cee90ccdd4799057fe790ef7163e3eaa13cc03a25384bb \
+  https://archive.ubuntu.com/ubuntu/pool/main/d/dbus/libdbus-1-dev_1.14.10-4ubuntu4.2_amd64.deb
+fetch libdbus.deb 5542bd2ade4f6442c1d35f5d8e24ca15874dc656e7b5c48b181d4c736d32e898 \
+  https://archive.ubuntu.com/ubuntu/pool/main/d/dbus/libdbus-1-3_1.14.10-4ubuntu4.2_amd64.deb
 mkdir -p "$root/sysroot"
 dpkg-deb --extract "$root/downloads/libdbus-dev.deb" "$root/sysroot"
 dpkg-deb --extract "$root/downloads/libdbus.deb" "$root/sysroot"
