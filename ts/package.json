@@ -36,7 +36,7 @@
     }
   },
   "scripts": {
-    "docs:api": "typedoc",
+    "docs:api": "pnpm --filter @hashtree/nvpn-exit build && typedoc",
     "docs:check": "pnpm run build:packages && node scripts/check-doc-examples.mjs",
     "build:packages": "node scripts/build-runtime.mjs",
     "pack:npm": "node scripts/pack-npm.mjs",
