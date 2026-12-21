@@ -127,7 +127,7 @@ run_pool_migration_systemd_gate() {
   }
   (
     cd "$repo_root/rust" || exit $?
-    cargo build --locked -p hashtree-cli --bin htree || exit $?
+    cargo build --locked -p hashtree-cli --bin htree --features ops || exit $?
     bash tests/test_unified_lmdb_link.sh || exit $?
     cargo test --locked -p hashtree-lmdb \
       c_open_rejects_data_and_lock_swapped_after_rust_precheck \
@@ -138,14 +138,14 @@ run_pool_migration_systemd_gate() {
     cargo test --locked -p hashtree-lmdb \
       exact_offline_stale_pending_cleanup_is_atomic_and_idempotent \
       -- --test-threads=1 || exit $?
-    cargo test --locked -p hashtree-cli --bin htree \
+    cargo test --locked -p hashtree-cli --bin htree --features ops \
       cursor_parent_lease_serializes_independent_open_descriptions \
       -- --test-threads=1 || exit $?
-    cargo test --locked -p hashtree-cli --bin htree \
+    cargo test --locked -p hashtree-cli --bin htree --features ops \
       fd_census::tests -- --test-threads=1 || exit $?
     local controller_fixture_bin
     controller_fixture_bin="$(
-      cargo test --locked -p hashtree-cli --bin htree --no-run --message-format=json \
+      cargo test --locked -p hashtree-cli --bin htree --features ops --no-run --message-format=json \
         | python3 -c '
 import json, sys
 found = None
@@ -167,7 +167,7 @@ if found:
 '
     )"
     HTREE_POOL_CONTROLLER_FIXTURE_BIN="$controller_fixture_bin" \
-      cargo test --locked -p hashtree-cli --test pool_migration \
+      cargo test --locked -p hashtree-cli --test pool_migration --features ops \
       -- --ignored --test-threads=1 || exit $?
   )
 }

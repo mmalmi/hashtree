@@ -1,6 +1,6 @@
 [package]
 name = "hashtree-updater"
-version = "0.3.15"
+version = "0.3.16"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -29,7 +29,7 @@ async-trait = { workspace = true }
 tokio = { workspace = true, optional = true }
 nostr = { workspace = true, optional = true }
 hashtree-blossom = { workspace = true, optional = true }
-hashtree-core = { version = "0.3.8", path = "../hashtree-core" }
+hashtree-core = { version = "0.3.9", path = "../hashtree-core" }
 hashtree-resolver.workspace = true
 hashtree-network = { workspace = true, optional = true }
 nostr-pubsub = { workspace = true, optional = true }

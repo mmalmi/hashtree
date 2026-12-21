@@ -1,6 +1,6 @@
 [package]
 name = "hashtree-cli"
-version = "0.5.35"
+version = "0.5.36"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -25,12 +25,12 @@ required-features = ["ops"]
 
 [dependencies]
 # Git remote helper
-git-remote-htree = { version = "=0.4.25", path = "../git-remote-htree" }
+git-remote-htree = { version = "=0.4.26", path = "../git-remote-htree" }
 
 # Core hashtree crates
 hashtree-core.workspace = true
 hashtree-fs.workspace = true
-hashtree-fuse = { version = "0.3.6", path = "../fuse", optional = true, features = ["fuse"] }
+hashtree-fuse = { version = "0.3.7", path = "../fuse", optional = true, features = ["fuse"] }
 hashtree-lmdb = { workspace = true, optional = true }
 hashtree-blossom.workspace = true
 hashtree-config.workspace = true
@@ -43,7 +43,7 @@ hashtree-buckets.workspace = true
 hashtree-paid-retrieval = { workspace = true, features = ["cashu", "fips", "peer-credit"] }
 peer-payments = { package = "hashtree-peer-payments", path = "../../vendor/peer-payments", version = "=0.1.2" }
 fips-credit-link = { package = "hashtree-fips-credit-link", path = "../../vendor/fips-credit-link", version = "=0.1.4" }
-hashtree-bittorrent = { version = "0.2.12", path = "../hashtree-bittorrent" }
+hashtree-bittorrent = { version = "0.2.13", path = "../hashtree-bittorrent" }
 hashtree-nvpn-exit.workspace = true
 hashtree-resolver = { workspace = true, features = ["nostr"] }
 hashtree-updater = { workspace = true, features = ["nostr-pubsub"] }

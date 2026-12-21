@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.5.36 - 2026-12-21
+
+- **Nostr CI (`htree ci`) and PR merge CI gate (`git-remote-htree 0.4.26`, `hashtree-cli 0.5.36`):** Inspect Nostr CI runs, trigger workflows, and optionally gate `htree pr merge` on trusted CI checks.
+- **NIP-5A site manifest read support (`hashtree-resolver 0.3.9`, `hashtree-cli 0.5.36`):** Read NIP-5A manifests supporting both `x/hashtree` roots and flat `path` entries.
+- **Opt-in OS keychain, `--nsec-file`, and NIP-5F local signer socket (`hashtree-config 0.2.90`, `git-remote-htree 0.4.26`, `hashtree-cli 0.5.36`):** Keep normal CLI usage file-based with zero automatic OS keychain prompts; add opt-in `htree user add --keychain` / `--from-keychain <npub>` (shared `nostr` service compatible with `ngit`), one-shot `--nsec-file` / `HTREE_NSEC_FILE`, and `htree user signer-socket` exposing file-backed keys over a `0600` NIP-5F Unix socket.
+- **Streaming memory, CLI startup, and modular `--features ops` split (`hashtree-core 0.3.9`, `hashtree-cli 0.5.36`):** Eliminate 2 MiB -> 4 MiB chunk over-allocation and redundant public-stream chunk copies in `put_stream_with_progress`; use constant-memory unbatched `NullStore` for `htree add --only-hash`; skip multi-thread Tokio/rustls startup for synchronous CLI commands; gate server-specific LMDB pool migration, bulk Nostr index projection/repair, and routed post-search sync behind `--features ops` (off by default) and update dependent workspace crates for the `0.5.36` release cohort.
+
 ## 0.5.35 - 2026-12-20
 
 - Push public, link-visible and private Git repositories to cache-only Blossom writers without owner confirmation. Keep another copy because caches can evict data.
