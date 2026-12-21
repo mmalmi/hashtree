@@ -7,7 +7,11 @@ use crate::root_events::{
 use anyhow::Result;
 use git_remote_htree::nostr_client::is_hashtree_root_kind;
 use hashtree_core::{to_hex, Cid, HashTree, LinkType, Store, TreeEntry};
-use nostr::nips::nip19::ToBech32;
+use hashtree_resolver::nostr::{
+    is_valid_nip5a_named_id, nip5a_manifest_to_cid, nip5a_site_filter, parse_nip5a_manifest,
+};
+use nostr::nips::nip19::{FromBech32, ToBech32};
+use nostr::PublicKey;
 use nostr_pubsub::EventSourceKind;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -126,6 +130,42 @@ fn refresh_tree_root_cache_in_background(
     });
 }
 
+pub(super) async fn resolve_root_from_nip5a_relays(
+    state: &AppState,
+    pubkey: &str,
+    treename: &str,
+) -> Option<(Cid, &'static str, PeerRootEvent)> {
+    if !is_valid_nip5a_named_id(treename) {
+        return None;
+    }
+    let author = PublicKey::from_hex(pubkey)
+        .or_else(|_| PublicKey::from_bech32(pubkey))
+        .ok()?;
+    let filter = nip5a_site_filter(author, Some(treename))?;
+    let query = query_events_for_local_request(state, &filter, 20).await;
+    let events = query.merged_events(20);
+    let latest = pick_latest_event(events.iter())?;
+    let manifest = parse_nip5a_manifest(latest)?;
+    let cid = nip5a_manifest_to_cid(&manifest, state.store.store_arc())
+        .await
+        .ok()??;
+    let source = match query.upstream_source(&latest.id) {
+        Some(EventSourceKind::FipsEndpoint | EventSourceKind::Peer) => "fips-pubsub",
+        Some(EventSourceKind::Relay) => "nostr-relay",
+        Some(EventSourceKind::LocalIndex) | None => "local-relay",
+    };
+    let peer_root = PeerRootEvent {
+        hash: to_hex(&cid.hash),
+        key: None,
+        encrypted_key: None,
+        self_encrypted_key: None,
+        event_id: manifest.event_id,
+        created_at: manifest.created_at,
+        peer_id: source.to_string(),
+    };
+    Some((cid, source, peer_root))
+}
+
 pub(super) async fn resolve_root_without_cache(
     state: &AppState,
     pubkey: &str,
@@ -142,6 +182,16 @@ pub(super) async fn resolve_root_without_cache(
                 put_cached_tree_root(state, cache_key, cid, root.source, Some(root.root_event));
             let source = entry.source;
             return Some(resolved_cached_tree_root(entry, link_key, source));
+        }
+    }
+
+    if link_key.is_none() {
+        if let Some((cid, source, peer_root)) =
+            resolve_root_from_nip5a_relays(state, pubkey, treename).await
+        {
+            let entry = put_cached_tree_root(state, cache_key, cid, source, Some(peer_root));
+            let resolved_source = entry.source;
+            return Some(resolved_cached_tree_root(entry, None, resolved_source));
         }
     }
 

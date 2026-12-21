@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, RwLock};
 use tokio::task::JoinSet;
 
 mod blossom_servers;
+pub mod nip5a;
 mod open;
 
 pub use blossom_servers::{
@@ -22,6 +23,10 @@ pub use blossom_servers::{
     parse_author_blossom_server_list_event, sanitize_author_blossom_server_url,
     select_latest_author_blossom_servers, PublishedBlossomServerList, BLOSSOM_SERVER_LIST_KIND,
     MAX_AUTHOR_BLOSSOM_SERVERS,
+};
+pub use nip5a::{
+    is_valid_nip5a_named_id, nip5a_manifest_to_cid, nip5a_site_filter, parse_nip5a_manifest,
+    Nip5aManifest, NSITE_NAMED_KIND, NSITE_ROOT_KIND, NSITE_SNAPSHOT_KIND,
 };
 
 use hashtree_core::{decrypt, mask_object_key, LinkKeyBytes, LinkSecretError, ObjectKey};

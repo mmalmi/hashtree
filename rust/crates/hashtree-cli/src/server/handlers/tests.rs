@@ -3117,6 +3117,73 @@ async fn resolve_root_offline_accepts_npub_owner_for_local_relay_events() {
 }
 
 #[tokio::test]
+async fn resolve_root_offline_falls_back_to_nip5a_named_site_manifests() {
+    let temp_dir = TempDir::new().unwrap();
+    let store = Arc::new(HashtreeStore::new(temp_dir.path().join("db")).unwrap());
+    let keys = Keys::generate();
+    let relay = test_nostr_relay(&temp_dir, keys.public_key().to_hex()).await;
+    let state = AppState {
+        nostr_relay: Some(relay.clone()),
+        ..test_app_state(store.clone(), Vec::new())
+    };
+    let npub = keys.public_key().to_bech32().unwrap();
+
+    // 1. Hashtree-rooted NIP-5A named site (kind 35128 + ["x", "<root>", "hashtree"])
+    let root_hex = "16121fa792b3afc72ec8bfc1dc85060518b6adba1429973ecc12891165cbe67e";
+    let tree_event = event_builder!(
+        Kind::Custom(35128),
+        "",
+        [
+            Tag::identifier("docs".to_string()),
+            Tag::custom(
+                TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::X)),
+                vec![root_hex.to_string(), "hashtree".to_string()],
+            ),
+        ],
+    )
+    .sign_with_keys(&keys)
+    .unwrap();
+    relay
+        .ingest_trusted_event(tree_event.clone())
+        .await
+        .unwrap();
+
+    let resolved_tree = resolve_root_offline(&state, &npub, "docs", None)
+        .await
+        .expect("NIP-5A hashtree-rooted named site should resolve");
+    assert_eq!(to_hex(&resolved_tree.cid.hash), root_hex);
+    assert!(resolved_tree.cid.key.is_none());
+
+    // 2. Flat-path NIP-5A named site (kind 35128 + ["path", "/index.html", "<hash>"])
+    let index_hex = "186ea5fd14e88fd1ac49351759e7ab906fa94892002b60bf7f5a428f28ca1c99";
+    let flat_event = event_builder!(
+        Kind::Custom(35128),
+        "",
+        [
+            Tag::identifier("blog".to_string()),
+            Tag::custom(
+                TagKind::Custom("path".into()),
+                vec!["/index.html".to_string(), index_hex.to_string()],
+            ),
+        ],
+    )
+    .sign_with_keys(&keys)
+    .unwrap();
+    relay.ingest_trusted_event(flat_event).await.unwrap();
+
+    let resolved_flat = resolve_root_offline(&state, &npub, "blog", None)
+        .await
+        .expect("NIP-5A flat-path named site should synthesize a traversable hashtree");
+    let tree = HashTree::new(HashTreeConfig::new(store.store_arc()).public());
+    let index = tree
+        .resolve_path(&resolved_flat.cid, "index.html")
+        .await
+        .unwrap()
+        .expect("synthesized tree should resolve /index.html");
+    assert_eq!(to_hex(&index.hash), index_hex);
+}
+
+#[tokio::test]
 async fn nostr_profile_queries_upstream_relays_after_local_miss() {
     let temp_dir = TempDir::new().unwrap();
     let store = Arc::new(HashtreeStore::new(temp_dir.path().join("db")).unwrap());
