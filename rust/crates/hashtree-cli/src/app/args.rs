@@ -150,6 +150,10 @@ pub(crate) struct Cli {
     #[arg(long = "as", global = true, value_name = "NPUB_OR_ALIAS")]
     pub(crate) signer: Option<String>,
 
+    /// Sign once with a Nostr secret (nsec1... or 64-hex) read from a regular file (or HTREE_NSEC_FILE)
+    #[arg(long = "nsec-file", global = true, value_name = "PATH")]
+    pub(crate) nsec_file: Option<PathBuf>,
+
     #[command(subcommand)]
     pub(crate) command: Commands,
 }
@@ -730,6 +734,18 @@ pub(crate) enum UserCommands {
         /// Read the nsec from a pipe instead of prompting
         #[arg(long)]
         stdin: bool,
+        /// Store the secret in the OS keychain (service 'nostr', opt-in) instead of ~/.hashtree/keys
+        #[arg(long)]
+        keychain: bool,
+        /// Link an existing OS keychain identity (service 'nostr') by npub without prompting
+        #[arg(long = "from-keychain", value_name = "NPUB")]
+        from_keychain: Option<String>,
+    },
+    /// Serve saved htree signing identities over a NIP-5F local Unix socket (for ngit and other Nostr tools)
+    SignerSocket {
+        /// Unix socket path (default: $NOSTR_SIGNER_SOCKET or ~/.local/share/nostr/signer.sock)
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
     },
 }
 

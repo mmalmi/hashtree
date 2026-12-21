@@ -12,4 +12,9 @@ authors.workspace = true
 anyhow.workspace = true
 dirs.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
+zeroize = "1"
+
+[dev-dependencies]
+tempfile.workspace = true

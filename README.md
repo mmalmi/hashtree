@@ -50,6 +50,13 @@ at the hidden prompt. A password manager can pipe it to
 Adding a key preserves the others. The first signing key is the default
 unless a saved key is named `self` or `default`, in that order.
 
+Keys stay file-based by default with no automatic OS keychain prompts. Pass
+`--keychain` on `htree user add` to store a key in the OS keychain (service
+`nostr`, shared with `ngit`) or `--from-keychain <npub>` to link an existing
+one. For CI or one-shot runs, use `--nsec-file <path>` (or `HTREE_NSEC_FILE`).
+Run `htree user signer-socket` to expose saved file-backed keys over a
+user-only NIP-5F Unix socket (`~/.local/share/nostr/signer.sock`) for `ngit`.
+
 Use `--as <alias-or-npub>` for one command. Preview the signer first.
 
 ```sh

@@ -1108,16 +1108,32 @@ impl Config {
 // Re-export path functions from hashtree_config
 pub use hashtree_config::{get_auth_cookie_path, get_config_path, get_hashtree_dir, get_keys_path};
 
+fn resolve_entry_secret_to_keys(raw_token: &str) -> Result<Keys> {
+    if let Some(npub) = hashtree_config::parse_keychain_ref(raw_token) {
+        let expected = nostr::PublicKey::parse(npub).context("Invalid keychain npub format")?;
+        let raw = hashtree_config::keychain_get(npub)?
+            .with_context(|| format!("No signing key found in OS keychain for {npub}"))?;
+        let secret_key = SecretKey::parse(raw.trim()).context("Invalid keychain secret format")?;
+        let keys = Keys::new(secret_key);
+        anyhow::ensure!(
+            keys.public_key() == expected,
+            "OS keychain secret for {npub} does not match its public key"
+        );
+        return Ok(keys);
+    }
+    let secret_key = SecretKey::parse(raw_token).context("Invalid nsec format")?;
+    Ok(Keys::new(secret_key))
+}
+
 fn read_keys_from_path(keys_path: &Path) -> Result<Keys> {
     let content = fs::read_to_string(keys_path).context("Failed to read keys file")?;
     let entries = hashtree_config::parse_keys_file(&content);
-    let nsec_str = entries
+    let token = entries
         .into_iter()
         .next()
         .map(|e| e.secret)
         .context("Keys file is empty")?;
-    let secret_key = SecretKey::from_bech32(&nsec_str).context("Invalid nsec format")?;
-    Ok(Keys::new(secret_key))
+    resolve_entry_secret_to_keys(&token)
 }
 
 fn seed_identity_defaults_if_needed(data_dir: Option<&Path>, config: Option<&Config>) {
@@ -1260,14 +1276,12 @@ pub fn ensure_keys_string_in(
     let keys_path = config_dir.join("keys");
 
     if keys_path.exists() {
-        let content = fs::read_to_string(&keys_path).context("Failed to read keys file")?;
-        let entries = hashtree_config::parse_keys_file(&content);
-        let nsec_str = entries
-            .into_iter()
-            .next()
-            .map(|e| e.secret)
-            .context("Keys file is empty")?;
-        Ok((nsec_str, false))
+        let keys = read_keys_from_path(&keys_path)?;
+        let nsec = keys
+            .secret_key()
+            .to_bech32()
+            .context("Failed to encode nsec")?;
+        Ok((nsec, false))
     } else {
         let keys = generate_keys_in(config_dir, data_dir, config)?;
         let nsec = keys

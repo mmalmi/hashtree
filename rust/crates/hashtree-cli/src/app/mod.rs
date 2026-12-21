@@ -38,6 +38,7 @@ pub(crate) mod pwa;
 pub(crate) mod release;
 pub(crate) mod repos;
 pub(crate) mod resolve;
+pub(crate) mod signer_socket;
 pub(crate) mod socialgraph;
 pub(crate) mod storage_stats;
 mod torrent;

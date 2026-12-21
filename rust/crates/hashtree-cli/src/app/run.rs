@@ -1763,7 +1763,7 @@ fn run_command(
             );
         }),
         Commands::User { command, identity } => command_future!({
-            user::run(command, identity)?;
+            user::run(command, identity).await?;
         }),
         Commands::Publish {
             ref_name,

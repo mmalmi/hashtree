@@ -7,6 +7,12 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+pub mod keychain;
+pub use keychain::{
+    keychain_get, keychain_set, parse_keychain_ref, read_env_nsec_file, read_nsec_file,
+    KEYCHAIN_PREFIX, KEYCHAIN_SERVICE, NSEC_FILE_ENV,
+};
+
 /// Default read-only file servers
 pub const DEFAULT_READ_SERVERS: &[&str] = &["https://cdn.iris.to", "https://blossom.primal.net"];
 

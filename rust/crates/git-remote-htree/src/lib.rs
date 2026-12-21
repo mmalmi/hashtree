@@ -350,7 +350,7 @@ pub(crate) fn missing_project_publisher_error() -> anyhow::Error {
     let mut keys = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for entry in load_key_lists().keys_file_entries {
-        if entry.secret_hex.is_none() || !seen.insert(entry.pubkey_hex.clone()) {
+        if !entry.can_sign() || !seen.insert(entry.pubkey_hex.clone()) {
             continue;
         }
         let npub = nostr_sdk::PublicKey::from_hex(&entry.pubkey_hex)
@@ -379,11 +379,22 @@ pub(crate) fn missing_project_publisher_error() -> anyhow::Error {
 pub fn resolve_target_identity(identifier: &str) -> Result<(String, Option<String>)> {
     if identifier == "project" {
         let pubkey = read_git_config_publisher()?.ok_or_else(missing_project_publisher_error)?;
-        let secret = nostr_client::read_key_lists()?
-            .keys_file_entries
-            .into_iter()
-            .filter(|key| key.pubkey_hex == pubkey)
-            .find_map(|key| key.secret_hex);
+        if let Some(raw) = hashtree_config::read_env_nsec_file()? {
+            let env_keys = nostr_client::parse_secret_to_keys(raw.trim())?;
+            if env_keys.public_key().to_hex() != pubkey {
+                anyhow::bail!(
+                    "Secret in {} does not match local git config htree.publisher",
+                    hashtree_config::NSEC_FILE_ENV
+                );
+            }
+            return Ok((
+                pubkey,
+                Some(hex::encode(env_keys.secret_key().to_secret_bytes())),
+            ));
+        }
+        let lists = nostr_client::read_key_lists()?;
+        let secret =
+            nostr_client::resolve_signing_secret_for_pubkey(&lists.keys_file_entries, &pubkey)?;
         return Ok((pubkey, secret));
     }
     resolve_identity(identifier)
