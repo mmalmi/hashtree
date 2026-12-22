@@ -1,7 +1,7 @@
 {
   "name": "@hashtree/merge",
-  "version": "0.1.2",
-  "description": "Deterministic path-based merge primitives for hashtree",
+  "version": "0.1.3",
+  "description": "Deterministic path-based and causal multi-writer merge primitives for hashtree",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

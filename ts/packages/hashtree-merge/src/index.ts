@@ -1,3 +1,32 @@
+export {
+  META_DIR,
+  ROOT_META_PATH,
+  TOMBSTONE_PREFIX,
+  CONFLICTS_PREFIX,
+  tombstonePath,
+  originalPathFromTombstone,
+  cidIdentityMatches,
+  rootReferenceCovers,
+  isCausalRoot,
+  causalRelation,
+  mergeCausalSnapshots,
+  type CausalParent,
+  type CausalObservation,
+  type CausalRootRef,
+  type CausalEntry,
+  type CausalTombstone,
+  type CausalSnapshot,
+  type RootRelation,
+  type MergedCausalEntry,
+  type SuppressedCausalEntry,
+  type MergedCausalTombstone,
+  type CausalConflictKind,
+  type CausalConflictEntry,
+  type CausalConflictTombstone,
+  type CausalConflict,
+  type CausalMergeResult,
+} from './causal.js';
+
 export type PathEntryKind = 'file' | 'directory';
 
 export interface PathMergeEntry<T> {

@@ -39,4 +39,7 @@ tombstone also hides its entry at that path.
 Values are caller-owned: use `CID`s or directory-entry metadata in an app.
 This function does not read/write blocks or construct a new directory tree;
 materialize `merged.entries` through `HashTree` if you want a new published root.
-It is an overlay policy, not a CRDT for concurrent rename/move operations.
+
+For multi-writer offline sync with per-writer causal metadata (`seq`, `parents`,
+`observed`), tombstones, and conflict provenance, use `mergeCausalSnapshots`.
+It is a path/causal snapshot merge policy, not a CRDT for concurrent rename/move operations.

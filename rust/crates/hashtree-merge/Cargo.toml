@@ -1,11 +1,16 @@
 [package]
 name = "hashtree-merge"
-version.workspace = true
+version = "0.2.83"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
-description = "Deterministic path-based merge primitives for hashtree"
+description = "Deterministic path-based and causal multi-writer merge primitives for hashtree"
+
+[features]
+default = []
+serde = ["dep:serde"]
 
 [dependencies]
+serde = { workspace = true, optional = true }
