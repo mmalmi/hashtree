@@ -15,7 +15,7 @@ pub use physical_space::{
 mod pool;
 
 pub use configured::{
-    open_configured_lmdb_blob_store, open_shared_lmdb_blob_store,
+    configured_external_blob_options, open_configured_lmdb_blob_store, open_shared_lmdb_blob_store,
     open_shared_lmdb_blob_store_with_space_guard, pool_audit_read_only_enabled,
     ConfiguredLmdbBlobStore, LOCAL_ADD_EXTERNAL_BLOB_DIR_NAME, POOL_AUDIT_READ_ONLY_ENV,
     POOL_AUDIT_READ_ONLY_ERROR, SHARED_BLOB_MIN_MAP_SIZE_BYTES, SHARED_BLOB_POOL_DIR_NAME,
@@ -50,6 +50,50 @@ pub use pool::{
     ReadOnlyPoolCatalogAudit, ReadOnlyPoolManifestMember, ReadOnlyPoolManifestSnapshot,
     ReadOnlyPoolStore, POOL_DELETE_PROTECTED,
 };
+
+/// Summary of on-disk external pack files versus live LMDB references.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExternalPackAudit {
+    pub live_pack_files: u64,
+    pub live_pack_bytes_on_disk: u64,
+    pub live_pack_referenced_bytes: u64,
+    pub unreferenced_pack_files: u64,
+    pub unreferenced_pack_bytes: u64,
+    pub packed_blobs: u64,
+    pub loose_external_blobs: u64,
+    pub inline_blobs: u64,
+}
+
+/// Summary of unreferenced external pack files reclaimed during a maintenance or eviction pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExternalPackReclaimReport {
+    pub removed_pack_files: u64,
+    pub removed_pack_bytes: u64,
+    pub removed_temp_files: u64,
+    pub removed_temp_bytes: u64,
+}
+
+impl ExternalPackReclaimReport {
+    pub fn total_removed_bytes(&self) -> u64 {
+        self.removed_pack_bytes
+            .saturating_add(self.removed_temp_bytes)
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.removed_pack_files = self
+            .removed_pack_files
+            .saturating_add(other.removed_pack_files);
+        self.removed_pack_bytes = self
+            .removed_pack_bytes
+            .saturating_add(other.removed_pack_bytes);
+        self.removed_temp_files = self
+            .removed_temp_files
+            .saturating_add(other.removed_temp_files);
+        self.removed_temp_bytes = self
+            .removed_temp_bytes
+            .saturating_add(other.removed_temp_bytes);
+    }
+}
 
 /// Result of verifying a single blob payload against its metadata and SHA-256 key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +160,10 @@ pub(crate) const NEXT_ORDER_KEY: &[u8] = b"next_order";
 const NEXT_ORDER_MIGRATION_FLOOR: u64 = 1 << 48;
 const EXTERNAL_BLOB_MARKER_PREFIX: &[u8] = b"\0hashtree-lmdb-external-blob-v1\0";
 const EXTERNAL_PACK_MARKER_PREFIX: &[u8] = b"\0hashtree-lmdb-external-pack-v1\0";
+// Upper bound on valid external pack markers (32-byte prefix + 2-byte name len + filename +
+// 16-byte offset/len). Checking length before reading marker bytes lets full-DB scans skip
+// large inline blobs without faulting LMDB overflow pages.
+const MAX_EXTERNAL_PACK_MARKER_BYTES: usize = EXTERNAL_PACK_MARKER_PREFIX.len() + 2 + 1024 + 16;
 const LMDB_NO_READ_AHEAD_ENV: &str = "HTREE_LMDB_NO_READ_AHEAD";
 const LMDB_NO_SYNC_ENV: &str = "HTREE_LMDB_NO_SYNC";
 const LMDB_NO_META_SYNC_ENV: &str = "HTREE_LMDB_NO_META_SYNC";
@@ -202,6 +250,11 @@ impl PackFdCache {
                 last_used: tick,
             },
         );
+    }
+
+    fn remove(&self, pack_name: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.entries.remove(pack_name);
     }
 }
 
@@ -346,6 +399,11 @@ impl ExternalBlobConfig {
         self.pack_fd_cache
             .insert(pack_name.to_string(), Arc::clone(&pack));
         Ok(pack)
+    }
+
+    fn evict_pack_fd_cache(&self, _pack_name: &str) {
+        #[cfg(unix)]
+        self.pack_fd_cache.remove(_pack_name);
     }
 }
 
@@ -684,17 +742,29 @@ impl PinnedExternalRoot {
     }
 
     fn remove_file(&self, relative: &Path, sync: bool) -> Result<(), StoreError> {
-        let (parent, leaf) = self.open_parent(relative, false, false, None)?;
+        let _ = self.remove_file_if_exists(relative, sync)?;
+        Ok(())
+    }
+
+    fn remove_file_if_exists(&self, relative: &Path, sync: bool) -> Result<bool, StoreError> {
+        let (parent, leaf) = match self.open_parent(relative, false, false, None) {
+            Ok(opened) => opened,
+            Err(StoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
         if unsafe { libc::unlinkat(parent.as_raw_fd(), leaf.as_ptr(), 0) } != 0 {
             let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::NotFound {
-                return Err(StoreError::Io(error));
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return Ok(false);
             }
+            return Err(StoreError::Io(error));
         }
         if sync {
             parent.sync_all().map_err(StoreError::Io)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn link_open_file(file: &File, parent: &File, leaf: &CString) -> Result<(), std::io::Error> {
@@ -756,6 +826,12 @@ pub(crate) struct ExternalPackRef {
     pub(crate) name: String,
     pub(crate) offset: u64,
     pub(crate) len: u64,
+}
+
+#[derive(Debug)]
+enum ExternalBlobDeletion {
+    LooseFile(PathBuf),
+    PackName(String),
 }
 
 #[derive(Debug)]
@@ -1123,6 +1199,10 @@ impl LmdbBlobReader {
 
     pub fn verify_blobs_sync(&self, hashes: &[Hash]) -> Result<Vec<VerifiedBlob>, StoreError> {
         self.store.verify_blobs_sync(hashes)
+    }
+
+    pub fn audit_external_packs(&self) -> Result<ExternalPackAudit, StoreError> {
+        self.store.audit_external_packs()
     }
 
     pub fn scan_hashes_after(
@@ -2959,17 +3039,20 @@ impl LmdbBlobStore {
         } else {
             vec![None; absent_items.len()]
         };
+        let mut created_packs: Vec<String> = Vec::new();
         if let Some(config) = external_config {
             for (hash, data) in external_blobs {
                 self.write_external_blob(&hash, data, config)?;
             }
             if let Some(pack_target_bytes) = config.pack_target_bytes {
                 if !external_pack_entries.is_empty() {
-                    for (absent_index, marker) in self.write_external_blob_packs(
+                    let (written_markers, written_packs) = self.write_external_blob_packs(
                         &external_pack_entries,
                         config,
                         pack_target_bytes,
-                    )? {
+                    )?;
+                    created_packs = written_packs;
+                    for (absent_index, marker) in written_markers {
                         pack_markers[absent_index] = Some(marker);
                     }
                 }
@@ -2977,32 +3060,41 @@ impl LmdbBlobStore {
         }
 
         // Write each absent blob and metadata entry into LMDB once in strictly sorted hash order.
-        let mut sorted_absent = (0..absent_items.len()).collect::<Vec<_>>();
-        sorted_absent.sort_unstable_by_key(|&idx| absent_items[idx].0);
-        let mut inserted_entries: Vec<(Hash, u64)> = Vec::with_capacity(absent_items.len());
-        for absent_index in sorted_absent {
-            let (hash, data) = absent_items[absent_index];
-            let external_marker;
-            let value = if let Some(marker) = pack_markers
-                .get(absent_index)
-                .and_then(|marker| marker.as_deref())
-            {
-                marker
-            } else if external_config.is_some_and(|config| data.len() >= config.min_bytes) {
-                external_marker = Self::external_blob_ref(&hash);
-                external_marker.as_slice()
-            } else {
-                data
-            };
-            self.blobs
-                .put_with_flags(&mut wtxn, PutFlags::NO_OVERWRITE, &hash, value)
-                .map_err(map_heed_error)?;
-            inserted_entries.push((hash, data.len() as u64));
+        let commit_result: Result<(), StoreError> = (|| {
+            let mut sorted_absent = (0..absent_items.len()).collect::<Vec<_>>();
+            sorted_absent.sort_unstable_by_key(|&idx| absent_items[idx].0);
+            let mut inserted_entries: Vec<(Hash, u64)> = Vec::with_capacity(absent_items.len());
+            for absent_index in sorted_absent {
+                let (hash, data) = absent_items[absent_index];
+                let external_marker;
+                let value = if let Some(marker) = pack_markers
+                    .get(absent_index)
+                    .and_then(|marker| marker.as_deref())
+                {
+                    marker
+                } else if external_config.is_some_and(|config| data.len() >= config.min_bytes) {
+                    external_marker = Self::external_blob_ref(&hash);
+                    external_marker.as_slice()
+                } else {
+                    data
+                };
+                self.blobs
+                    .put_with_flags(&mut wtxn, PutFlags::NO_OVERWRITE, &hash, value)
+                    .map_err(map_heed_error)?;
+                inserted_entries.push((hash, data.len() as u64));
+            }
+
+            self.write_metadata_for_inserted_blobs(&mut wtxn, &inserted_entries)?;
+
+            wtxn.commit().map_err(map_heed_error)?;
+            Ok(())
+        })();
+        if let Err(err) = commit_result {
+            for pack_name in &created_packs {
+                let _ = self.remove_external_pack_file(pack_name);
+            }
+            return Err(err);
         }
-
-        self.write_metadata_for_inserted_blobs(&mut wtxn, &inserted_entries)?;
-
-        wtxn.commit().map_err(map_heed_error)?;
         Ok(report)
     }
 
@@ -4351,13 +4443,27 @@ impl LmdbBlobStore {
             .env
             .write_txn()
             .map_err(|e| StoreError::Other(e.to_string()))?;
-        let external_path = self.external_blob_path_in_txn(&wtxn, hash)?;
+        let external_deletion = self.external_blob_deletion_in_txn(&wtxn, hash)?;
         let (existed, _) = self.delete_blob_in_txn(&mut wtxn, hash)?;
+        let mut dead_packs = Vec::new();
+        if existed {
+            if let Some(ExternalBlobDeletion::PackName(pack_name)) = &external_deletion {
+                let mut touched = HashSet::with_capacity(1);
+                touched.insert(pack_name.clone());
+                let (packs, _) = self.collect_unreferenced_footer_packs_in_txn(&wtxn, &touched);
+                dead_packs = packs;
+            }
+        }
 
         wtxn.commit()
             .map_err(|e| StoreError::Other(e.to_string()))?;
         if existed {
-            self.remove_external_blob_file(external_path);
+            if let Some(ExternalBlobDeletion::LooseFile(path)) = external_deletion {
+                self.remove_external_blob_file(Some(path));
+            }
+            for pack_name in &dead_packs {
+                let _ = self.remove_external_pack_file(pack_name);
+            }
         }
 
         Ok(existed)
@@ -4440,13 +4546,14 @@ impl LmdbBlobStore {
             .is_empty(&wtxn)
             .map_err(|e| StoreError::Other(e.to_string()))?;
         let mut external_paths = Vec::new();
+        let mut touched_packs = HashSet::new();
         let mut order_keys = Vec::new();
         let mut deleted = 0usize;
         let mut total_bytes_freed = 0u64;
         let mut pinned_count_freed = 0u64;
         let mut pinned_bytes_freed = 0u64;
         for hash in &sorted_hashes {
-            let external_path = self.external_blob_path_in_txn(&wtxn, hash)?;
+            let external_deletion = self.external_blob_deletion_in_txn(&wtxn, hash)?;
             let (existed, bytes_freed, pinned_delta, pinned_bytes_delta, order_key) =
                 self.delete_blob_without_totals_in_txn(&mut wtxn, hash, !has_pins, false)?;
             if let Some(order_key) = order_key {
@@ -4457,8 +4564,12 @@ impl LmdbBlobStore {
                 total_bytes_freed = total_bytes_freed.saturating_add(bytes_freed);
                 pinned_count_freed = pinned_count_freed.saturating_add(pinned_delta);
                 pinned_bytes_freed = pinned_bytes_freed.saturating_add(pinned_bytes_delta);
-                if let Some(path) = external_path {
-                    external_paths.push(path);
+                match external_deletion {
+                    Some(ExternalBlobDeletion::LooseFile(path)) => external_paths.push(path),
+                    Some(ExternalBlobDeletion::PackName(pack_name)) => {
+                        touched_packs.insert(pack_name);
+                    }
+                    None => {}
                 }
             }
         }
@@ -4479,10 +4590,18 @@ impl LmdbBlobStore {
             )
             .map_err(|e| StoreError::Other(e.to_string()))?;
         }
+        let (dead_packs, saw_legacy_pack) =
+            self.collect_unreferenced_footer_packs_in_txn(&wtxn, &touched_packs);
         wtxn.commit()
             .map_err(|e| StoreError::Other(e.to_string()))?;
         for path in external_paths {
             self.remove_external_blob_file(Some(path));
+        }
+        for pack_name in &dead_packs {
+            let _ = self.remove_external_pack_file(pack_name);
+        }
+        if saw_legacy_pack {
+            let _ = self.prune_unreferenced_external_packs();
         }
         Ok(deleted)
     }
@@ -4549,6 +4668,7 @@ impl LmdbBlobStore {
         }
 
         let mut freed_total = 0u64;
+        let mut saw_legacy_pack = false;
         let to_free = (current_bytes - target_bytes).min(evictable_bytes);
         let mut last_seen_key: Option<[u8; ORDER_KEY_BYTES]> = None;
         let mut batch: Vec<([u8; ORDER_KEY_BYTES], Hash)> =
@@ -4645,6 +4765,7 @@ impl LmdbBlobStore {
             let mut batch_freed = 0u64;
             let mut deleted_count = 0u64;
             let mut batch_external_paths = Vec::new();
+            let mut batch_touched_packs = HashSet::new();
             let mut order_keys_to_delete: Vec<[u8; ORDER_KEY_BYTES]> =
                 Vec::with_capacity(batch.len());
 
@@ -4654,7 +4775,7 @@ impl LmdbBlobStore {
                     continue;
                 }
 
-                let external_path = self.external_blob_path_in_txn(&wtxn, &hash)?;
+                let external_deletion = self.external_blob_deletion_in_txn(&wtxn, &hash)?;
                 let (existed, bytes_freed, _, _, meta_order_key) =
                     self.delete_blob_without_totals_in_txn(&mut wtxn, &hash, true, false)?;
                 order_keys_to_delete.push(order_key);
@@ -4669,8 +4790,12 @@ impl LmdbBlobStore {
 
                 deleted_count = deleted_count.saturating_add(1);
                 batch_freed = batch_freed.saturating_add(bytes_freed);
-                if let Some(path) = external_path {
-                    batch_external_paths.push(path);
+                match external_deletion {
+                    Some(ExternalBlobDeletion::LooseFile(path)) => batch_external_paths.push(path),
+                    Some(ExternalBlobDeletion::PackName(pack_name)) => {
+                        batch_touched_packs.insert(pack_name);
+                    }
+                    None => {}
                 }
             }
 
@@ -4686,11 +4811,17 @@ impl LmdbBlobStore {
                 self.decrement_totals_in_txn(&mut wtxn, deleted_count, batch_freed, 0, 0)
                     .map_err(|e| StoreError::Other(e.to_string()))?;
             }
+            let (batch_dead_packs, batch_saw_legacy) =
+                self.collect_unreferenced_footer_packs_in_txn(&wtxn, &batch_touched_packs);
+            saw_legacy_pack |= batch_saw_legacy;
 
             wtxn.commit()
                 .map_err(|e| StoreError::Other(e.to_string()))?;
             for path in batch_external_paths {
                 self.remove_external_blob_file(Some(path));
+            }
+            for pack_name in &batch_dead_packs {
+                let _ = self.remove_external_pack_file(pack_name);
             }
             if batch_freed > 0 {
                 freed_total = freed_total.saturating_add(batch_freed);
@@ -4699,6 +4830,10 @@ impl LmdbBlobStore {
             if exhausted {
                 break;
             }
+        }
+
+        if saw_legacy_pack {
+            let _ = self.prune_unreferenced_external_packs();
         }
 
         Ok(freed_total)
@@ -5176,39 +5311,56 @@ impl LmdbBlobStore {
         entries: &[(usize, Hash, &[u8])],
         config: &ExternalBlobConfig,
         pack_target_bytes: usize,
-    ) -> Result<Vec<(usize, Vec<u8>)>, StoreError> {
+    ) -> Result<(Vec<(usize, Vec<u8>)>, Vec<String>), StoreError> {
         let mut markers = Vec::with_capacity(entries.len());
+        let mut created_packs = Vec::new();
         let mut pack_entries = Vec::new();
         let mut pack_bytes = 0usize;
 
-        for entry in entries {
-            let data_len = entry.2.len();
-            let would_exceed_target =
-                !pack_entries.is_empty() && pack_bytes.saturating_add(data_len) > pack_target_bytes;
-            if would_exceed_target {
-                markers.extend(self.write_external_blob_pack(&pack_entries, config)?);
-                pack_entries.clear();
-                pack_bytes = 0;
+        let write_result: Result<(), StoreError> = (|| {
+            for entry in entries {
+                let data_len = entry.2.len();
+                let would_exceed_target = !pack_entries.is_empty()
+                    && pack_bytes.saturating_add(data_len) > pack_target_bytes;
+                if would_exceed_target {
+                    let (pack_markers, pack_name) =
+                        self.write_external_blob_pack(&pack_entries, config)?;
+                    created_packs.push(pack_name);
+                    markers.extend(pack_markers);
+                    pack_entries.clear();
+                    pack_bytes = 0;
+                }
+
+                pack_entries.push(*entry);
+                pack_bytes = pack_bytes.saturating_add(data_len);
             }
 
-            pack_entries.push(*entry);
-            pack_bytes = pack_bytes.saturating_add(data_len);
+            if !pack_entries.is_empty() {
+                let (pack_markers, pack_name) =
+                    self.write_external_blob_pack(&pack_entries, config)?;
+                created_packs.push(pack_name);
+                markers.extend(pack_markers);
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            for pack_name in &created_packs {
+                let _ = self.remove_external_pack_file(pack_name);
+            }
+            return Err(err);
         }
 
-        if !pack_entries.is_empty() {
-            markers.extend(self.write_external_blob_pack(&pack_entries, config)?);
-        }
-
-        Ok(markers)
+        Ok((markers, created_packs))
     }
 
     fn write_external_blob_pack(
         &self,
         entries: &[(usize, Hash, &[u8])],
         config: &ExternalBlobConfig,
-    ) -> Result<Vec<(usize, Vec<u8>)>, StoreError> {
+    ) -> Result<(Vec<(usize, Vec<u8>)>, String), StoreError> {
         if entries.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), String::new()));
         }
 
         const PACK_WRITE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
@@ -5284,7 +5436,7 @@ impl LmdbBlobStore {
                     } else {
                         file.write_all(&footer).map_err(StoreError::Io)?;
                     }
-                    Ok(markers)
+                    Ok((markers, pack_name.clone()))
                 },
             );
         }
@@ -5365,7 +5517,7 @@ impl LmdbBlobStore {
             let _ = fs::remove_file(&temp_path);
             return Err(error.into());
         }
-        Ok(markers)
+        Ok((markers, pack_name))
     }
 
     fn read_external_blob(
@@ -5630,25 +5782,29 @@ impl LmdbBlobStore {
         }
     }
 
-    fn external_blob_path_for_value(
+    fn external_blob_deletion_for_value(
         &self,
         hash: &Hash,
         value: &[u8],
-    ) -> Result<Option<PathBuf>, StoreError> {
+    ) -> Result<Option<ExternalBlobDeletion>, StoreError> {
         if self.is_external_blob_ref(hash, value) {
-            return Ok(self.external_blob_path(hash));
+            return Ok(self
+                .external_blob_path(hash)
+                .map(ExternalBlobDeletion::LooseFile));
         }
-        if Self::decode_external_pack_ref(value)?.is_some() {
-            return Ok(None);
+        if value.len() <= MAX_EXTERNAL_PACK_MARKER_BYTES {
+            if let Some(pack_ref) = Self::decode_external_pack_ref(value)? {
+                return Ok(Some(ExternalBlobDeletion::PackName(pack_ref.name)));
+            }
         }
         Ok(None)
     }
 
-    fn external_blob_path_in_txn(
+    fn external_blob_deletion_in_txn(
         &self,
         txn: &heed::RoTxn,
         hash: &Hash,
-    ) -> Result<Option<PathBuf>, StoreError> {
+    ) -> Result<Option<ExternalBlobDeletion>, StoreError> {
         if self.external_blobs.is_none() {
             return Ok(None);
         }
@@ -5662,8 +5818,284 @@ impl LmdbBlobStore {
         // Inline blobs that happen to start with the external-pack marker
         // prefix must never prevent deletion or eviction.
         Ok(self
-            .external_blob_path_for_value(hash, value)
+            .external_blob_deletion_for_value(hash, value)
             .unwrap_or(None))
+    }
+
+    fn collect_unreferenced_footer_packs_in_txn(
+        &self,
+        wtxn: &heed::RwTxn,
+        touched_packs: &HashSet<String>,
+    ) -> (Vec<String>, bool) {
+        if touched_packs.is_empty() {
+            return (Vec::new(), false);
+        }
+        let Some(config) = &self.external_blobs else {
+            return (Vec::new(), false);
+        };
+        let mut dead_packs = Vec::new();
+        let mut saw_legacy_or_unreadable = false;
+        for pack_name in touched_packs {
+            let relative = ExternalBlobConfig::relative_pack_path(pack_name);
+            let file = match config.open_relative(&relative) {
+                Ok(file) => file,
+                Err(StoreError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    saw_legacy_or_unreadable = true;
+                    continue;
+                }
+            };
+            match pack_footer::read_pack_footer(&file) {
+                Ok(Some(entries)) => {
+                    let mut still_referenced = false;
+                    for entry in entries {
+                        match self.blobs.get(wtxn, &entry.hash) {
+                            Ok(Some(value))
+                                if value.len() <= MAX_EXTERNAL_PACK_MARKER_BYTES
+                                    && matches!(
+                                        Self::decode_external_pack_ref(value),
+                                        Ok(Some(pack_ref)) if pack_ref.name == *pack_name
+                                    ) =>
+                            {
+                                still_referenced = true;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(_) => {
+                                still_referenced = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !still_referenced {
+                        dead_packs.push(pack_name.clone());
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    saw_legacy_or_unreadable = true;
+                }
+            }
+        }
+        (dead_packs, saw_legacy_or_unreadable)
+    }
+
+    /// Inspect on-disk external pack files versus live LMDB blob references.
+    pub fn audit_external_packs(&self) -> Result<ExternalPackAudit, StoreError> {
+        let mut audit = ExternalPackAudit::default();
+        let Some(config) = &self.external_blobs else {
+            return Ok(audit);
+        };
+        let rtxn = self.env.read_txn().map_err(map_heed_error)?;
+        let mut live_packs: HashMap<String, u64> = HashMap::new();
+        for item in self.blobs.iter(&rtxn).map_err(map_heed_error)? {
+            let (key, value) = item.map_err(map_heed_error)?;
+            let Ok(hash) = <[u8; 32]>::try_from(key) else {
+                continue;
+            };
+            if self.is_external_blob_ref(&hash, value) {
+                audit.loose_external_blobs = audit.loose_external_blobs.saturating_add(1);
+            } else if value.len() <= MAX_EXTERNAL_PACK_MARKER_BYTES {
+                if let Ok(Some(pack_ref)) = Self::decode_external_pack_ref(value) {
+                    audit.packed_blobs = audit.packed_blobs.saturating_add(1);
+                    audit.live_pack_referenced_bytes = audit
+                        .live_pack_referenced_bytes
+                        .saturating_add(pack_ref.len);
+                    let entry = live_packs.entry(pack_ref.name).or_insert(0);
+                    *entry = entry.saturating_add(pack_ref.len);
+                } else {
+                    audit.inline_blobs = audit.inline_blobs.saturating_add(1);
+                }
+            } else {
+                audit.inline_blobs = audit.inline_blobs.saturating_add(1);
+            }
+        }
+        drop(rtxn);
+
+        let packs_root = config.base_path.join("packs");
+        if !packs_root.is_dir() {
+            return Ok(audit);
+        }
+        for shard_entry in fs::read_dir(&packs_root).map_err(StoreError::Io)? {
+            let shard_entry = shard_entry.map_err(StoreError::Io)?;
+            let shard_path = shard_entry.path();
+            if !shard_path.is_dir() {
+                continue;
+            }
+            for file_entry in fs::read_dir(&shard_path).map_err(StoreError::Io)? {
+                let file_entry = file_entry.map_err(StoreError::Io)?;
+                let file_path = file_entry.path();
+                let Some(name) = file_path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !name.ends_with(".pack") {
+                    continue;
+                }
+                let Ok(meta) = file_entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let file_len = meta.len();
+                if live_packs.contains_key(name) {
+                    audit.live_pack_files = audit.live_pack_files.saturating_add(1);
+                    audit.live_pack_bytes_on_disk =
+                        audit.live_pack_bytes_on_disk.saturating_add(file_len);
+                } else {
+                    audit.unreferenced_pack_files = audit.unreferenced_pack_files.saturating_add(1);
+                    audit.unreferenced_pack_bytes =
+                        audit.unreferenced_pack_bytes.saturating_add(file_len);
+                }
+            }
+        }
+        Ok(audit)
+    }
+
+    /// Delete external `.pack` files and leftover `.pack.tmp.*` files that have
+    /// zero live LMDB references.
+    ///
+    /// Safe against concurrent writers: all pack writes execute while holding
+    /// the LMDB write transaction and use globally unique filenames. Acquiring
+    /// `wtxn` across both the `blobs` scan and directory enumeration guarantees
+    /// that no candidate collected here can be in-flight or referenced later.
+    pub fn prune_unreferenced_external_packs(
+        &self,
+    ) -> Result<ExternalPackReclaimReport, StoreError> {
+        let mut report = ExternalPackReclaimReport::default();
+        let Some(config) = &self.external_blobs else {
+            return Ok(report);
+        };
+        let packs_root = config.base_path.join("packs");
+        if !packs_root.is_dir() {
+            return Ok(report);
+        }
+
+        let wtxn = self.env.write_txn().map_err(map_heed_error)?;
+        let mut live_packs = HashSet::<String>::new();
+        for item in self.blobs.iter(&wtxn).map_err(map_heed_error)? {
+            let (_, value) = item.map_err(map_heed_error)?;
+            if value.len() > MAX_EXTERNAL_PACK_MARKER_BYTES {
+                continue;
+            }
+            if let Ok(Some(pack_ref)) = Self::decode_external_pack_ref(value) {
+                live_packs.insert(pack_ref.name);
+            }
+        }
+
+        let mut dead_packs: Vec<(String, u64)> = Vec::new();
+        let mut dead_temps: Vec<(PathBuf, PathBuf, u64)> = Vec::new();
+        let shards = match fs::read_dir(&packs_root) {
+            Ok(shards) => shards,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(report),
+            Err(err) => return Err(StoreError::Io(err)),
+        };
+        for shard_entry in shards {
+            let shard_entry = match shard_entry {
+                Ok(entry) => entry,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(StoreError::Io(err)),
+            };
+            let shard_path = shard_entry.path();
+            if !shard_path.is_dir() {
+                continue;
+            }
+            let shard_name = shard_entry.file_name();
+            let files = match fs::read_dir(&shard_path) {
+                Ok(files) => files,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(StoreError::Io(err)),
+            };
+            for file_entry in files {
+                let file_entry = match file_entry {
+                    Ok(entry) => entry,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(StoreError::Io(err)),
+                };
+                let file_name = file_entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                if name.ends_with(".pack") {
+                    if live_packs.contains(name) {
+                        continue;
+                    }
+                    let Ok(meta) = file_entry.metadata() else {
+                        continue;
+                    };
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    dead_packs.push((name.to_string(), meta.len()));
+                } else if name.starts_with('.') && name.contains(".pack.tmp.") {
+                    let Ok(meta) = file_entry.metadata() else {
+                        continue;
+                    };
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    let relative = Path::new("packs").join(&shard_name).join(&file_name);
+                    dead_temps.push((relative, file_entry.path(), meta.len()));
+                }
+            }
+        }
+        drop(wtxn);
+
+        for (pack_name, file_len) in dead_packs {
+            if self.remove_external_pack_file(&pack_name) {
+                report.removed_pack_files = report.removed_pack_files.saturating_add(1);
+                report.removed_pack_bytes = report.removed_pack_bytes.saturating_add(file_len);
+            }
+        }
+        for (relative, full_path, file_len) in dead_temps {
+            let removed = {
+                #[cfg(unix)]
+                if let Some(root) = &config.pinned_root {
+                    matches!(root.remove_file_if_exists(&relative, config.sync), Ok(true))
+                } else {
+                    fs::remove_file(&full_path).is_ok()
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = relative;
+                    fs::remove_file(&full_path).is_ok()
+                }
+            };
+            if removed {
+                report.removed_temp_files = report.removed_temp_files.saturating_add(1);
+                report.removed_temp_bytes = report.removed_temp_bytes.saturating_add(file_len);
+                #[cfg(unix)]
+                let is_pinned = config.pinned_root.is_some();
+                #[cfg(not(unix))]
+                let is_pinned = false;
+                if !is_pinned {
+                    if let Some(parent) = full_path.parent() {
+                        let _ = fs::remove_dir(parent);
+                    }
+                }
+            }
+        }
+
+        Ok(report)
+    }
+
+    fn remove_external_pack_file(&self, pack_name: &str) -> bool {
+        let Some(config) = &self.external_blobs else {
+            return false;
+        };
+        config.evict_pack_fd_cache(pack_name);
+        let relative = ExternalBlobConfig::relative_pack_path(pack_name);
+        #[cfg(unix)]
+        if let Some(root) = &config.pinned_root {
+            return matches!(root.remove_file_if_exists(&relative, config.sync), Ok(true));
+        }
+        let path = Self::external_pack_path_for_config(config, pack_name);
+        let removed = fs::remove_file(&path).is_ok();
+        if removed {
+            if let Some(parent) = path.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+        removed
     }
 
     fn remove_external_blob_file(&self, path: Option<PathBuf>) {
@@ -5855,12 +6287,15 @@ impl Store for LmdbBlobStore {
         }
 
         let current = self.total_bytes()?;
-        if current <= max {
-            return Ok(0);
-        }
-
-        let target = max * 9 / 10;
-        self.evict_to_target(current, target)
+        let mut freed = if current > max {
+            let target = max * 9 / 10;
+            self.evict_to_target(current, target)?
+        } else {
+            0
+        };
+        let reclaimed = self.prune_unreferenced_external_packs()?;
+        freed = freed.saturating_add(reclaimed.total_removed_bytes());
+        Ok(freed)
     }
 
     async fn pin(&self, hash: &Hash) -> Result<(), StoreError> {
@@ -8119,5 +8554,166 @@ mod tests {
         assert_eq!(store.metadata.len(&rtxn).expect("meta len"), 160);
         assert_eq!(store.eviction_order.len(&rtxn).expect("order len"), 160);
         assert_eq!(store.pins.len(&rtxn).expect("pins len"), 2);
+    }
+
+    #[test]
+    fn delete_and_evict_remove_unreferenced_footer_packs_while_preserving_live_siblings() {
+        let dir = TempDir::new().expect("tempdir");
+        let blobs_dir = dir.path().join("blobs");
+        let external_dir = dir.path().join("blob-files-v1");
+        let options = ExternalBlobOptions {
+            base_path: external_dir,
+            min_bytes: 64,
+            sync: false,
+            pack_target_bytes: Some(1024 * 1024),
+        };
+        let store = LmdbBlobStore::with_external_blob_options(&blobs_dir, Some(options))
+            .expect("create packed store");
+
+        let b1 = vec![0x11u8; 256];
+        let b2 = vec![0x22u8; 256];
+        let h1 = sha256(&b1);
+        let h2 = sha256(&b2);
+        assert_eq!(
+            store
+                .put_many_sync(&[(h1, b1.clone()), (h2, b2.clone())])
+                .expect("put pack 1"),
+            2
+        );
+        // Warm PackFdCache for pack 1.
+        assert_eq!(store.get_sync(&h1).expect("get h1"), Some(b1.clone()));
+        assert_eq!(store.get_sync(&h2).expect("get h2"), Some(b2.clone()));
+
+        let pack1_path = {
+            let rtxn = store.env.read_txn().expect("rtxn");
+            let val = store.blobs.get(&rtxn, &h1).expect("get").expect("present");
+            let pack_ref = LmdbBlobStore::decode_external_pack_ref(val)
+                .expect("decode")
+                .expect("pack ref");
+            store.external_pack_path(&pack_ref).expect("pack path")
+        };
+        assert!(pack1_path.is_file(), "pack 1 should exist on disk");
+
+        // Deleting one of two blobs keeps the pack alive and the sibling readable.
+        assert!(store.delete_sync(&h1).expect("delete h1"));
+        assert!(
+            pack1_path.is_file(),
+            "pack 1 must remain while h2 still references it"
+        );
+        assert_eq!(
+            store.get_sync(&h2).expect("get h2 after h1 delete"),
+            Some(b2)
+        );
+
+        // Deleting the last blob in pack 1 immediately unlinks pack 1.
+        assert!(store.delete_sync(&h2).expect("delete h2"));
+        assert!(
+            !pack1_path.exists(),
+            "pack 1 must be removed once its last blob is deleted"
+        );
+
+        // Now test eviction across two separate packs (older cohort + newer cohort).
+        let b3 = vec![0x33u8; 256];
+        let b4 = vec![0x44u8; 256];
+        let h3 = sha256(&b3);
+        let h4 = sha256(&b4);
+        assert_eq!(
+            store
+                .put_many_sync(&[(h3, b3), (h4, b4)])
+                .expect("put pack 2"),
+            2
+        );
+        let pack2_path = {
+            let rtxn = store.env.read_txn().expect("rtxn");
+            let val = store.blobs.get(&rtxn, &h3).expect("get").expect("present");
+            let pack_ref = LmdbBlobStore::decode_external_pack_ref(val)
+                .expect("decode")
+                .expect("pack ref");
+            store.external_pack_path(&pack_ref).expect("pack path")
+        };
+
+        let b5 = vec![0x55u8; 256];
+        let b6 = vec![0x66u8; 256];
+        let h5 = sha256(&b5);
+        let h6 = sha256(&b6);
+        assert_eq!(
+            store
+                .put_many_sync(&[(h5, b5.clone()), (h6, b6.clone())])
+                .expect("put pack 3"),
+            2
+        );
+        let pack3_path = {
+            let rtxn = store.env.read_txn().expect("rtxn");
+            let val = store.blobs.get(&rtxn, &h5).expect("get").expect("present");
+            let pack_ref = LmdbBlobStore::decode_external_pack_ref(val)
+                .expect("decode")
+                .expect("pack ref");
+            store.external_pack_path(&pack_ref).expect("pack path")
+        };
+
+        assert_ne!(pack2_path, pack3_path);
+        let freed = store.evict_to_target(1024, 512).expect("evict pack 2");
+        assert_eq!(freed, 512);
+        assert!(
+            !pack2_path.exists(),
+            "evicted pack 2 must be removed from disk"
+        );
+        assert!(pack3_path.is_file(), "live pack 3 must remain on disk");
+        assert_eq!(store.get_sync(&h5).expect("get h5"), Some(b5));
+        assert_eq!(store.get_sync(&h6).expect("get h6"), Some(b6));
+    }
+
+    #[tokio::test]
+    async fn evict_if_needed_prunes_orphaned_legacy_packs_and_temps_even_under_logical_quota() {
+        let dir = TempDir::new().expect("tempdir");
+        let blobs_dir = dir.path().join("blobs");
+        let external_dir = dir.path().join("blob-files-v1");
+        let options = ExternalBlobOptions {
+            base_path: external_dir.clone(),
+            min_bytes: 64,
+            sync: false,
+            pack_target_bytes: Some(1024 * 1024),
+        };
+        let store = LmdbBlobStore::with_external_blob_options(&blobs_dir, Some(options))
+            .expect("create packed store");
+
+        let live_data = vec![0x77u8; 512];
+        let live_hash = sha256(&live_data);
+        assert_eq!(
+            store
+                .put_many_sync(&[(live_hash, live_data.clone())])
+                .expect("put live pack"),
+            1
+        );
+
+        // Plant an unreferenced legacy footerless pack and a leftover temp file.
+        let orphan_shard = external_dir.join("packs").join("aa");
+        fs::create_dir_all(&orphan_shard).expect("create orphan shard");
+        let orphan_pack = orphan_shard.join("aa0000000000-legacy.pack");
+        let orphan_temp = orphan_shard.join(".aa0000000000.pack.tmp.99999.1");
+        fs::write(&orphan_pack, vec![0xAAu8; 4096]).expect("write orphan pack");
+        fs::write(&orphan_temp, vec![0xBBu8; 1024]).expect("write orphan temp");
+
+        let audit_before = store.audit_external_packs().expect("audit before");
+        assert_eq!(audit_before.live_pack_files, 1);
+        assert_eq!(audit_before.unreferenced_pack_files, 1);
+        assert_eq!(audit_before.unreferenced_pack_bytes, 4096);
+
+        // Logical bytes (512) are well under max_bytes (1 MiB), yet evict_if_needed
+        // must still reclaim orphaned external packs and temp files.
+        store.set_max_bytes(1024 * 1024);
+        let freed = Store::evict_if_needed(&store).await.expect("evict");
+        assert_eq!(freed, 4096 + 1024);
+        assert!(!orphan_pack.exists(), "orphan pack must be deleted");
+        assert!(!orphan_temp.exists(), "orphan temp must be deleted");
+        assert_eq!(
+            store.get_sync(&live_hash).expect("live blob"),
+            Some(live_data)
+        );
+
+        let audit_after = store.audit_external_packs().expect("audit after");
+        assert_eq!(audit_after.live_pack_files, 1);
+        assert_eq!(audit_after.unreferenced_pack_files, 0);
+        assert_eq!(audit_after.unreferenced_pack_bytes, 0);
     }
 }

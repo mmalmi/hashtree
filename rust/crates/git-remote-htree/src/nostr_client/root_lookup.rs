@@ -20,6 +20,7 @@ use std::{
 };
 
 const MAX_ROOT_EVENTS: usize = 256;
+pub const MAX_ROOT_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const RELAY_INDEX_LIMIT: usize = 8;
 const INDEX_READ_CONCURRENCY: usize = 8;
 
@@ -128,9 +129,10 @@ impl RootLookup {
         Arc<BlobStore>,
         Arc<HashtreeNostrBoundedEventCache<BlobStore>>,
     )> {
-        let store = Arc::new(BlobStore::new(
+        let store = Arc::new(BlobStore::with_max_bytes(
             &self.cache_dir.join("blobs"),
             self.transport.clone(),
+            MAX_ROOT_CACHE_BYTES,
         )?);
         let head_path = self.cache_dir.join("head.nhash");
         let head = match tokio::fs::read_to_string(&head_path).await {
@@ -324,6 +326,9 @@ impl RootLookup {
                         warn!(%error, "Could not retain repository events for offline lookup");
                         break;
                     }
+                }
+                if let Err(error) = store.evict_if_needed().await {
+                    warn!(%error, "Could not trim repository event cache");
                 }
             }
             Err(error) => failures.push(error.to_string()),

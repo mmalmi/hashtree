@@ -392,6 +392,8 @@ impl HashtreeStore {
             }
         }
 
+        let _ = self.router.prune_unreferenced_external_packs_bytes()?;
+
         Ok(GcStats {
             deleted_dags: deleted,
             freed_bytes,

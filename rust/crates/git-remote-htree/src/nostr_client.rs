@@ -48,6 +48,7 @@ mod identity;
 pub mod nip34;
 mod repo_metadata;
 mod root_lookup;
+pub use root_lookup::MAX_ROOT_CACHE_BYTES as GIT_ROOT_EVENT_CACHE_MAX_BYTES;
 
 use crate::runtime::block_on_result;
 use anyhow::{Context, Result};

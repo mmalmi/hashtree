@@ -19,5 +19,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("counter_total_bytes={}", stats.total_bytes);
     println!("blob_entries={blob_entries}");
     println!("metadata_entries={metadata_entries}");
+    if args.len() == 3 {
+        let audit = reader.audit_external_packs()?;
+        println!("packed_blobs={}", audit.packed_blobs);
+        println!("loose_external_blobs={}", audit.loose_external_blobs);
+        println!("inline_blobs={}", audit.inline_blobs);
+        println!("live_pack_files={}", audit.live_pack_files);
+        println!("live_pack_bytes_on_disk={}", audit.live_pack_bytes_on_disk);
+        println!(
+            "live_pack_referenced_bytes={}",
+            audit.live_pack_referenced_bytes
+        );
+        println!("unreferenced_pack_files={}", audit.unreferenced_pack_files);
+        println!("unreferenced_pack_bytes={}", audit.unreferenced_pack_bytes);
+    }
     Ok(())
 }

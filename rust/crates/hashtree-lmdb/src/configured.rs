@@ -1,6 +1,6 @@
 use crate::{
-    ExternalBlobOptions, LmdbBlobStore, PhysicalSpaceGuard, PoolMemberConfig, PoolStore,
-    PoolStoreConfig, ReadOnlyPoolStore,
+    ExternalBlobOptions, ExternalPackReclaimReport, LmdbBlobStore, PhysicalSpaceGuard,
+    PoolMemberConfig, PoolStore, PoolStoreConfig, ReadOnlyPoolStore,
 };
 use async_trait::async_trait;
 use hashtree_core::store::{Store, StoreError};
@@ -109,6 +109,16 @@ impl ConfiguredLmdbBlobStore {
 
     pub fn is_audit_read_only(&self) -> bool {
         matches!(self, Self::ReadOnlyPool(_))
+    }
+
+    pub fn prune_unreferenced_external_packs(
+        &self,
+    ) -> Result<ExternalPackReclaimReport, StoreError> {
+        match self {
+            Self::Single(store) => store.prune_unreferenced_external_packs(),
+            Self::Pool(store) => store.prune_unreferenced_external_packs(),
+            Self::ReadOnlyPool(_) => Err(pool_audit_read_only_error()),
+        }
     }
 }
 
@@ -372,7 +382,7 @@ fn open_unbounded_lmdb_blob_store(
     }
 }
 
-fn configured_external_blob_options(store_path: &Path) -> ExternalBlobOptions {
+pub fn configured_external_blob_options(store_path: &Path) -> ExternalBlobOptions {
     ExternalBlobOptions::from_env(store_path)
         .unwrap_or_else(|| local_add_external_blob_reopen_options(store_path))
 }

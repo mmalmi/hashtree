@@ -156,8 +156,17 @@ fn redacted_origin(server: &str) -> String {
 
 impl BlobStore {
     pub fn new(cache: &Path, config: ClientConfig) -> Result<Self> {
+        Self::with_max_bytes(cache, config, 0)
+    }
+
+    pub fn with_max_bytes(cache: &Path, config: ClientConfig, max_bytes: u64) -> Result<Self> {
+        let cache = if max_bytes > 0 {
+            FsBlobStore::with_max_bytes(cache, max_bytes)?
+        } else {
+            FsBlobStore::new(cache)?
+        };
         Ok(Self {
-            cache: Arc::new(FsBlobStore::new(cache)?),
+            cache: Arc::new(cache),
             http: reqwest::Client::builder()
                 .timeout(config.request_timeout)
                 .redirect(reqwest::redirect::Policy::none())
@@ -166,6 +175,10 @@ impl BlobStore {
             daemon_down_until: Arc::new(Mutex::new(None)),
             in_flight_gets: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    pub async fn evict_if_needed(&self) -> Result<u64> {
+        Ok(self.cache.evict_if_needed().await?)
     }
 
     /// Return a scoped view of this store that also tries additional read-only Blossom servers
@@ -694,5 +707,45 @@ impl Store for BlobStore {
         let mut seen = HashSet::with_capacity(hashes.len());
         let unique: Vec<Hash> = hashes.into_iter().filter(|h| seen.insert(*h)).collect();
         self.cache.delete_many_sync(&unique)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hashtree_core::sha256;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn with_max_bytes_evicts_oldest_cached_blobs() {
+        let dir = TempDir::new().unwrap();
+        let config = ClientConfig {
+            daemon_url: None,
+            local_only: true,
+            relays: Vec::new(),
+            read_servers: Vec::new(),
+            discover_author_servers: false,
+            resolve_window: Duration::from_secs(1),
+            request_timeout: Duration::from_secs(1),
+        };
+        let store = BlobStore::with_max_bytes(dir.path(), config, 2048).unwrap();
+
+        let b1 = vec![0x11u8; 1024];
+        let b2 = vec![0x22u8; 1024];
+        let b3 = vec![0x33u8; 1024];
+        let h1 = sha256(&b1);
+        let h2 = sha256(&b2);
+        let h3 = sha256(&b3);
+
+        store.put(h1, b1).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        store.put(h2, b2).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        store.put(h3, b3).await.unwrap();
+
+        let freed = store.evict_if_needed().await.unwrap();
+        assert!(freed >= 1024, "expected eviction, freed {freed}");
+        assert!(store.cache.stats().unwrap().total_bytes <= 2048);
+        assert!(store.cache.exists(&h3), "newest blob should remain");
     }
 }

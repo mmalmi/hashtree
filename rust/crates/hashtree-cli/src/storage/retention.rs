@@ -2438,13 +2438,29 @@ impl HashtreeStore {
             .map_err(|e| anyhow::anyhow!("Failed to get writable stats: {}", e))?;
         let current = stats.total_bytes;
 
-        if current <= self.max_size_bytes {
-            return Ok(0);
-        }
+        let mut freed = if self.max_size_bytes > 0 && current > self.max_size_bytes {
+            // Target 90% of max to avoid constant eviction
+            let target = self.max_size_bytes * 90 / 100;
+            self.evict_with_policy_to_target(current, target)?
+        } else {
+            0
+        };
 
-        // Target 90% of max to avoid constant eviction
-        let target = self.max_size_bytes * 90 / 100;
-        self.evict_with_policy_to_target(current, target)
+        // Reclaim orphaned external pack files (for example from legacy
+        // footerless packs or prior binaries) even when logical LMDB bytes are
+        // already within quota.
+        let reclaimed_pack_bytes = self
+            .router
+            .prune_unreferenced_external_packs_bytes()
+            .map_err(|e| anyhow::anyhow!("Failed to prune unreferenced external packs: {}", e))?;
+        if reclaimed_pack_bytes > 0 {
+            tracing::info!(
+                "Reclaimed {} bytes of unreferenced external pack files",
+                reclaimed_pack_bytes
+            );
+        }
+        freed = freed.saturating_add(reclaimed_pack_bytes);
+        Ok(freed)
     }
 
     fn evict_with_policy_to_target(&self, current: u64, target: u64) -> Result<u64> {

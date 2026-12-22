@@ -133,11 +133,18 @@ impl LocalStore {
     #[cfg(feature = "lmdb")]
     fn open_lmdb_store(path: &Path, max_bytes: u64) -> std::result::Result<Self, StoreError> {
         if max_bytes > 0 {
-            Ok(LocalStore::Lmdb(LmdbBlobStore::with_max_bytes(
-                path, max_bytes,
-            )?))
+            Ok(LocalStore::Lmdb(
+                LmdbBlobStore::with_max_bytes_and_external_blob_options(
+                    path,
+                    max_bytes,
+                    |store_path| Some(hashtree_lmdb::configured_external_blob_options(store_path)),
+                )?,
+            ))
         } else {
-            Ok(LocalStore::Lmdb(LmdbBlobStore::new(path)?))
+            Ok(LocalStore::Lmdb(LmdbBlobStore::with_external_blob_options(
+                path,
+                Some(hashtree_lmdb::configured_external_blob_options(path)),
+            )?))
         }
     }
 
@@ -3605,6 +3612,57 @@ mod tests {
 
         let after = local_total_bytes(&storage);
         assert!(after <= 1_024);
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn test_lmdb_store_reads_and_reclaims_external_pack_files_on_evict() {
+        let temp = TempDir::new().unwrap();
+        let blobs_dir = temp.path().join("blobs");
+        let external_dir = temp
+            .path()
+            .join(hashtree_lmdb::LOCAL_ADD_EXTERNAL_BLOB_DIR_NAME);
+
+        // Seed LMDB with external packed blobs in the canonical sibling blob-files-v1 directory.
+        let writer = LmdbBlobStore::with_external_blob_options(
+            &blobs_dir,
+            Some(hashtree_lmdb::ExternalBlobOptions {
+                base_path: external_dir,
+                min_bytes: 64,
+                sync: false,
+                pack_target_bytes: Some(1024 * 1024),
+            }),
+        )
+        .unwrap();
+        let old_blob = vec![0x41u8; 2048];
+        let old_hash = sha256(&old_blob);
+        writer
+            .put_many_sync(&[(old_hash, old_blob.clone())])
+            .unwrap();
+        let new_blob = vec![0x42u8; 2048];
+        let new_hash = sha256(&new_blob);
+        writer
+            .put_many_sync(&[(new_hash, new_blob.clone())])
+            .unwrap();
+        let audit_before = writer.audit_external_packs().unwrap();
+        assert_eq!(audit_before.live_pack_files, 2);
+        drop(writer);
+
+        // Reopen through git-remote-htree's LocalStore with a 3 KiB limit so old_blob evicts.
+        let local =
+            LocalStore::new_for_backend(&blobs_dir, StorageBackend::Lmdb, 3 * 1024).unwrap();
+        assert_eq!(local.get_sync(&new_hash).unwrap(), Some(new_blob));
+        assert_eq!(local.get_sync(&old_hash).unwrap(), None);
+
+        // Verify the evicted pack file was actually deleted from blob-files-v1/packs.
+        let reader = LmdbBlobStore::with_external_blob_options(
+            &blobs_dir,
+            Some(hashtree_lmdb::configured_external_blob_options(&blobs_dir)),
+        )
+        .unwrap();
+        let audit_after = reader.audit_external_packs().unwrap();
+        assert_eq!(audit_after.live_pack_files, 1);
+        assert_eq!(audit_after.unreferenced_pack_files, 0);
     }
 
     #[test]

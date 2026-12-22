@@ -674,6 +674,13 @@ impl PoolStoreWithFallbacks {
         self.primary.delete_many_sync(hashes)
     }
 
+    fn prune_unreferenced_external_packs_bytes(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .primary
+            .prune_unreferenced_external_packs()?
+            .total_removed_bytes())
+    }
+
     fn full_deletes_blocked(&self) -> bool {
         !self.fallbacks.is_empty() || self.pool_read_fallback.is_some()
     }
@@ -1329,6 +1336,20 @@ impl LocalStore {
             LocalStore::Pool(store) => store.force_sync(),
             #[cfg(feature = "lmdb")]
             LocalStore::ReadOnlyPool(_) => Ok(()),
+        }
+    }
+
+    pub fn prune_unreferenced_external_packs_bytes(&self) -> Result<u64, StoreError> {
+        match self {
+            LocalStore::Fs(_) => Ok(0),
+            #[cfg(feature = "lmdb")]
+            LocalStore::Lmdb(store) => Ok(store
+                .prune_unreferenced_external_packs()?
+                .total_removed_bytes()),
+            #[cfg(feature = "lmdb")]
+            LocalStore::Pool(store) => store.prune_unreferenced_external_packs_bytes(),
+            #[cfg(feature = "lmdb")]
+            LocalStore::ReadOnlyPool(_) => Ok(0),
         }
     }
 
@@ -2090,6 +2111,10 @@ impl StorageRouter {
 
     pub fn force_sync(&self) -> Result<(), StoreError> {
         self.local.force_sync()
+    }
+
+    pub fn prune_unreferenced_external_packs_bytes(&self) -> Result<u64, StoreError> {
+        self.local.prune_unreferenced_external_packs_bytes()
     }
 
     /// Create router with local storage + S3 backup
@@ -3603,6 +3628,12 @@ impl HashtreeStore {
         self.router
             .force_sync()
             .map_err(|err| anyhow::anyhow!("Failed to sync blob store: {}", err))
+    }
+
+    pub fn prune_unreferenced_external_packs_bytes(&self) -> Result<u64> {
+        self.router
+            .prune_unreferenced_external_packs_bytes()
+            .map_err(|err| anyhow::anyhow!("Failed to prune unreferenced external packs: {}", err))
     }
 
     /// Called only while opening an exclusively owned metadata namespace,

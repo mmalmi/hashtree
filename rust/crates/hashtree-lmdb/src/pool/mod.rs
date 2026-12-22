@@ -2827,6 +2827,21 @@ impl PoolStore {
         Ok(())
     }
 
+    pub fn prune_unreferenced_external_packs(
+        &self,
+    ) -> Result<crate::ExternalPackReclaimReport, StoreError> {
+        self.refresh_members()?;
+        let runtime = self
+            .runtime
+            .read()
+            .map_err(|_| StoreError::Other("pool runtime lock poisoned".into()))?;
+        let mut total = crate::ExternalPackReclaimReport::default();
+        for store in runtime.stores.values() {
+            total.merge(store.prune_unreferenced_external_packs()?);
+        }
+        Ok(total)
+    }
+
     /// Current LMDB virtual map size for the Pool catalog.
     pub fn catalog_map_size_bytes(&self) -> u64 {
         u64::try_from(self.env.info().map_size).unwrap_or(u64::MAX)

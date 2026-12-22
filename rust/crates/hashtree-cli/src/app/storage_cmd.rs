@@ -65,7 +65,11 @@ pub(super) async fn run(cli_data_dir: Option<PathBuf>, command: StorageCommands)
                 let file_bytes_before = std::fs::metadata(env_dir.join("data.mdb"))
                     .map(|metadata| metadata.len())
                     .unwrap_or(0);
-                let blob_store = LmdbBlobStore::with_max_bytes(&env_dir, max_bytes)?;
+                let blob_store = LmdbBlobStore::with_max_bytes_and_external_blob_options(
+                    &env_dir,
+                    max_bytes,
+                    |store_path| Some(hashtree_lmdb::configured_external_blob_options(store_path)),
+                )?;
                 let freed = blob_store.evict_if_needed().await?;
                 let stats = blob_store.stats()?;
 
@@ -168,11 +172,21 @@ pub(super) async fn run(cli_data_dir: Option<PathBuf>, command: StorageCommands)
             }
         }
         StorageCommands::Evict => {
+            use hashtree_core::store::Store;
             let max_size_bytes = config.storage.max_size_gb * 1024 * 1024 * 1024;
             let store =
                 HashtreeStore::with_options(&data_dir, config.storage.s3.as_ref(), max_size_bytes)?;
             println!("Running eviction...");
-            let freed = store.evict_if_needed()?;
+            let mut freed = store.evict_if_needed()?;
+            let git_root_blobs = data_dir.join("git-root-events").join("blobs");
+            if git_root_blobs.is_dir() {
+                let root_cache = hashtree_fs::FsBlobStore::with_max_bytes(
+                    &git_root_blobs,
+                    git_remote_htree::GIT_ROOT_EVENT_CACHE_MAX_BYTES,
+                )?;
+                let git_root_freed = root_cache.evict_if_needed().await?;
+                freed = freed.saturating_add(git_root_freed);
+            }
             if freed > 0 {
                 println!(
                     "Evicted {} bytes ({:.2} MB)",

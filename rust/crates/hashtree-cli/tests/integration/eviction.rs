@@ -616,3 +616,44 @@ fn test_put_cached_blob_preserves_owned_blossom_blob() {
     assert!(store.blob_exists(&cached_hash).unwrap());
     assert!(used_bytes(&store) <= store.max_size_bytes());
 }
+
+#[cfg(feature = "lmdb")]
+#[test]
+fn test_lmdb_evict_if_needed_reclaims_orphaned_external_packs_under_quota() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let store = HashtreeStore::with_options_and_backend(
+        temp_dir.path(),
+        None,
+        10 * 1024 * 1024,
+        true,
+        &StorageBackend::Lmdb,
+    )
+    .expect("Failed to create LMDB store");
+
+    let live_data = vec![0x5Au8; 256];
+    let live_hash = add_blob(&store, &live_data);
+    store
+        .index_tree(&live_hash, "owner", Some("live"), PRIORITY_OWN, None)
+        .expect("index live tree");
+
+    // Simulate an orphaned pack left behind in blob-files-v1/packs.
+    let orphan_dir = temp_dir
+        .path()
+        .join(hashtree_lmdb::LOCAL_ADD_EXTERNAL_BLOB_DIR_NAME)
+        .join("packs")
+        .join("ab");
+    std::fs::create_dir_all(&orphan_dir).expect("create orphan pack dir");
+    let orphan_path = orphan_dir.join("ab1234567890-orphan.pack");
+    std::fs::write(&orphan_path, vec![0xCCu8; 8192]).expect("write orphan pack");
+
+    let freed = store.evict_if_needed().expect("evict_if_needed");
+    assert_eq!(
+        freed, 8192,
+        "orphaned external pack bytes must be reclaimed"
+    );
+    assert!(!orphan_path.exists(), "orphaned pack file must be deleted");
+    assert!(
+        store.blob_exists(&live_hash).expect("live blob exists"),
+        "live indexed blob must remain intact"
+    );
+}
