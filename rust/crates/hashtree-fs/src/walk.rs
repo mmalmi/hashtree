@@ -1090,19 +1090,22 @@ pub(crate) fn compute_stats(paths: &BasePaths, pins: &PinStore) -> Result<FsStat
 }
 
 /// Single-pass eviction: scans the filesystem once in parallel, checks `max_bytes`,
-/// selects the oldest unpinned blobs down to `90%` of `max_bytes`, and unlinks in parallel.
+/// selects the oldest blobs that are neither pinned nor `retained` down to `90%` of
+/// `max_bytes`, and unlinks in parallel.
 pub(crate) fn evict_if_over_limit(
     paths: &BasePaths,
     pins: &PinStore,
+    retained: &HashSet<Hash>,
     max_bytes: u64,
 ) -> Result<u64, StoreError> {
     if max_bytes == 0 {
         return Ok(0);
     }
 
-    let pinned_snapshot = pins.snapshot();
-    let pinned_ref = pinned_snapshot.as_ref();
-    let Ok((current_bytes, mut candidates)) = imp::collect_for_eviction(paths, pinned_ref) else {
+    let mut kept = pins.snapshot().unwrap_or_default();
+    kept.extend(retained);
+    let kept_ref = (!kept.is_empty()).then_some(&kept);
+    let Ok((current_bytes, mut candidates)) = imp::collect_for_eviction(paths, kept_ref) else {
         return Ok(0);
     };
 

@@ -17,6 +17,7 @@ use hashtree_core::store::{PutManyReport, Store, StoreError, StoreStats};
 use hashtree_core::types::Hash;
 use paths::{encode_hex_stack, BasePaths, ShardDirCache};
 use pins::PinStore;
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -586,6 +587,15 @@ impl FsBlobStore {
         Ok(deleted)
     }
 
+    /// Evict like [`Store::evict_if_needed`], but also keep `retained` blobs.
+    ///
+    /// Eviction is oldest first, and storing an existing blob again does not renew it.
+    /// Callers that still reference old blobs name them here instead of pinning them.
+    pub fn evict_if_needed_retaining(&self, retained: &HashSet<Hash>) -> Result<u64, StoreError> {
+        let max = self.max_bytes.load(Ordering::Relaxed);
+        walk::evict_if_over_limit(&self.paths, &self.pins, retained, max)
+    }
+
     /// List all hashes in the store.
     pub fn list(&self) -> Result<Vec<Hash>, StoreError> {
         walk::list_hashes(&self.paths)
@@ -702,7 +712,7 @@ impl Store for FsBlobStore {
 
     async fn evict_if_needed(&self) -> Result<u64, StoreError> {
         let max = self.max_bytes.load(Ordering::Relaxed);
-        walk::evict_if_over_limit(&self.paths, &self.pins, max)
+        walk::evict_if_over_limit(&self.paths, &self.pins, &HashSet::new(), max)
     }
 
     async fn pin(&self, hash: &Hash) -> Result<(), StoreError> {

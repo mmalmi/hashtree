@@ -358,6 +358,39 @@ async fn test_eviction_respects_pins() {
     assert!(store.has(&h5).await.unwrap(), "Newest should exist");
 }
 
+#[test]
+fn test_eviction_keeps_blobs_the_caller_retains() {
+    let temp = TempDir::new().unwrap();
+    let store = FsBlobStore::with_max_bytes(temp.path().join("blobs"), 10).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    let hashes: Vec<Hash> = [b"aaaaa", b"bbbbb", b"ccccc"]
+        .iter()
+        .enumerate()
+        .map(|(age, data)| {
+            let hash = sha256(*data);
+            store.put_sync(hash, *data).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(store.blob_path(&hash))
+                .unwrap()
+                .set_modified(old + std::time::Duration::from_secs(age as u64))
+                .unwrap();
+            hash
+        })
+        .collect();
+
+    let retained = [hashes[0]].into_iter().collect();
+    assert_eq!(store.evict_if_needed_retaining(&retained).unwrap(), 10);
+    assert!(store.exists(&hashes[0]), "retained although it is oldest");
+    assert!(!store.exists(&hashes[1]));
+    assert!(!store.exists(&hashes[2]));
+    assert_eq!(
+        store.pin_count(&hashes[0]),
+        0,
+        "retention lasts for one pass"
+    );
+}
+
 #[tokio::test]
 async fn test_no_eviction_when_under_limit() {
     let temp = TempDir::new().unwrap();

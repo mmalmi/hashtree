@@ -462,3 +462,268 @@ async fn resolve_root_discovers_author_bud03_read_servers_and_respects_opt_out()
 
     handle.abort();
 }
+
+/// Must match the cache cap; eviction starts above it.
+const ROOT_CACHE_CAP: u64 = 64 * 1024 * 1024;
+
+fn cache_test_lookup(data_dir: &std::path::Path) -> root_lookup::RootLookup {
+    cache_test_lookup_from(data_dir, "http://127.0.0.1:1")
+}
+
+fn cache_test_lookup_from(
+    data_dir: &std::path::Path,
+    read_server: &str,
+) -> root_lookup::RootLookup {
+    let mut config = Config::default();
+    config.storage.data_dir = data_dir.to_string_lossy().into_owned();
+    // An empty list selects the public defaults; these tests stay on loopback.
+    config.blossom.servers.clear();
+    config.blossom.read_servers = vec![read_server.into()];
+    config.blossom.write_servers.clear();
+    root_lookup::RootLookup::new(&config, None, false)
+}
+
+fn build_repo_root(owner: &Keys, repo: &str) -> Event {
+    EventBuilder::new(Kind::Custom(KIND_HASHTREE_ROOT), "")
+        .tags([
+            Tag::identifier(repo),
+            Tag::parse(["l", "hashtree"]).unwrap(),
+            Tag::parse(["hash", &"42".repeat(32)]).unwrap(),
+        ])
+        .sign_with_keys(owner)
+        .unwrap()
+}
+
+async fn build_event_index(store: Arc<FsBlobStore>, events: &[&Event]) -> hashtree_core::Cid {
+    let stored = events.iter().map(|event| {
+        VerifiedEvent::try_from((*event).clone())
+            .unwrap()
+            .to_stored_event()
+            .into_stored()
+    });
+    NostrEventStore::new(store)
+        .build(None, stored.collect::<Vec<_>>())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn seed_root_cache(cache: &std::path::Path, events: &[&Event]) {
+    let store = Arc::new(FsBlobStore::new(cache.join("blobs")).unwrap());
+    let head = build_event_index(store, events).await;
+    std::fs::write(
+        cache.join("head.nhash"),
+        nhash_encode_full(&NHashData {
+            hash: head.hash,
+            decrypt_key: head.key,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+/// Drop one event's blocks, as eviction does. Blocks are content addressed, so
+/// an index of only that event shares exactly those blocks with the cache.
+async fn drop_event_blocks(cache: &std::path::Path, event: &Event) {
+    let directory = tempfile::tempdir().unwrap();
+    let alone = Arc::new(FsBlobStore::new(directory.path()).unwrap());
+    build_event_index(alone.clone(), &[event]).await;
+    let dropped = FsBlobStore::new(cache.join("blobs"))
+        .unwrap()
+        .delete_many_sync(&alone.list().unwrap())
+        .unwrap();
+    assert!(dropped > 0, "the cached event has blocks to drop");
+}
+
+fn cache_blob_path(cache: &std::path::Path, hash: &[u8; 32]) -> std::path::PathBuf {
+    let hex = hex::encode(hash);
+    cache
+        .join("blobs")
+        .join(&hex[..2])
+        .join(&hex[2..4])
+        .join(&hex[4..])
+}
+
+/// Put the cache over its cap with sparse blobs that are newer than its events.
+fn overfill_root_cache(cache: &std::path::Path) -> [std::path::PathBuf; 2] {
+    let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+    for hash in FsBlobStore::new(cache.join("blobs"))
+        .unwrap()
+        .list()
+        .unwrap()
+    {
+        std::fs::File::options()
+            .write(true)
+            .open(cache_blob_path(cache, &hash))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    [(0xf1, 1800), (0xf2, 900)].map(|(byte, age)| {
+        let path = cache_blob_path(cache, &[byte; 32]);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(ROOT_CACHE_CAP / 2 + 1).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(age))
+            .unwrap();
+        path
+    })
+}
+
+#[tokio::test]
+async fn trimming_an_oversized_root_cache_keeps_the_current_head_readable() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("git-root-events");
+    let owner = Keys::generate();
+    let root = build_repo_root(&owner, "cached-repo");
+    seed_root_cache(&cache, &[&root]).await;
+    let [older, newer] = overfill_root_cache(&cache);
+    let lookup = cache_test_lookup(directory.path());
+    let filter = build_repo_event_filter(owner.public_key(), "cached-repo");
+
+    // The first lookup trims the cache after reading it.
+    for attempt in 0..2 {
+        let events = lookup
+            .query(filter.clone(), &[], Duration::from_secs(2))
+            .await
+            .unwrap_or_else(|error| panic!("offline lookup {attempt}: {error:#}"));
+        assert_eq!(events, std::slice::from_ref(&root), "lookup {attempt}");
+    }
+    assert!(!older.exists(), "unreferenced blobs still go oldest first");
+    assert!(
+        newer.exists(),
+        "trimming stops once the cache is small enough"
+    );
+}
+
+#[tokio::test]
+async fn unreadable_root_cache_is_a_miss_when_relays_were_observed() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("git-root-events");
+    let owner = Keys::generate();
+    let evicted = build_repo_root(&owner, "evicted-repo");
+    seed_root_cache(&cache, &[&evicted]).await;
+    drop_event_blocks(&cache, &evicted).await;
+    let live = build_repo_root(&owner, "live-repo");
+    let (relay_url, handle) = spawn_event_relay(vec![live.clone()]).await;
+    let relays = [relay_url];
+    let lookup = cache_test_lookup(directory.path());
+    let window = Duration::from_millis(250);
+
+    // The relay has nothing for this name, so only the damaged cache could object.
+    let events = lookup
+        .query(
+            build_repo_event_filter(owner.public_key(), "evicted-repo"),
+            &relays,
+            window,
+        )
+        .await
+        .expect("a damaged local cache must not block a repository lookup");
+    assert!(events.is_empty());
+
+    // The replacement cache retains relay results for offline lookups again.
+    let filter = build_repo_event_filter(owner.public_key(), "live-repo");
+    let events = lookup.query(filter.clone(), &relays, window).await.unwrap();
+    assert_eq!(events, std::slice::from_ref(&live));
+    handle.abort();
+    let events = lookup
+        .query(filter, &[], Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(events, [live]);
+}
+
+#[tokio::test]
+async fn root_cache_that_can_be_read_but_not_extended_is_replaced() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("git-root-events");
+    let owner = Keys::generate();
+    let unrelated = build_repo_root(&Keys::generate(), "unrelated-repo");
+    let readable = build_repo_root(&owner, "readable-repo");
+    seed_root_cache(&cache, &[&unrelated, &readable]).await;
+    drop_event_blocks(&cache, &unrelated).await;
+    let lookup = cache_test_lookup(directory.path());
+    let readable_filter = build_repo_event_filter(owner.public_key(), "readable-repo");
+    let events = lookup
+        .query(readable_filter, &[], Duration::from_secs(2))
+        .await
+        .expect("this lookup does not need the dropped event");
+    assert_eq!(events, [readable]);
+
+    let live = build_repo_root(&owner, "live-repo");
+    let (relay_url, handle) = spawn_event_relay(vec![live.clone()]).await;
+    let filter = build_repo_event_filter(owner.public_key(), "live-repo");
+    let events = lookup
+        .query(filter.clone(), &[relay_url], Duration::from_millis(250))
+        .await
+        .unwrap();
+    assert_eq!(events, std::slice::from_ref(&live));
+    handle.abort();
+    let events = lookup
+        .query(filter, &[], Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(events, [live], "relay results are retained again");
+}
+
+#[tokio::test]
+async fn unreadable_root_cache_stays_incomplete_until_relays_are_observed() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("git-root-events");
+    let owner = Keys::generate();
+    let evicted = build_repo_root(&owner, "evicted-repo");
+    seed_root_cache(&cache, &[&evicted]).await;
+    drop_event_blocks(&cache, &evicted).await;
+    let head = std::fs::read(cache.join("head.nhash")).unwrap();
+    let lookup = cache_test_lookup(directory.path());
+    let unreachable = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("ws://{}", listener.local_addr().unwrap())
+    };
+
+    // Repeat both cases: a failed lookup must not turn the next one into an
+    // apparently empty repository.
+    let unreachable = [unreachable];
+    for relays in [&[], &unreachable[..], &[], &unreachable[..]] {
+        let error = lookup
+            .query(
+                build_repo_event_filter(owner.public_key(), "evicted-repo"),
+                relays,
+                Duration::from_millis(250),
+            )
+            .await
+            .expect_err("neither the cache nor a relay could be read");
+        assert!(
+            error.downcast_ref::<RootObservationIncomplete>().is_some(),
+            "{relays:?}: {error:#}"
+        );
+        assert_eq!(std::fs::read(cache.join("head.nhash")).unwrap(), head);
+    }
+}
+
+#[tokio::test]
+async fn root_cache_with_no_blocks_left_is_not_an_empty_repository() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("git-root-events");
+    let owner = Keys::generate();
+    seed_root_cache(&cache, &[&build_repo_root(&owner, "evicted-repo")]).await;
+    std::fs::remove_dir_all(cache.join("blobs")).unwrap();
+    // This source answers "not found", so the query itself sees no events and no error.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, axum::Router::new()).await });
+
+    let error = cache_test_lookup_from(directory.path(), &source)
+        .query(
+            build_repo_event_filter(owner.public_key(), "evicted-repo"),
+            &[],
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("the cache lost its events, so absence is unknown");
+    assert!(
+        error.downcast_ref::<RootObservationIncomplete>().is_some(),
+        "{error:#}"
+    );
+    server.abort();
+}

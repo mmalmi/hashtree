@@ -49,7 +49,7 @@ mod runtime;
 use hashtree_config::Config;
 pub use helper::repo_metadata::read_git_config_publisher;
 use helper::RemoteHelper;
-pub use nostr_client::GIT_ROOT_EVENT_CACHE_MAX_BYTES;
+pub use nostr_client::trim_root_event_cache;
 use nostr_client::{load_key_lists, resolve_identity};
 
 fn htree_binary_available() -> bool {

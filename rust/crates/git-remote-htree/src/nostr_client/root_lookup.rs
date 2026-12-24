@@ -1,9 +1,13 @@
 //! Standalone root observations through the same event buses as the daemon.
 use super::*;
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use async_trait::async_trait;
 use hashtree_client::{BlobStore, ClientConfig};
-use hashtree_core::{nhash_decode, nhash_encode_full, NHashData, TreeVisibility};
+use hashtree_core::{
+    collect_hashes, nhash_decode, nhash_encode_full, sha256, Hash, HashTree, HashTreeConfig,
+    NHashData, TreeVisibility,
+};
+use hashtree_fs::FsBlobStore;
 use hashtree_nostr::parse_verified_hashtree_root_event;
 use hashtree_nostr_pubsub::{
     EventIndexCheckpoint, HashtreeNostrBoundedEventCache, HashtreeNostrIndexEventBus,
@@ -12,7 +16,7 @@ use nostr_pubsub::*;
 use nostr_pubsub_relay::RelayEventBus;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -20,7 +24,8 @@ use std::{
 };
 
 const MAX_ROOT_EVENTS: usize = 256;
-pub const MAX_ROOT_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+const ROOT_CACHE_DIR: &str = "git-root-events";
+const MAX_ROOT_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const RELAY_INDEX_LIMIT: usize = 8;
 const INDEX_READ_CONCURRENCY: usize = 8;
 
@@ -28,6 +33,9 @@ const INDEX_READ_CONCURRENCY: usize = 8;
 struct Observation {
     events: Vec<Event>,
     incomplete: bool,
+    /// At least one relay finished sending stored events for every filter.
+    /// Subscribing also succeeds for relays that cannot be reached.
+    answered: bool,
 }
 
 struct VerifiedSources;
@@ -101,6 +109,69 @@ impl EventIndexCheckpoint for HeadCheckpoint {
     }
 }
 
+async fn read_cache_head(cache_dir: &Path) -> Option<Cid> {
+    match tokio::fs::read_to_string(cache_dir.join("head.nhash")).await {
+        Ok(value) => match nhash_decode(value.trim()) {
+            Ok(decoded) => Some(Cid {
+                hash: decoded.hash,
+                key: decoded.decrypt_key,
+            }),
+            Err(error) => {
+                warn!(%error, "Ignoring invalid repository event cache head");
+                None
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            warn!(%error, "Repository event cache head unavailable");
+            None
+        }
+    }
+}
+
+/// Every block the cached head needs. Fails if one is not intact on disk: a
+/// query can mistake an absent index block for an absent event.
+async fn cached_head_blocks(store: Arc<FsBlobStore>, head: &Cid) -> Result<HashSet<Hash>> {
+    let tree = HashTree::new(HashTreeConfig::new(store.clone()));
+    let blocks = collect_hashes(&tree, head, 1).await?;
+    for hash in &blocks {
+        let block = store
+            .get_sync(hash)?
+            .context("repository event cache is missing a block")?;
+        ensure!(
+            sha256(&block) == *hash,
+            "repository event cache has a corrupt block"
+        );
+    }
+    Ok(blocks)
+}
+
+/// Trim the repository event cache under `data_dir` to its size limit, oldest
+/// blobs first, and return the bytes freed. Events the current head still uses
+/// can be the oldest blobs here, so they are kept.
+pub async fn trim_root_event_cache(data_dir: &Path) -> Result<u64> {
+    trim_cache(&data_dir.join(ROOT_CACHE_DIR)).await
+}
+
+async fn trim_cache(cache_dir: &Path) -> Result<u64> {
+    let blobs = cache_dir.join("blobs");
+    if !blobs.is_dir() {
+        return Ok(0);
+    }
+    let store = Arc::new(FsBlobStore::with_max_bytes(&blobs, MAX_ROOT_CACHE_BYTES)?);
+    if FsBlobStore::stats(&store)?.total_bytes <= MAX_ROOT_CACHE_BYTES {
+        return Ok(0);
+    }
+    let retained = match read_cache_head(cache_dir).await {
+        // A damaged head is unusable, so nothing is worth keeping for it.
+        Some(head) => cached_head_blocks(store.clone(), &head)
+            .await
+            .unwrap_or_default(),
+        None => HashSet::new(),
+    };
+    Ok(store.evict_if_needed_retaining(&retained)?)
+}
+
 /// A cache namespace owned by the Git reader, independent of daemon databases.
 pub(super) struct RootLookup {
     cache_dir: PathBuf,
@@ -110,7 +181,7 @@ pub(super) struct RootLookup {
 impl RootLookup {
     pub(super) fn new(config: &Config, daemon_url: Option<String>, local_only: bool) -> Self {
         Self {
-            cache_dir: PathBuf::from(&config.storage.data_dir).join("git-root-events"),
+            cache_dir: PathBuf::from(&config.storage.data_dir).join(ROOT_CACHE_DIR),
             transport: ClientConfig {
                 daemon_url,
                 local_only,
@@ -123,38 +194,21 @@ impl RootLookup {
         }
     }
 
-    async fn cache(
-        &self,
-    ) -> Result<(
-        Arc<BlobStore>,
-        Arc<HashtreeNostrBoundedEventCache<BlobStore>>,
-    )> {
-        let store = Arc::new(BlobStore::with_max_bytes(
+    fn store(&self) -> Result<Arc<BlobStore>> {
+        Ok(Arc::new(BlobStore::new(
             &self.cache_dir.join("blobs"),
             self.transport.clone(),
-            MAX_ROOT_CACHE_BYTES,
-        )?);
-        let head_path = self.cache_dir.join("head.nhash");
-        let head = match tokio::fs::read_to_string(&head_path).await {
-            Ok(value) => match nhash_decode(value.trim()) {
-                Ok(decoded) => Some(Cid {
-                    hash: decoded.hash,
-                    key: decoded.decrypt_key,
-                }),
-                Err(error) => {
-                    warn!(%error, "Ignoring invalid repository event cache head");
-                    None
-                }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                warn!(%error, "Repository event cache head unavailable");
-                None
-            }
-        };
-        let cache = Arc::new(
+        )?))
+    }
+
+    fn event_cache(
+        &self,
+        store: Arc<BlobStore>,
+        head: Option<Cid>,
+    ) -> Arc<HashtreeNostrBoundedEventCache<BlobStore>> {
+        Arc::new(
             HashtreeNostrBoundedEventCache::new(
-                store.clone(),
+                store,
                 head,
                 EventSource::local_index("git-root-cache"),
                 EventRetentionPolicy::new(
@@ -162,9 +216,16 @@ impl RootLookup {
                     vec![Filter::new().kinds(hashtree_root_kinds())],
                 ),
             )
-            .with_checkpoint(Arc::new(HeadCheckpoint(head_path))),
-        );
-        Ok((store, cache))
+            .with_checkpoint(Arc::new(HeadCheckpoint(self.cache_dir.join("head.nhash")))),
+        )
+    }
+
+    async fn check_cached_head(&self) -> Result<()> {
+        if let Some(head) = read_cache_head(&self.cache_dir).await {
+            let store = Arc::new(FsBlobStore::new(self.cache_dir.join("blobs"))?);
+            cached_head_blocks(store, &head).await?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -203,9 +264,10 @@ impl RootLookup {
         // late roots and updates remain eligible through the explicit window.
         let (local, live) = tokio::join!(
             async {
-                let (store, cache) = self.cache().await?;
+                let store = self.store()?;
+                let head = read_cache_head(&self.cache_dir).await;
                 let reader = BoundedReader {
-                    bus: cache,
+                    bus: self.event_cache(store.clone(), head),
                     window,
                     read_slots: read_slots.clone(),
                 };
@@ -217,13 +279,17 @@ impl RootLookup {
                         },
                     )
                     .await;
-                Ok::<_, anyhow::Error>((store, reader, result))
+                // The query may have fetched missing blocks again, so check after it.
+                let intact = self.check_cached_head().await;
+                Ok::<_, anyhow::Error>((store, reader, result, intact))
             },
             observe_relays(relays, filters.clone(), window),
         );
         let mut failures = Vec::new();
-        let live_relays_observed =
-            !relays.is_empty() && matches!(&live, Ok(observation) if !observation.incomplete);
+        let live_relays_observed = matches!(
+            &live,
+            Ok(observation) if observation.answered && !observation.incomplete
+        );
         let mut observed = match live {
             Ok(observation) => {
                 if observation.incomplete {
@@ -236,19 +302,37 @@ impl RootLookup {
                 Vec::new()
             }
         };
-        if let Ok((_, _, cached)) = &local {
-            match cached {
-                Ok(report) => {
-                    observed.extend(report.events.iter().map(|e| e.event.clone().into_event()))
+        let local = local.map(|(store, mut cache, cached, intact)| {
+            let damaged = intact.is_err();
+            let errors = [
+                cached.as_ref().err().map(ToString::to_string),
+                intact.err().map(|error| format!("{error:#}")),
+            ];
+            for error in errors.into_iter().flatten() {
+                // The cache holds copies of public events. Once relays have
+                // answered, failing to read it is only a cache miss.
+                if live_relays_observed {
+                    warn!(%error, "Repository event cache unreadable; continuing without it");
+                } else {
+                    failures.push(error);
                 }
-                Err(error) => failures.push(error.to_string()),
             }
-        }
+            if let Ok(report) = cached {
+                observed.extend(report.events.into_iter().map(|e| e.event.into_event()));
+            }
+            if damaged && live_relays_observed {
+                if let Err(error) = std::fs::remove_file(self.cache_dir.join("head.nhash")) {
+                    warn!(%error, "Could not drop the damaged repository event cache head");
+                }
+                cache.bus = self.event_cache(store.clone(), None);
+            }
+            (store, cache)
+        });
 
         // Publishers curate independent indexes. They are not ordered replicas
         // and need not be the author of the requested repository.
         match local {
-            Ok((store, cache, _)) => {
+            Ok((store, cache)) => {
                 let mut router = NostrPubsubRouter::new(Arc::new(VerifiedSources));
                 let mut queried = HashMap::<_, String>::new();
                 let mut author_datasets = HashSet::<String>::new();
@@ -327,7 +411,7 @@ impl RootLookup {
                         break;
                     }
                 }
-                if let Err(error) = store.evict_if_needed().await {
+                if let Err(error) = trim_cache(&self.cache_dir).await {
                     warn!(%error, "Could not trim repository event cache");
                 }
             }
@@ -417,6 +501,10 @@ async fn observe(
     let (sender, mut receiver) = tokio::sync::mpsc::channel(MAX_ROOT_EVENTS);
     let overflow = Arc::new(AtomicBool::new(false));
     let full = overflow.clone();
+    let filter_count = filters.len();
+    let mut notifications = bus.client().notifications();
+    let mut notified = true;
+    let mut finished = HashMap::<RelayUrl, HashSet<SubscriptionId>>::new();
     let subscription = bus
         .subscribe(
             filters,
@@ -443,6 +531,19 @@ async fn observe(
                     overflow.store(true, Ordering::Relaxed);
                     break;
                 },
+            },
+            notification = notifications.recv(), if notified => match notification {
+                Ok(RelayPoolNotification::Message {
+                    relay_url,
+                    message: RelayMessage::EndOfStoredEvents(subscription),
+                }) => {
+                    finished
+                        .entry(relay_url)
+                        .or_default()
+                        .insert(subscription.into_owned());
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => notified = false,
+                _ => {}
             }
         }
     }
@@ -456,5 +557,6 @@ async fn observe(
     Ok(Observation {
         events: events.into_values().collect(),
         incomplete,
+        answered: finished.values().any(|ids| ids.len() == filter_count),
     })
 }

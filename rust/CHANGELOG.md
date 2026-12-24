@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Git lookups and pushes recover from a damaged local lookup cache once a relay has answered, instead of failing until the cache is removed by hand. They still stop when relays or the author's own index cannot be read, and a relay that cannot be reached no longer counts as having answered.
+- Trimming that cache, including with `htree storage evict`, keeps the events its current index still uses.
+
 ## 0.5.36 - 2026-12-21
 
 - **Nostr CI (`htree ci`) and PR merge CI gate (`git-remote-htree 0.4.26`, `hashtree-cli 0.5.36`):** Inspect Nostr CI runs, trigger workflows, and optionally gate `htree pr merge` on trusted CI checks.
