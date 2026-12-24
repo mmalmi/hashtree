@@ -1,12 +1,12 @@
 //! NIP-34 issue, pull request, comment, and status helpers.
 
 use anyhow::{Context, Result};
-use futures::{future::join_all, SinkExt, StreamExt};
+use futures::future::join_all;
+use nostr_pubsub_relay::{RelaySession, RelaySessionEvent};
 use nostr_sdk::prelude::*;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
-use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 use tracing::debug;
 
 use super::repo_metadata::{latest_trusted_pr_status_kinds, pick_latest_event};
@@ -20,7 +20,7 @@ pub const KIND_TEXT_NOTE: u16 = 1;
 pub const KIND_COMMENT: u16 = 1111;
 pub const KIND_ISSUE: u16 = 1621;
 
-const DEFAULT_RELAY_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
+pub(super) const DEFAULT_RELAY_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 const DEFAULT_RELAY_PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Issue status derived from trusted NIP-34 status events.
@@ -566,6 +566,40 @@ pub(crate) struct RelayQueryReport {
     pub(crate) failed_relays: Vec<String>,
 }
 
+/// Send one request on its own connection and wait until `answer` recognises the reply.
+/// Returns `None` if the connection fails or closes first.
+async fn ask_relay<T>(
+    relay_url: &str,
+    request: ClientMessage<'_>,
+    timeout: Duration,
+    mut answer: impl FnMut(RelayMessage<'static>) -> Option<T>,
+) -> Result<Option<T>> {
+    tokio::time::timeout(timeout, async {
+        let mut session = RelaySession::connect(relay_url).await?;
+        let mut request = Some(request);
+        while let Some(event) = session.next().await? {
+            match event {
+                RelaySessionEvent::Connection(true) => {
+                    if let Some(request) = request.take() {
+                        session.send(request).await?;
+                    }
+                }
+                RelaySessionEvent::Connection(false) => break,
+                RelaySessionEvent::Message(message) => {
+                    if let Some(answer) = answer(*message) {
+                        return Ok(Some(answer));
+                    }
+                }
+                RelaySessionEvent::Lagged(count) => anyhow::bail!("missed {count} messages"),
+            }
+        }
+        debug!("Relay {} disconnected before answering", relay_url);
+        Ok(None)
+    })
+    .await
+    .context("timed out")?
+}
+
 /// Query all relays concurrently with a per-relay timeout, returning verified events and
 /// which relays reached EOSE versus failed/timed out.
 pub(crate) async fn query_relays_with_status(
@@ -573,60 +607,28 @@ pub(crate) async fn query_relays_with_status(
     filters: Vec<Filter>,
     timeout: Duration,
 ) -> RelayQueryReport {
-    if relays.is_empty() {
-        return RelayQueryReport::default();
-    }
-
-    let request_json = ClientMessage::req(SubscriptionId::generate(), filters).as_json();
     let results = join_all(relays.iter().map(|relay_url| {
-        let relay_url = relay_url.clone();
-        let request_json = request_json.clone();
+        let id = SubscriptionId::generate();
+        let request = ClientMessage::req(id.clone(), filters.clone());
         async move {
-            let outcome = tokio::time::timeout(timeout, async {
-                let (mut ws, _) = connect_async(&relay_url).await?;
-                ws.send(WsMessage::Text(request_json.into())).await?;
-
-                let mut events = Vec::new();
-                let mut reached_eose = false;
-                while let Some(message) = ws.next().await {
-                    let message = message?;
-                    let WsMessage::Text(text) = message else {
-                        continue;
-                    };
-                    match RelayMessage::from_json(text.as_str()) {
-                        Ok(RelayMessage::Event { event, .. }) => {
-                            let event = event.into_owned();
-                            if event.verify().is_ok() {
-                                events.push(event);
-                            }
-                        }
-                        Ok(RelayMessage::EndOfStoredEvents(_)) => {
-                            reached_eose = true;
-                            break;
-                        }
-                        Ok(RelayMessage::Closed { message, .. }) => {
-                            debug!("Relay {} closed NIP-34 query: {}", relay_url, message);
-                            break;
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            debug!("Failed to parse relay message from {}: {}", relay_url, err);
-                        }
-                    }
+            let mut events = Vec::new();
+            let outcome = ask_relay(relay_url, request, timeout, |message| match message {
+                RelayMessage::Event { event, .. } => {
+                    events.push(event.into_owned());
+                    None
                 }
-                let _ = ws.close(None).await;
-                Ok::<(Vec<Event>, bool), anyhow::Error>((events, reached_eose))
+                RelayMessage::EndOfStoredEvents(done) if *done == id => Some(true),
+                RelayMessage::Closed { message, .. } => {
+                    debug!("Relay {} closed NIP-34 query: {}", relay_url, message);
+                    Some(false)
+                }
+                _ => None,
             })
             .await;
-
             match outcome {
-                Ok(Ok((events, reached_eose))) => (relay_url, events, reached_eose),
-                Ok(Err(err)) => {
+                Ok(finished) => (relay_url, events, finished == Some(true)),
+                Err(err) => {
                     debug!("NIP-34 query failed for {}: {}", relay_url, err);
-                    (relay_url, Vec::new(), false)
-                }
-                Err(_) => {
-                    debug!("NIP-34 query timed out for {}", relay_url);
                     (relay_url, Vec::new(), false)
                 }
             }
@@ -639,9 +641,9 @@ pub(crate) async fn query_relays_with_status(
     let mut failed_relays = Vec::new();
     for (relay_url, events, reached_eose) in results {
         if reached_eose {
-            completed_relays.push(relay_url);
+            completed_relays.push(relay_url.clone());
         } else {
-            failed_relays.push(relay_url);
+            failed_relays.push(relay_url.clone());
         }
         for event in events {
             events_by_id.insert(event.id, event);
@@ -679,47 +681,28 @@ pub async fn publish_event_to_relays(relays: &[String], event: &Event) -> Result
         anyhow::bail!("No Nostr relays configured");
     }
 
-    let event_json = ClientMessage::event(event.clone()).as_json();
-    let target_id = event.id;
-    let results = join_all(relays.iter().map(|relay_url| {
-        let relay_url = relay_url.clone();
-        let event_json = event_json.clone();
-        async move {
-            let outcome = tokio::time::timeout(DEFAULT_RELAY_PUBLISH_TIMEOUT, async {
-                let (mut ws, _) = connect_async(&relay_url).await?;
-                ws.send(WsMessage::Text(event_json.into())).await?;
-
-                let mut accepted = false;
-                while let Some(message) = ws.next().await {
-                    let message = message?;
-                    let WsMessage::Text(text) = message else {
-                        continue;
-                    };
-                    if let Ok(RelayMessage::Ok {
-                        event_id,
-                        status,
-                        message,
-                    }) = RelayMessage::from_json(text.as_str())
-                    {
-                        if event_id == target_id {
-                            if !status {
-                                debug!("Relay {} rejected event: {}", relay_url, message);
-                            }
-                            accepted = status;
-                            break;
-                        }
+    let results = join_all(relays.iter().map(|relay_url| async move {
+        let request = ClientMessage::event(event.clone());
+        let outcome = ask_relay(
+            relay_url,
+            request,
+            DEFAULT_RELAY_PUBLISH_TIMEOUT,
+            |message| match message {
+                RelayMessage::Ok {
+                    event_id,
+                    status,
+                    message,
+                } if event_id == event.id => {
+                    if !status {
+                        debug!("Relay {} rejected event: {}", relay_url, message);
                     }
+                    Some(status)
                 }
-                let _ = ws.close(None).await;
-                Ok::<bool, anyhow::Error>(accepted)
-            })
-            .await;
-
-            match outcome {
-                Ok(Ok(true)) => Some(relay_url),
                 _ => None,
-            }
-        }
+            },
+        )
+        .await;
+        matches!(outcome, Ok(Some(true))).then(|| relay_url.clone())
     }))
     .await;
 
@@ -982,8 +965,10 @@ pub async fn fetch_pr_detail(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::{SinkExt, StreamExt};
     use std::sync::Arc;
     use tokio::sync::Mutex;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
 
     async fn spawn_nip34_relay() -> (String, Arc<Mutex<Vec<Event>>>, tokio::task::JoinHandle<()>) {
         let store = Arc::new(Mutex::new(Vec::<Event>::new()));

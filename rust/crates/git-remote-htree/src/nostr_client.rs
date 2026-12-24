@@ -52,7 +52,6 @@ pub use root_lookup::trim_root_event_cache;
 
 use crate::runtime::block_on_result;
 use anyhow::{Context, Result};
-use futures::{SinkExt, StreamExt};
 use hashtree_blossom::BlossomClient;
 use hashtree_core::{
     decode_tree_node, decrypt_object, is_internal_directory_link, Cid, LinkKeyBytes, LinkType,
@@ -62,7 +61,6 @@ use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Duration;
-use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 use tracing::{debug, info, warn};
 
 pub use identity::{
@@ -233,89 +231,6 @@ pub struct PullRequestListItem {
     pub branch: Option<String>,
     pub target_branch: Option<String>,
     pub created_at: u64,
-}
-
-struct RawRelayQueryResult {
-    events: Vec<Event>,
-    completed: bool,
-}
-
-async fn fetch_events_via_raw_relay_query(
-    relays: &[String],
-    filter: Filter,
-    timeout: Duration,
-) -> RawRelayQueryResult {
-    let request_json = ClientMessage::req(SubscriptionId::generate(), vec![filter]).as_json();
-    let mut events_by_id = HashMap::<String, Event>::new();
-    let mut completed = false;
-
-    for relay_url in relays {
-        let relay_events = match tokio::time::timeout(timeout, async {
-            let (mut ws, _) = connect_async(relay_url).await?;
-            ws.send(WsMessage::Text(request_json.clone().into()))
-                .await?;
-
-            let mut relay_events = Vec::new();
-            let mut reached_eose = false;
-            while let Some(message) = ws.next().await {
-                let message = message?;
-                let WsMessage::Text(text) = message else {
-                    continue;
-                };
-
-                match RelayMessage::from_json(text.as_str()) {
-                    Ok(RelayMessage::Event { event, .. }) => {
-                        let event = event.into_owned();
-                        if event.verify().is_ok() {
-                            relay_events.push(event);
-                        }
-                    }
-                    Ok(RelayMessage::EndOfStoredEvents(_)) => {
-                        reached_eose = true;
-                        break;
-                    }
-                    Ok(RelayMessage::Closed { message, .. }) => {
-                        debug!("Raw relay PR query closed by {}: {}", relay_url, message);
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        debug!(
-                            "Failed to parse raw relay response from {}: {}",
-                            relay_url, err
-                        );
-                    }
-                }
-            }
-
-            let _ = ws.close(None).await;
-            Ok::<(Vec<Event>, bool), anyhow::Error>((relay_events, reached_eose))
-        })
-        .await
-        {
-            Ok(Ok((events, reached_eose))) => {
-                completed |= reached_eose;
-                events
-            }
-            Ok(Err(err)) => {
-                debug!("Raw relay PR query failed for {}: {}", relay_url, err);
-                continue;
-            }
-            Err(_) => {
-                debug!("Raw relay PR query timed out for {}", relay_url);
-                continue;
-            }
-        };
-
-        for event in relay_events {
-            events_by_id.insert(event.id.to_hex(), event);
-        }
-    }
-
-    RawRelayQueryResult {
-        events: events_by_id.into_values().collect(),
-        completed,
-    }
 }
 
 pub(crate) fn is_safe_git_ref_segment(segment: &str) -> bool {
@@ -843,50 +758,15 @@ impl NostrClient {
     }
 
     pub async fn list_repos_async(&self) -> Result<Vec<String>> {
-        let client = Client::default();
-
-        for relay in &self.relays {
-            if let Err(e) = client.add_relay(relay).await {
-                warn!("Failed to add relay {}: {}", relay, e);
-            }
-        }
-        client.connect().await;
-
-        if !wait_for_any_connected_relay(&client, Duration::from_secs(2)).await {
-            let _ = client.disconnect().await;
-            return Err(anyhow::anyhow!(
-                "Failed to connect to any relay while listing repos"
-            ));
-        }
-
         let author = PublicKey::from_hex(&self.pubkey)
             .map_err(|e| anyhow::anyhow!("Invalid pubkey: {}", e))?;
-        let filter = build_git_repo_list_filter(author);
-
-        let events = match tokio::time::timeout(
-            Duration::from_secs(3),
-            client.fetch_events(filter, Duration::from_secs(3)),
+        let events = nip34::query_relays_concurrent(
+            &self.relays,
+            vec![build_git_repo_list_filter(author)],
+            nip34::DEFAULT_RELAY_QUERY_TIMEOUT,
         )
         .await
-        {
-            Ok(Ok(events)) => events,
-            Ok(Err(e)) => {
-                let _ = client.disconnect().await;
-                return Err(anyhow::anyhow!(
-                    "Failed to fetch git repo events from relays: {}",
-                    e
-                ));
-            }
-            Err(_) => {
-                let _ = client.disconnect().await;
-                return Err(anyhow::anyhow!(
-                    "Timed out fetching git repo events from relays"
-                ));
-            }
-        };
-
-        let _ = client.disconnect().await;
-        let events = events.to_vec();
+        .context("Failed to fetch git repo events from relays")?;
 
         Ok(list_git_repo_announcements(&events)
             .into_iter()
@@ -2748,49 +2628,13 @@ impl NostrClient {
     ) -> Result<Option<String>> {
         let owner = PublicKey::from_hex(owner_pubkey_hex)
             .map_err(|e| anyhow::anyhow!("Invalid repo owner pubkey: {}", e))?;
-        let client = Client::default();
-
-        for relay in &self.relays {
-            if let Err(e) = client.add_relay(relay).await {
-                debug!(
-                    "Failed to add relay {} for repo announcement lookup: {}",
-                    relay, e
-                );
-            }
-        }
-        client.connect().await;
-
-        if !wait_for_any_connected_relay(&client, Duration::from_secs(2)).await {
-            let _ = client.disconnect().await;
-            return Ok(None);
-        }
-
-        let filter = build_repo_announcement_filter(owner, repo_name);
-        let events = match tokio::time::timeout(
-            Duration::from_secs(3),
-            client.fetch_events(filter, Duration::from_secs(3)),
+        let report = nip34::query_relays_with_status(
+            &self.relays,
+            vec![build_repo_announcement_filter(owner, repo_name)],
+            nip34::DEFAULT_RELAY_QUERY_TIMEOUT,
         )
-        .await
-        {
-            Ok(Ok(events)) => events.to_vec(),
-            Ok(Err(err)) => {
-                debug!(
-                    "Failed to fetch NIP-34 repo announcement for {}: {}",
-                    repo_name, err
-                );
-                Vec::new()
-            }
-            Err(_) => {
-                debug!(
-                    "Timed out fetching NIP-34 repo announcement for {}",
-                    repo_name
-                );
-                Vec::new()
-            }
-        };
-
-        let _ = client.disconnect().await;
-        Ok(pick_latest_event(events.iter()).and_then(extract_repo_announcement_euc))
+        .await;
+        Ok(pick_latest_event(report.events.iter()).and_then(extract_repo_announcement_euc))
     }
 
     /// Fetch pull requests targeting this repo, filtered by state.
@@ -2807,23 +2651,6 @@ impl NostrClient {
         repo_name: &str,
         state_filter: PullRequestStateFilter,
     ) -> Result<Vec<PullRequestListItem>> {
-        let client = Client::default();
-
-        for relay in &self.relays {
-            if let Err(e) = client.add_relay(relay).await {
-                warn!("Failed to add relay {}: {}", relay, e);
-            }
-        }
-        client.connect().await;
-
-        // Wait for at least one relay (quick timeout)
-        if !wait_for_any_connected_relay(&client, Duration::from_secs(2)).await {
-            let _ = client.disconnect().await;
-            return Err(anyhow::anyhow!(
-                "Failed to connect to any relay while fetching PRs"
-            ));
-        }
-
         // Query for kind 1618 PRs targeting this repo
         let repo_address = format!("{}:{}:{}", KIND_REPO_ANNOUNCEMENT, self.pubkey, repo_name);
         let pull_request_filter = Filter::new()
@@ -2833,51 +2660,15 @@ impl NostrClient {
                 repo_address.clone(),
             );
 
-        let mut pr_events = match tokio::time::timeout(
-            Duration::from_secs(3),
-            client.fetch_events(pull_request_filter.clone(), Duration::from_secs(3)),
+        let pr_events = nip34::query_relays_concurrent(
+            &self.relays,
+            vec![pull_request_filter],
+            nip34::DEFAULT_RELAY_QUERY_TIMEOUT,
         )
         .await
-        {
-            Ok(Ok(events)) => events.to_vec(),
-            Ok(Err(e)) => {
-                let _ = client.disconnect().await;
-                return Err(anyhow::anyhow!(
-                    "Failed to fetch PR events from relays: {}",
-                    e
-                ));
-            }
-            Err(_) => {
-                let _ = client.disconnect().await;
-                return Err(anyhow::anyhow!("Timed out fetching PR events from relays"));
-            }
-        };
+        .context("Failed to fetch PR events from relays")?;
 
         if pr_events.is_empty() {
-            let fallback = fetch_events_via_raw_relay_query(
-                &self.relays,
-                pull_request_filter,
-                Duration::from_secs(3),
-            )
-            .await;
-            if !fallback.completed {
-                let _ = client.disconnect().await;
-                return Err(anyhow::anyhow!(
-                    "Timed out waiting for a complete PR event query"
-                ));
-            }
-            if !fallback.events.is_empty() {
-                debug!(
-                    "Raw relay fallback recovered {} PR event(s) for {}",
-                    fallback.events.len(),
-                    repo_name
-                );
-                pr_events = fallback.events;
-            }
-        }
-
-        if pr_events.is_empty() {
-            let _ = client.disconnect().await;
             return Ok(Vec::new());
         }
 
@@ -2897,52 +2688,14 @@ impl NostrClient {
                 pr_ids.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
             );
 
-        let mut status_events = match tokio::time::timeout(
-            Duration::from_secs(3),
-            client.fetch_events(status_event_filter.clone(), Duration::from_secs(3)),
+        // Without a finished status query a merged PR would look open.
+        let status_events = nip34::query_relays_concurrent(
+            &self.relays,
+            vec![status_event_filter],
+            nip34::DEFAULT_RELAY_QUERY_TIMEOUT,
         )
         .await
-        {
-            Ok(Ok(events)) => events.to_vec(),
-            Ok(Err(e)) => {
-                let _ = client.disconnect().await;
-                return Err(anyhow::anyhow!(
-                    "Failed to fetch PR status events from relays: {}",
-                    e
-                ));
-            }
-            Err(_) => {
-                let _ = client.disconnect().await;
-                return Err(anyhow::anyhow!(
-                    "Timed out fetching PR status events from relays"
-                ));
-            }
-        };
-
-        if status_events.is_empty() {
-            let fallback = fetch_events_via_raw_relay_query(
-                &self.relays,
-                status_event_filter,
-                Duration::from_secs(3),
-            )
-            .await;
-            if !fallback.completed {
-                let _ = client.disconnect().await;
-                return Err(anyhow::anyhow!(
-                    "Timed out waiting for a complete PR status query"
-                ));
-            }
-            if !fallback.events.is_empty() {
-                debug!(
-                    "Raw relay fallback recovered {} PR status event(s) for {}",
-                    fallback.events.len(),
-                    repo_name
-                );
-                status_events = fallback.events;
-            }
-        }
-
-        let _ = client.disconnect().await;
+        .context("Failed to fetch PR status events from relays")?;
 
         // Build map: pr_event_id -> latest trusted status kind
         let latest_status =

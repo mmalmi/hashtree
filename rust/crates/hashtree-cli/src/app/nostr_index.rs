@@ -16,6 +16,8 @@ use hashtree_nostr::{
     NostrEventStore, NostrEventStoreOptions, RelayFetchMode, StoredNostrEvent, VerifiedEvent,
 };
 use nostr::{EventId, Keys};
+use nostr_pubsub::{EventBus, QueryOptions};
+use nostr_pubsub_relay::RelayEventBus;
 use nostr_sdk::{
     pool::RelayLimits, Client as NostrClient, ClientOptions, Event as NostrSdkEvent,
     Filter as NostrFilter,
@@ -727,12 +729,13 @@ async fn fetch_missing_events_from_relays(
     } else {
         NostrClient::new(Keys::generate())
     };
+    let mut buses = Vec::new();
     for relay in relays {
-        if let Err(error) = client.add_relay(relay).await {
-            eprintln!("Skipping repair relay {relay}: {error}");
+        match RelayEventBus::with_client(client.clone(), [relay], timeout).await {
+            Ok(bus) => buses.push(bus),
+            Err(error) => eprintln!("Skipping repair relay {relay}: {error}"),
         }
     }
-    client.connect().await;
     client
         .wait_for_connection(timeout.min(Duration::from_secs(2)))
         .await;
@@ -744,45 +747,37 @@ async fn fetch_missing_events_from_relays(
                 .with_context(|| format!("parse missing Nostr event id {event_id}"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let requests = parsed_ids
-        .chunks(64)
-        .flat_map(|ids| {
-            relays
-                .iter()
-                .map(move |relay| (relay.clone(), ids.to_vec()))
-        })
-        .collect::<Vec<_>>();
-    let concurrency = relays.len().saturating_mul(2).max(1);
+    let requests = parsed_ids.chunks(64).flat_map(|ids| {
+        let filter = NostrFilter::new().ids(ids.iter().copied());
+        buses.iter().map(move |bus| (bus, filter.clone()))
+    });
     let batches = stream::iter(requests)
-        .map(|(relay, ids)| {
-            let client = client.clone();
-            async move {
-                let filter = NostrFilter::new().ids(ids);
-                match client
-                    .fetch_events_from([relay.as_str()], filter, timeout)
-                    .await
-                {
-                    Ok(events) => events.to_vec(),
-                    Err(error) => {
-                        eprintln!("Skipping failed repair request to {relay}: {error}");
-                        Vec::new()
-                    }
+        .map(|(bus, filter)| async move {
+            match bus.query(vec![filter], QueryOptions::default()).await {
+                Ok(report) => report.events,
+                Err(error) => {
+                    eprintln!(
+                        "Skipping failed repair request to {:?}: {error}",
+                        bus.relays()
+                    );
+                    Vec::new()
                 }
             }
         })
-        .buffer_unordered(concurrency)
+        .buffer_unordered(buses.len().saturating_mul(2).max(1))
         .collect::<Vec<_>>()
         .await;
     client.disconnect().await;
 
     let wanted = event_ids.iter().map(String::as_str).collect::<HashSet<_>>();
     let mut recovered = BTreeMap::<String, StoredNostrEvent>::new();
-    for event in batches.into_iter().flatten() {
+    for found in batches.into_iter().flatten() {
+        let event = found.event.as_event();
         let id = event.id.to_hex();
         if wanted.contains(id.as_str()) {
             recovered
                 .entry(id)
-                .or_insert_with(|| stored_event_from_nostr_sdk_event(&event));
+                .or_insert_with(|| stored_event_from_nostr_sdk_event(event));
         }
     }
     Ok(recovered.into_values().collect())
@@ -4058,6 +4053,25 @@ mod tests {
                 .await
                 .expect("publish test event");
         }
+    }
+
+    #[tokio::test]
+    async fn missing_events_come_from_any_relay_that_works() {
+        let relay = TestRelay::new();
+        let event = event_builder!(Kind::TextNote, "missing")
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        publish_test_events(&relay.url(), std::slice::from_ref(&event)).await;
+        let relays = ["not a relay".into(), "ws://127.0.0.1:1".into(), relay.url()];
+        let wanted = [event.id.to_hex(), "0".repeat(64)];
+        let found =
+            fetch_missing_events_from_relays(&wanted, &relays, Duration::from_secs(1), None)
+                .await
+                .unwrap();
+        assert_eq!(found, [stored_event_from_nostr_sdk_event(&event)]);
+        let limited =
+            fetch_missing_events_from_relays(&wanted, &relays, Duration::from_secs(1), Some(16));
+        assert!(limited.await.unwrap().is_empty(), "the size limit applies");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use super::*;
 
+mod relay_answers;
 mod standalone_lookup;
 
 #[test]

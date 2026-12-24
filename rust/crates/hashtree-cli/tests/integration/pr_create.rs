@@ -828,6 +828,37 @@ fn secondary_signer_has_separate_contact_and_mute_lists() {
 }
 
 #[test]
+fn follow_and_mute_report_only_relays_that_accepted_the_list() {
+    let fixture = setup_pr_create_fixture();
+    let refusing = test_relay::TestRelay::new_rejecting("blocked: test");
+    let run = |relays: &[String], command: &str| {
+        let mut config = hashtree_cli::Config::default();
+        config.nostr.relays = relays.to_vec();
+        config.updater.auto_check = false;
+        let config = toml::to_string(&config).unwrap();
+        fs::write(fixture.config_dir.join("config.toml"), config).unwrap();
+        let out = fixture.run_htree(&[command, &fixture.target_npub]);
+        assert!(out.status.success());
+        [out.stdout, out.stderr].map(|text| String::from_utf8(text).unwrap())
+    };
+    for (command, name) in [("follow", "contact list"), ("mute", "mute list")] {
+        let [stdout, stderr] = run(&[refusing.url()], command);
+        assert!(!stdout.contains("Published"), "{stdout}");
+        assert!(
+            stderr.contains(&format!("Saved {name} on this device, but did not publish")),
+            "{stderr}"
+        );
+    }
+    for (command, name) in [("unfollow", "contact list"), ("unmute", "mute list")] {
+        let [stdout, _] = run(&[refusing.url(), fixture.relay.url()], command);
+        assert!(
+            stdout.contains(&format!("Published {name} to 1 relays")),
+            "{stdout}"
+        );
+    }
+}
+
+#[test]
 fn project_publisher_is_local_to_git_and_only_defaults_project_writes() {
     let fixture = setup_pr_create_fixture();
     let repo = &fixture.repo_dir;

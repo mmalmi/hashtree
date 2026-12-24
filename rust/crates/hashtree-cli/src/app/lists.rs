@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+use git_remote_htree::nostr_client::nip34::publish_event_to_relays;
 use hashtree_cli::config::{ensure_keys_string, parse_npub};
 use hashtree_cli::Config;
 
@@ -228,31 +229,16 @@ pub(crate) fn build_mute_list_event(
         .context("Failed to sign mute list event")
 }
 
-async fn publish_event_to_relays(relays: &[String], event_json: &str) -> usize {
-    use futures::sink::SinkExt;
-    use tokio_tungstenite::connect_async;
-
-    let mut success_count = 0;
-    for relay in relays {
-        if let Ok((mut ws, _)) = connect_async(relay).await {
-            if ws
-                .send(tokio_tungstenite::tungstenite::Message::Text(
-                    event_json.to_string(),
-                ))
-                .await
-                .is_ok()
-            {
-                success_count += 1;
-            }
-            let _ = ws.close(None).await;
-        }
+async fn publish_list(relays: &[String], event: &nostr::Event, name: &str) {
+    match publish_event_to_relays(relays, event).await {
+        Ok(confirmed) => println!("Published {name} to {} relays", confirmed.len()),
+        Err(error) => eprintln!("Saved {name} on this device, but did not publish it: {error}"),
     }
-    success_count
 }
 
 /// Follow or unfollow a user by publishing an updated kind 3 contact list.
 pub(crate) async fn follow_user(data_dir: &Path, npub_str: &str, follow: bool) -> Result<()> {
-    use nostr::{ClientMessage, JsonUtil, Keys, Kind};
+    use nostr::{Keys, Kind};
 
     // Load config for relay list
     let config = Config::load()?;
@@ -285,12 +271,7 @@ pub(crate) async fn follow_user(data_dir: &Path, npub_str: &str, follow: bool) -
     }
 
     let event = build_pubkey_list_event(Kind::ContactList, &contacts, &keys)?;
-
-    let event_json = ClientMessage::event(event).as_json();
-
-    let success_count = publish_event_to_relays(&config.nostr.relays, &event_json).await;
-
-    println!("Published contact list to {} relays", success_count);
+    publish_list(&config.nostr.relays, &event, "contact list").await;
     Ok(())
 }
 
@@ -301,7 +282,7 @@ pub(crate) async fn mute_user(
     reason: Option<&str>,
     mute: bool,
 ) -> Result<()> {
-    use nostr::{ClientMessage, JsonUtil, Keys};
+    use nostr::Keys;
 
     let config = Config::load()?;
 
@@ -332,11 +313,7 @@ pub(crate) async fn mute_user(
     }
 
     let event = build_mute_list_event(&mutes, &keys)?;
-    let event_json = ClientMessage::event(event).as_json();
-
-    let success_count = publish_event_to_relays(&config.nostr.relays, &event_json).await;
-
-    println!("Published mute list to {} relays", success_count);
+    publish_list(&config.nostr.relays, &event, "mute list").await;
     Ok(())
 }
 
