@@ -274,14 +274,7 @@ pub(crate) async fn run_add(data_dir: PathBuf, path: PathBuf, options: AddOption
                     anyhow::bail!("directory add caching requires Unix file identity metadata");
                 }
                 #[cfg(unix)]
-                store.upload_dir_cached_with_progress(
-                    &path,
-                    !no_ignore,
-                    chunk_size,
-                    !unencrypted,
-                    progress.as_ref(),
-                    cache,
-                )?
+                store.upload_dir_cached_with(&path, upload_options, cache)?
             } else if is_dir {
                 store
                     .upload_dir_with(&path, upload_options)

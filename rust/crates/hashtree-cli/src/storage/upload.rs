@@ -682,23 +682,37 @@ impl HashtreeStore {
             encrypted,
             chunk_size,
             respect_gitignore: respect_ignore,
+            progress: Some(progress),
             ..UploadOptions::public()
         };
+        self.upload_dir_cached_with(source, options, cache_path)
+    }
+
+    /// Cache unchanged source-file CIDs outside the public directory using full
+    /// upload options (including optional leaf compression).
+    #[cfg(unix)]
+    pub fn upload_dir_cached_with(
+        &self,
+        source: &Path,
+        options: UploadOptions<'_>,
+        cache_path: &Path,
+    ) -> Result<String> {
         let (buffered, tree) = self.buffered_upload_tree(&options);
         let root = sync_block_on(async {
             let mut cache = super::add_cache::DirectoryCache::open(
                 &tree,
                 source,
                 &self.base_path,
-                respect_ignore,
+                options.respect_gitignore,
+                options.compress,
                 cache_path,
             )
             .await?;
             let result = add_directory_to_tree_inner(
                 &tree,
                 source,
-                respect_ignore,
-                Some(progress),
+                options.respect_gitignore,
+                options.progress,
                 Some(&mut cache),
             )
             .await;

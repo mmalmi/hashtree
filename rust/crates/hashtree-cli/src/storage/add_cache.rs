@@ -31,7 +31,7 @@ mod tests {
         cache: &Path,
     ) -> Result<(Cid, u64)> {
         let progress = super::super::AddProgress::new();
-        let mut cache = DirectoryCache::open(tree, source, store, true, cache).await?;
+        let mut cache = DirectoryCache::open(tree, source, store, true, false, cache).await?;
         let mut entries = Vec::new();
         for name in ["old", "new"] {
             let (cid, size) = cache.file(tree, Path::new(name), Some(&progress)).await?;
@@ -101,6 +101,7 @@ mod tests {
             &source,
             temp.path(),
             true,
+            false,
             &temp.path().join("cache"),
         )
         .await?;
@@ -114,7 +115,7 @@ mod tests {
         symlink(source.join("original/file"), source.join("link"))?;
         assert!(cache.file(&tree, Path::new("link"), None).await.is_err());
         assert!(
-            DirectoryCache::open(&tree, &source, temp.path(), true, &source.join("cache"))
+            DirectoryCache::open(&tree, &source, temp.path(), true, false, &source.join("cache"))
                 .await
                 .is_err()
         );
@@ -124,7 +125,7 @@ mod tests {
             .is_err());
         let forbidden = source.join("new-private-parent/cache");
         assert!(
-            DirectoryCache::open(&tree, &source, temp.path(), true, &forbidden)
+            DirectoryCache::open(&tree, &source, temp.path(), true, false, &forbidden)
                 .await
                 .is_err()
         );
@@ -175,6 +176,48 @@ mod tests {
         assert_eq!(ignored, store.upload_dir_encrypted(&source)?);
         Ok(())
     }
+
+    #[test]
+    fn actual_cached_directory_supports_compress_and_separates_policy() -> Result<()> {
+        use super::super::{AddProgress, HashtreeStore, UploadOptions};
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        fs::create_dir(&source)?;
+        fs::write(source.join("code.wasm"), vec![b'a'; 16384])?;
+        let store = HashtreeStore::new_with_backend(
+            temp.path().join("data"),
+            hashtree_config::StorageBackend::Fs,
+            0,
+        )?;
+        let path = temp.path().join("cache/files.json");
+        let run = |compress: bool| {
+            let progress = AddProgress::new();
+            let options = UploadOptions::encrypted()
+                .with_respect_gitignore(true)
+                .with_compress(compress)
+                .with_progress(&progress);
+            let root = store.upload_dir_cached_with(&source, options, &path)?;
+            Ok::<_, anyhow::Error>((root, progress.snapshot().bytes_processed))
+        };
+        let (compressed, bytes) = run(true)?;
+        assert_eq!(bytes, 16384);
+        assert_eq!(
+            compressed,
+            store.upload_dir_with(
+                &source,
+                UploadOptions::encrypted()
+                    .with_respect_gitignore(true)
+                    .with_compress(true)
+            )?
+        );
+        assert_eq!(run(true)?, (compressed.clone(), 0));
+        // Switching compression policy on the same cache path must not reuse stale CIDs.
+        let (plain, bytes) = run(false)?;
+        assert_eq!(bytes, 16384);
+        assert_ne!(plain, compressed);
+        assert_eq!(plain, store.upload_dir_encrypted(&source)?);
+        Ok(())
+    }
 }
 impl Stamp {
     fn of(metadata: &fs::Metadata) -> Result<Self> {
@@ -222,6 +265,7 @@ impl DirectoryCache {
         source: &Path,
         store: &Path,
         respect_ignore: bool,
+        compress: bool,
         path: &Path,
     ) -> Result<Self> {
         let source = source.canonicalize()?;
@@ -259,15 +303,28 @@ impl DirectoryCache {
                 "add cache must be a regular file"
             );
         }
-        let policy = serde_json::to_string(&(
-            1,
-            &source,
-            store.canonicalize()?,
-            tree.is_encrypted(),
-            tree.chunk_size(),
-            tree.max_links(),
-            respect_ignore,
-        ))?;
+        let policy = if compress {
+            serde_json::to_string(&(
+                2,
+                &source,
+                store.canonicalize()?,
+                tree.is_encrypted(),
+                true,
+                tree.chunk_size(),
+                tree.max_links(),
+                respect_ignore,
+            ))?
+        } else {
+            serde_json::to_string(&(
+                1,
+                &source,
+                store.canonicalize()?,
+                tree.is_encrypted(),
+                tree.chunk_size(),
+                tree.max_links(),
+                respect_ignore,
+            ))?
+        };
         let mut previous: State = fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<CacheFile>(&bytes).ok())
