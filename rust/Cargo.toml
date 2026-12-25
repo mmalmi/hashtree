@@ -37,8 +37,8 @@ futures = "0.3"
 uuid = { version = "1.0", features = ["v4"] }
 
 # Internal (path for local dev, version for publishing)
-hashtree-core = { version = "0.3.9", path = "crates/hashtree-core" }
-hashtree-index = { version = "0.3.11", path = "crates/hashtree-index" }
+hashtree-core = { version = "0.3.10", path = "crates/hashtree-core" }
+hashtree-index = { version = "0.3.12", path = "crates/hashtree-index" }
 hashtree-collection = { version = "0.3.11", path = "crates/hashtree-collection" }
 hashtree-lmdb = { version = "=0.3.13", path = "crates/hashtree-lmdb" }
 hashtree-s3 = { version = "0.3.7", path = "crates/hashtree-s3" }

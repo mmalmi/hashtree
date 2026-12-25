@@ -21,7 +21,10 @@ pub mod types;
 pub mod visibility;
 
 pub use directory::is_internal_directory_link;
-pub use encryption::{decrypt_object, encrypt_object, EncryptionMode, ObjectKey};
+pub use encryption::{
+    decrypt_object, decrypt_object_with_expected_size, encrypt_leaf_object, encrypt_object,
+    EncryptionMode, ObjectKey, MAX_COMPRESSED_CHUNK_OUTPUT,
+};
 
 // Re-exports for convenience
 pub use blob_route::{

@@ -1,10 +1,12 @@
-import { decryptObject, tryDecodeTreeNode } from '@hashtree/core';
+import { decryptObject, encryptionMode, isCompressedMode, tryDecodeTreeNode } from '@hashtree/core';
 /** A raw leaf carries its own plaintext bytes. A file node carries its children's sizes. */
 export async function getEncryptedFileSize(tree, hash, key) {
     const stored = await tree.getBlob(hash);
     if (!stored)
         return null;
     const plaintext = await decryptObject(stored, key);
+    if (isCompressedMode(encryptionMode(key)))
+        return plaintext.byteLength;
     const node = tryDecodeTreeNode(plaintext);
     if (!node)
         return plaintext.byteLength;

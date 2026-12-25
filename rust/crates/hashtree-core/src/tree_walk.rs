@@ -1,8 +1,8 @@
 //! Interpret links in stored trees while distinguishing file content from structural nodes.
 
 use crate::{
-    decode_tree_node_by_cid, decrypt_object, encrypted_size, encrypted_size_chk, Cid,
-    EncryptionMode, HashTreeError, Link, LinkType, TreeNode,
+    decode_tree_node_by_cid, decrypt_object_with_expected_size, encrypted_size, encrypted_size_chk,
+    Cid, EncryptionMode, HashTreeError, Link, LinkType, TreeNode,
 };
 use std::borrow::Cow;
 
@@ -57,10 +57,14 @@ impl WalkContext {
         let Self::FileChunk(size) = self else {
             return false;
         };
+        if cid.key.is_some_and(|key| key.mode().is_compressed()) {
+            return true;
+        }
         let overhead = match cid.key.map(|key| key.mode()) {
             None => 0,
             Some(EncryptionMode::LegacyChk | EncryptionMode::ChkV1) => encrypted_size_chk(0) as u64,
             Some(EncryptionMode::RndV1) => encrypted_size(0) as u64,
+            Some(EncryptionMode::ChkDeflateV1 | EncryptionMode::RndDeflateV1) => unreachable!(),
         };
         size.checked_add(overhead) == Some(stored_len)
     }
@@ -69,6 +73,11 @@ impl WalkContext {
         let size = match self {
             Self::Node => return decode_tree_node_by_cid(cid, data.into_owned()),
             Self::Directory => {
+                if cid.key.is_some_and(|key| key.mode().is_compressed()) {
+                    return Err(HashTreeError::Decryption(
+                        "compressed encryption suites are not allowed on directory nodes".into(),
+                    ));
+                }
                 let node = decode_tree_node_by_cid(cid, data.into_owned())?.ok_or_else(|| {
                     HashTreeError::Store(format!(
                         "expected a directory node at {}",
@@ -84,8 +93,9 @@ impl WalkContext {
             }
             Self::DirectoryBlob(size) | Self::FileChunk(size) => size,
         };
+        let is_compressed = cid.key.is_some_and(|key| key.mode().is_compressed());
         let plaintext = match cid.key {
-            Some(key) => match decrypt_object(&data, &key) {
+            Some(key) => match decrypt_object_with_expected_size(&data, &key, Some(size)) {
                 Ok(bytes) => Cow::Owned(bytes),
                 // Historical plaintext trees may carry a legacy decryption key.
                 Err(_) if key.mode() == EncryptionMode::LegacyChk && crate::is_tree_node(&data) => {
@@ -95,6 +105,9 @@ impl WalkContext {
             },
             None => data,
         };
+        if is_compressed {
+            return Ok(None);
+        }
         if plaintext.len() as u64 == size {
             if matches!(self, Self::FileChunk(_)) {
                 return Ok(None);

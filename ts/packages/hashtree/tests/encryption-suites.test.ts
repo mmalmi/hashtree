@@ -65,11 +65,69 @@ it('matches the randomized vector and rejects tampering and unsupported suites',
   expect(toHex(a.ciphertext)).not.toBe(toHex(b.ciphertext));
   const plaintextTree = encodeTreeNode({ type: LinkType.Dir, links: [] });
   await expect(decryptRootNodeOrBlob(plaintextTree, key)).rejects.toThrow();
-  for (const invalid of [new Uint8Array(31), new Uint8Array(33).fill(3)]) {
+  for (const invalid of [new Uint8Array(31), new Uint8Array(33).fill(5)]) {
     await expect(decryptRootNodeOrBlob(plaintextTree, invalid)).rejects.toThrow();
     expect(() => nhashEncode({ hash: new Uint8Array(32), key: invalid })).toThrow();
     expect(() => decodeTreeNode(encode({ l: [{ h: new Uint8Array(32), k: invalid, s: 0, t: 0 }], t: 2 }))).toThrow();
   }
+});
+
+it('matches compressed leaf spec vectors, enforces bounds, and rejects compressed tree links', async () => {
+  const expected = new TextEncoder().encode('hello hello hello hello hello hello hello hello');
+  const chkKey = fromHex('033b5a6262aa129244644e8ce77744dd42d99838642cb52d5e2c3efe0761db9ab7');
+  const chkCt = fromHex('979b95402c9eb35316c7a5173276f6d55b2f4b37d8ba7b9857b583');
+  expect(encryptionMode(chkKey)).toBe('chk-deflate-v1');
+  expect(await decryptObject(chkCt, chkKey, { expectedSize: expected.length })).toEqual(expected);
+  expect(await decryptObject(chkCt, chkKey)).toEqual(expected);
+
+  const rndKey = new Uint8Array(33).fill(4);
+  const rndCt = fromHex('000102030405060708090a0bf0ccdeb85d379ab8c1a33824d3ba52af95a8aeec6a0ef8a5d1727a');
+  expect(encryptionMode(rndKey)).toBe('rnd-deflate-v1');
+  expect(await decryptObject(rndCt, rndKey, { expectedSize: expected.length })).toEqual(expected);
+
+  await expect(decryptObject(chkCt, chkKey, { expectedSize: expected.length - 1 })).rejects.toThrow();
+  await expect(decryptObject(chkCt, chkKey, { expectedSize: expected.length + 1 })).rejects.toThrow();
+  await expect(decryptObject(chkCt, chkKey, { maxSize: expected.length - 1 })).rejects.toThrow();
+
+  // Compressed key on a non-Blob link must be rejected by codec
+  expect(() => encodeTreeNode({
+    type: LinkType.Dir,
+    links: [{ hash: new Uint8Array(32), name: 'sub', size: 0, key: chkKey, type: LinkType.Dir }],
+  })).toThrow();
+
+  // Leaf compression writer keeps manifests uncompressed and supports ranges/streams/patch
+  const store = new MemoryStore();
+  const writer = new HashTree({ store, chunkSize: 4096, compress: true });
+  const reader = new HashTree({ store });
+  const bundle = new TextEncoder().encode("export const x = 'compressible bundle payload';\n".repeat(300));
+  const { cid: fileCid, size } = await writer.putFile(bundle);
+  expect(size).toBe(bundle.length);
+  expect(encryptionMode(fileCid.key!)).toBe('chk-v1');
+  const fileNode = (await reader.getTreeNode(fileCid))!;
+  expect(fileNode.links.length).toBeGreaterThan(1);
+  for (const link of fileNode.links) {
+    expect(encryptionMode(link.key!)).toBe('chk-deflate-v1');
+  }
+  expect(await reader.readFile(fileCid)).toEqual(bundle);
+  expect(await reader.readFileRange(fileCid, 123, 5000)).toEqual(bundle.slice(123, 5000));
+  const streamed: number[] = [];
+  for await (const chunk of reader.readFileStream(fileCid)) streamed.push(...chunk);
+  expect(Uint8Array.from(streamed)).toEqual(bundle);
+
+  // Tiny payload falls back to chk-v1
+  const tiny = new TextEncoder().encode('tiny payload');
+  const tinyFile = await writer.putFile(tiny);
+  expect(encryptionMode(tinyFile.cid.key!)).toBe('chk-v1');
+
+  // Single-chunk compressible payload emits chk-deflate-v1 leaf and is never decoded as a tree node
+  const single = new TextEncoder().encode('single chunk compressible\n'.repeat(120));
+  const singleFile = await writer.putFile(single);
+  expect(encryptionMode(singleFile.cid.key!)).toBe('chk-deflate-v1');
+  expect(await reader.getTreeNode(singleFile.cid)).toBeNull();
+  expect(await reader.readFile(singleFile.cid)).toEqual(single);
+
+  // 32-byte link secret rejected for compressed key
+  expect(() => encryptKeyForLink(singleFile.cid.key!, generateLinkKey(32))).toThrow();
 });
 
 it('wraps both key formats without truncating suite bytes', async () => {

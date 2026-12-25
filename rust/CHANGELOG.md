@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+## 0.5.37 - 2026-12-25
+
+- **Optional compressed leaf encryption suites (`hashtree-core 0.3.10`, `hashtree-index 0.3.12`, `hashtree-cli 0.5.37`, `@hashtree/core 0.4.9`, `@hashtree/worker 0.4.48`):** Add suite `03` (`chk-deflate-v1`) and suite `04` (`rnd-deflate-v1`) leaf chunk raw DEFLATE compression before AES-256-GCM encryption with fixed 8 MiB hard output cap, exact parent link `s` length verification, strict trailing-byte rejection, manifest-node rejection, and opt-in `htree add --compress` (pinned pure-Rust `flate2`/`miniz_oxide` level 6, 2 KiB minimum, 32 KiB fast-skip probe, and >= 1/8 savings gate).
 - Git lookups and pushes recover from a damaged local lookup cache once a relay has answered, instead of failing until the cache is removed by hand. They still stop when relays or the author's own index cannot be read, and a relay that cannot be reached no longer counts as having answered.
 - Trimming that cache, including with `htree storage evict`, keeps the events its current index still uses.
 

@@ -51,6 +51,10 @@ pub enum CryptoError {
     UnsupportedSuite(u8),
     #[error("Key derivation failed")]
     KeyDerivationFailed,
+    #[error("Compression failed: {0}")]
+    CompressionFailed(String),
+    #[error("Decompression failed: {0}")]
+    DecompressionFailed(String),
 }
 
 /// Derive encryption key from content hash using HKDF

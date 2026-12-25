@@ -205,4 +205,17 @@ export type {
 
 export { generateRequestId } from './worker/protocol.js';
 
-export { encryptionMode, objectKeyFromHex, encryptObject, decryptObject, type EncryptionMode } from './encryption.js';
+export {
+  MAX_COMPRESSED_CHUNK_OUTPUT,
+  encryptionMode,
+  isCompressedMode,
+  isRandomizedMode,
+  uncompressedMode,
+  compressedMode,
+  objectKeyFromHex,
+  encryptObject,
+  encryptLeafObject,
+  decryptObject,
+  type EncryptionMode,
+  type DecryptOptions,
+} from './encryption.js';

@@ -79,6 +79,8 @@ pub struct UploadOptions<'a> {
     pub progress: Option<&'a AddProgress>,
     /// Write 32-byte CHK keys for readers older than suite-prefixed keys.
     pub legacy_keys: bool,
+    /// Compress compressible encrypted leaf chunks with raw DEFLATE (suite 03).
+    pub compress: bool,
 }
 
 impl<'a> UploadOptions<'a> {
@@ -121,6 +123,11 @@ impl<'a> UploadOptions<'a> {
 
     pub fn with_legacy_keys(mut self, legacy_keys: bool) -> Self {
         self.legacy_keys = legacy_keys;
+        self
+    }
+
+    pub fn with_compress(mut self, compress: bool) -> Self {
+        self.compress = compress;
         self
     }
 }
@@ -406,7 +413,9 @@ impl HashtreeStore {
         if let Some(chunk_size) = options.chunk_size {
             config = config.with_chunk_size(chunk_size);
         }
-        HashTree::new(config).with_encryption_mode(key_mode(options.legacy_keys))
+        HashTree::new(config)
+            .with_encryption_mode(key_mode(options.legacy_keys))
+            .with_compression(options.compress)
     }
 
     fn upload_tree(&self, options: &UploadOptions<'_>) -> HashTree<StorageRouter> {

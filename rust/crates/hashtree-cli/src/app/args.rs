@@ -207,6 +207,10 @@ pub(crate) enum Commands {
         /// keys can open
         #[arg(long, conflicts_with_all = ["unencrypted", "cache"])]
         legacy_keys: bool,
+        /// Compress compressible encrypted leaf chunks with raw DEFLATE before
+        /// CHK encryption (suite 03; requires updated readers)
+        #[arg(long, conflicts_with_all = ["unencrypted", "legacy_keys", "cache"])]
+        compress: bool,
         /// Include files ignored by .gitignore and common OS junk filters
         #[arg(long)]
         no_ignore: bool,

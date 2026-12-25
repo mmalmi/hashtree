@@ -61,6 +61,9 @@ impl<S: Store> TreeReader<S> {
     }
 
     fn decode_linked_file_node(link: &Link, data: &[u8]) -> Result<Option<TreeNode>, ReaderError> {
+        if link.key.is_some_and(|key| key.mode().is_compressed()) {
+            return Ok(None);
+        }
         match link.link_type {
             LinkType::File => match decode_tree_node(data) {
                 Ok(node) => Ok(Some(node)),
@@ -174,8 +177,8 @@ impl<S: Store> TreeReader<S> {
         let decrypted = decrypt_object(&encrypted_data, key)
             .map_err(|e| ReaderError::Decryption(e.to_string()))?;
 
-        // Check if it's a tree node
-        if is_tree_node(&decrypted) {
+        // Check if it's a tree node (compressed suites are leaf data only)
+        if !key.mode().is_compressed() && is_tree_node(&decrypted) {
             let node = decode_tree_node(&decrypted)?;
             let assembled = self.assemble_chunks(&node).await?;
             return Ok(Some(assembled));

@@ -1,4 +1,4 @@
-import { type EncryptionMode } from './encryption.js';
+import { encryptionMode, isCompressedMode, type EncryptionMode } from './encryption.js';
 /**
  * HashTree - Unified merkle tree operations
  *
@@ -46,6 +46,8 @@ export interface HashTreeConfig {
   maxLinks?: number;
   /** Encryption suite for new objects. Defaults to versioned CHK. */
   encryptionMode?: EncryptionMode;
+  /** Enable opt-in raw DEFLATE compression on encrypted leaf data chunks. Tree nodes are never compressed. */
+  compress?: boolean;
 }
 
 export interface TreeEntry {
@@ -82,10 +84,12 @@ export class HashTree {
   private chunkSize: number;
   private maxLinks: number;
   private encryptionMode: EncryptionMode;
+  private compress: boolean;
 
   constructor(config: HashTreeConfig) {
     this.store = config.store;
     this.encryptionMode = config.encryptionMode ?? 'chk-v1';
+    this.compress = config.compress ?? isCompressedMode(this.encryptionMode);
     this.chunkSize = config.chunkSize ?? DEFAULT_CHUNK_SIZE;
     this.maxLinks = config.maxLinks ?? DEFAULT_MAX_LINKS;
     if (!Number.isInteger(this.maxLinks) || this.maxLinks < 1) {
@@ -94,7 +98,13 @@ export class HashTree {
   }
 
   private get config(): create.CreateConfig {
-    return { store: this.store, chunkSize: this.chunkSize, maxLinks: this.maxLinks, encryptionMode: this.encryptionMode };
+    return {
+      store: this.store,
+      chunkSize: this.chunkSize,
+      maxLinks: this.maxLinks,
+      encryptionMode: this.encryptionMode,
+      compress: this.compress,
+    };
   }
 
   // Create (encrypted by default)
@@ -395,6 +405,7 @@ export class HashTree {
 
       yield { hash, data };
 
+      if (key && isCompressedMode(encryptionMode(key))) return;
       const node = tryDecodeTreeNode(key ? await decryptRootNodeOrBlob(data, key) : data);
       if (node) {
         for (const link of node.links) {
@@ -765,12 +776,13 @@ export class HashTree {
    * @param options.unencrypted - if true, create without encryption
    * @param options.chunker - custom chunker for variable chunk sizes (e.g., videoChunker for faster start)
    */
-  createStream(options?: { unencrypted?: boolean; chunker?: streaming.Chunker }): StreamWriter {
+  createStream(options?: { unencrypted?: boolean; chunker?: streaming.Chunker; compress?: boolean }): StreamWriter {
     return new StreamWriter({
       store: this.store,
       chunkSize: this.chunkSize,
       chunker: options?.chunker,
       encryptionMode: this.encryptionMode,
+      compress: options?.compress ?? this.compress,
       unencrypted: options?.unencrypted ?? false,
     });
   }

@@ -266,6 +266,15 @@ struct WireTreeShape {
 
 /// Encode a tree node to MessagePack
 pub fn encode_tree_node(node: &TreeNode) -> Result<Vec<u8>, CodecError> {
+    for link in &node.links {
+        if link.link_type != LinkType::Blob
+            && link.key.is_some_and(|key| key.mode().is_compressed())
+        {
+            return Err(CodecError::InvalidEncryptionKey(
+                "compressed encryption suites are only allowed on leaf blob links".into(),
+            ));
+        }
+    }
     let needs_sort = node.node_type == LinkType::Dir
         && node.links.len() > 1
         && !node
@@ -341,6 +350,11 @@ pub fn decode_tree_node(data: &[u8]) -> Result<TreeNode, CodecError> {
         };
 
         let link_type = LinkType::from_u8(wl.t).ok_or(CodecError::InvalidLinkType(wl.t))?;
+        if link_type != LinkType::Blob && key.is_some_and(|k| k.mode().is_compressed()) {
+            return Err(CodecError::InvalidEncryptionKey(
+                "compressed encryption suites are only allowed on leaf blob links".into(),
+            ));
+        }
 
         links.push(Link {
             hash,

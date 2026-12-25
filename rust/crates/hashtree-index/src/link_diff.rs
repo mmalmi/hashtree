@@ -158,6 +158,9 @@ impl<S: Store> LinkTreeVerifier<S> {
         }
         let plain = match &cid.key {
             Some(key) => {
+                if key.mode().is_compressed() {
+                    return Err(invalid("comparison node cannot use compressed suite"));
+                }
                 let plain = decrypt_object(&bytes, key)
                     .map_err(|_| invalid("comparison decryption failed"))?;
                 if matches!(

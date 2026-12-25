@@ -2,7 +2,7 @@ import { Store, Hash, TreeNode, Link, LinkType, toHex } from './types.js';
 import { sha256 } from './hash.js';
 import { encodeAndHash } from './codec.js';
 import { type EncryptionKey } from './crypto.js';
-import { encryptObject, type EncryptionMode } from './encryption.js';
+import { encryptLeafObject, encryptObject, uncompressedMode, type EncryptionMode } from './encryption.js';
 import { compareNames } from './compare.js';
 import * as read from './tree/read.js';
 export { decryptRootNodeOrBlob } from './tree/readSupport.js';
@@ -13,6 +13,7 @@ export interface EncryptedTreeConfig {
   store: Store;
   chunkSize: number;
   encryptionMode?: EncryptionMode;
+  compress?: boolean;
   maxLinks?: number;
 }
 
@@ -49,9 +50,9 @@ export async function putFileEncrypted(
   const { store, chunkSize } = config;
   const size = data.length;
 
-  // Single chunk - use CHK directly
+  // Single chunk - use leaf encryption (optional raw DEFLATE compression)
   if (data.length <= chunkSize) {
-    const { ciphertext, key } = await encryptObject(data, config.encryptionMode);
+    const { ciphertext, key } = await encryptLeafObject(data, config.encryptionMode, config.compress);
     const hash = await sha256(ciphertext);
     await store.put(hash, ciphertext);
     return { hash, size, key };
@@ -65,7 +66,7 @@ export async function putFileEncrypted(
     const end = Math.min(offset + chunkSize, data.length);
     // Use subarray to avoid copying, encrypt will handle the data
     const chunk = data.subarray(offset, end);
-    const { ciphertext, key: chunkKey } = await encryptObject(chunk, config.encryptionMode);
+    const { ciphertext, key: chunkKey } = await encryptLeafObject(chunk, config.encryptionMode, config.compress);
     const hash = await sha256(ciphertext);
     await store.put(hash, ciphertext);
     links.push({
@@ -108,8 +109,11 @@ async function buildEncryptedTree(
     links,
   };
   const { data } = await encodeAndHash(node);
-  // Encrypt the tree node
-  const { ciphertext, key: nodeKey } = await encryptObject(data, config.encryptionMode);
+  // Tree nodes are never compressed.
+  const { ciphertext, key: nodeKey } = await encryptObject(
+    data,
+    uncompressedMode(config.encryptionMode ?? 'chk-v1')
+  );
   const hash = await sha256(ciphertext);
   await store.put(hash, ciphertext);
   return { hash, key: nodeKey };
@@ -197,7 +201,10 @@ async function putEncryptedTreeNode(
   };
   const { data } = await encodeAndHash(node);
 
-  const { ciphertext, key } = await encryptObject(data, config.encryptionMode);
+  const { ciphertext, key } = await encryptObject(
+    data,
+    uncompressedMode(config.encryptionMode ?? 'chk-v1')
+  );
   const hash = await sha256(ciphertext);
   await config.store.put(hash, ciphertext);
   return { hash, size: totalSize, key };

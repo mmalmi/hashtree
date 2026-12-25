@@ -40,7 +40,9 @@ impl<S: Store> HashTree<S> {
                             Err(e) => return Some((Err(e), ReadStreamState::Done)),
                         };
 
-                        if !is_tree_node(&decrypted) {
+                        if cid.key.is_some_and(|key| key.mode().is_compressed())
+                            || !is_tree_node(&decrypted)
+                        {
                             return Some((Ok(decrypted), ReadStreamState::Done));
                         }
 

@@ -170,6 +170,33 @@ fn legacy_keys_writes_only_32_byte_keys_and_the_same_contents() -> anyhow::Resul
         };
         assert_eq!(read(&legacy)?, read(&default)?, "{relative}");
     }
+
+    let compressed = Cid::parse(&store.upload_dir_with(&source, options().with_compress(true))?)?;
+    assert_eq!(
+        compressed.key.unwrap().mode(),
+        hashtree_core::EncryptionMode::ChkV1,
+        "root directory manifest must stay uncompressed ChkV1"
+    );
+    let archive = futures::executor::block_on(tree.resolve(&compressed, "assets/archive.bin"))?
+        .expect("archive exists");
+    let archive_node = hashtree_core::decode_tree_node_by_cid(
+        &archive,
+        futures::executor::block_on(tree.get_blob(&archive.hash))?.unwrap(),
+    )?
+    .expect("chunked archive manifest");
+    assert!(archive_node
+        .links
+        .iter()
+        .any(|l| l.key.unwrap().mode() == hashtree_core::EncryptionMode::ChkDeflateV1));
+    for relative in ["install.sh", "assets/archive.bin"] {
+        let read = |root: &Cid| {
+            futures::executor::block_on(async {
+                let file = tree.resolve(root, relative).await?.expect("file exists");
+                tree.get(&file, None).await
+            })
+        };
+        assert_eq!(read(&compressed)?, read(&default)?, "{relative}");
+    }
     Ok(())
 }
 

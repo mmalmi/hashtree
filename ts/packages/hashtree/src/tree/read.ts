@@ -4,7 +4,7 @@
 
 import { Store, Hash, TreeNode, LinkType, toHex, CID, cid } from '../types.js';
 import { decodeTreeNode, tryDecodeTreeNode, getNodeType } from '../codec.js';
-import { decryptObject } from '../encryption.js';
+import { decryptObject, encryptionMode, isCompressedMode } from '../encryption.js';
 import { loadBlock } from './loadBlock.js';
 import { LinkReadAhead, ReadLimiter, planAllLinks, planRangeLinks } from './readAhead.js';
 import {
@@ -40,6 +40,7 @@ export async function getBlob(store: Store, hash: Hash): Promise<Uint8Array | nu
  * Get and decode a tree node
  */
 export async function getTreeNode(store: Store, hash: Hash, key?: Uint8Array): Promise<TreeNode | null> {
+  if (key && isCompressedMode(encryptionMode(key))) return null;
   const stored = await store.get(hash);
   if (!stored) return null;
   const data = await decryptRootNodeOrBlob(stored, key);
@@ -83,7 +84,7 @@ export async function readFile(
   if (!stored) return null;
   const data = await decryptRootNodeOrBlob(stored, key);
 
-  const node = tryDecodeTreeNode(data);
+  const node = key && isCompressedMode(encryptionMode(key)) ? null : tryDecodeTreeNode(data);
   if (!node) {
     ensureWithinLimit(maxBytes, data.length);
     return data;
@@ -114,7 +115,13 @@ async function assembleChunks(
       if (!stored) {
         throw new Error(`Missing chunk: ${toHex(link.hash)}`);
       }
-      const childData = link.key ? await decryptObject(stored, link.key) : stored;
+      const childData = link.key
+        ? await decryptObject(
+          stored,
+          link.key,
+          link.type === LinkType.Blob ? { expectedSize: link.size } : undefined
+        )
+        : stored;
 
       if (link.type !== LinkType.Blob) {
         // Intermediate tree node - decode and recurse
@@ -169,7 +176,7 @@ export async function* readFileStream(
   if (!stored) return;
   const data = await decryptRootNodeOrBlob(stored, key);
 
-  const node = tryDecodeTreeNode(data);
+  const node = key && isCompressedMode(encryptionMode(key)) ? null : tryDecodeTreeNode(data);
   if (!node) {
     if (offset >= data.length) return;
     yield offset > 0 ? data.slice(offset) : data;
@@ -241,7 +248,13 @@ async function* streamChunksWithOffset(
     if (!stored) {
       throw new Error(`Missing chunk: ${toHex(link.hash)}`);
     }
-    const childData = link.key ? await decryptObject(stored, link.key) : stored;
+    const childData = link.key
+      ? await decryptObject(
+        stored,
+        link.key,
+        link.type === LinkType.Blob ? { expectedSize: link.size } : undefined
+      )
+      : stored;
 
     // Start prefetching next chunk
     if (nextPrefetchIdx < linksToProcess.length) {
@@ -298,7 +311,7 @@ export async function readFileRange(
   if (!stored) return null;
   const data = await decryptRootNodeOrBlob(stored, key);
 
-  const node = tryDecodeTreeNode(data);
+  const node = key && isCompressedMode(encryptionMode(key)) ? null : tryDecodeTreeNode(data);
   if (!node) {
     // Single blob
     if (start >= data.length) return new Uint8Array(0);
@@ -339,7 +352,13 @@ async function readRangeFromNode(
       if (!stored) {
         throw new Error(`Missing chunk: ${toHex(link.hash)}`);
       }
-      const childData = link.key ? await decryptObject(stored, link.key) : stored;
+      const childData = link.key
+        ? await decryptObject(
+          stored,
+          link.key,
+          link.type === LinkType.Blob ? { expectedSize: link.size } : undefined
+        )
+        : stored;
 
       if (link.type !== LinkType.Blob) {
         // Intermediate tree node - decode and recurse

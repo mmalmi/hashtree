@@ -3832,7 +3832,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-cli"
-version = "0.5.36"
+version = "0.5.37"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3966,12 +3966,13 @@ dependencies = [
 
 [[package]]
 name = "hashtree-core"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "aes-gcm 0.11.1",
  "async-trait",
  "bech32",
  "criterion",
+ "flate2",
  "futures",
  "hex",
  "hkdf 0.13.0",
@@ -4127,7 +4128,7 @@ dependencies = [
 
 [[package]]
 name = "hashtree-index"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "async-trait",
  "futures",

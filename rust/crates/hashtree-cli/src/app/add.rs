@@ -50,6 +50,7 @@ pub(crate) struct AddOptions {
     pub(crate) local: bool,
     pub(crate) cache: Option<PathBuf>,
     pub(crate) legacy_keys: bool,
+    pub(crate) compress: bool,
 }
 
 pub(crate) fn render_add_output(
@@ -165,6 +166,7 @@ pub(crate) fn run_add_only_hash(path: PathBuf, options: AddOptions) -> Result<()
         chunk_size,
         cache,
         legacy_keys,
+        compress,
         ..
     } = options;
     let is_dir = path.is_dir();
@@ -180,8 +182,9 @@ pub(crate) fn run_add_only_hash(path: PathBuf, options: AddOptions) -> Result<()
     if let Some(chunk_size) = chunk_size {
         config = config.with_chunk_size(chunk_size);
     }
-    let tree =
-        HashTree::new(config).with_encryption_mode(hashtree_cli::storage::key_mode(legacy_keys));
+    let tree = HashTree::new(config)
+        .with_encryption_mode(hashtree_cli::storage::key_mode(legacy_keys))
+        .with_compression(compress);
     let progress = Arc::new(AddProgress::new());
 
     if is_dir {
@@ -239,6 +242,7 @@ pub(crate) async fn run_add(data_dir: PathBuf, path: PathBuf, options: AddOption
         local,
         cache,
         legacy_keys,
+        compress,
     } = options;
     let is_dir = path.is_dir();
     anyhow::ensure!(cache.is_none() || is_dir, "add cache requires a directory");
@@ -261,6 +265,7 @@ pub(crate) async fn run_add(data_dir: PathBuf, path: PathBuf, options: AddOption
             .with_chunk_size(chunk_size)
             .with_respect_gitignore(!no_ignore)
             .with_legacy_keys(legacy_keys)
+            .with_compress(compress)
             .with_progress(progress.as_ref());
             let cid_str = if let Some(cache) = cache.as_deref() {
                 #[cfg(not(unix))]

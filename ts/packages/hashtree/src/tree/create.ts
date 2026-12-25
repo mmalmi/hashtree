@@ -15,6 +15,7 @@ export interface CreateConfig {
   chunkSize: number;
   maxLinks?: number;
   encryptionMode?: EncryptionMode;
+  compress?: boolean;
 }
 
 export interface DirEntry {

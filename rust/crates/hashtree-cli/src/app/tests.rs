@@ -2626,6 +2626,21 @@ fn test_cli_legacy_keys_applies_to_encrypted_add_and_release_publish() {
         assert!(Cli::try_parse_from(args).is_err());
     }
 
+    let cli = Cli::parse_from(["htree", "add", "site", "--compress"]);
+    match cli.command {
+        Commands::Add { compress, .. } => assert!(compress),
+        _ => panic!("expected add command"),
+    }
+    for conflicting in [
+        vec!["--unencrypted"],
+        vec!["--legacy-keys"],
+        vec!["--cache", "cache-dir"],
+    ] {
+        let mut args = vec!["htree", "add", "site", "--compress"];
+        args.extend(conflicting);
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+
     let cli = Cli::parse_from([
         "htree",
         "release",

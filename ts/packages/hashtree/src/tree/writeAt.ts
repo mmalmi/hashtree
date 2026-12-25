@@ -9,12 +9,22 @@ import { Store, Hash, TreeNode, Link, LinkType, toHex } from '../types.js';
 import { sha256 } from '../hash.js';
 import { encodeAndHash, decodeTreeNode, tryDecodeTreeNode } from '../codec.js';
 import { type EncryptionKey } from '../crypto.js';
-import { encryptObject, decryptObject, encryptionMode, type EncryptionMode } from '../encryption.js';
+import {
+  encryptLeafObject,
+  encryptObject,
+  decryptObject,
+  encryptionMode,
+  isCompressedMode,
+  isRandomizedMode,
+  uncompressedMode,
+  type EncryptionMode,
+} from '../encryption.js';
 
 export interface WriteAtConfig {
   store: Store;
   chunkSize: number;
   encryptionMode?: EncryptionMode;
+  compress?: boolean;
 }
 
 export interface WriteAtResult {
@@ -112,8 +122,8 @@ export async function writeAtEncrypted(
 
   const decryptedRoot = await decryptObject(encryptedRoot, rootKey);
 
-  // Check if it's a tree node or single blob
-  const node = tryDecodeTreeNode(decryptedRoot);
+  // Check if it's a tree node or single blob (compressed suites are leaf data only)
+  const node = isCompressedMode(encryptionMode(rootKey)) ? null : tryDecodeTreeNode(decryptedRoot);
   if (!node) {
     // Single blob - modify in place
     if (offset + data.length > decryptedRoot.length) {
@@ -123,8 +133,8 @@ export async function writeAtEncrypted(
     const newData = new Uint8Array(decryptedRoot);
     newData.set(data, offset);
 
-    // Re-encrypt with CHK
-    const { ciphertext, key } = await encryptObject(newData, config.encryptionMode);
+    // Re-encrypt leaf chunk
+    const { ciphertext, key } = await encryptLeafObject(newData, config.encryptionMode, config.compress);
     const newHash = await sha256(ciphertext);
     await store.put(newHash, ciphertext);
 
@@ -165,7 +175,13 @@ async function writeAtInNode(
 
     const stored = await config.store.get(link.hash);
     if (!stored) throw new Error(`Missing chunk: ${toHex(link.hash)}`);
-    const original = link.key ? await decryptObject(stored, link.key) : stored;
+    const original = link.key
+      ? await decryptObject(
+        stored,
+        link.key,
+        link.type === LinkType.Blob ? { expectedSize: link.size } : undefined
+      )
+      : stored;
     const patch = data.subarray(Math.max(0, start - offset), position - offset);
     const localOffset = Math.max(0, offset - start);
     let updated: Uint8Array;
@@ -178,8 +194,15 @@ async function writeAtInNode(
       updated = (await encodeAndHash({ ...child, links: childLinks })).data;
     }
 
-    const mode = link.key && encryptionMode(link.key) === 'rnd-v1' ? 'rnd-v1' : config.encryptionMode;
-    const encoded = link.key ? await encryptObject(updated, mode) : { ciphertext: updated, key: undefined };
+    const linkMode = link.key ? encryptionMode(link.key) : undefined;
+    const baseMode = linkMode && isRandomizedMode(linkMode)
+      ? 'rnd-v1'
+      : uncompressedMode(config.encryptionMode ?? 'chk-v1');
+    const encoded = link.key
+      ? (link.type === LinkType.Blob
+        ? await encryptLeafObject(updated, baseMode, Boolean(config.compress || (linkMode && isCompressedMode(linkMode))))
+        : await encryptObject(updated, baseMode))
+      : { ciphertext: updated, key: undefined };
     const hash = await sha256(encoded.ciphertext);
     await config.store.put(hash, encoded.ciphertext);
     links.push({ ...link, hash, key: encoded.key });
@@ -222,7 +245,8 @@ async function buildEncryptedTreeFromLinks(
   const { store } = config;
 
   // Single link with key - return directly
-  if (links.length === 1 && links[0].key && encryptionMode(links[0].key) === config.encryptionMode && links[0].size === totalSize) {
+  const nodeMode = uncompressedMode(config.encryptionMode ?? 'chk-v1');
+  if (links.length === 1 && links[0].key && encryptionMode(links[0].key) === nodeMode && links[0].size === totalSize) {
     return { hash: links[0].hash, key: links[0].key };
   }
 
@@ -232,7 +256,7 @@ async function buildEncryptedTreeFromLinks(
     links,
   };
   const { data } = await encodeAndHash(node);
-  const { ciphertext, key } = await encryptObject(data, config.encryptionMode);
+  const { ciphertext, key } = await encryptObject(data, nodeMode);
   const hash = await sha256(ciphertext);
   await store.put(hash, ciphertext);
   return { hash, key };

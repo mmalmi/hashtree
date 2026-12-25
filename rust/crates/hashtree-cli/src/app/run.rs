@@ -478,6 +478,7 @@ fn run_sync_command(cli: Cli, data_dir: PathBuf) -> Result<()> {
             only_hash,
             unencrypted,
             legacy_keys,
+            compress,
             no_ignore,
             publish,
             chunk_size,
@@ -494,6 +495,7 @@ fn run_sync_command(cli: Cli, data_dir: PathBuf) -> Result<()> {
                 local,
                 cache,
                 legacy_keys,
+                compress,
             },
         ),
         Commands::Stop { pid_file } => stop_daemon(pid_file.as_ref()),
@@ -691,6 +693,7 @@ fn run_command(
             local,
             cache,
             legacy_keys,
+            compress,
         } => command_future!({
             run_add(
                 data_dir.clone(),
@@ -704,6 +707,7 @@ fn run_command(
                     local,
                     cache,
                     legacy_keys,
+                    compress,
                 },
             )
             .await?

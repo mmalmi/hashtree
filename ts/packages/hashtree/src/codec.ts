@@ -1,4 +1,4 @@
-import { encryptionMode } from './encryption.js';
+import { encryptionMode, isCompressedMode } from './encryption.js';
 /**
  * MessagePack encoding/decoding for tree nodes
  *
@@ -84,7 +84,12 @@ export function encodeTreeNode(node: TreeNode): Uint8Array {
       if (!Number.isSafeInteger(link.size) || link.size < 0) {
         throw new Error('Link size must be an exact nonnegative safe integer');
       }
-      if (link.key !== undefined) encryptionMode(link.key);
+      if (link.key !== undefined) {
+        const mode = encryptionMode(link.key);
+        if (isCompressedMode(mode) && link.type !== LinkType.Blob) {
+          throw new Error('Compressed encryption suites are only allowed on leaf blob links');
+        }
+      }
       if (link.name !== undefined) assertUnicode(link.name);
       // Link fields in alphabetical order: h, k?, m?, n?, s, t
       // Build object with all fields in order, undefined values are omitted by msgpack
@@ -178,7 +183,10 @@ export function tryDecodeTreeNode(data: Uint8Array): TreeNode | null {
         if (!(linkValue.k instanceof Uint8Array)) {
           throw new Error('Invalid link key');
         }
-        encryptionMode(linkValue.k);
+        const mode = encryptionMode(linkValue.k);
+        if (isCompressedMode(mode) && linkType !== LinkType.Blob) {
+          throw new Error('Compressed encryption suites are only allowed on leaf blob links');
+        }
         link.key = linkValue.k;
       }
       if (linkValue.m !== undefined) link.meta = linkValue.m;

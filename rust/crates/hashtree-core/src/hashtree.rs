@@ -18,7 +18,9 @@ use crate::reader::{ReaderError, TreeEntry, WalkEntry};
 use crate::store::Store;
 use crate::types::{to_hex, Cid, DirEntry, Hash, Link, LinkType, TreeNode};
 
-use crate::encryption::{decrypt_object, ObjectKey};
+use crate::encryption::{
+    decrypt_object, decrypt_object_with_expected_size, encrypt_leaf_object, ObjectKey,
+};
 
 const DEFAULT_STREAM_PUT_BATCH_TARGET_BYTES: usize = 64 * 1024 * 1024;
 const STREAM_PUT_BATCH_TARGET_BYTES_ENV: &str = "HTREE_STREAM_PUT_BATCH_TARGET_BYTES";
@@ -138,6 +140,9 @@ pub fn decode_tree_node_by_cid(
     cid: &Cid,
     data: Vec<u8>,
 ) -> Result<Option<TreeNode>, HashTreeError> {
+    if cid.key.is_some_and(|key| key.mode().is_compressed()) {
+        return Ok(None);
+    }
     let decrypted = decrypt_cid_root_bytes(cid, data)?;
     if !is_tree_node(&decrypted) {
         return Ok(None);
@@ -152,6 +157,7 @@ pub struct HashTree<S: Store> {
     max_links: usize,
     encrypted: bool,
     encryption_mode: crate::encryption::EncryptionMode,
+    compress: bool,
 }
 
 impl<S: Store> HashTree<S> {
@@ -162,12 +168,23 @@ impl<S: Store> HashTree<S> {
             max_links: config.max_links,
             encrypted: config.encrypted,
             encryption_mode: crate::encryption::EncryptionMode::default(),
+            compress: false,
         }
     }
 
     /// Select the encryption suite for newly written objects.
     pub fn with_encryption_mode(mut self, mode: crate::encryption::EncryptionMode) -> Self {
+        if mode.is_compressed() {
+            self.compress = true;
+        }
         self.encryption_mode = mode;
+        self
+    }
+
+    /// Enable or disable opt-in raw DEFLATE compression on encrypted leaf data chunks.
+    /// Tree nodes are never compressed.
+    pub fn with_compression(mut self, compress: bool) -> Self {
+        self.compress = compress;
         self
     }
 
@@ -371,8 +388,9 @@ impl<S: Store> HashTree<S> {
         data: Vec<u8>,
     ) -> Result<(Hash, Vec<u8>, Option<ObjectKey>), HashTreeError> {
         if self.encrypted {
-            let (encrypted, key) = crate::encryption::encrypt_object(&data, self.encryption_mode)
-                .map_err(|e| HashTreeError::Encryption(e.to_string()))?;
+            let (encrypted, key) =
+                encrypt_leaf_object(&data, self.encryption_mode, self.compress)
+                    .map_err(|e| HashTreeError::Encryption(e.to_string()))?;
             let hash = sha256(&encrypted);
             Ok((hash, encrypted, Some(key)))
         } else {
@@ -386,7 +404,7 @@ impl<S: Store> HashTree<S> {
         data: &[u8],
     ) -> Result<(Hash, Vec<u8>, Option<ObjectKey>), HashTreeError> {
         if self.encrypted {
-            let (encrypted, key) = crate::encryption::encrypt_object(data, self.encryption_mode)
+            let (encrypted, key) = encrypt_leaf_object(data, self.encryption_mode, self.compress)
                 .map_err(|e| HashTreeError::Encryption(e.to_string()))?;
             let hash = sha256(&encrypted);
             Ok((hash, encrypted, Some(key)))
@@ -450,9 +468,11 @@ impl<S: Store> HashTree<S> {
             let (data, _) = encode_and_hash(&node)?;
 
             if self.encrypted {
-                let (encrypted, key) =
-                    crate::encryption::encrypt_object(&data, self.encryption_mode)
-                        .map_err(|e| HashTreeError::Encryption(e.to_string()))?;
+                let (encrypted, key) = crate::encryption::encrypt_object(
+                    &data,
+                    self.encryption_mode.uncompressed(),
+                )
+                .map_err(|e| HashTreeError::Encryption(e.to_string()))?;
                 let hash = sha256(&encrypted);
                 self.store
                     .put(hash, encrypted)
@@ -501,19 +521,22 @@ impl<S: Store> HashTree<S> {
             None => return Ok(None),
         };
 
-        // Check if it's a tree node (single-pass decode)
-        if let Some(node) = crate::codec::decode_tree_node_or_raw(&decrypted)? {
-            let declared_size: u64 = node
-                .links
-                .iter()
-                .fold(0u64, |acc, l| acc.saturating_add(l.size));
-            Self::ensure_size_limit(max_size, declared_size)?;
+        // Compressed suites are leaf data chunks only and MUST NOT be parsed as tree nodes.
+        if !key.mode().is_compressed() {
+            // Check if it's a tree node (single-pass decode)
+            if let Some(node) = crate::codec::decode_tree_node_or_raw(&decrypted)? {
+                let declared_size: u64 = node
+                    .links
+                    .iter()
+                    .fold(0u64, |acc, l| acc.saturating_add(l.size));
+                Self::ensure_size_limit(max_size, declared_size)?;
 
-            let mut bytes_read = 0u64;
-            let assembled = self
-                .assemble_chunks_limited(&node, max_size, &mut bytes_read)
-                .await?;
-            return Ok(Some(assembled));
+                let mut bytes_read = 0u64;
+                let assembled = self
+                    .assemble_chunks_limited(&node, max_size, &mut bytes_read)
+                    .await?;
+                return Ok(Some(assembled));
+            }
         }
 
         // Single chunk data
@@ -553,6 +576,9 @@ impl<S: Store> HashTree<S> {
         link: &Link,
         data: &[u8],
     ) -> Result<Option<TreeNode>, HashTreeError> {
+        if link.key.is_some_and(|key| key.mode().is_compressed()) {
+            return Ok(None);
+        }
         match link.link_type {
             LinkType::File => match decode_tree_node(data) {
                 Ok(node) => Ok(Some(node)),
@@ -579,8 +605,16 @@ impl<S: Store> HashTree<S> {
             .await?
             .ok_or_else(|| HashTreeError::MissingChunk(to_hex(&link.hash)))?;
         match &link.key {
-            Some(key) => crate::encryption::decrypt_object(&stored, key)
-                .map_err(|e| HashTreeError::Decryption(e.to_string())),
+            Some(key) => {
+                if key.mode().is_compressed() && link.link_type != LinkType::Blob {
+                    return Err(HashTreeError::Decryption(
+                        "compressed encryption suites are only allowed on leaf blob links".into(),
+                    ));
+                }
+                let expected_size = (link.link_type == LinkType::Blob).then_some(link.size);
+                decrypt_object_with_expected_size(&stored, key, expected_size)
+                    .map_err(|e| HashTreeError::Decryption(e.to_string()))
+            }
             None => Ok(stored),
         }
     }
@@ -726,8 +760,9 @@ impl<S: Store> HashTree<S> {
         let node = TreeNode { node_type, links };
         if self.encrypted {
             let data = crate::codec::encode_tree_node(&node)?;
-            let (encrypted, key) = crate::encryption::encrypt_object(&data, self.encryption_mode)
-                .map_err(|e| HashTreeError::Encryption(e.to_string()))?;
+            let (encrypted, key) =
+                crate::encryption::encrypt_object(&data, self.encryption_mode.uncompressed())
+                    .map_err(|e| HashTreeError::Encryption(e.to_string()))?;
             let hash = sha256(&encrypted);
             return Ok((
                 Cid {
@@ -911,6 +946,9 @@ impl<S: Store> HashTree<S> {
     /// Get directory node, handling historical byte-chunked directory data.
     /// Use this when you know the target is a directory (from parent link_type)
     pub async fn get_directory_node(&self, cid: &Cid) -> Result<Option<TreeNode>, HashTreeError> {
+        if cid.key.is_some_and(|key| key.mode().is_compressed()) {
+            return Ok(None);
+        }
         let decrypted = match self.get_cid_root_bytes(cid).await? {
             Some(d) => d,
             None => return Ok(None),
@@ -1067,7 +1105,7 @@ impl<S: Store> HashTree<S> {
         let Some(data) = self.get_cid_root_bytes(cid).await? else {
             return Ok(None);
         };
-        if !is_tree_node(&data) {
+        if cid.key.is_some_and(|key| key.mode().is_compressed()) || !is_tree_node(&data) {
             let end = end.unwrap_or(data.len() as u64).min(data.len() as u64);
             return Ok(Some(data[start.min(end) as usize..end as usize].to_vec()));
         }
@@ -1093,7 +1131,7 @@ impl<S: Store> HashTree<S> {
         let Some(data) = self.get_cid_root_bytes(cid).await? else {
             return Ok(None);
         };
-        if !is_tree_node(&data) {
+        if cid.key.is_some_and(|key| key.mode().is_compressed()) || !is_tree_node(&data) {
             return Ok(Some((0, data)));
         }
 
@@ -1694,7 +1732,7 @@ impl<S: Store> HashTree<S> {
                 Some(d) => d,
                 None => return Ok(0),
             };
-            if is_tree_node(&data) {
+            if !key.mode().is_compressed() && is_tree_node(&data) {
                 let node = decode_tree_node(&data)?;
                 return Ok(node.links.iter().map(|link| link.size).sum());
             }
@@ -1712,16 +1750,14 @@ impl<S: Store> HashTree<S> {
         original: &Cid,
         entries: Vec<DirEntry>,
     ) -> Result<Cid, HashTreeError> {
-        if original
-            .key
-            .is_some_and(|key| key.mode() == crate::encryption::EncryptionMode::RndV1)
-        {
+        if original.key.is_some_and(|key| key.mode().is_randomized()) {
             let writer = Self {
                 store: self.store.clone(),
                 chunk_size: self.chunk_size,
                 max_links: self.max_links,
                 encrypted: true,
                 encryption_mode: crate::encryption::EncryptionMode::RndV1,
+                compress: self.compress,
             };
             writer.put_directory(entries).await
         } else {

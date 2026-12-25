@@ -41,11 +41,208 @@ fn invalid_keys_never_fall_back_to_plaintext_or_chk() {
     for len in [0, 1, 31, 34, 64] {
         assert!(ObjectKey::from_bytes(&vec![1; len]).is_err());
     }
-    for suite in [0, 3, 255] {
+    for suite in [0, 5, 255] {
         let mut key = [1; 33];
         key[0] = suite;
         assert!(ObjectKey::from_bytes(&key).is_err());
     }
+}
+
+#[test]
+fn compressed_suites_match_published_spec_vectors_and_enforce_bounds() {
+    use hashtree_core::encryption::{
+        decrypt_object_with_expected_size, encrypt_leaf_object, MAX_COMPRESSED_CHUNK_OUTPUT,
+    };
+
+    let expected = b"hello hello hello hello hello hello hello hello";
+
+    // chk-deflate-v1 (suite 03)
+    let chk_key = ObjectKey::from_hex(
+        "033b5a6262aa129244644e8ce77744dd42d99838642cb52d5e2c3efe0761db9ab7",
+    )
+    .unwrap();
+    assert_eq!(chk_key.mode(), EncryptionMode::ChkDeflateV1);
+    let chk_ct =
+        hex::decode("979b95402c9eb35316c7a5173276f6d55b2f4b37d8ba7b9857b583").unwrap();
+    assert_eq!(
+        hex::encode(sha256(&chk_ct)),
+        "27021ef9ccaa078474c567a01dcf8ef659c3c0ff73460766379124a7f87a93df"
+    );
+    assert_eq!(
+        decrypt_object_with_expected_size(&chk_ct, &chk_key, Some(expected.len() as u64)).unwrap(),
+        expected
+    );
+    assert_eq!(decrypt_object(&chk_ct, &chk_key).unwrap(), expected);
+
+    // rnd-deflate-v1 (suite 04)
+    let rnd_key = ObjectKey::from_bytes(&[4; 33]).unwrap();
+    assert_eq!(rnd_key.mode(), EncryptionMode::RndDeflateV1);
+    let rnd_ct = hex::decode(
+        "000102030405060708090a0bf0ccdeb85d379ab8c1a33824d3ba52af95a8aeec6a0ef8a5d1727a",
+    )
+    .unwrap();
+    assert_eq!(
+        hex::encode(sha256(&rnd_ct)),
+        "d47e504f66cbf9a115898a27629771b9485e03b108e91a1881f0e4b818b4ef55"
+    );
+    assert_eq!(
+        decrypt_object_with_expected_size(&rnd_ct, &rnd_key, Some(expected.len() as u64)).unwrap(),
+        expected
+    );
+
+    // Declared length mismatch & over-cap rejection
+    assert!(decrypt_object_with_expected_size(&chk_ct, &chk_key, Some(expected.len() as u64 - 1)).is_err());
+    assert!(decrypt_object_with_expected_size(&chk_ct, &chk_key, Some(expected.len() as u64 + 1)).is_err());
+    assert!(decrypt_object_with_expected_size(
+        &chk_ct,
+        &chk_key,
+        Some(MAX_COMPRESSED_CHUNK_OUTPUT as u64 + 1),
+    )
+    .is_err());
+
+    // Trailing byte after valid DEFLATE EOS must be rejected
+    let mut deflated_with_trailing = hex::decode("cb48cdc9c957c820960400").unwrap();
+    deflated_with_trailing.push(0x00);
+    let (bad_ct, bad_raw) = crypto::encrypt_chk(&deflated_with_trailing).unwrap();
+    let mut bad_key_bytes = [0u8; 33];
+    bad_key_bytes[0] = 3;
+    bad_key_bytes[1..].copy_from_slice(&bad_raw);
+    let bad_key = ObjectKey::from_bytes(&bad_key_bytes).unwrap();
+    assert!(decrypt_object(&bad_ct, &bad_key).is_err());
+
+    // Leaf writer policy: tiny & incompressible fall back to ChkV1; compressible >= 2 KiB uses ChkDeflateV1
+    let tiny = b"hello hello hello hello";
+    let (_, tiny_key) = encrypt_leaf_object(tiny, EncryptionMode::ChkV1, true).unwrap();
+    assert_eq!(tiny_key.mode(), EncryptionMode::ChkV1);
+
+    let compressible = "const modulePayload = 'compressible javascript bundle';\n"
+        .repeat(200)
+        .into_bytes();
+    let (comp_ct, comp_key) = encrypt_leaf_object(&compressible, EncryptionMode::ChkV1, true).unwrap();
+    assert_eq!(comp_key.mode(), EncryptionMode::ChkDeflateV1);
+    assert!(comp_ct.len() * 8 <= compressible.len() * 7 + 16);
+    assert_eq!(
+        decrypt_object_with_expected_size(&comp_ct, &comp_key, Some(compressible.len() as u64)).unwrap(),
+        compressible
+    );
+
+    // Pseudo-random incompressible 8 KiB chunk must fall back to ChkV1
+    let mut state = 0x1234_5678_9abc_def0u64;
+    let incompressible: Vec<u8> = (0..8192)
+        .map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 56) as u8
+        })
+        .collect();
+    let (_, incomp_key) =
+        encrypt_leaf_object(&incompressible, EncryptionMode::ChkV1, true).unwrap();
+    assert_eq!(incomp_key.mode(), EncryptionMode::ChkV1);
+
+    // Explicit RndV1 + compress uses RndDeflateV1 on compressible leaves, and 32-byte link secret is rejected
+    let (rnd_comp_ct, rnd_comp_key) =
+        encrypt_leaf_object(&compressible, EncryptionMode::RndV1, true).unwrap();
+    assert_eq!(rnd_comp_key.mode(), EncryptionMode::RndDeflateV1);
+    assert_eq!(decrypt_object(&rnd_comp_ct, &rnd_comp_key).unwrap(), compressible);
+    assert!(hashtree_core::mask_object_key(&comp_key, &[7; 32]).is_err());
+    assert!(hashtree_core::mask_object_key(&rnd_comp_key, &[7; 32]).is_err());
+}
+
+#[tokio::test]
+async fn compressed_tree_keeps_manifests_uncompressed_and_supports_ranges_and_streams() {
+    use futures::TryStreamExt;
+    use hashtree_core::{
+        decode_tree_node_by_cid, encode_tree_node, tree_walk::WalkContext, Cid, DirEntry,
+        HashTree, HashTreeConfig, Link, LinkType, MemoryStore, TreeNode,
+    };
+    use std::sync::Arc;
+
+    let store = Arc::new(MemoryStore::new());
+    let writer = HashTree::new(HashTreeConfig::new(store.clone()).with_chunk_size(4096))
+        .with_compression(true);
+    let reader = HashTree::new(HashTreeConfig::new(store.clone()));
+
+    let payload = "export const bundle = 'repeated text for compression';\n"
+        .repeat(300)
+        .into_bytes();
+    let (file_cid, size) = writer.put(&payload).await.unwrap();
+    assert_eq!(size, payload.len() as u64);
+    // File manifest node itself MUST remain uncompressed ChkV1
+    assert_eq!(file_cid.key.unwrap().mode(), EncryptionMode::ChkV1);
+    let file_node = decode_tree_node_by_cid(
+        &file_cid,
+        reader.get_blob(&file_cid.hash).await.unwrap().unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(file_node.links.len() > 1);
+    for link in &file_node.links {
+        let expected_mode = if link.size >= 2048 {
+            EncryptionMode::ChkDeflateV1
+        } else {
+            EncryptionMode::ChkV1
+        };
+        assert_eq!(link.key.unwrap().mode(), expected_mode);
+        if expected_mode == EncryptionMode::ChkDeflateV1 {
+            assert!(WalkContext::FileChunk(link.size).is_literal_file_chunk(
+                &Cid {
+                    hash: link.hash,
+                    key: link.key
+                },
+                10,
+            ));
+        }
+    }
+
+    assert_eq!(reader.get(&file_cid, None).await.unwrap().unwrap(), payload);
+    assert_eq!(
+        reader
+            .read_file_range_cid(&file_cid, 123, Some(5000))
+            .await
+            .unwrap()
+            .unwrap(),
+        payload[123..5000]
+    );
+    let streamed: Vec<Vec<u8>> = reader.get_stream(&file_cid).try_collect().await.unwrap();
+    assert_eq!(streamed.concat(), payload);
+
+    // Single-chunk compressed file root (parentless nhash) + directory manifest stays ChkV1
+    let single_payload = "single chunk compressible payload\n".repeat(100).into_bytes();
+    let (single_cid, single_size) = writer.put(&single_payload).await.unwrap();
+    assert_eq!(single_cid.key.unwrap().mode(), EncryptionMode::ChkDeflateV1);
+    assert_eq!(reader.get(&single_cid, None).await.unwrap().unwrap(), single_payload);
+    assert_eq!(reader.get_size_cid(&single_cid).await.unwrap(), single_size);
+    assert_eq!(
+        decode_tree_node_by_cid(
+            &single_cid,
+            reader.get_blob(&single_cid.hash).await.unwrap().unwrap(),
+        )
+        .unwrap(),
+        None
+    );
+
+    let root = writer
+        .put_directory(vec![
+            DirEntry::from_cid("multi.js", &file_cid)
+                .with_size(size)
+                .with_link_type(LinkType::File),
+            DirEntry::from_cid("single.js", &single_cid).with_size(single_size),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(root.key.unwrap().mode(), EncryptionMode::ChkV1);
+    let resolved = reader.resolve(&root, "single.js").await.unwrap().unwrap();
+    assert_eq!(reader.get(&resolved, None).await.unwrap().unwrap(), single_payload);
+
+    // Compressed key on a non-Blob link MUST be rejected by codec
+    let bad_node = TreeNode::dir(vec![Link {
+        hash: [1u8; 32],
+        name: Some("dir".into()),
+        size: 0,
+        key: single_cid.key,
+        link_type: LinkType::Dir,
+        meta: None,
+    }]);
+    assert!(encode_tree_node(&bad_node).is_err());
 }
 
 #[tokio::test]

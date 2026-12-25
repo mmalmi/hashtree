@@ -40,7 +40,11 @@ impl<S: Store> HashTree<S> {
             data
         };
 
-        let node = match Self::decode_node_or_blob(&data)? {
+        let node = match if cid.key.is_some_and(|key| key.mode().is_compressed()) {
+            None
+        } else {
+            Self::decode_node_or_blob(&data)?
+        } {
             Some(node) => node,
             None => {
                 entries.push(WalkEntry {
@@ -184,7 +188,11 @@ impl<S: Store> HashTree<S> {
                     data
                 };
 
-                let node = match Self::decode_node_or_blob(&data)? {
+                let node = match if node_cid.key.is_some_and(|key| key.mode().is_compressed()) {
+                    None
+                } else {
+                    Self::decode_node_or_blob(&data)?
+                } {
                     Some(node) => node,
                     None => {
                         // It's a blob/file - this case only happens for root
@@ -305,7 +313,11 @@ impl<S: Store> HashTree<S> {
                             data
                         };
 
-                        let node = match Self::decode_node_or_blob(&data) {
+                        let node = match if cid.key.is_some_and(|key| key.mode().is_compressed()) {
+                            Ok(None)
+                        } else {
+                            Self::decode_node_or_blob(&data)
+                        } {
                             Ok(Some(node)) => node,
                             Ok(None) => {
                                 // Blob data
@@ -398,7 +410,11 @@ impl<S: Store> HashTree<S> {
                 data
             };
 
-            let node = match Self::decode_node_or_blob(&data) {
+            let node = match if item.key.is_some_and(|key| key.mode().is_compressed()) {
+                Ok(None)
+            } else {
+                Self::decode_node_or_blob(&data)
+            } {
                 Ok(Some(node)) => node,
                 Ok(None) => {
                     // Blob data
