@@ -3010,7 +3010,7 @@ async fn mirror_subscribes_and_retains_live_events_while_profile_roots_are_busy(
             NostrMirrorConfig {
                 relays: vec![relay.url()],
                 publish_relays: vec![relay.url()],
-                history_sync_on_start: false,
+                history_sync_on_start: true,
                 missing_profile_backfill_batch_size: 1,
                 ..NostrMirrorConfig::default()
             },
@@ -3051,7 +3051,17 @@ async fn mirror_subscribes_and_retains_live_events_while_profile_roots_are_busy(
             .contains_key(&event.id.to_hex())
     })
     .await;
+    let history_started = || {
+        mirror
+            .background_tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|task| task.label == "startup history sync")
+    };
+    let started_while_busy = history_started();
     drop(snapshot);
+    let started_after_release = wait_until_bool(Duration::from_secs(3), history_started).await;
     let recovered = queued
         && wait_until_bool(Duration::from_secs(5), || {
             published_root_event_count(&relay, "nostr-event-index") > 0
@@ -3061,6 +3071,10 @@ async fn mirror_subscribes_and_retains_live_events_while_profile_roots_are_busy(
     mirror.shutdown();
     task.await??;
     assert!(subscribed, "contention must not block live subscriptions");
+    assert!(
+        !started_while_busy && started_after_release,
+        "history must wait until the lock clears"
+    );
     assert!(queued, "the live subscription must queue the signed event");
     assert!(recovered, "the same worker must publish after release");
     let root = graph.public_events_root()?.unwrap();

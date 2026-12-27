@@ -818,8 +818,15 @@ impl BackgroundNostrMirror {
         self.subscribe_authors_since(&initial_authors, live_since, &mut subscribed_authors)
             .await?;
 
-        if !initial_authors.is_empty() && self.config.history_sync_on_start {
-            self.spawn_startup_history_sync(initial_authors.clone());
+        // History also needs a recovered root. Subscribe immediately, but
+        // don't spend the one startup pass waiting on a known busy lock.
+        let mut startup_history = (self.config.history_sync_on_start
+            && !initial_authors.is_empty())
+        .then_some(initial_authors);
+        if !initial_publish_pending {
+            if let Some(authors) = startup_history.take() {
+                self.spawn_startup_history_sync(authors);
+            }
         }
 
         let mut relay_statuses = self.capture_relay_statuses().await;
@@ -918,6 +925,9 @@ impl BackgroundNostrMirror {
                     }
                     let force = std::mem::take(&mut initial_publish_pending);
                     self.spawn_pending_root_publish(force, force, force, force);
+                    if let Some(authors) = startup_history.take() {
+                        self.spawn_startup_history_sync(authors);
+                    }
                 }
                 notification = notifications.recv() => {
                     match notification {
