@@ -751,6 +751,12 @@ pub struct StoredProfileSearchEntry {
     pub event_nhash: String,
 }
 
+pub(crate) struct MirrorRoots {
+    pub events: Option<Cid>,
+    pub by_pubkey: Option<Cid>,
+    pub search: Option<Cid>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProfileIndexRoots {
     pub by_pubkey: Option<Cid>,
@@ -1970,6 +1976,35 @@ impl SocialGraphStore {
         self.profile_index.roots_locked()
     }
 
+    fn try_profile_transaction(&self) -> Result<Option<ProfileRootPairTransactionGuard>> {
+        let path = &self.profile_index.root_pair_lock_path;
+        try_acquire_profile_root_pair_lock_once(
+            &profile_root_pair_process_lock(path)?,
+            path,
+            ProfileRootPairLockMode::Exclusive,
+            true,
+        )
+    }
+
+    /// Periodic mirror work can wait for its next tick. A busy transaction is
+    /// distinct from an empty index or an error recovering the durable roots.
+    pub(crate) fn try_mirror_roots(&self) -> Result<Option<MirrorRoots>> {
+        let Some(_transaction) = self.try_profile_transaction()? else {
+            return Ok(None);
+        };
+        self.recover_profile_transactions_locked()?;
+        self.mirror_roots_locked().map(Some)
+    }
+
+    fn mirror_roots_locked(&self) -> Result<MirrorRoots> {
+        let (by_pubkey, search) = self.profile_index.roots_locked()?;
+        Ok(MirrorRoots {
+            events: self.public_events_root()?,
+            by_pubkey,
+            search,
+        })
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn profile_search_root(&self) -> Result<Option<Cid>> {
         Ok(self.recovered_profile_index_roots()?.1)
@@ -2306,8 +2341,16 @@ impl SocialGraphStore {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn latest_profile_event(&self, pubkey_hex: &str) -> Result<Option<Event>> {
         let (root, _) = self.recovered_profile_index_roots()?;
+        self.profile_event_at_root(root.as_ref(), pubkey_hex)
+    }
+
+    pub(crate) fn profile_event_at_root(
+        &self,
+        root: Option<&Cid>,
+        pubkey_hex: &str,
+    ) -> Result<Option<Event>> {
         self.profile_index
-            .profile_event_for_pubkey_at_root(root.as_ref(), pubkey_hex)
+            .profile_event_for_pubkey_at_root(root, pubkey_hex)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -3217,10 +3260,43 @@ impl SocialGraphStore {
         let _transaction = self
             .profile_index
             .acquire_exclusive_root_pair_transaction()?;
+        self.prepare_event_write_locked()?;
+        self.write_event_batch_locked(events, storage_class)
+    }
+
+    /// Keep the before/after snapshots and live batch in one transaction.
+    /// None means no writes were attempted and the batch can be retried.
+    pub(crate) fn ingest_live_events(
+        &self,
+        events: &[Event],
+        final_flush: bool,
+    ) -> Result<Option<(MirrorRoots, MirrorRoots)>> {
+        let _transaction = if final_flush {
+            self.profile_index
+                .acquire_exclusive_root_pair_transaction()?
+        } else if let Some(transaction) = self.try_profile_transaction()? {
+            transaction
+        } else {
+            return Ok(None);
+        };
+        self.prepare_event_write_locked()?;
+        let before = self.mirror_roots_locked()?;
+        self.write_event_batch_locked(events, EventStorageClass::Public)?;
+        Ok(Some((before, self.mirror_roots_locked()?)))
+    }
+
+    fn prepare_event_write_locked(&self) -> Result<()> {
         require_no_incomplete_profile_repair_for_root_write(
             &self.profile_index.root_pair_lock_path,
         )?;
-        self.recover_profile_transactions_locked()?;
+        self.recover_profile_transactions_locked()
+    }
+
+    fn write_event_batch_locked(
+        &self,
+        events: &[Event],
+        storage_class: EventStorageClass,
+    ) -> Result<()> {
         let bucket = self.bucket(storage_class);
         let current_root = bucket.events_root_for_write()?;
         let stored_events = events

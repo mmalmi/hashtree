@@ -2993,6 +2993,93 @@ async fn mirror_live_ingest_updates_profile_index() -> Result<()> {
 }
 
 #[tokio::test]
+async fn mirror_subscribes_and_retains_live_events_while_profile_roots_are_busy() -> Result<()> {
+    let _guard = socialgraph::test_lock().await;
+    let tmp = TempDir::new()?;
+    let store = Arc::new(HashtreeStore::new(tmp.path())?);
+    let graph = open_social_graph_store_with_storage(
+        tmp.path(),
+        store.store_arc(),
+        Some(64 * 1024 * 1024),
+    )?;
+    let keys = nostr::Keys::generate();
+    set_social_graph_root(&graph, &keys.public_key().to_bytes());
+    let relay = TestRelay::new(Vec::new());
+    let mirror = Arc::new(
+        BackgroundNostrMirror::new(
+            NostrMirrorConfig {
+                relays: vec![relay.url()],
+                publish_relays: vec![relay.url()],
+                history_sync_on_start: false,
+                missing_profile_backfill_batch_size: 1,
+                ..NostrMirrorConfig::default()
+            },
+            store,
+            graph.clone(),
+            Some(nostr_sdk::Keys::parse(&keys.secret_key().to_bech32()?)?),
+        )
+        .await?,
+    );
+
+    let snapshot = socialgraph::acquire_profile_root_snapshot_guard(tmp.path())?.unwrap();
+    assert!(!mirror.try_refresh_publish_roots()?);
+    assert!(mirror.collect_missing_profile_authors(1)?.is_empty());
+    // A competing snapshot can also start after a successful refresh, just
+    // before the write. A deferred batch must still be queued exactly once.
+    let note = event_builder!(Kind::TextNote, "queued before contention").sign_with_keys(&keys)?;
+    let before = graph.public_events_root()?;
+    mirror.ingest_live_event(&note)?;
+    mirror.flush_live_events().await?;
+    assert_eq!(graph.public_events_root()?, before);
+    assert_eq!(mirror.pending_live_events.lock().unwrap().len(), 1);
+    let worker = mirror.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(worker.run())
+    });
+    let subscribed = wait_until_bool(Duration::from_secs(3), || relay.request_count() > 0).await;
+    let event =
+        event_builder!(Kind::Metadata, r#"{"name":"Queued profile"}"#).sign_with_keys(&keys)?;
+    relay.publish(event.clone());
+    let queued = wait_until_bool(Duration::from_secs(3), || {
+        mirror
+            .pending_live_events
+            .lock()
+            .unwrap()
+            .contains_key(&event.id.to_hex())
+    })
+    .await;
+    drop(snapshot);
+    let recovered = queued
+        && wait_until_bool(Duration::from_secs(5), || {
+            published_root_event_count(&relay, "nostr-event-index") > 0
+                && published_root_event_count(&relay, "profile-search") > 0
+        })
+        .await;
+    mirror.shutdown();
+    task.await??;
+    assert!(subscribed, "contention must not block live subscriptions");
+    assert!(queued, "the live subscription must queue the signed event");
+    assert!(recovered, "the same worker must publish after release");
+    let root = graph.public_events_root()?.unwrap();
+    let events = NostrEventStore::new(mirror.store.store_arc());
+    assert!(events
+        .get_by_id(Some(&root), &note.id.to_hex())
+        .await?
+        .is_some());
+    assert_eq!(
+        graph
+            .latest_profile_event(&keys.public_key().to_hex())?
+            .unwrap()
+            .id,
+        event.id
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn mirror_republishes_roots_changed_outside_the_mirror() -> Result<()> {
     let _guard = crate::socialgraph::test_lock().await;
     let tmp = TempDir::new().expect("tempdir");

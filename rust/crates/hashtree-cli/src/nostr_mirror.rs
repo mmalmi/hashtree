@@ -626,6 +626,33 @@ impl BackgroundNostrMirror {
         Ok(())
     }
 
+    // This runs on the same thread that receives relay events. A competing
+    // profile writer must not block subscriptions or terminate the mirror.
+    fn try_refresh_publish_roots(&self) -> Result<bool> {
+        let Some(roots) = self.graph_store.try_mirror_roots()? else {
+            debug!("Nostr mirror deferring root refresh while profile transaction is busy");
+            return Ok(false);
+        };
+        self.note_mirror_roots(roots)?;
+        Ok(true)
+    }
+
+    fn note_mirror_roots(&self, roots: socialgraph::MirrorRoots) -> Result<()> {
+        self.record_public_events_root(roots.events)?;
+        Self::note_root_change(
+            self.config.published_profile_search_tree_name.as_deref(),
+            &self.profile_search_publish_state,
+            roots.search,
+        )?;
+        Self::note_root_change(
+            self.config
+                .published_profiles_by_pubkey_tree_name
+                .as_deref(),
+            &self.profiles_by_pubkey_publish_state,
+            roots.by_pubkey,
+        )
+    }
+
     async fn publish_pending_roots(
         &self,
         force_event: bool,
@@ -777,8 +804,10 @@ impl BackgroundNostrMirror {
         tokio::time::sleep(MIRROR_STARTUP_DELAY).await;
         tokio::time::sleep(MIRROR_CONNECT_SETTLE_DELAY).await;
         let live_since = Timestamp::now();
-        self.sync_publish_roots_from_store()?;
-        self.spawn_pending_root_publish(true, true, true, true);
+        let mut initial_publish_pending = !self.try_refresh_publish_roots()?;
+        if !initial_publish_pending {
+            self.spawn_pending_root_publish(true, true, true, true);
+        }
 
         let initial_authors = self.collect_authors()?;
         if initial_authors.is_empty() {
@@ -881,11 +910,14 @@ impl BackgroundNostrMirror {
                     }
                 }
                 _ = publish_interval.tick() => {
-                    self.sync_publish_roots_from_store()?;
+                    if !self.try_refresh_publish_roots()? {
+                        continue;
+                    }
                     if let Err(err) = self.flush_live_events().await {
                         warn!("Nostr mirror live event flush failed: {:#}", err);
                     }
-                    self.spawn_pending_root_publish(false, false, false, false);
+                    let force = std::mem::take(&mut initial_publish_pending);
+                    self.spawn_pending_root_publish(force, force, force, force);
                 }
                 notification = notifications.recv() => {
                     match notification {
@@ -1286,17 +1318,24 @@ impl BackgroundNostrMirror {
             return Ok(Vec::new());
         }
 
+        let Some(roots) = self.graph_store.try_mirror_roots()? else {
+            return Ok(Vec::new());
+        };
         let mut cursor = self
             .missing_profile_cursor
             .lock()
             .expect("missing profile cursor");
-        let mut index = (*cursor).min(authors.len());
+        let mut index = *cursor % authors.len();
         let mut scanned = 0usize;
         let mut missing = Vec::new();
 
         while scanned < authors.len() && missing.len() < limit {
             let author = &authors[index];
-            if self.graph_store.latest_profile_event(author)?.is_none() {
+            if self
+                .graph_store
+                .profile_event_at_root(roots.by_pubkey.as_ref(), author)?
+                .is_none()
+            {
                 missing.push(author.clone());
             }
             index += 1;
@@ -1975,34 +2014,22 @@ impl BackgroundNostrMirror {
         };
         let events = pending.into_values().collect::<Vec<_>>();
         let event_count = events.len();
-        let previous_event_root = self.graph_store.public_events_root()?;
-        let previous_profile_search_root = self.graph_store.profile_search_root()?;
-        let previous_profiles_by_pubkey_root = self.graph_store.profiles_by_pubkey_root()?;
-
-        socialgraph::ingest_parsed_events_with_storage_class(
-            self.graph_store.as_ref(),
-            &events,
-            socialgraph::EventStorageClass::Public,
-        )
-        .context("ingest live mirrored event batch")?;
-
-        let next_event_root = self.graph_store.public_events_root()?;
-        let next_profile_search_root = self.graph_store.profile_search_root()?;
-        let next_profiles_by_pubkey_root = self.graph_store.profiles_by_pubkey_root()?;
-        let event_root_changed = next_event_root != previous_event_root;
-        let profile_search_root_changed = next_profile_search_root != previous_profile_search_root;
-        let profiles_by_pubkey_root_changed =
-            next_profiles_by_pubkey_root != previous_profiles_by_pubkey_root;
-
-        if event_root_changed {
-            self.note_public_events_root_change()?;
-        }
-        if profile_search_root_changed {
-            self.note_profile_search_root_change()?;
-        }
-        if profiles_by_pubkey_root_changed {
-            self.note_profiles_by_pubkey_root_change()?;
-        }
+        let Some((before, after)) = self
+            .graph_store
+            .ingest_live_events(&events, self.shutting_down.load(Ordering::Acquire))
+            .context("ingest live mirrored event batch")?
+        else {
+            let mut queue = self
+                .pending_live_events
+                .lock()
+                .expect("pending live events");
+            queue.extend(events.into_iter().map(|event| (event.id.to_hex(), event)));
+            return Ok(());
+        };
+        let event_root_changed = after.events != before.events;
+        let profile_search_root_changed = after.search != before.search;
+        let profiles_by_pubkey_root_changed = after.by_pubkey != before.by_pubkey;
+        self.note_mirror_roots(after)?;
         info!(
             "Nostr mirror flushed live events: events={} event_root_changed={} profile_search_root_changed={} profiles_by_pubkey_root_changed={}",
             event_count,
@@ -2014,7 +2041,10 @@ impl BackgroundNostrMirror {
     }
 
     fn note_public_events_root_change(&self) -> Result<()> {
-        let root = self.graph_store.public_events_root()?;
+        self.record_public_events_root(self.graph_store.public_events_root()?)
+    }
+
+    fn record_public_events_root(&self, root: Option<hashtree_core::Cid>) -> Result<()> {
         if let Err(err) = Self::write_latest_event_root_state(self.store.base_path(), root.as_ref())
         {
             warn!("Nostr mirror failed to persist queryable event-root state: {err:#}");
