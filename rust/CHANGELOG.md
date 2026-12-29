@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.5.39 - 2026-12-29
+
+- Haps-managed apps using hashtree-updater 0.3.18 can update an unaudited installation with an older Haps client at the default audit threshold. The retry checks both releases, pins the selected version and publisher, and stops on warnings, mutes, dependencies or missing policy data. Newer clients retain control of the audit decision.
+
 ## 0.5.38 - 2026-12-29
 
 - **Safe multi-ref and concurrent Git pushes (`git-remote-htree 0.4.27`, `hashtree-cli 0.5.38`):** Preserve untouched, up-to-date, and rejected branches during multi-ref pushes instead of dropping them from the remote; serialize same-host concurrent pushes with a per-repo advisory lock, cache published roots locally, and add pre-publish CAS + post-publish read-after-write verification with reload-and-remerge retries so simultaneous PR branch pushes do not overwrite each other; preserve remote `HEAD`, packs, and working-tree bases when pushing non-HEAD branches from checkouts missing remote `HEAD`'s latest commit; reject directory/file ref path conflicts cleanly.
