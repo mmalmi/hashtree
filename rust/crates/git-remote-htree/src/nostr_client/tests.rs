@@ -1634,3 +1634,37 @@ fn restricted_markers_cannot_be_hidden_by_public_keys_or_an_empty_hash() {
         }
     }
 }
+
+#[test]
+fn test_check_expected_base_root_detects_concurrent_updates_and_ignores_stale_relays() {
+    let r0 = "aa".repeat(32);
+    let r1 = "bb".repeat(32);
+
+    // Unchecked publish always passes.
+    assert!(check_expected_base_root("repo", None, Some(&r1), Some(200)).is_ok());
+
+    // Brand-new repo conflicts if another writer already published a root.
+    let new_repo = ExpectedBaseRoot {
+        root_hash: None,
+        event_created_at: None,
+    };
+    assert!(check_expected_base_root("repo", Some(&new_repo), None, None).is_ok());
+    let err = check_expected_base_root("repo", Some(&new_repo), Some(&r1), Some(200)).unwrap_err();
+    assert!(err.is::<ConcurrentRemoteUpdate>(), "{err:#}");
+
+    // Matching root hash passes.
+    let base = ExpectedBaseRoot {
+        root_hash: Some(r0.clone()),
+        event_created_at: Some(100),
+    };
+    assert!(check_expected_base_root("repo", Some(&base), Some(&r0), Some(100)).is_ok());
+
+    // Concurrent same-second or newer different root triggers conflict.
+    for ts in [Some(100), Some(101), None] {
+        let err = check_expected_base_root("repo", Some(&base), Some(&r1), ts).unwrap_err();
+        assert!(err.is::<ConcurrentRemoteUpdate>(), "ts={ts:?}: {err:#}");
+    }
+
+    // Older event from a lagging relay is ignored (not a concurrent update).
+    assert!(check_expected_base_root("repo", Some(&base), Some(&r1), Some(99)).is_ok());
+}

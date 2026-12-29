@@ -4,7 +4,8 @@ use super::{fetch_progress_interval, AncestorCheck, PeriodicReporter, PushSpec, 
 use crate::git::progress::RepoTreeBuildProgress;
 use crate::git::refs::Ref;
 use crate::nostr_client::{
-    resolve_identity, BlossomResult, PullRequestStateFilter, RepoAnnouncementOptions,
+    resolve_identity, BlossomResult, ConcurrentRemoteUpdate, ExpectedBaseRoot,
+    PullRequestStateFilter, RepoAnnouncementOptions,
 };
 use crate::runtime::block_on_result;
 use anyhow::{bail, Context, Result};
@@ -12,7 +13,8 @@ use flate2::{write::ZlibEncoder, Compression};
 use hashtree_core::{HashTree, LinkType, Store};
 use nostr_sdk::prelude::{FromBech32, Nip19Coordinate, PublicKey, ToBech32};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{
@@ -23,6 +25,7 @@ use std::thread;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
+const MAX_CONCURRENT_PUSH_RETRIES: usize = 8;
 const PENDING_UPLOAD_FLUSH_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_GIT_BATCH_UPLOAD_TARGET_BYTES: usize = 4 * 1024 * 1024;
 const GIT_BATCH_UPLOAD_TARGET_BYTES_ENV: &str = "HTREE_GIT_BATCH_UPLOAD_TARGET_BYTES";
@@ -47,6 +50,7 @@ pub(super) fn is_visibility_access_error(error: &anyhow::Error) -> bool {
     error.is::<crate::nostr_client::RestrictedRootAccess>()
 }
 
+#[cfg(test)]
 fn symbolic_head_target_is_deleted(
     refs: &HashMap<String, String>,
     push_specs: &[PushSpec],
@@ -58,6 +62,162 @@ fn symbolic_head_target_is_deleted(
                 .iter()
                 .any(|spec| spec.src.is_empty() && spec.dst == target)
         })
+}
+
+/// Detect Git directory/file ref conflicts such as `refs/heads/pr` vs `refs/heads/pr/1`.
+fn ref_path_conflict(existing_refs: &HashMap<String, String>, candidate: &str) -> Option<String> {
+    if !candidate.starts_with("refs/") {
+        return None;
+    }
+    for existing in existing_refs.keys() {
+        if !existing.starts_with("refs/") || existing == candidate {
+            continue;
+        }
+        if existing
+            .strip_prefix(candidate)
+            .is_some_and(|rest| rest.starts_with('/'))
+            || candidate
+                .strip_prefix(existing)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return Some(existing.clone());
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "android"))]
+fn try_lock_exclusive(file: &File) -> std::result::Result<(), TryLockError> {
+    file.try_lock()
+}
+
+#[cfg(not(target_os = "android"))]
+fn lock_exclusive(file: &File) -> std::io::Result<()> {
+    file.lock()
+}
+
+#[cfg(not(target_os = "android"))]
+fn unlock_file(file: &File) -> std::io::Result<()> {
+    file.unlock()
+}
+
+#[cfg(target_os = "android")]
+fn try_lock_exclusive(file: &File) -> std::result::Result<(), TryLockError> {
+    android_flock(file, libc::LOCK_EX | libc::LOCK_NB).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            TryLockError::WouldBlock
+        } else {
+            TryLockError::Error(error)
+        }
+    })
+}
+
+#[cfg(target_os = "android")]
+fn lock_exclusive(file: &File) -> std::io::Result<()> {
+    android_flock(file, libc::LOCK_EX)
+}
+
+#[cfg(target_os = "android")]
+fn unlock_file(file: &File) -> std::io::Result<()> {
+    android_flock(file, libc::LOCK_UN)
+}
+
+#[cfg(target_os = "android")]
+fn android_flock(file: &File, operation: libc::c_int) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    if unsafe { libc::flock(file.as_raw_fd(), operation) } == -1 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Advisory per-repository push lock that serializes concurrent pushes from the
+/// same host/data-dir and records the last published root hash so waiting pushes
+/// know to reload stale ref advertisements.
+struct RepoPushLock {
+    file: File,
+    waited: bool,
+    last_published_root: Option<String>,
+}
+
+impl RepoPushLock {
+    fn acquire(pubkey: &str, repo_name: &str) -> Result<Self> {
+        let lock_dir = get_hashtree_data_dir().join("git-push-locks");
+        std::fs::create_dir_all(&lock_dir)
+            .with_context(|| format!("create {}", lock_dir.display()))?;
+        let key_material = format!("{pubkey}\0{repo_name}");
+        let lock_id = hex::encode(hashtree_core::sha256(key_material.as_bytes()));
+        let lock_path = lock_dir.join(format!("{lock_id}.lock"));
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("open {}", lock_path.display()))?;
+
+        let waited = match try_lock_exclusive(&file) {
+            Ok(()) => false,
+            Err(TryLockError::WouldBlock) => {
+                eprintln!(
+                    "  Waiting for concurrent push to '{}' to finish...",
+                    repo_name
+                );
+                lock_exclusive(&file).with_context(|| format!("lock {}", lock_path.display()))?;
+                true
+            }
+            Err(TryLockError::Error(err)) => {
+                return Err(err).with_context(|| format!("try_lock {}", lock_path.display()));
+            }
+        };
+
+        let mut content = String::new();
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = file.read_to_string(&mut content);
+        let trimmed = content.trim();
+        let last_published_root = (trimmed.len() == 64
+            && trimmed.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| trimmed.to_string());
+
+        Ok(Self {
+            file,
+            waited,
+            last_published_root,
+        })
+    }
+
+    fn record_published_root(&mut self, root_hash_hex: &str) {
+        if self.file.seek(SeekFrom::Start(0)).is_ok()
+            && self.file.set_len(0).is_ok()
+            && self.file.write_all(root_hash_hex.as_bytes()).is_ok()
+        {
+            let _ = self.file.flush();
+            self.last_published_root = Some(root_hash_hex.to_string());
+        }
+    }
+}
+
+impl Drop for RepoPushLock {
+    fn drop(&mut self) {
+        let _ = unlock_file(&self.file);
+    }
+}
+
+struct PublishedRootInfo {
+    root_cid: hashtree_core::Cid,
+    created_at: u64,
+}
+
+enum PushAttemptOutcome {
+    Finished {
+        results: Vec<String>,
+        published: Option<PublishedRootInfo>,
+        pushed_refs: Vec<(String, String)>,
+        pre_push_remote_refs: HashMap<String, String>,
+    },
+    ConcurrentUpdate(anyhow::Error),
 }
 
 #[derive(Default)]
@@ -993,9 +1153,13 @@ impl RemoteHelper {
         Ok(true)
     }
 
-    fn load_existing_remote_state_with_missing_root_repair(&mut self) -> Result<()> {
-        match self.load_existing_remote_state() {
-            Ok(()) => Ok(()),
+    fn load_existing_remote_refs_with_missing_root_repair(
+        &mut self,
+        force_refresh: bool,
+        allow_local_daemon: bool,
+    ) -> Result<Option<String>> {
+        match self.load_existing_remote_refs(force_refresh, allow_local_daemon) {
+            Ok(root_hash) => Ok(root_hash),
             Err(err) => {
                 let err_message = err.to_string();
                 if !Self::is_missing_root_download_error(&err_message) {
@@ -1003,10 +1167,7 @@ impl RemoteHelper {
                 }
 
                 match self.reupload_cached_remote_root_after_missing_download(&err_message) {
-                    Ok(true) => {
-                        self.load_existing_remote_state()?;
-                        Ok(())
-                    }
+                    Ok(true) => self.load_existing_remote_refs(force_refresh, allow_local_daemon),
                     Ok(false) => Err(err),
                     Err(repair_err) => {
                         eprintln!(
@@ -1321,6 +1482,7 @@ impl RemoteHelper {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn repair_delta_tree_build(
         &mut self,
         sha: &str,
@@ -1329,11 +1491,23 @@ impl RemoteHelper {
         reason_label: &str,
         reason: String,
     ) -> Result<hashtree_core::Cid> {
+        self.repair_delta_tree_build_opt(sha, dst_ref, Some(base), reason_label, reason)
+    }
+
+    fn repair_delta_tree_build_opt(
+        &mut self,
+        sha: &str,
+        dst_ref: &str,
+        worktree_base: Option<&str>,
+        reason_label: &str,
+        reason: String,
+    ) -> Result<hashtree_core::Cid> {
         eprintln!("  {reason_label} ({reason}); repairing from verified local history");
         self.hydrate_cached_root_repair(sha)?;
         // Retry once after hydrating the closure, rather than rebuilding the
         // entire tree for each missing object. Keep the inherited packs/refs.
-        self.build_tree_with_cached_remote_root("Merging repaired cached root", Some(base))
+        let local_base = worktree_base.filter(|tip| Self::commit_available_locally(tip));
+        self.build_tree_with_cached_remote_root("Merging repaired cached root", local_base)
             .with_context(|| {
                 format!("cached-root repair failed for {dst_ref}; source was not published")
             })?
@@ -1387,10 +1561,16 @@ impl RemoteHelper {
 
     /// Point HEAD at the pushed branch when it needs a target, and return the
     /// commit whose files the root will show. When HEAD keeps another branch,
-    /// that is its tip, whose objects this push must import as well (including
-    /// for single-ref tag pushes); if that commit is not available locally, a
-    /// pushed branch becomes HEAD, as before.
-    fn update_head_for_push(&self, dst_ref: &str, sha: &str) -> Result<String> {
+    /// preserve it whenever its working tree can be kept (available locally,
+    /// inherited from the cached remote root, or imported from remote objects);
+    /// only replace HEAD with the pushed branch if the old HEAD's state cannot
+    /// be preserved at all.
+    fn update_head_for_push(
+        &self,
+        dst_ref: &str,
+        sha: &str,
+        can_preserve_remote_head: bool,
+    ) -> Result<String> {
         let is_branch = dst_ref.starts_with("refs/heads/");
         if !self.head_needs_target()? {
             let head_tip = match self.storage.default_branch()? {
@@ -1402,7 +1582,13 @@ impl RemoteHelper {
             };
             match head_tip {
                 None => return Ok(sha.to_string()),
-                Some((_, tip)) if Self::commit_available_locally(&tip) => return Ok(tip),
+                Some((_, tip))
+                    if Self::commit_available_locally(&tip)
+                        || can_preserve_remote_head
+                        || self.storage.has_imported_object(&tip) =>
+                {
+                    return Ok(tip);
+                }
                 Some((branch, tip)) if is_branch => eprintln!(
                     "  Warning: HEAD's branch {} is at {}, which is not in this repository; {} becomes HEAD",
                     branch,
@@ -1444,68 +1630,218 @@ impl RemoteHelper {
         debug!(refs_count = self.push_specs.len(), "execute_push called");
         info!("Pushing {} refs", self.push_specs.len());
 
-        // First, load existing refs and objects from remote to preserve other branches.
+        let mut push_lock = match RepoPushLock::acquire(&self.pubkey, &self.repo_name) {
+            Ok(lock) => Some(lock),
+            Err(err) => {
+                warn!("Could not acquire local repo push lock: {}", err);
+                None
+            }
+        };
+
+        let mut force_refresh = false;
+        if let Some(ref lock) = push_lock {
+            let cached_differs_from_lock = lock.last_published_root.is_some()
+                && self.nostr.has_cached_refs(&self.repo_name)
+                && self.nostr.get_cached_root_hash(&self.repo_name)
+                    != lock.last_published_root.as_ref();
+            if lock.waited || cached_differs_from_lock {
+                if self.nostr.has_cached_refs(&self.repo_name) {
+                    self.nostr.clear_cached_remote_state(&self.repo_name);
+                }
+                force_refresh = true;
+            }
+        }
+
+        let specs: Vec<_> = std::mem::take(&mut self.push_specs);
+        let mut allow_local_daemon = true;
+
+        for attempt in 0..=MAX_CONCURRENT_PUSH_RETRIES {
+            if attempt > 0 {
+                eprintln!(
+                    "  Remote repository updated concurrently; reloading and retrying push ({}/{})...",
+                    attempt, MAX_CONCURRENT_PUSH_RETRIES
+                );
+                self.storage.clear()?;
+                self.storage.set_object_format(local_object_format)?;
+                self.remote_refs.clear();
+                self.nostr.clear_cached_remote_state(&self.repo_name);
+                force_refresh = true;
+                // On retry after a relay CAS conflict, query relays directly unless
+                // local-daemon-only mode is enabled so a stale daemon cache cannot
+                // hide the newly observed remote root.
+                allow_local_daemon = self.nostr.local_daemon_only();
+                let mut jitter_bytes = [0u8; 1];
+                nostr_sdk::nostr::secp256k1::rand::RngCore::fill_bytes(
+                    &mut nostr_sdk::nostr::secp256k1::rand::rngs::OsRng,
+                    &mut jitter_bytes,
+                );
+                let backoff_ms = (50 * (attempt as u64)).min(400) + u64::from(jitter_bytes[0]);
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+            }
+
+            match self.execute_push_attempt(
+                &specs,
+                local_object_format,
+                rebuild,
+                force_refresh,
+                allow_local_daemon,
+            )? {
+                PushAttemptOutcome::Finished {
+                    results,
+                    published,
+                    pushed_refs,
+                    pre_push_remote_refs,
+                } => {
+                    if let Some(published) = published {
+                        let published_root_hex = hex::encode(published.root_cid.hash);
+                        if let Some(ref mut lock) = push_lock {
+                            lock.record_published_root(&published_root_hex);
+                        }
+                        if self.nostr.can_sign() && !pushed_refs.is_empty() {
+                            self.detect_and_mark_merged_prs_with_base(
+                                &pushed_refs,
+                                &pre_push_remote_refs,
+                            );
+                        }
+                        if let Ok(final_refs) = self.storage.list_refs() {
+                            self.remote_refs.clear();
+                            for (name, value) in &final_refs {
+                                if name.starts_with("refs/") && !value.starts_with("ref: ") {
+                                    self.remote_refs.insert(name.clone(), value.clone());
+                                }
+                            }
+                            self.nostr.record_published_remote_state(
+                                &self.repo_name,
+                                final_refs,
+                                published_root_hex,
+                                published.root_cid.key,
+                                Some(published.created_at),
+                            );
+                        }
+                    } else if self.nostr.can_sign() && !pushed_refs.is_empty() {
+                        self.detect_and_mark_merged_prs_with_base(
+                            &pushed_refs,
+                            &pre_push_remote_refs,
+                        );
+                    }
+                    return Ok(Some(results));
+                }
+                PushAttemptOutcome::ConcurrentUpdate(err) => {
+                    if attempt == MAX_CONCURRENT_PUSH_RETRIES {
+                        let mut results = specs
+                            .iter()
+                            .map(|spec| push_error_status(&spec.dst, &err))
+                            .collect::<Vec<_>>();
+                        results.push(String::new());
+                        return Ok(Some(results));
+                    }
+                }
+            }
+        }
+
+        unreachable!("push attempt loop returns on terminal outcome")
+    }
+
+    fn execute_push_attempt(
+        &mut self,
+        specs: &[PushSpec],
+        local_object_format: crate::git::object::ObjectFormat,
+        rebuild: bool,
+        force_refresh: bool,
+        allow_local_daemon: bool,
+    ) -> Result<PushAttemptOutcome> {
+        // First, load existing refs from remote to preserve other branches.
         // An earlier quiet ref advertisement is not evidence that a remote is absent.
         // Reobserve before writing so later roots and read failures cannot be skipped.
-        let has_force_push = self.push_specs.iter().any(|s| s.force);
+        let has_force_push = specs.iter().any(|s| s.force);
         debug!(
             force = has_force_push,
-            "About to call load_existing_remote_state"
+            force_refresh, "About to call load_existing_remote_refs"
         );
 
         let loaded = if rebuild {
-            self.load_existing_remote_state()
+            self.load_existing_remote_refs(force_refresh, allow_local_daemon)
                 .context("local rebuild requires readable existing remote state")
         } else {
-            self.load_existing_remote_state_with_missing_root_repair()
+            self.load_existing_remote_refs_with_missing_root_repair(
+                force_refresh,
+                allow_local_daemon,
+            )
         };
-        if rebuild {
-            loaded?;
-        } else if let Err(e) = loaded {
-            let err_str = e.to_string();
-            let is_likely_new_repo =
-                err_str.contains("No root hash") || Self::is_repo_unobserved_error(&e);
-
-            if is_visibility_access_error(&e) {
-                return Err(e).context("refusing to push over a restricted repository");
-            }
-            if has_force_push && e.is::<crate::nostr_client::RootObservationIncomplete>() {
-                return Err(e).context("refusing to force push with unknown repository visibility");
-            }
-            if has_force_push {
-                eprintln!("  Warning: Could not load existing remote state: {}", e);
-                eprintln!("  Proceeding with force push (may overwrite other branches)");
-            } else if is_likely_new_repo {
-                debug!("Error loading remote state (likely new repo): {}", e);
-                info!(
-                    "Could not load existing remote state: {} (likely new repo)",
-                    e
-                );
-            } else if Self::is_missing_root_download_error(&err_str) {
-                eprintln!(
-                    "  Warning: Published htree root is missing; rebuilding it from this checkout."
-                );
-            } else {
-                eprintln!("  Rejected: Could not load existing htree remote state.");
-                eprintln!("  {}", err_str);
-                eprintln!(
-                    "  Use 'git push --force' only if this local checkout should repair/replace the published htree root."
-                );
-
-                let mut results = self
-                    .push_specs
-                    .iter()
-                    .map(|spec| {
-                        format!(
-                            "error {} remote-state-unreadable (use --force to repair htree root)",
-                            spec.dst
-                        )
+        let mut loaded_root_hash: Option<String> = None;
+        let expected_base: Option<ExpectedBaseRoot> = if rebuild {
+            loaded_root_hash = loaded?;
+            Some(ExpectedBaseRoot {
+                root_hash: loaded_root_hash.clone(),
+                event_created_at: self.nostr.get_cached_root_created_at(&self.repo_name),
+            })
+        } else {
+            match loaded {
+                Ok(root_hash) => {
+                    loaded_root_hash = root_hash.clone();
+                    Some(ExpectedBaseRoot {
+                        root_hash,
+                        event_created_at: self.nostr.get_cached_root_created_at(&self.repo_name),
                     })
-                    .collect::<Vec<_>>();
-                results.push(String::new());
-                return Ok(Some(results));
+                }
+                Err(e) => {
+                    let err_str = e.to_string();
+                    let is_likely_new_repo =
+                        err_str.contains("No root hash") || Self::is_repo_unobserved_error(&e);
+
+                    if is_visibility_access_error(&e) {
+                        return Err(e).context("refusing to push over a restricted repository");
+                    }
+                    if has_force_push && e.is::<crate::nostr_client::RootObservationIncomplete>() {
+                        return Err(e)
+                            .context("refusing to force push with unknown repository visibility");
+                    }
+                    if has_force_push {
+                        eprintln!("  Warning: Could not load existing remote state: {}", e);
+                        eprintln!("  Proceeding with force push (may overwrite other branches)");
+                        None
+                    } else if is_likely_new_repo {
+                        debug!("Error loading remote state (likely new repo): {}", e);
+                        info!(
+                            "Could not load existing remote state: {} (likely new repo)",
+                            e
+                        );
+                        Some(ExpectedBaseRoot {
+                            root_hash: None,
+                            event_created_at: None,
+                        })
+                    } else if Self::is_missing_root_download_error(&err_str) {
+                        eprintln!(
+                            "  Warning: Published htree root is missing; rebuilding it from this checkout."
+                        );
+                        None
+                    } else {
+                        eprintln!("  Rejected: Could not load existing htree remote state.");
+                        eprintln!("  {}", err_str);
+                        eprintln!(
+                            "  Use 'git push --force' only if this local checkout should repair/replace the published htree root."
+                        );
+
+                        let mut results = specs
+                            .iter()
+                            .map(|spec| {
+                                format!(
+                                    "error {} remote-state-unreadable (use --force to repair htree root)",
+                                    spec.dst
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        results.push(String::new());
+                        return Ok(PushAttemptOutcome::Finished {
+                            results,
+                            published: None,
+                            pushed_refs: Vec::new(),
+                            pre_push_remote_refs: HashMap::new(),
+                        });
+                    }
+                }
             }
-        }
+        };
 
         if let Some(remote_format) = self.nostr.get_cached_object_format(&self.repo_name) {
             if remote_format != local_object_format && !has_force_push {
@@ -1519,11 +1855,36 @@ impl RemoteHelper {
 
         let mut results = Vec::new();
         let mut pushed_refs: Vec<(String, String)> = Vec::new();
-        let specs: Vec<_> = std::mem::take(&mut self.push_specs);
+        let pre_push_remote_refs = self.remote_refs.clone();
         let initial_head_tip = self
             .storage
             .default_branch()?
-            .and_then(|branch| self.remote_refs.get(&branch).cloned());
+            .and_then(|branch| self.remote_refs.get(&branch).cloned())
+            .or_else(|| {
+                self.storage
+                    .read_ref("HEAD")
+                    .ok()
+                    .flatten()
+                    .and_then(|r| match r {
+                        Ref::Direct(oid) => Some(oid.to_hex()),
+                        Ref::Symbolic(_) => None,
+                    })
+            });
+
+        // Resolve all non-empty push sources up front before mutating storage refs.
+        let mut resolved_specs: Vec<(&PushSpec, String)> = Vec::with_capacity(specs.len());
+        for spec in specs {
+            debug!(
+                "Pushing {} -> {} (force={})",
+                spec.src, spec.dst, spec.force
+            );
+            let sha = if spec.src.is_empty() {
+                String::new()
+            } else {
+                self.resolve_ref(&spec.src)?
+            };
+            resolved_specs.push((spec, sha));
+        }
 
         struct PendingRefUpdate {
             dst: String,
@@ -1534,94 +1895,180 @@ impl RemoteHelper {
         let mut updates: Vec<PendingRefUpdate> = Vec::new();
         let mut pending_deletes: Vec<(String, bool)> = Vec::new();
 
-        for spec in specs {
-            debug!(
-                "Pushing {} -> {} (force={})",
-                spec.src, spec.dst, spec.force
-            );
-
-            let sha = if spec.src.is_empty() {
-                String::new()
-            } else {
-                self.resolve_ref(&spec.src)?
-            };
-
-            if sha.is_empty() {
-                let existed_remotely = self.remote_refs.contains_key(&spec.dst);
-                match self.storage.delete_ref(&spec.dst) {
-                    Ok(removed) => {
-                        self.nostr.delete_ref(&self.repo_name, &spec.dst)?;
-                        self.remote_refs.remove(&spec.dst);
-                        pending_deletes.push((spec.dst, existed_remotely || removed));
+        // Process deletions first so deleting `refs/heads/foo` and creating
+        // `refs/heads/foo/bar` in the same push does not trigger a false conflict.
+        for (spec, sha) in &resolved_specs {
+            if !sha.is_empty() {
+                continue;
+            }
+            let existed_remotely = self.remote_refs.contains_key(&spec.dst);
+            match self.storage.delete_ref(&spec.dst) {
+                Ok(removed) => {
+                    if self.storage.default_branch()?.as_deref() == Some(spec.dst.as_str()) {
+                        let _ = self.storage.delete_ref("HEAD");
                     }
-                    Err(e) => results.push(push_error_status(&spec.dst, &e)),
+                    self.nostr.delete_ref(&self.repo_name, &spec.dst)?;
+                    self.remote_refs.remove(&spec.dst);
+                    pending_deletes.push((spec.dst.clone(), existed_remotely || removed));
                 }
-            } else {
-                if !spec.force {
-                    if let Some(remote_sha) = self.remote_refs.get(&spec.dst) {
-                        match self.check_ancestor(remote_sha, &sha) {
-                            AncestorCheck::Ancestor => {}
-                            AncestorCheck::NotAncestor => {
-                                results.push(format!(
-                                    "error {} non-fast-forward (use --force to override)",
-                                    spec.dst
-                                ));
-                                eprintln!(
-                                    "  Rejected: {} has commits you don't have. Pull first or use --force.",
-                                    spec.dst
-                                );
-                                eprintln!("  remote: {}", remote_sha);
-                                eprintln!("  local : {}", sha);
-                                continue;
-                            }
-                            AncestorCheck::Unknown(reason) => {
-                                results.push(format!(
-                                    "error {} fast-forward-check-failed (use --force to override)",
-                                    spec.dst
-                                ));
-                                eprintln!("  Rejected: {} fast-forward check failed.", spec.dst);
-                                eprintln!("  Could not verify ancestry between:");
-                                eprintln!("    remote: {}", remote_sha);
-                                eprintln!("    local : {}", sha);
-                                eprintln!("  merge-base error: {}", reason);
-                                continue;
-                            }
-                        }
-                    }
-                }
-
-                let remote_tip = self.remote_refs.get(&spec.dst).cloned();
-                if !spec.force
-                    && !self.config.blossom.force_upload
-                    && remote_tip.as_deref() == Some(sha.as_str())
-                {
-                    debug!(
-                        "Skipping push for {} because remote tip already equals {}",
-                        spec.dst, sha
-                    );
-                    results.push(format!("ok {}", spec.dst));
-                    pushed_refs.push((spec.dst, sha));
-                    continue;
-                }
-
-                updates.push(PendingRefUpdate {
-                    dst: spec.dst,
-                    sha,
-                    force: spec.force,
-                    remote_tip,
-                });
+                Err(e) => results.push(push_error_status(&spec.dst, &e)),
             }
         }
 
+        // All existing (non-deleted) remote refs remain in `self.storage`, so any
+        // ref skipped as up-to-date or rejected (non-ff / conflict) is preserved.
+        let mut active_refs = self.storage.list_refs()?;
+        let mut planned_update_targets: HashMap<String, String> = HashMap::new();
+
+        for (spec, sha) in resolved_specs {
+            if sha.is_empty() {
+                continue;
+            }
+
+            if let Some(prev_sha) = planned_update_targets.get(&spec.dst) {
+                if prev_sha == &sha {
+                    results.push(format!("ok {}", spec.dst));
+                } else {
+                    results.push(format!(
+                        "error {} duplicate-refspec (conflicting targets for {})",
+                        spec.dst, spec.dst
+                    ));
+                }
+                continue;
+            }
+
+            if let Some(conflicting) = ref_path_conflict(&active_refs, &spec.dst) {
+                results.push(format!(
+                    "error {} ref-conflict (conflicts with {})",
+                    spec.dst, conflicting
+                ));
+                eprintln!(
+                    "  Rejected: {} conflicts with existing ref {}.",
+                    spec.dst, conflicting
+                );
+                continue;
+            }
+
+            if !spec.force {
+                if let Some(remote_sha) = self.remote_refs.get(&spec.dst) {
+                    match self.check_ancestor(remote_sha, &sha) {
+                        AncestorCheck::Ancestor => {}
+                        AncestorCheck::NotAncestor => {
+                            results.push(format!(
+                                "error {} non-fast-forward (use --force to override)",
+                                spec.dst
+                            ));
+                            eprintln!(
+                                "  Rejected: {} has commits you don't have. Pull first or use --force.",
+                                spec.dst
+                            );
+                            eprintln!("  remote: {}", remote_sha);
+                            eprintln!("  local : {}", sha);
+                            continue;
+                        }
+                        AncestorCheck::Unknown(reason) => {
+                            results.push(format!(
+                                "error {} fast-forward-check-failed (use --force to override)",
+                                spec.dst
+                            ));
+                            eprintln!("  Rejected: {} fast-forward check failed.", spec.dst);
+                            eprintln!("  Could not verify ancestry between:");
+                            eprintln!("    remote: {}", remote_sha);
+                            eprintln!("    local : {}", sha);
+                            eprintln!("  merge-base error: {}", reason);
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let remote_tip = self.remote_refs.get(&spec.dst).cloned();
+            if !spec.force
+                && !self.config.blossom.force_upload
+                && remote_tip.as_deref() == Some(sha.as_str())
+            {
+                debug!(
+                    "Skipping push for {} because remote tip already equals {}",
+                    spec.dst, sha
+                );
+                results.push(format!("ok {}", spec.dst));
+                pushed_refs.push((spec.dst.clone(), sha));
+                continue;
+            }
+
+            active_refs.insert(spec.dst.clone(), sha.clone());
+            planned_update_targets.insert(spec.dst.clone(), sha.clone());
+            updates.push(PendingRefUpdate {
+                dst: spec.dst.clone(),
+                sha,
+                force: spec.force,
+                remote_tip,
+            });
+        }
+
+        // Preserve objects for untouched, skipped (up-to-date), and rejected refs
+        // whenever we are not reusing the cached remote root directly.
+        let any_force = updates.iter().any(|u| u.force);
+        let can_merge_cached_base = !any_force
+            && !self.config.blossom.force_upload
+            && self.nostr.get_cached_root_hash(&self.repo_name).is_some();
+        let mut preserve_remote_packs_from_base = false;
+        if !updates.is_empty() && !rebuild && !can_merge_cached_base {
+            let updated_dsts: HashSet<&str> = updates.iter().map(|u| u.dst.as_str()).collect();
+            let deleted_dsts: HashSet<&str> = pending_deletes
+                .iter()
+                .map(|(dst, _)| dst.as_str())
+                .collect();
+            let preserved_refs: Vec<(String, String)> = pre_push_remote_refs
+                .iter()
+                .filter(|(ref_name, _)| {
+                    !updated_dsts.contains(ref_name.as_str())
+                        && !deleted_dsts.contains(ref_name.as_str())
+                })
+                .map(|(ref_name, sha)| (ref_name.clone(), sha.clone()))
+                .collect();
+            if !preserved_refs.is_empty() {
+                let mut update_shas: Vec<String> = updates.iter().map(|u| u.sha.clone()).collect();
+                update_shas.sort();
+                update_shas.dedup();
+                let preserved_from_local = self.load_preserved_remote_objects(
+                    &preserved_refs,
+                    &update_shas,
+                    loaded_root_hash.as_deref(),
+                )?;
+                if !preserved_from_local
+                    && !self.config.blossom.force_upload
+                    && self.nostr.get_cached_root_hash(&self.repo_name).is_some()
+                    && self.cached_remote_root_pack_checkpoint_available()
+                {
+                    preserve_remote_packs_from_base = true;
+                }
+            }
+        }
+
+        let mut published = None;
+
         if updates.len() == 1 {
             let u = updates.pop().unwrap();
-            match self.push_objects(&u.sha, &u.dst, u.force, u.remote_tip.as_deref()) {
-                Ok(()) => {
+            match self.push_objects_inner(
+                &u.sha,
+                &u.dst,
+                u.force,
+                u.remote_tip.as_deref(),
+                initial_head_tip.as_deref(),
+                expected_base.as_ref(),
+                preserve_remote_packs_from_base,
+            ) {
+                Ok(info) => {
+                    published = info;
                     results.push(format!("ok {}", u.dst));
                     pushed_refs.push((u.dst, u.sha));
                     for (dst, _) in pending_deletes {
                         results.push(format!("ok {}", dst));
                     }
+                }
+                Err(e) if e.downcast_ref::<ConcurrentRemoteUpdate>().is_some() => {
+                    return Ok(PushAttemptOutcome::ConcurrentUpdate(e));
                 }
                 Err(e) => {
                     results.push(push_error_status(&u.dst, &e));
@@ -1637,8 +2084,14 @@ impl RemoteHelper {
                 .iter()
                 .map(|u| (u.sha.as_str(), u.dst.as_str(), u.force))
                 .collect();
-            match self.push_ref_updates_batch(&batch_args) {
-                Ok(()) => {
+            match self.push_ref_updates_batch(
+                &batch_args,
+                initial_head_tip.as_deref(),
+                expected_base.as_ref(),
+                preserve_remote_packs_from_base,
+            ) {
+                Ok(info) => {
+                    published = Some(info);
                     for u in updates {
                         results.push(format!("ok {}", u.dst));
                         pushed_refs.push((u.dst, u.sha));
@@ -1646,6 +2099,9 @@ impl RemoteHelper {
                     for (dst, _) in pending_deletes {
                         results.push(format!("ok {}", dst));
                     }
+                }
+                Err(e) if e.downcast_ref::<ConcurrentRemoteUpdate>().is_some() => {
+                    return Ok(PushAttemptOutcome::ConcurrentUpdate(e));
                 }
                 Err(e) => {
                     for u in updates {
@@ -1663,11 +2119,17 @@ impl RemoteHelper {
                     results.push(format!("ok {}", dst));
                 }
             } else {
-                match self.publish_ref_deletions(initial_head_tip.as_deref()) {
-                    Ok(()) => {
+                match self
+                    .publish_ref_deletions(initial_head_tip.as_deref(), expected_base.as_ref())
+                {
+                    Ok(info) => {
+                        published = Some(info);
                         for (dst, _) in pending_deletes {
                             results.push(format!("ok {}", dst));
                         }
+                    }
+                    Err(e) if e.downcast_ref::<ConcurrentRemoteUpdate>().is_some() => {
+                        return Ok(PushAttemptOutcome::ConcurrentUpdate(e));
                     }
                     Err(e) => {
                         for (dst, _) in pending_deletes {
@@ -1678,15 +2140,20 @@ impl RemoteHelper {
             }
         }
 
-        if self.nostr.can_sign() && !pushed_refs.is_empty() {
-            self.detect_and_mark_merged_prs(&pushed_refs);
-        }
-
         results.push(String::new());
-        Ok(Some(results))
+        Ok(PushAttemptOutcome::Finished {
+            results,
+            published,
+            pushed_refs,
+            pre_push_remote_refs,
+        })
     }
 
-    fn publish_ref_deletions(&mut self, prev_head_tip: Option<&str>) -> Result<()> {
+    fn publish_ref_deletions(
+        &mut self,
+        prev_head_tip: Option<&str>,
+        expected_base: Option<&ExpectedBaseRoot>,
+    ) -> Result<PublishedRootInfo> {
         self.ensure_push_signing_key()?;
 
         let mut head_changed = false;
@@ -1732,7 +2199,11 @@ impl RemoteHelper {
         };
         let has_remaining_refs = self.storage.list_refs()?.keys().any(|name| name != "HEAD");
 
-        let delta_base = if head_changed { None } else { prev_head_tip };
+        let delta_base = if head_changed {
+            None
+        } else {
+            prev_head_tip.filter(|tip| Self::commit_available_locally(tip))
+        };
         let root_cid = match self
             .build_tree_with_cached_remote_root("Publishing ref deletions", delta_base)?
         {
@@ -1747,31 +2218,39 @@ impl RemoteHelper {
             }
         };
 
-        self.publish_built_root(root_cid, head_sha.as_deref().unwrap_or(""))
+        self.publish_built_root(root_cid, head_sha.as_deref().unwrap_or(""), expected_base)
     }
 
-    /// Load existing refs and objects from remote before pushing
-    /// This preserves branches that aren't being pushed
-    pub(super) fn load_existing_remote_state(&mut self) -> Result<()> {
+    /// Load existing refs from remote into `self.remote_refs` and `self.storage`.
+    /// Every existing ref (including refs targeted by `push_specs`) is imported so
+    /// untouched, skipped (up-to-date), or rejected refs are never dropped.
+    fn load_existing_remote_refs(
+        &mut self,
+        force_refresh: bool,
+        allow_local_daemon: bool,
+    ) -> Result<Option<String>> {
         let data_dir = get_hashtree_data_dir();
         self.detail(&format!(
             "  Loading existing remote state... (data_dir: {:?})",
             data_dir
         ));
 
-        let (refs, root_hash, _encryption_key) =
-            self.nostr.fetch_refs_with_root(&self.repo_name)?;
+        let (refs, root_hash, _encryption_key) = if force_refresh {
+            self.nostr
+                .fetch_refs_with_root_fresh(&self.repo_name, allow_local_daemon)?
+        } else {
+            self.nostr.fetch_refs_with_root(&self.repo_name)?
+        };
         if Self::local_rebuild_requested() {
             Self::require_local_rebuild_refs(&refs)?;
         }
 
         if refs.is_empty() {
             self.detail("  No existing refs found (new repository)");
-            return Ok(());
+            return Ok(root_hash);
         }
 
         self.detail(&format!("  Found {} existing refs", refs.len()));
-        let drop_dangling_head = symbolic_head_target_is_deleted(&refs, &self.push_specs);
         self.remote_refs.clear();
         for (ref_name, ref_value) in &refs {
             if ref_name.starts_with("refs/") && !ref_value.starts_with("ref: ") {
@@ -1780,61 +2259,63 @@ impl RemoteHelper {
         }
 
         for (ref_name, ref_value) in &refs {
-            let is_being_pushed = self.push_specs.iter().any(|s| s.dst == *ref_name);
-            if !(is_being_pushed || ref_name == "HEAD" && drop_dangling_head) {
-                self.storage.import_ref(ref_name, ref_value)?;
-                debug!(
-                    "Imported existing ref: {} -> {}",
-                    ref_name,
-                    &ref_value[..12.min(ref_value.len())]
-                );
-            }
+            self.storage.import_ref(ref_name, ref_value)?;
+            debug!(
+                "Imported existing ref: {} -> {}",
+                ref_name,
+                &ref_value[..12.min(ref_value.len())]
+            );
         }
 
-        // Explicit recovery derives every object from verified local history.
-        // Do not hydrate or reupload any part of the damaged old tree first.
-        if Self::local_rebuild_requested() {
-            return Ok(());
-        }
+        self.detail("  Remote state loaded");
+        Ok(root_hash)
+    }
 
-        let preserved_refs: Vec<(String, String)> = refs
-            .iter()
-            .filter(|(ref_name, ref_value)| {
-                ref_name.starts_with("refs/")
-                    && !ref_value.starts_with("ref: ")
-                    && !self.push_specs.iter().any(|spec| spec.dst == **ref_name)
-            })
-            .map(|(ref_name, ref_value)| (ref_name.clone(), ref_value.clone()))
-            .collect();
-
+    fn load_preserved_remote_objects(
+        &self,
+        preserved_refs: &[(String, String)],
+        update_shas: &[String],
+        root_hash: Option<&str>,
+    ) -> Result<bool> {
         if preserved_refs.is_empty() {
             self.detail("  No untouched direct refs to preserve");
-            self.detail("  Remote state loaded");
-            return Ok(());
+            return Ok(true);
         }
 
-        if self.import_preserved_remote_objects_from_local_git(&preserved_refs)? {
+        if self
+            .import_preserved_remote_objects_from_local_git_excluding(preserved_refs, update_shas)?
+        {
             self.detail("  Reused preserved remote objects from local git");
+            Ok(true)
         } else if let Some(root) = root_hash {
             self.detail(
                 "  Falling back to remote object import for preserved refs not available locally",
             );
-            let objects = self.fetch_all_git_objects(&root)?;
+            let objects = self.fetch_all_git_objects(root)?;
             self.detail(&format!("  Importing {} existing objects", objects.len()));
 
             for (oid, content) in objects {
                 self.storage.import_compressed_object(&oid, content)?;
             }
+            Ok(false)
         } else {
             bail!("No root hash found for repository - cannot preserve untouched refs");
         }
-
-        self.detail("  Remote state loaded");
-        Ok(())
     }
+
+    #[cfg(test)]
     pub(super) fn import_preserved_remote_objects_from_local_git(
         &self,
         preserved_refs: &[(String, String)],
+    ) -> Result<bool> {
+        let exclude_shas = self.resolved_push_tip_shas();
+        self.import_preserved_remote_objects_from_local_git_excluding(preserved_refs, &exclude_shas)
+    }
+
+    fn import_preserved_remote_objects_from_local_git_excluding(
+        &self,
+        preserved_refs: &[(String, String)],
+        exclude_shas: &[String],
     ) -> Result<bool> {
         let mut include_shas: Vec<String> =
             preserved_refs.iter().map(|(_, sha)| sha.clone()).collect();
@@ -1865,8 +2346,7 @@ impl RemoteHelper {
             return Ok(false);
         }
 
-        let exclude_shas = self.resolved_push_tip_shas();
-        let objects = match self.list_objects_for_shas(&include_shas, &exclude_shas) {
+        let objects = match self.list_objects_for_shas(&include_shas, exclude_shas) {
             Ok(objects) => objects,
             Err(err) => {
                 self.detail(&format!(
@@ -1901,6 +2381,7 @@ impl RemoteHelper {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub(super) fn resolved_push_tip_shas(&self) -> Vec<String> {
         let mut shas = Vec::new();
         for spec in &self.push_specs {
@@ -2279,6 +2760,7 @@ impl RemoteHelper {
     }
 
     /// Push all objects reachable from sha
+    #[cfg(test)]
     pub(super) fn push_objects(
         &mut self,
         sha: &str,
@@ -2286,12 +2768,39 @@ impl RemoteHelper {
         force_push: bool,
         remote_tip_sha: Option<&str>,
     ) -> Result<()> {
+        let initial_head_tip = self
+            .storage
+            .default_branch()?
+            .and_then(|branch| self.remote_refs.get(&branch).cloned());
+        self.push_objects_inner(
+            sha,
+            dst_ref,
+            force_push,
+            remote_tip_sha,
+            initial_head_tip.as_deref(),
+            None,
+            false,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_objects_inner(
+        &mut self,
+        sha: &str,
+        dst_ref: &str,
+        force_push: bool,
+        remote_tip_sha: Option<&str>,
+        initial_head_tip: Option<&str>,
+        expected_base: Option<&ExpectedBaseRoot>,
+        preserve_remote_packs_from_base: bool,
+    ) -> Result<Option<PublishedRootInfo>> {
         if !force_push && !self.config.blossom.force_upload && remote_tip_sha == Some(sha) {
             debug!(
                 "Skipping push for {} because remote tip already equals {}",
                 dst_ref, sha
             );
-            return Ok(());
+            return Ok(None);
         }
 
         let rebuild = Self::local_rebuild_requested();
@@ -2319,23 +2828,22 @@ impl RemoteHelper {
             .ok_or_else(|| anyhow::anyhow!("Invalid object id: {}", sha))?;
         self.storage.write_ref(dst_ref, &Ref::Direct(oid))?;
 
-        // The published root's files are those of the branch HEAD names: its
-        // tip before this push is the old tree they are built against.
-        let prev_head_tip = self
-            .storage
-            .default_branch()?
-            .and_then(|branch| self.remote_refs.get(&branch).cloned());
+        let merge_with_cached_base = ((!force_push && !self.config.blossom.force_upload)
+            || preserve_remote_packs_from_base)
+            && self.nostr.get_cached_root_hash(&self.repo_name).is_some();
+        let worktree_base = initial_head_tip.filter(|tip| Self::commit_available_locally(tip));
         let worktree_sha = if rebuild {
             sha.to_string()
         } else {
-            self.update_head_for_push(dst_ref, sha)?
+            self.update_head_for_push(dst_ref, sha, merge_with_cached_base)?
         };
 
         let mut root_cid = if rebuild {
             self.ensure_push_signing_key()?;
             self.build_local_rebuild()?
         } else {
-            let base_has_pack_checkpoint = self.cached_remote_root_pack_checkpoint_available();
+            let base_has_pack_checkpoint =
+                merge_with_cached_base && self.cached_remote_root_pack_checkpoint_available();
             let rebuild_checkpoint_from_first_bucket =
                 delta_base.is_some() && !base_has_pack_checkpoint;
             let is_new_ref_delta =
@@ -2398,7 +2906,7 @@ impl RemoteHelper {
                 // worktree_sha == sha, so always ensure HEAD's commit object is present.
                 objects_to_import.push(worktree_sha.clone());
             }
-            if delta_base.is_none()
+            if !merge_with_cached_base
                 && worktree_sha != sha
                 && Self::commit_available_locally(&worktree_sha)
             {
@@ -2428,41 +2936,57 @@ impl RemoteHelper {
             Self::write_objects_to_local_store(&self.storage, objects_with_content)?;
             if let Err(err) = self.prepare_git_commit_graph(
                 &[sha, worktree_sha.as_str()],
-                delta_base.is_some() && !force_push,
+                merge_with_cached_base && !force_push,
             ) {
                 warn!("Git commit-graph skipped: {}", err);
             }
             self.ensure_push_signing_key()?;
 
-            if let Some(base) = delta_base.as_deref() {
+            if delta_base.is_some() {
                 match self.build_tree_with_cached_remote_root(
                     "Merging delta with cached remote root",
-                    Some(prev_head_tip.as_deref().unwrap_or(base)),
+                    worktree_base,
                 ) {
                     Ok(Some(root_cid)) => root_cid,
                     Ok(None) => match self.build_tree_with_progress("Building repo tree") {
                         Ok(root_cid) => root_cid,
-                        Err(err) => self.repair_delta_tree_build(
+                        Err(err) => self.repair_delta_tree_build_opt(
                             sha,
                             dst_ref,
-                            base,
+                            worktree_base,
                             "Cached remote root unavailable",
                             err.to_string(),
                         )?,
                     },
-                    Err(err) => self.repair_delta_tree_build(
+                    Err(err) => self.repair_delta_tree_build_opt(
                         sha,
                         dst_ref,
-                        base,
+                        worktree_base,
                         "Cached-root merge incomplete",
                         err.to_string(),
                     )?,
+                }
+            } else if merge_with_cached_base {
+                match self.build_tree_with_cached_remote_root(
+                    "Merging with cached remote root",
+                    worktree_base,
+                ) {
+                    Ok(Some(root_cid)) => root_cid,
+                    Ok(None) => self.build_tree_with_progress("Building repo tree")?,
+                    Err(err) => return Err(err),
                 }
             } else {
                 self.build_tree_with_progress("Building repo tree")?
             }
         };
-        if let Err(validation_err) = self.storage.validate_root_contains_direct_refs(&root_cid) {
+        let validation_result = if merge_with_cached_base {
+            let (cached_tree, _) = self.build_cached_fetch_tree()?;
+            self.storage
+                .validate_root_contains_direct_refs_with_tree(&cached_tree, &root_cid)
+        } else {
+            self.storage.validate_root_contains_direct_refs(&root_cid)
+        };
+        if let Err(validation_err) = validation_result {
             if rebuild {
                 return Err(validation_err.into());
             }
@@ -2477,15 +3001,24 @@ impl RemoteHelper {
                 .validate_root_contains_direct_refs(&root_cid)
                 .context("rebuilt repo tree is still missing ref objects")?;
         }
-        self.publish_built_root(root_cid, sha)
+        self.publish_built_root(root_cid, sha, expected_base)
+            .map(Some)
     }
 
     /// Push multiple updated refs in one tree build, one Blossom diff upload,
     /// and one Nostr root publication.
-    fn push_ref_updates_batch(&mut self, updates: &[(&str, &str, bool)]) -> Result<()> {
+    fn push_ref_updates_batch(
+        &mut self,
+        updates: &[(&str, &str, bool)],
+        initial_head_tip: Option<&str>,
+        expected_base: Option<&ExpectedBaseRoot>,
+        preserve_remote_packs_from_base: bool,
+    ) -> Result<PublishedRootInfo> {
         let any_force = updates.iter().any(|(_, _, force)| *force);
         let can_merge_cached = !any_force
             && !self.config.blossom.force_upload
+            && self.nostr.get_cached_root_hash(&self.repo_name).is_some();
+        let merge_with_cached_base = (can_merge_cached || preserve_remote_packs_from_base)
             && self.nostr.get_cached_root_hash(&self.repo_name).is_some();
 
         let mut include_shas: Vec<String> = updates
@@ -2528,17 +3061,18 @@ impl RemoteHelper {
         }
 
         // Preserve existing remote HEAD when pushing only tags or non-HEAD updates,
-        // and use the existing HEAD commit as the working-tree delta base.
-        let prev_head_tip = self
-            .storage
-            .default_branch()?
-            .and_then(|branch| self.remote_refs.get(&branch).cloned())
-            .or_else(|| {
-                head_branch
-                    .as_ref()
-                    .and_then(|(b, _)| self.remote_refs.get(b).cloned())
-            })
-            .or_else(|| exclude_shas.first().cloned());
+        // and use the actual previous HEAD commit (if locally available) as the
+        // working-tree delta base.
+        let prev_head_tip = initial_head_tip.map(str::to_string).or_else(|| {
+            self.storage
+                .default_branch()
+                .ok()
+                .flatten()
+                .and_then(|branch| self.remote_refs.get(&branch).cloned())
+        });
+        let worktree_base = prev_head_tip
+            .as_deref()
+            .filter(|tip| Self::commit_available_locally(tip));
 
         for (dst_ref, oid) in parsed_refs {
             self.storage.write_ref(dst_ref, &Ref::Direct(oid))?;
@@ -2559,15 +3093,18 @@ impl RemoteHelper {
             self.storage.default_branch()?
         };
         // The working tree follows HEAD's branch: at its pushed commit when it
-        // is part of this push, otherwise at its current tip (prev_head_tip).
+        // is part of this push, otherwise preserved at its current tip whenever
+        // its state is available locally, in the cached base root, or imported.
+        let head_tip_preserved = prev_head_tip.as_deref().is_some_and(|tip| {
+            Self::commit_available_locally(tip)
+                || merge_with_cached_base
+                || self.storage.has_imported_object(tip)
+        });
         head_branch = match kept_branch.clone() {
             Some(branch) => {
                 if let Some((sha, _, _)) = updates.iter().find(|(_, d, _)| *d == branch) {
                     Some((branch, sha.to_string()))
-                } else if prev_head_tip
-                    .as_deref()
-                    .is_some_and(Self::commit_available_locally)
-                {
+                } else if head_tip_preserved {
                     None
                 } else {
                     if let Some((ref pushed, _)) = new_head {
@@ -2595,12 +3132,26 @@ impl RemoteHelper {
             .or_else(|| prev_head_tip.as_deref())
             .unwrap_or(updates[0].0);
 
+        let head_pack_delta_base = if exclude_shas.is_empty() {
+            None
+        } else {
+            head_branch
+                .as_ref()
+                .and_then(|(branch, _)| self.remote_refs.get(branch).cloned())
+                .filter(|tip| Self::commit_available_locally(tip))
+                .or_else(|| {
+                    head_branch
+                        .as_ref()
+                        .and_then(|(_, sha)| self.find_existing_remote_delta_base(sha))
+                })
+        };
+
         let base_has_pack_checkpoint =
-            can_merge_cached && self.cached_remote_root_pack_checkpoint_available();
+            merge_with_cached_base && self.cached_remote_root_pack_checkpoint_available();
         let mut checkpoint_covered = match self.prepare_git_pack_checkpoint_for_batch(
             head_sha,
             head_in_updates,
-            prev_head_tip.as_deref(),
+            head_pack_delta_base.as_deref(),
             &include_shas,
             &exclude_shas,
             &objects,
@@ -2647,7 +3198,7 @@ impl RemoteHelper {
             // so build_tree resolves the root working tree.
             objects_to_import.push(head_sha.to_string());
         }
-        if !can_merge_cached
+        if !merge_with_cached_base
             && !include_shas.iter().any(|sha| sha == head_sha)
             && Self::commit_available_locally(head_sha)
         {
@@ -2685,20 +3236,19 @@ impl RemoteHelper {
         }
         self.ensure_push_signing_key()?;
 
-        let mut root_cid = if can_merge_cached {
-            let delta_base = prev_head_tip.as_deref();
+        let mut root_cid = if merge_with_cached_base {
             match self.build_tree_with_cached_remote_root(
                 "Merging delta with cached remote root",
-                delta_base,
+                worktree_base,
             ) {
                 Ok(Some(root_cid)) => root_cid,
                 Ok(None) => self.build_tree_with_progress("Building repo tree")?,
                 Err(err) => {
-                    if let Some(base) = delta_base {
-                        self.repair_delta_tree_build(
+                    if can_merge_cached && Self::commit_available_locally(head_sha) {
+                        self.repair_delta_tree_build_opt(
                             head_sha,
                             updates[0].1,
-                            base,
+                            worktree_base,
                             "Cached-root merge incomplete",
                             err.to_string(),
                         )?
@@ -2711,14 +3261,21 @@ impl RemoteHelper {
             self.build_tree_with_progress("Building repo tree")?
         };
 
-        if let Err(validation_err) = self.storage.validate_root_contains_direct_refs(&root_cid) {
+        let validation_result = if merge_with_cached_base {
+            let (cached_tree, _) = self.build_cached_fetch_tree()?;
+            self.storage
+                .validate_root_contains_direct_refs_with_tree(&cached_tree, &root_cid)
+        } else {
+            self.storage.validate_root_contains_direct_refs(&root_cid)
+        };
+        if let Err(validation_err) = validation_result {
             eprintln!(
                 "  Built repo tree is missing ref object(s) ({}); rebuilding from full local import",
                 validation_err
             );
             let mut all_tips = include_shas;
             for sha in self.storage.list_refs()?.into_values() {
-                if !sha.starts_with("ref: ") {
+                if !sha.starts_with("ref: ") && Self::commit_available_locally(&sha) {
                     all_tips.push(sha);
                 }
             }
@@ -2734,10 +3291,20 @@ impl RemoteHelper {
                 .context("rebuilt repo tree is still missing ref objects")?;
         }
 
-        self.publish_built_root(root_cid, head_sha)
+        let announcement_sha = if Self::commit_available_locally(head_sha) {
+            head_sha
+        } else {
+            updates[0].0
+        };
+        self.publish_built_root(root_cid, announcement_sha, expected_base)
     }
 
-    fn publish_built_root(&self, root_cid: hashtree_core::Cid, sha: &str) -> Result<()> {
+    fn publish_built_root(
+        &self,
+        root_cid: hashtree_core::Cid,
+        sha: &str,
+        expected_base: Option<&ExpectedBaseRoot>,
+    ) -> Result<PublishedRootInfo> {
         let root_hash_hex = hex::encode(root_cid.hash);
         let chk_key = root_cid.key;
         let is_link_visible = self.url_secret.is_some();
@@ -2763,15 +3330,22 @@ impl RemoteHelper {
             .as_ref()
             .map(|k| (k.as_slice(), is_link_visible, self.is_private));
         let repo_announcement = self.repo_announcement_options_for_public_push(sha);
-        let (npub_url, relay_result) = self
+        let (npub_url, relay_result, created_at) = self
             .nostr
-            .publish_repo_with_announcement(
+            .publish_repo_with_announcement_checked(
                 &self.repo_name,
                 &root_hash_hex,
                 key_with_privacy,
                 repo_announcement,
+                expected_base,
             )
-            .map_err(|e| anyhow::anyhow!("Failed to publish repo metadata to relays: {}", e))?;
+            .map_err(|e| {
+                if e.downcast_ref::<ConcurrentRemoteUpdate>().is_some() {
+                    e
+                } else {
+                    anyhow::anyhow!("Failed to publish repo metadata to relays: {}", e)
+                }
+            })?;
 
         let full_url = if let Some(secret) = self.url_secret {
             crate::keyed_clone_url(&npub_url, secret)
@@ -2834,7 +3408,10 @@ impl RemoteHelper {
             }
         }
 
-        Ok(())
+        Ok(PublishedRootInfo {
+            root_cid,
+            created_at,
+        })
     }
 
     fn list_objects_for_push(&self, sha: &str, delta_base: Option<&str>) -> Result<Vec<String>> {
@@ -3890,6 +4467,16 @@ impl RemoteHelper {
         for &tip in extra_tips {
             candidates.push(tip.to_string());
         }
+        candidates.sort();
+        candidates.dedup();
+        if reuse_cached_base && !self.config.blossom.force_upload {
+            let present = self.git_batch_check_objects(candidates.iter().map(String::as_str))?;
+            if present.len() < candidates.len() {
+                // Keep the inherited remote commit-graph intact when this checkout
+                // does not have all remote ref commits locally.
+                return Ok(false);
+            }
+        }
         let commit_tips = Self::peel_local_commit_tips(&candidates)?;
         if commit_tips.is_empty() {
             return Ok(false);
@@ -4303,9 +4890,6 @@ impl RemoteHelper {
 
     fn current_tree_object_ids_for_push(sha: &str, include_blobs: bool) -> Result<HashSet<String>> {
         let mut ids = HashSet::new();
-        if include_blobs && Self::is_hex_object_id(sha) {
-            ids.insert(sha.to_string());
-        }
 
         let treeish = format!("{sha}^{{tree}}");
         let output = Command::new("git")
@@ -4314,6 +4898,10 @@ impl RemoteHelper {
             .context("run git rev-parse for current tree")?;
         if !output.status.success() {
             return Ok(ids);
+        }
+
+        if include_blobs && Self::is_hex_object_id(sha) {
+            ids.insert(sha.to_string());
         }
 
         let root_tree = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -4541,8 +5129,16 @@ impl RemoteHelper {
     }
 
     fn import_full_local_revision(&mut self, sha: &str) -> Result<()> {
+        let mut all_tips = vec![sha.to_string()];
+        for ref_sha in self.storage.list_refs()?.into_values() {
+            if !ref_sha.starts_with("ref: ") && Self::commit_available_locally(&ref_sha) {
+                all_tips.push(ref_sha);
+            }
+        }
+        all_tips.sort();
+        all_tips.dedup();
         eprintln!("  Listing objects...");
-        let objects = self.list_objects_to_push(sha, &[])?;
+        let objects = self.list_objects_for_shas(&all_tips, &[])?;
         eprintln!("  Listed {} object(s) (full rebuild)", objects.len());
 
         let objects_with_content = self.read_git_objects_batch(&objects)?;
@@ -4573,7 +5169,11 @@ impl RemoteHelper {
     }
 
     /// Detect merged PRs in pushed refs and publish status events
-    pub(super) fn detect_and_mark_merged_prs(&self, pushed_refs: &[(String, String)]) {
+    fn detect_and_mark_merged_prs_with_base(
+        &self,
+        pushed_refs: &[(String, String)],
+        base_remote_refs: &HashMap<String, String>,
+    ) {
         // Compute local merge candidates first so initial pushes, tag pushes,
         // and non-merge commits skip Nostr relay queries entirely.
         let merge_candidates: Vec<(&str, HashSet<String>)> = pushed_refs
@@ -4584,7 +5184,7 @@ impl RemoteHelper {
                     .map(|branch_name| (dst_ref, branch_name, sha))
             })
             .filter_map(|(dst_ref, branch_name, sha)| {
-                let Some(old_sha) = self.remote_refs.get(dst_ref) else {
+                let Some(old_sha) = base_remote_refs.get(dst_ref) else {
                     debug!(
                         "Skipping PR auto-merge detection for {}: previous remote tip is unknown",
                         dst_ref

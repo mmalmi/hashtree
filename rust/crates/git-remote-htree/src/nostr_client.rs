@@ -78,7 +78,7 @@ use repo_metadata::{
     build_repo_announcement_filter, build_repo_event_filter, existing_clone_urls,
     existing_has_external_clone_urls, existing_relays, extract_nip65_write_relays,
     extract_repo_announcement_euc, has_non_local_relay, is_matching_repo_announcement,
-    latest_repo_event_created_at, latest_trusted_pr_status_kinds, list_git_repo_announcements,
+    latest_repo_event, latest_trusted_pr_status_kinds, list_git_repo_announcements,
     merge_clone_urls, merge_publish_relay_urls, merge_relay_urls, next_replaceable_created_at,
     normalize_relay_url_key, pick_latest_event, pick_latest_repo_event,
     repo_announcement_matches_existing, resolve_repo_announcement_options,
@@ -339,6 +339,64 @@ pub(crate) struct RootObservationIncomplete(pub(crate) String);
 #[error("{0}")]
 pub(crate) struct RestrictedRootAccess(pub(crate) &'static str);
 
+/// Base repository root expected to still be current on the remote when publishing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExpectedBaseRoot {
+    /// Expected remote root hash (`None` if the remote had no observed root yet).
+    pub(crate) root_hash: Option<String>,
+    /// Timestamp of the observed base root event, when known.
+    pub(crate) event_created_at: Option<u64>,
+}
+
+/// Another push updated the repository root between our read and publish.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Remote repository '{repo_name}' was updated concurrently (expected root {expected}, found {actual})"
+)]
+pub(crate) struct ConcurrentRemoteUpdate {
+    pub(crate) repo_name: String,
+    pub(crate) expected: String,
+    pub(crate) actual: String,
+}
+
+fn check_expected_base_root(
+    repo_name: &str,
+    expected: Option<&ExpectedBaseRoot>,
+    observed_root_hash: Option<&str>,
+    observed_created_at: Option<u64>,
+) -> Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let Some(actual) = observed_root_hash.filter(|h| !h.is_empty()) else {
+        return Ok(());
+    };
+    match expected.root_hash.as_deref().filter(|h| !h.is_empty()) {
+        None => Err(ConcurrentRemoteUpdate {
+            repo_name: repo_name.to_string(),
+            expected: "<none>".to_string(),
+            actual: actual.to_string(),
+        }
+        .into()),
+        Some(expected_hash) if expected_hash == actual => Ok(()),
+        Some(expected_hash) => {
+            if let (Some(expected_ts), Some(actual_ts)) =
+                (expected.event_created_at, observed_created_at)
+            {
+                if actual_ts < expected_ts {
+                    return Ok(());
+                }
+            }
+            Err(ConcurrentRemoteUpdate {
+                repo_name: repo_name.to_string(),
+                expected: expected_hash.to_string(),
+                actual: actual.to_string(),
+            }
+            .into())
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum RootResolveSource {
     #[default]
@@ -351,6 +409,7 @@ struct ResolvedRoot {
     root_hash: Option<String>,
     encryption_key: Option<ObjectKey>,
     source: Option<RootResolveSource>,
+    event_created_at: Option<u64>,
     author_blossom_servers: Vec<String>,
 }
 use hashtree_config::Config;
@@ -446,6 +505,8 @@ pub struct NostrClient {
     cached_object_format: HashMap<String, crate::git::object::ObjectFormat>,
     /// Source of the cached root hash, used to retry tentative daemon roots via relays.
     cached_root_source: HashMap<String, RootResolveSource>,
+    /// Timestamp (`created_at`) of the cached root event, when known.
+    cached_root_created_at: HashMap<String, u64>,
     /// URL secret for link-visible repos (#k=<hex>)
     /// If set, encryption keys from nostr are XOR-masked and need unmasking
     url_secret: Option<LinkKeyBytes>,
@@ -622,6 +683,7 @@ impl NostrClient {
             cached_encryption_key: HashMap::new(),
             cached_object_format: HashMap::new(),
             cached_root_source: HashMap::new(),
+            cached_root_created_at: HashMap::new(),
             url_secret,
             is_private,
             local_daemon_url,
@@ -729,6 +791,7 @@ impl NostrClient {
                     }
                     self.cached_root_source
                         .insert(repo_name.to_string(), RootResolveSource::NostrEvent);
+                    self.cached_root_created_at.remove(repo_name);
                     self.cached_refs.insert(repo_name.to_string(), refs.clone());
                     Ok((refs, root_hash, encryption_key))
                 }
@@ -807,6 +870,20 @@ impl NostrClient {
         self.fetch_refs_with_timeout(repo_name, 10)
     }
 
+    pub(crate) fn fetch_refs_with_root_fresh(
+        &mut self,
+        repo_name: &str,
+        allow_local_daemon: bool,
+    ) -> Result<FetchedRefs> {
+        #[cfg(test)]
+        if let Some(result) = self.pop_forced_fetch_refs_result(repo_name) {
+            return result;
+        }
+
+        self.clear_cached_remote_state(repo_name);
+        self.fetch_refs_with_timeout_uncached(repo_name, 10, allow_local_daemon)
+    }
+
     pub(crate) fn refetch_refs_without_local_daemon(
         &mut self,
         repo_name: &str,
@@ -816,12 +893,48 @@ impl NostrClient {
         self.fetch_refs_with_timeout_uncached(repo_name, timeout_secs, false)
     }
 
-    fn clear_cached_remote_state(&mut self, repo_name: &str) {
+    pub(crate) fn has_cached_refs(&self, repo_name: &str) -> bool {
+        self.cached_refs.contains_key(repo_name)
+    }
+
+    pub(crate) fn get_cached_root_created_at(&self, repo_name: &str) -> Option<u64> {
+        self.cached_root_created_at.get(repo_name).copied()
+    }
+
+    pub(crate) fn clear_cached_remote_state(&mut self, repo_name: &str) {
         self.cached_refs.remove(repo_name);
         self.cached_root_hash.remove(repo_name);
         self.cached_encryption_key.remove(repo_name);
         self.cached_object_format.remove(repo_name);
         self.cached_root_source.remove(repo_name);
+        self.cached_root_created_at.remove(repo_name);
+    }
+
+    pub(crate) fn record_published_remote_state(
+        &mut self,
+        repo_name: &str,
+        refs: HashMap<String, String>,
+        root_hash: String,
+        encryption_key: Option<ObjectKey>,
+        created_at: Option<u64>,
+    ) {
+        self.cached_refs.insert(repo_name.to_string(), refs);
+        self.cached_root_hash
+            .insert(repo_name.to_string(), root_hash);
+        if let Some(key) = encryption_key {
+            self.cached_encryption_key
+                .insert(repo_name.to_string(), key);
+        } else {
+            self.cached_encryption_key.remove(repo_name);
+        }
+        self.cached_root_source
+            .insert(repo_name.to_string(), RootResolveSource::NostrEvent);
+        if let Some(ts) = created_at {
+            self.cached_root_created_at
+                .insert(repo_name.to_string(), ts);
+        } else {
+            self.cached_root_created_at.remove(repo_name);
+        }
     }
 
     fn cache_resolved_root(&mut self, repo_name: &str, resolved: &ResolvedRoot) {
@@ -844,6 +957,13 @@ impl NostrClient {
                 .insert(repo_name.to_string(), source);
         } else {
             self.cached_root_source.remove(repo_name);
+        }
+
+        if let Some(ts) = resolved.event_created_at {
+            self.cached_root_created_at
+                .insert(repo_name.to_string(), ts);
+        } else {
+            self.cached_root_created_at.remove(repo_name);
         }
     }
 
@@ -1217,7 +1337,18 @@ impl NostrClient {
                     if Self::daemon_root_needs_relay_confirmation(&data) {
                         daemon_fallback = Some(data);
                     } else {
-                        root_data = Some(data);
+                        let local_latest = self
+                            .root_lookup
+                            .query_local_cache(filter.clone())
+                            .await
+                            .and_then(|events| {
+                                pick_latest_repo_event(events.iter(), repo_name)
+                                    .map(Self::parse_root_event_data_from_event)
+                            });
+                        root_data = Some(match local_latest {
+                            Some(local) => Self::choose_newer_root_data(local, data),
+                            None => data,
+                        });
                         break;
                     }
                 }
@@ -1297,6 +1428,7 @@ impl NostrClient {
         let key_tag_name = root_data.key_tag_name;
         let self_encrypted_ciphertext = root_data.self_encrypted_ciphertext;
         let root_source = root_data.source;
+        let event_created_at = root_data.event_created_at;
 
         // Process encryption key based on tag type
         let unmasked_key = match key_tag_name.as_deref() {
@@ -1356,6 +1488,7 @@ impl NostrClient {
                 root_hash: None,
                 encryption_key: None,
                 source: None,
+                event_created_at,
                 author_blossom_servers,
             });
         }
@@ -1372,6 +1505,7 @@ impl NostrClient {
             root_hash: Some(root_hash),
             encryption_key: unmasked_key,
             source: Some(root_source),
+            event_created_at,
             author_blossom_servers,
         })
     }
@@ -1907,6 +2041,24 @@ impl NostrClient {
         encryption_key: Option<(&[u8], bool, bool)>,
         repo_announcement: Option<RepoAnnouncementOptions>,
     ) -> Result<(String, RelayResult)> {
+        let (npub_url, relay_result, _created_at) = self.publish_repo_with_announcement_checked(
+            repo_name,
+            root_hash,
+            encryption_key,
+            repo_announcement,
+            None,
+        )?;
+        Ok((npub_url, relay_result))
+    }
+
+    pub(crate) fn publish_repo_with_announcement_checked(
+        &self,
+        repo_name: &str,
+        root_hash: &str,
+        encryption_key: Option<(&[u8], bool, bool)>,
+        repo_announcement: Option<RepoAnnouncementOptions>,
+        expected_base: Option<&ExpectedBaseRoot>,
+    ) -> Result<(String, RelayResult, u64)> {
         let keys = self.keys.as_ref().context(format!(
             "Cannot push: no secret key for {}. You can only push to your own repos.",
             &self.pubkey[..16]
@@ -1929,6 +2081,7 @@ impl NostrClient {
                     root_hash,
                     encryption_key,
                     repo_announcement,
+                    expected_base,
                 ),
             )
             .await
@@ -1943,10 +2096,17 @@ impl NostrClient {
         root_hash: &str,
         encryption_key: Option<(&[u8], bool, bool)>,
         repo_announcement: Option<RepoAnnouncementOptions>,
-    ) -> Result<(String, RelayResult)> {
+        expected_base: Option<&ExpectedBaseRoot>,
+    ) -> Result<(String, RelayResult, u64)> {
         if self.local_daemon_only {
             return self
-                .publish_repo_to_local_daemon(keys, repo_name, root_hash, encryption_key)
+                .publish_repo_to_local_daemon(
+                    keys,
+                    repo_name,
+                    root_hash,
+                    encryption_key,
+                    expected_base,
+                )
                 .await;
         }
 
@@ -1969,18 +2129,51 @@ impl NostrClient {
         client.connect().await;
 
         // Wait for at least one relay to connect (same pattern as fetch)
-        let _ = wait_for_any_connected_relay(&client, Duration::from_secs(3)).await;
+        if !self.relays.is_empty() {
+            let _ = wait_for_any_connected_relay(&client, Duration::from_secs(3)).await;
+        }
 
-        let publish_created_at = next_replaceable_created_at(
-            Timestamp::now(),
-            latest_repo_event_created_at(
+        let latest_existing = if !self.relays.is_empty() {
+            latest_repo_event(
                 &client,
                 keys.public_key(),
                 repo_name,
                 Duration::from_secs(2),
             )
-            .await,
-        );
+            .await
+        } else {
+            None
+        };
+
+        if let Some(ref existing_event) = latest_existing {
+            let existing_data = Self::parse_root_event_data_from_event(existing_event);
+            if let Err(conflict) = check_expected_base_root(
+                repo_name,
+                expected_base,
+                Some(existing_data.root_hash.as_str()),
+                Some(existing_event.created_at.as_secs()),
+            ) {
+                self.root_lookup.remember_event(existing_event).await;
+                let _ = client.disconnect().await;
+                return Err(conflict);
+            }
+        }
+
+        let latest_known_ts = [
+            latest_existing.as_ref().map(|event| event.created_at),
+            expected_base
+                .and_then(|base| base.event_created_at)
+                .map(Timestamp::from_secs),
+            self.cached_root_created_at
+                .get(repo_name)
+                .copied()
+                .map(Timestamp::from_secs),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+
+        let publish_created_at = next_replaceable_created_at(Timestamp::now(), latest_known_ts);
 
         // Build event with tags
         let mut tags = vec![
@@ -2078,6 +2271,38 @@ impl NostrClient {
 
         let relay_validation = validate_repo_publish_relays(&configured, &connected);
 
+        if relay_validation.is_ok() && expected_base.is_some() && !connected.is_empty() {
+            // Brief settle window so a same-second concurrent writer whose event
+            // raced our pre-publish check is visible on the relay, then confirm
+            // our published root actually won before reporting success.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some(winner) = latest_repo_event(
+                &client,
+                keys.public_key(),
+                repo_name,
+                Duration::from_secs(2),
+            )
+            .await
+            {
+                if winner.id != event.id {
+                    let winner_data = Self::parse_root_event_data_from_event(&winner);
+                    if !winner_data.root_hash.is_empty()
+                        && winner_data.root_hash != root_hash
+                        && winner.created_at >= publish_created_at
+                    {
+                        self.root_lookup.remember_event(&winner).await;
+                        let _ = client.disconnect().await;
+                        return Err(ConcurrentRemoteUpdate {
+                            repo_name: repo_name.to_string(),
+                            expected: root_hash.to_string(),
+                            actual: winner_data.root_hash,
+                        }
+                        .into());
+                    }
+                }
+            }
+        }
+
         if relay_validation.is_ok() {
             if let Some(repo_announcement) = repo_announcement.as_ref() {
                 if let Err(err) = self
@@ -2091,10 +2316,13 @@ impl NostrClient {
 
         // Disconnect and give time for cleanup
         let _ = client.disconnect().await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        if expected_base.is_none() || connected.is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
 
         relay_validation?;
 
+        self.root_lookup.remember_event(&event).await;
         self.cache_public_root_in_local_daemon(repo_name, root_hash, encryption_key)
             .await;
 
@@ -2105,6 +2333,7 @@ impl NostrClient {
                 connected,
                 failed,
             },
+            publish_created_at.as_secs(),
         ))
     }
 
@@ -2114,12 +2343,35 @@ impl NostrClient {
         repo_name: &str,
         root_hash: &str,
         encryption_key: Option<(&[u8], bool, bool)>,
-    ) -> Result<(String, RelayResult)> {
-        let existing_created_at = self
+        expected_base: Option<&ExpectedBaseRoot>,
+    ) -> Result<(String, RelayResult, u64)> {
+        let existing_root = self
             .fetch_root_from_local_daemon(repo_name, Duration::from_secs(2))
-            .await
-            .and_then(|root| root.event_created_at)
-            .map(Timestamp::from_secs);
+            .await;
+        if let Some(ref existing) = existing_root {
+            check_expected_base_root(
+                repo_name,
+                expected_base,
+                Some(existing.root_hash.as_str()),
+                existing.event_created_at,
+            )?;
+        }
+        let existing_created_at = [
+            existing_root
+                .and_then(|root| root.event_created_at)
+                .map(Timestamp::from_secs),
+            expected_base
+                .and_then(|base| base.event_created_at)
+                .map(Timestamp::from_secs),
+            self.cached_root_created_at
+                .get(repo_name)
+                .copied()
+                .map(Timestamp::from_secs),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+        let publish_created_at = next_replaceable_created_at(Timestamp::now(), existing_created_at);
         let mut tags = vec![
             Tag::custom(TagKind::custom("d"), vec![repo_name.to_string()]),
             Tag::custom(TagKind::custom("l"), vec![LABEL_HASHTREE.to_string()]),
@@ -2151,13 +2403,11 @@ impl NostrClient {
         append_repo_discovery_labels(&mut tags, repo_name);
         let event = EventBuilder::new(Kind::Custom(KIND_HASHTREE_ROOT), root_hash)
             .tags(tags)
-            .custom_created_at(next_replaceable_created_at(
-                Timestamp::now(),
-                existing_created_at,
-            ))
+            .custom_created_at(publish_created_at)
             .sign_with_keys(keys)
             .map_err(|error| anyhow::anyhow!("Failed to sign event: {error}"))?;
         self.publish_event_to_local_daemon(&event).await?;
+        self.root_lookup.remember_event(&event).await;
 
         let npub_url = keys
             .public_key()
@@ -2171,6 +2421,7 @@ impl NostrClient {
                 connected: Vec::new(),
                 failed: Vec::new(),
             },
+            publish_created_at.as_secs(),
         ))
     }
 

@@ -164,17 +164,17 @@ pub(super) fn next_replaceable_created_at(
     }
 }
 
-pub(super) async fn latest_repo_event_created_at(
+pub(super) async fn latest_repo_event(
     client: &Client,
     author: PublicKey,
     repo_name: &str,
     timeout: Duration,
-) -> Option<Timestamp> {
+) -> Option<Event> {
     let events = client
         .fetch_events(build_repo_event_filter(author, repo_name), timeout)
         .await
         .ok()?;
-    pick_latest_repo_event(events.iter(), repo_name).map(|event| event.created_at)
+    pick_latest_repo_event(events.iter(), repo_name).cloned()
 }
 
 pub(super) fn normalize_relay_url_key(url: &str) -> String {

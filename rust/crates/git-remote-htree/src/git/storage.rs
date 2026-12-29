@@ -57,18 +57,29 @@ struct RefDirectory {
 }
 
 impl RefDirectory {
-    fn insert(&mut self, parts: &[&str], value: String) {
+    fn insert(&mut self, parts: &[&str], value: String, full_ref: &str) -> Result<()> {
         let Some((name, rest)) = parts.split_first() else {
-            return;
+            return Ok(());
         };
 
         if rest.is_empty() {
+            if self.dirs.contains_key(*name) {
+                return Err(Error::InvalidRefName(format!(
+                    "ref path conflict for '{full_ref}': directory '{name}' already exists"
+                )));
+            }
             self.files.insert((*name).to_string(), value);
+            Ok(())
         } else {
+            if self.files.contains_key(*name) {
+                return Err(Error::InvalidRefName(format!(
+                    "ref path conflict for '{full_ref}': ref '{name}' already exists"
+                )));
+            }
             self.dirs
                 .entry((*name).to_string())
                 .or_default()
-                .insert(rest, value);
+                .insert(rest, value, full_ref)
         }
     }
 }
@@ -780,6 +791,14 @@ impl GitStorage {
         Ok(refs.contains_key(name))
     }
 
+    /// Check whether an object is currently loaded in the in-memory import cache.
+    pub fn has_imported_object(&self, oid: &str) -> bool {
+        self.objects
+            .read()
+            .map(|objects| objects.contains_key(oid))
+            .unwrap_or(false)
+    }
+
     /// Objects still needed in the in-memory import cache, including objects
     /// whose payload is retained in an inherited Git pack.
     pub fn missing_imported_objects(&self, oids: &[String]) -> Result<Vec<String>> {
@@ -1319,10 +1338,6 @@ impl GitStorage {
         Ok(false)
     }
 
-    fn root_has_git_pack_checkpoint(&self, root_cid: &Cid) -> Result<bool> {
-        self.tree_root_has_git_pack_checkpoint(&self.tree, root_cid)
-    }
-
     pub fn read_tree_commit_graph_files<S: Store>(
         &self,
         tree: &HashTree<S>,
@@ -1404,6 +1419,14 @@ impl GitStorage {
     }
 
     pub fn validate_root_contains_direct_refs(&self, root_cid: &Cid) -> Result<()> {
+        self.validate_root_contains_direct_refs_with_tree(&self.tree, root_cid)
+    }
+
+    pub fn validate_root_contains_direct_refs_with_tree<S: Store>(
+        &self,
+        tree: &HashTree<S>,
+        root_cid: &Cid,
+    ) -> Result<()> {
         let direct_refs: Vec<String> = {
             let refs = self
                 .refs
@@ -1421,7 +1444,7 @@ impl GitStorage {
 
         let objects_dir = self
             .runtime
-            .block_on(self.tree.resolve_path(root_cid, ".git/objects"))
+            .block_on(tree.resolve_path(root_cid, ".git/objects"))
             .map_err(|e| Error::StorageError(format!("resolve .git/objects: {}", e)))?;
         let Some(objects_dir) = objects_dir else {
             return Err(Error::StorageError(
@@ -1430,14 +1453,14 @@ impl GitStorage {
         };
 
         // A pack checkpoint may hold any tip, so loose lookups decide nothing.
-        if self.root_has_git_pack_checkpoint(root_cid)? {
+        if self.tree_root_has_git_pack_checkpoint(tree, root_cid)? {
             return Ok(());
         }
         for oid in direct_refs {
             let object_path = format!("{}/{}", &oid[..2], &oid[2..]);
             let object_cid = self
                 .runtime
-                .block_on(self.tree.resolve_path(&objects_dir, &object_path))
+                .block_on(tree.resolve_path(&objects_dir, &object_path))
                 .map_err(|e| {
                     Error::StorageError(format!("resolve .git/objects/{}: {}", object_path, e))
                 })?;
@@ -2592,7 +2615,7 @@ impl GitStorage {
         for (ref_name, value) in refs {
             let parts: Vec<&str> = ref_name.split('/').collect();
             if parts.len() >= 2 && parts[0] == "refs" {
-                root.insert(&parts[1..], value.clone());
+                root.insert(&parts[1..], value.clone(), ref_name)?;
             }
         }
 
@@ -3176,6 +3199,14 @@ impl GitStorage {
             .peeled_tag_targets
             .write()
             .map_err(|e| Error::StorageError(format!("lock: {}", e)))?;
+        let mut pack_files = self
+            .pack_files
+            .write()
+            .map_err(|e| Error::StorageError(format!("lock: {}", e)))?;
+        let mut packed_object_ids = self
+            .packed_object_ids
+            .write()
+            .map_err(|e| Error::StorageError(format!("lock: {}", e)))?;
         let mut commit_graph = self
             .commit_graph_files
             .write()
@@ -3188,6 +3219,8 @@ impl GitStorage {
         objects.clear();
         refs.clear();
         peeled_tag_targets.clear();
+        pack_files.clear();
+        packed_object_ids.clear();
         *commit_graph = None;
         *root = None;
         Ok(())
@@ -4773,5 +4806,28 @@ mod tests {
             .block_on(storage.tree.resolve_path(&next_root, ".git/index"))
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn test_build_tree_rejects_ref_directory_file_conflict() {
+        let dir = TempDir::new().unwrap();
+        let storage = GitStorage::open(dir.path()).unwrap();
+        let blob = storage.write_raw_object(ObjectType::Blob, b"hi\n").unwrap();
+        let tree = write_root_tree(&storage, &[("a.txt", blob)]);
+        let commit = write_commit_for_tree(&storage, tree, "init");
+        storage
+            .write_ref("refs/heads/pr", &Ref::Direct(commit))
+            .unwrap();
+        storage
+            .write_ref("refs/heads/pr/1", &Ref::Direct(commit))
+            .unwrap();
+
+        let err = storage
+            .build_tree()
+            .expect_err("D/F ref conflict must fail tree build instead of duplicating entries");
+        assert!(
+            matches!(err, Error::InvalidRefName(_)) && err.to_string().contains("conflict"),
+            "expected ref path conflict error, got: {err}"
+        );
     }
 }

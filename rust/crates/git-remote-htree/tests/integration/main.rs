@@ -7,6 +7,7 @@ mod formal_git_props;
 mod identity_alias;
 mod keep_head;
 mod missing_old_chunks;
+mod multi_branch_push;
 mod nff_push;
 mod nip34_announcement;
 mod p2p_git;

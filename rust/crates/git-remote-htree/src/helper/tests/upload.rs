@@ -934,3 +934,412 @@ fn batch_multi_ref_push_builds_pack_checkpoints_for_initial_and_incremental_refs
         "master working tree must remain intact after incremental batch push"
     );
 }
+
+#[test]
+fn multi_ref_push_preserves_rejected_and_up_to_date_branches() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo, base_sha, master_sha, dev_sha) = create_repo_with_diverged_master_and_dev();
+    let _home = HomeGuard::set(home.path());
+    let _cwd = CwdGuard::set(repo.path());
+    let _git_dir = EnvGuard::clear("GIT_DIR");
+    let _mode = EnvGuard::clear("HTREE_GIT_REBUILD_FROM_LOCAL");
+    let data = TempDir::new().unwrap();
+    let _data = EnvGuard::set("HTREE_DATA_DIR", data.path().to_str().unwrap());
+
+    // Create two extra branches: `pr1` pointing at `base_sha` locally while remote
+    // has `pr1` at `dev_sha` (so pushing `pr1` is non-fast-forward), and `pr2` as
+    // a new branch at `dev_sha`.
+    for args in [
+        vec!["branch", "pr1", &base_sha],
+        vec!["branch", "pr2", &dev_sha],
+    ] {
+        assert!(git(repo.path(), &args).status.success());
+    }
+
+    let blossom = CountingBlossomServer::new();
+    let mut config = Config::default();
+    config.nostr.relays.clear();
+    config.blossom.read_servers = vec![blossom.base_url().to_string()];
+    config.blossom.write_servers = config.blossom.read_servers.clone();
+    config.server.bind_address = blossom.base_url().trim_start_matches("http://").to_string();
+    let keys = nostr::Keys::generate();
+
+    // Seed remote root containing HEAD -> master (`master_sha`) and pr1 (`dev_sha`).
+    let seeder = RemoteHelper::new(
+        &keys.public_key().to_hex(),
+        "multi-ref-preserve",
+        Some(hex::encode(keys.secret_key().to_secret_bytes())),
+        None,
+        false,
+        config.clone(),
+    )
+    .unwrap();
+    let all_objects = seeder
+        .list_objects_for_shas(&[master_sha.clone(), dev_sha.clone()], &[])
+        .unwrap();
+    let all_contents = seeder.read_git_objects_batch(&all_objects).unwrap();
+    seeder
+        .storage
+        .write_raw_objects_batch(&all_contents)
+        .unwrap();
+    seeder
+        .storage
+        .import_ref("HEAD", "ref: refs/heads/master")
+        .unwrap();
+    seeder
+        .storage
+        .import_ref("refs/heads/master", &master_sha)
+        .unwrap();
+    seeder
+        .storage
+        .import_ref("refs/heads/pr1", &dev_sha)
+        .unwrap();
+    let initial_root = seeder.storage.build_tree().unwrap();
+    let seed_upload =
+        seeder.push_to_file_servers(&hex::encode(initial_root.hash), initial_root.key.as_ref());
+    assert!(seed_upload.failed.is_empty(), "{:?}", seed_upload.failed);
+
+    // Push master (already up-to-date), pr1 (non-fast-forward rejected), and pr2 (new).
+    let mut pusher = RemoteHelper::new(
+        &keys.public_key().to_hex(),
+        "multi-ref-preserve",
+        Some(hex::encode(keys.secret_key().to_secret_bytes())),
+        None,
+        false,
+        config.clone(),
+    )
+    .unwrap();
+    let remote_refs = HashMap::from([
+        ("HEAD".to_string(), "ref: refs/heads/master".to_string()),
+        ("refs/heads/master".to_string(), master_sha.clone()),
+        ("refs/heads/pr1".to_string(), dev_sha.clone()),
+    ]);
+    pusher.nostr.force_fetch_refs_success_for_test(
+        remote_refs,
+        Some(hex::encode(initial_root.hash)),
+        initial_root.key,
+    );
+    pusher
+        .queue_push("refs/heads/master:refs/heads/master")
+        .unwrap();
+    pusher.queue_push("refs/heads/pr1:refs/heads/pr1").unwrap();
+    pusher.queue_push("refs/heads/pr2:refs/heads/pr2").unwrap();
+
+    let statuses = pusher.execute_push().unwrap().unwrap();
+    assert!(
+        statuses.iter().any(|s| s == "ok refs/heads/master"),
+        "up-to-date master should report ok: {statuses:?}"
+    );
+    assert!(
+        statuses
+            .iter()
+            .any(|s| s.starts_with("error refs/heads/pr1 non-fast-forward")),
+        "diverged pr1 should be rejected as non-fast-forward: {statuses:?}"
+    );
+
+    let new_root = pusher
+        .storage
+        .get_root_cid()
+        .unwrap()
+        .expect("push should build updated tree for pr2");
+    let fresh_data = TempDir::new().unwrap();
+    let _fresh_data = EnvGuard::set("HTREE_DATA_DIR", fresh_data.path().to_str().unwrap());
+    let fresh = create_test_helper_with_config(config).unwrap();
+    let fetched_refs = block_on_result(
+        fresh
+            .nostr
+            .fetch_refs_from_hashtree(&hex::encode(new_root.hash), new_root.key.as_ref()),
+    )
+    .unwrap();
+    assert_eq!(
+        fetched_refs.get("HEAD").map(String::as_str),
+        Some("ref: refs/heads/master"),
+        "HEAD must stay on refs/heads/master"
+    );
+    assert_eq!(
+        fetched_refs.get("refs/heads/master"),
+        Some(&master_sha),
+        "up-to-date master must not be deleted"
+    );
+    assert_eq!(
+        fetched_refs.get("refs/heads/pr1"),
+        Some(&dev_sha),
+        "rejected non-fast-forward pr1 must remain at its remote SHA and not be deleted"
+    );
+    assert_eq!(
+        fetched_refs.get("refs/heads/pr2"),
+        Some(&dev_sha),
+        "new pr2 branch must be present"
+    );
+}
+
+#[test]
+fn multi_ref_push_rejects_ref_path_conflict_without_corrupting_existing_ref() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo, _base_sha, master_sha, dev_sha) = create_repo_with_diverged_master_and_dev();
+    let _home = HomeGuard::set(home.path());
+    let _cwd = CwdGuard::set(repo.path());
+    let _git_dir = EnvGuard::clear("GIT_DIR");
+    let _mode = EnvGuard::clear("HTREE_GIT_REBUILD_FROM_LOCAL");
+    let data = TempDir::new().unwrap();
+    let _data = EnvGuard::set("HTREE_DATA_DIR", data.path().to_str().unwrap());
+
+    let blossom = CountingBlossomServer::new();
+    let mut config = Config::default();
+    config.nostr.relays.clear();
+    config.blossom.read_servers = vec![blossom.base_url().to_string()];
+    config.blossom.write_servers = config.blossom.read_servers.clone();
+    config.server.bind_address = blossom.base_url().trim_start_matches("http://").to_string();
+    let keys = nostr::Keys::generate();
+
+    let seeder = RemoteHelper::new(
+        &keys.public_key().to_hex(),
+        "ref-conflict-repo",
+        Some(hex::encode(keys.secret_key().to_secret_bytes())),
+        None,
+        false,
+        config.clone(),
+    )
+    .unwrap();
+    let objects = seeder
+        .list_objects_for_shas(std::slice::from_ref(&master_sha), &[])
+        .unwrap();
+    let contents = seeder.read_git_objects_batch(&objects).unwrap();
+    seeder.storage.write_raw_objects_batch(&contents).unwrap();
+    seeder
+        .storage
+        .import_ref("HEAD", "ref: refs/heads/master")
+        .unwrap();
+    seeder
+        .storage
+        .import_ref("refs/heads/master", &master_sha)
+        .unwrap();
+    seeder
+        .storage
+        .import_ref("refs/heads/pr", &master_sha)
+        .unwrap();
+    let initial_root = seeder.storage.build_tree().unwrap();
+    let seed_upload =
+        seeder.push_to_file_servers(&hex::encode(initial_root.hash), initial_root.key.as_ref());
+    assert!(seed_upload.failed.is_empty(), "{:?}", seed_upload.failed);
+
+    let mut pusher = RemoteHelper::new(
+        &keys.public_key().to_hex(),
+        "ref-conflict-repo",
+        Some(hex::encode(keys.secret_key().to_secret_bytes())),
+        None,
+        false,
+        config.clone(),
+    )
+    .unwrap();
+    pusher.nostr.force_fetch_refs_success_for_test(
+        HashMap::from([
+            ("HEAD".to_string(), "ref: refs/heads/master".to_string()),
+            ("refs/heads/master".to_string(), master_sha.clone()),
+            ("refs/heads/pr".to_string(), master_sha.clone()),
+        ]),
+        Some(hex::encode(initial_root.hash)),
+        initial_root.key,
+    );
+    pusher.queue_push("refs/heads/dev:refs/heads/pr/1").unwrap();
+    pusher.queue_push("refs/heads/dev:refs/heads/dev").unwrap();
+
+    let statuses = pusher.execute_push().unwrap().unwrap();
+    assert!(
+        statuses
+            .iter()
+            .any(|s| s.starts_with("error refs/heads/pr/1 ref-conflict")),
+        "expected ref-conflict rejection for refs/heads/pr/1, got: {statuses:?}"
+    );
+    let new_root = pusher.storage.get_root_cid().unwrap().unwrap();
+    let fresh_data = TempDir::new().unwrap();
+    let _fresh_data = EnvGuard::set("HTREE_DATA_DIR", fresh_data.path().to_str().unwrap());
+    let fresh = create_test_helper_with_config(config).unwrap();
+    let fetched_refs = block_on_result(
+        fresh
+            .nostr
+            .fetch_refs_from_hashtree(&hex::encode(new_root.hash), new_root.key.as_ref()),
+    )
+    .unwrap();
+    assert_eq!(fetched_refs.get("refs/heads/pr"), Some(&master_sha));
+    assert_eq!(fetched_refs.get("refs/heads/dev"), Some(&dev_sha));
+    assert!(!fetched_refs.contains_key("refs/heads/pr/1"));
+}
+
+#[test]
+fn pushing_pr_branch_without_remote_head_locally_preserves_remote_head_and_packs() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo_a, base_sha, master_sha, _dev_sha) = create_repo_with_diverged_master_and_dev();
+    let _home = HomeGuard::set(home.path());
+    let _git_dir = EnvGuard::clear("GIT_DIR");
+    let _mode = EnvGuard::clear("HTREE_GIT_REBUILD_FROM_LOCAL");
+    let _min_objects = EnvGuard::set("HTREE_GIT_PACK_CHECKPOINT_MIN_OBJECTS", "3");
+    let _underfull = EnvGuard::set("HTREE_GIT_PACK_CHECKPOINT_UNDERFULL_MIN_OBJECTS", "3");
+
+    // Create a second independent repo `repo_b` that only knows `base_sha` + a
+    // local PR branch `pr-2`, and does NOT have `master_sha` in its object store.
+    // Create a branch pointing at `base_sha` in repo_a so repo_b can fetch only
+    // `base_sha` without fetching `master_sha`.
+    assert!(git(repo_a.path(), &["branch", "base-only", &base_sha])
+        .status
+        .success());
+    let repo_b = TempDir::new().unwrap();
+    assert!(git(repo_b.path(), &["init", "-b", "master"])
+        .status
+        .success());
+    assert!(
+        git(repo_b.path(), &["config", "user.email", "test@example.com"])
+            .status
+            .success()
+    );
+    assert!(git(repo_b.path(), &["config", "user.name", "Test User"])
+        .status
+        .success());
+    assert!(git(
+        repo_b.path(),
+        &[
+            "fetch",
+            repo_a.path().to_str().unwrap(),
+            "refs/heads/base-only:refs/heads/base-only",
+        ]
+    )
+    .status
+    .success());
+    assert!(git(
+        repo_b.path(),
+        &["checkout", "-q", "-b", "pr-2", "base-only"]
+    )
+    .status
+    .success());
+    std::fs::write(repo_b.path().join("pr2.txt"), "pr 2 content\n").unwrap();
+    assert!(git(repo_b.path(), &["add", "pr2.txt"]).status.success());
+    assert!(git(repo_b.path(), &["commit", "-q", "-m", "Add pr2"])
+        .status
+        .success());
+    let pr2_sha = String::from_utf8(git(repo_b.path(), &["rev-parse", "pr-2"]).stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    assert!(
+        !git(
+            repo_b.path(),
+            &["cat-file", "-e", &format!("{master_sha}^{{commit}}")]
+        )
+        .status
+        .success(),
+        "repo_b must not have remote master_sha locally"
+    );
+
+    let blossom = CountingBlossomServer::new();
+    let mut config = Config::default();
+    config.nostr.relays.clear();
+    config.blossom.read_servers = vec![blossom.base_url().to_string()];
+    config.blossom.write_servers = config.blossom.read_servers.clone();
+    config.server.bind_address = blossom.base_url().trim_start_matches("http://").to_string();
+    let keys = nostr::Keys::generate();
+
+    // Seed remote from repo_a with pack-checkpointed `master_sha`.
+    let seed_data = TempDir::new().unwrap();
+    let master_root = {
+        let _cwd_a = CwdGuard::set(repo_a.path());
+        let _data_a = EnvGuard::set("HTREE_DATA_DIR", seed_data.path().to_str().unwrap());
+        let mut initial = RemoteHelper::new(
+            &keys.public_key().to_hex(),
+            "remote-head-preserve",
+            Some(hex::encode(keys.secret_key().to_secret_bytes())),
+            None,
+            false,
+            config.clone(),
+        )
+        .unwrap();
+        initial
+            .nostr
+            .force_fetch_refs_success_for_test(HashMap::new(), None, None);
+        initial
+            .queue_push("refs/heads/master:refs/heads/master")
+            .unwrap();
+        let _ = initial.execute_push().unwrap();
+        initial.storage.get_root_cid().unwrap().unwrap()
+    };
+
+    // From repo_b with a completely COLD local cache (empty HTREE_DATA_DIR),
+    // push `pr-2` while remote HEAD is at `master_sha` (absent from repo_b).
+    let cold_data = TempDir::new().unwrap();
+    let next_root = {
+        let _cwd_b = CwdGuard::set(repo_b.path());
+        let _data_b = EnvGuard::set("HTREE_DATA_DIR", cold_data.path().to_str().unwrap());
+        let mut pusher = RemoteHelper::new(
+            &keys.public_key().to_hex(),
+            "remote-head-preserve",
+            Some(hex::encode(keys.secret_key().to_secret_bytes())),
+            None,
+            false,
+            config.clone(),
+        )
+        .unwrap();
+        pusher.nostr.force_fetch_refs_success_for_test(
+            HashMap::from([
+                ("HEAD".to_string(), "ref: refs/heads/master".to_string()),
+                ("refs/heads/master".to_string(), master_sha.clone()),
+            ]),
+            Some(hex::encode(master_root.hash)),
+            master_root.key,
+        );
+        pusher
+            .queue_push("refs/heads/pr-2:refs/heads/pr-2")
+            .unwrap();
+        let _ = pusher.execute_push().unwrap();
+        pusher
+            .storage
+            .get_root_cid()
+            .unwrap()
+            .expect("pr-2 push over cold cache must succeed without losing remote HEAD")
+    };
+
+    let verify_data = TempDir::new().unwrap();
+    let _verify_data = EnvGuard::set("HTREE_DATA_DIR", verify_data.path().to_str().unwrap());
+    let fresh = create_test_helper_with_config(config).unwrap();
+    let fetched_refs = block_on_result(
+        fresh
+            .nostr
+            .fetch_refs_from_hashtree(&hex::encode(next_root.hash), next_root.key.as_ref()),
+    )
+    .unwrap();
+    assert_eq!(
+        fetched_refs.get("HEAD").map(String::as_str),
+        Some("ref: refs/heads/master"),
+        "pushing pr-2 without remote HEAD locally must NOT hijack HEAD"
+    );
+    assert_eq!(fetched_refs.get("refs/heads/master"), Some(&master_sha));
+    assert_eq!(fetched_refs.get("refs/heads/pr-2"), Some(&pr2_sha));
+
+    let (tree, _) = fresh.build_cached_fetch_tree().unwrap();
+    assert!(
+        crate::runtime::block_on(tree.resolve_path(&next_root, "master-only.txt"))
+            .unwrap()
+            .unwrap()
+            .is_some(),
+        "remote HEAD working tree files must be preserved"
+    );
+    assert!(
+        crate::runtime::block_on(tree.resolve_path(&next_root, "pr2.txt"))
+            .unwrap()
+            .unwrap()
+            .is_none(),
+        "pr-2 files must not replace master's working tree"
+    );
+    let pack_cid = crate::runtime::block_on(tree.resolve_path(&next_root, ".git/objects/pack"))
+        .unwrap()
+        .unwrap()
+        .expect("inherited master pack checkpoint must be preserved");
+    let packs: Vec<_> = crate::runtime::block_on(tree.list_directory(&pack_cid))
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.name.ends_with(".pack"))
+        .collect();
+    assert!(
+        !packs.is_empty(),
+        "inherited remote pack checkpoint must remain intact"
+    );
+}

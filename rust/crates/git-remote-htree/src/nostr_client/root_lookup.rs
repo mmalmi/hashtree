@@ -228,6 +228,70 @@ impl RootLookup {
         Ok(())
     }
 
+    /// Persist a verified root event in the local git-root-events cache so
+    /// immediate follow-up pushes or CAS retries see it even before slower
+    /// relays or daemons catch up.
+    pub(super) async fn remember_event(&self, event: &Event) {
+        let store = match self.store() {
+            Ok(store) => store,
+            Err(error) => {
+                warn!(%error, "Could not open repository event cache to remember published root");
+                return;
+            }
+        };
+        let head = read_cache_head(&self.cache_dir).await;
+        let cache = BoundedReader {
+            bus: self.event_cache(store, head),
+            window: Duration::from_secs(2),
+            read_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+        };
+        let verified = match VerifiedEvent::try_from(event.clone()) {
+            Ok(verified) => verified,
+            Err(error) => {
+                warn!(%error, "Could not verify root event for local repository cache");
+                return;
+            }
+        };
+        if let Err(error) = cache
+            .publish(verified, EventSource::local_index("git-root-publish"))
+            .await
+        {
+            warn!(%error, "Could not persist published repository root event to local cache");
+            return;
+        }
+        if let Err(error) = trim_cache(&self.cache_dir).await {
+            warn!(%error, "Could not trim repository event cache after publish");
+        }
+    }
+
+    /// Query only the local git-root-events cache without touching relays.
+    pub(super) async fn query_local_cache(&self, filter: Filter) -> Option<Vec<Event>> {
+        let head = read_cache_head(&self.cache_dir).await?;
+        let store = self.store().ok()?;
+        let reader = BoundedReader {
+            bus: self.event_cache(store, Some(head)),
+            window: Duration::from_secs(1),
+            read_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+        };
+        let report = reader
+            .query(
+                vec![filter.clone()],
+                QueryOptions {
+                    limit: Some(MAX_ROOT_EVENTS),
+                },
+            )
+            .await
+            .ok()?;
+        let mut events: Vec<Event> = report
+            .events
+            .into_iter()
+            .map(|e| e.event.into_event())
+            .filter(|e| filter.match_event(e, Default::default()))
+            .collect();
+        events.sort_by_key(|e| (e.created_at, e.id));
+        Some(events)
+    }
+
     #[cfg(test)]
     pub(super) async fn query(
         &self,
