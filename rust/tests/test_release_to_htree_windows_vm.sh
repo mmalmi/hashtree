@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
+SOURCE_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TMPDIR="$(mktemp -d)"
 REPO_ROOT="${TMPDIR}/hashtree-release-worktree"
 cleanup() {
@@ -16,10 +17,21 @@ mkdir -p \
     "${TMPDIR}/out" \
     "${TMPDIR}/release-stage"
 
-cp /Users/sirius/src/hashtree/rust/scripts/release_to_htree.sh "${REPO_ROOT}/rust/scripts/release_to_htree.sh"
-cp /Users/sirius/src/hashtree/rust/scripts/release_common.sh "${REPO_ROOT}/rust/scripts/release_common.sh"
-cp /Users/sirius/src/hashtree/rust/scripts/write_release_bootstrap_installer.sh "${REPO_ROOT}/rust/scripts/write_release_bootstrap_installer.sh"
-cp /Users/sirius/src/hashtree/scripts/stage_repo_release.mjs "${REPO_ROOT}/scripts/stage_repo_release.mjs"
+cp "${SOURCE_REPO_ROOT}/rust/scripts/release_to_htree.sh" "${REPO_ROOT}/rust/scripts/release_to_htree.sh"
+cp "${SOURCE_REPO_ROOT}/rust/scripts/release_common.sh" "${REPO_ROOT}/rust/scripts/release_common.sh"
+cp "${SOURCE_REPO_ROOT}/rust/scripts/write_release_bootstrap_installer.sh" "${REPO_ROOT}/rust/scripts/write_release_bootstrap_installer.sh"
+cp "${SOURCE_REPO_ROOT}/scripts/stage_repo_release.mjs" "${REPO_ROOT}/scripts/stage_repo_release.mjs"
+cp "${SOURCE_REPO_ROOT}/rust/scripts/bind_release_components.py" "${REPO_ROOT}/rust/scripts/"
+# These fixtures simulate the builders and have no native SDKs.
+cat >"${REPO_ROOT}/rust/scripts/record_release_inputs.py" <<'PYTHON'
+from pathlib import Path
+import sys
+(Path(sys.argv[2]) / "build-inputs.json").write_text("{}")
+PYTHON
+for crate in hashtree-cli git-remote-htree hashtree-core hashtree-cashu-cli; do
+    mkdir -p "${REPO_ROOT}/rust/crates/$crate"
+    printf '[package]\nname = "%s"\nversion = "0.2.3"\n' "$crate" >"${REPO_ROOT}/rust/crates/$crate/Cargo.toml"
+done
 chmod +x "${REPO_ROOT}/rust/scripts/release_to_htree.sh"
 chmod +x "${REPO_ROOT}/rust/scripts/write_release_bootstrap_installer.sh"
 cat >"${REPO_ROOT}/rust/CHANGELOG.md" <<'EOF'
@@ -193,6 +205,8 @@ test ! -f "${TMPDIR}/out/install.sh"
 test -f "${TMPDIR}/out/hashtree-x86_64-pc-windows-msvc.zip"
 test ! -f "${TMPDIR}/release-stage/install.sh"
 test -f "${TMPDIR}/release-stage/assets/hashtree-x86_64-pc-windows-msvc.zip"
+test -f "${TMPDIR}/release-stage/assets/build-inputs.json"
+grep -F '"hashtree-cli": "0.2.3"' "${TMPDIR}/release-stage/release.json" >/dev/null
 grep -F 'Windows x64 CLI' "${TMPDIR}/release-stage/notes.md" >/dev/null
 grep -F "## Changelog" "${TMPDIR}/release-stage/notes.md" >/dev/null
 grep -F "publish_release:v0.2.3 nhash1release releases/hashtree" "${TMPDIR}/logs/calls.log" >/dev/null

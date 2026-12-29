@@ -91,15 +91,11 @@ class MeshReleaseTests(unittest.TestCase):
                     capture_output=True, text=True, timeout=5)
                 self.assertNotEqual(result.returncode, 0)
 
-    def test_hosted_release_requires_the_exact_candidate_gate(self):
-        workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        self.assertIn(f"product-lab.yml@{guard.LAB_REV}", workflow)
-        self.assertIn("htree_rev: ${{ needs.source-ci.outputs.sha }}", workflow)
-        self.assertIn("chat_rev: 2270f5778fecf1e2eea7d47a4c382aacad63d551", workflow)
-        self.assertIn("drive_rev: 7cb74966ddaecf90fb91b8f36a44ecc4bbda7b02", workflow)
-        release = workflow.split("\n  release:\n", 1)[1]
-        self.assertIn("needs.mesh-resource.result == 'success'", release)
-        self.assertIn("      - mesh-resource\n", release.split("    runs-on:", 1)[0])
+    def test_local_publisher_checks_the_exact_commit_before_building(self):
+        publisher = (ROOT / "publish_release.sh").read_text()
+        gate = publisher.index('scripts/check-mesh-release.py" "$HEAD_COMMIT"')
+        self.assertLess(gate, publisher.index('"$RELEASE_TO_HTREE_SCRIPT" "${FORWARDED_ARGS[@]}"'))
+        self.assertFalse((ROOT / ".github/workflows/release.yml").exists())
 
 
 if __name__ == "__main__":

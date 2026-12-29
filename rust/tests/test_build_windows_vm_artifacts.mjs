@@ -10,6 +10,8 @@ test('parseArgs reads new and legacy options', () => {
   const parsed = parseArgs([
     '--output-dir',
     '/tmp/out',
+    '--repo-dir',
+    '/tmp/tagged',
     '--ssh-host',
     'win11-dev',
     '--guest-repo-path',
@@ -17,6 +19,7 @@ test('parseArgs reads new and legacy options', () => {
   ])
 
   assert.equal(parsed.outputDir.endsWith('/tmp/out'), true)
+  assert.equal(parsed.sourceDir, '/tmp/tagged')
   assert.equal(parsed.sshHost, 'win11-dev')
   assert.equal(parsed.guestRepoPath, 'C:\\src\\hashtree')
   assert.equal(parsed.help, false)

@@ -228,9 +228,9 @@ grep -F "Summary: 4 passed, 1 failed, 0 skipped" "${OUTPUT_FILE}" >/dev/null
 
 grep -F "docker:run --rm --platform linux/arm64 alpine:3.22 true" "${LOG_FILE}" >/dev/null
 grep -F "docker:run --rm --platform linux/amd64 alpine:3.22 true" "${LOG_FILE}" >/dev/null
-grep -F "brew:--repo sirius/hashtree" "${LOG_FILE}" >/dev/null
-grep -F "brew:install htree" "${LOG_FILE}" >/dev/null
-grep -F "brew:test htree" "${LOG_FILE}" >/dev/null
+grep -F "brew:--repo sirius/hashtree-check-" "${LOG_FILE}" >/dev/null
+grep -E "^brew:install sirius/hashtree-check-[0-9]+/htree$" "${LOG_FILE}" >/dev/null
+grep -E "^brew:test sirius/hashtree-check-[0-9]+/htree$" "${LOG_FILE}" >/dev/null
 grep -F "prlctl:list -a" "${LOG_FILE}" >/dev/null
 grep -F "prlctl:exec Windows 11 --current-user cmd.exe /c start" "${LOG_FILE}" >/dev/null
 

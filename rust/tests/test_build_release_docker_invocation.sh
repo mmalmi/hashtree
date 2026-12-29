@@ -29,6 +29,10 @@ set -euo pipefail
 
 printf 'args:%s\n' "$*" >>"${TEST_LOG_DIR}/docker.log"
 
+if [[ "$*" == *"sh /smoke.sh /release.tar.gz"* ]]; then
+    [[ "$*" == *"--user 65534:65534 --network none"* ]]
+    exit
+fi
 target_dir=""
 target=""
 for arg in "$@"; do
@@ -51,7 +55,7 @@ fi
 release_dir="${target_dir}/${target}/release"
 mkdir -p "$release_dir"
 for binary in git-remote-htree htree-cashu htree; do
-    printf '%s\n' "#!/bin/sh" "echo ${binary}" >"${release_dir}/${binary}"
+    printf '%s\n' "#!/bin/sh" "echo ${binary}" "echo WebRTC transport started" >"${release_dir}/${binary}"
     chmod +x "${release_dir}/${binary}"
 done
 EOF

@@ -60,11 +60,10 @@ grep -F 'cargo test --locked -p hashtree-fuser --no-default-features --features 
 test ! -e .github/workflows/ci.yml
 grep -F 'rev-parse "${VERSION}^{commit}"' publish_release.sh >/dev/null
 grep -F 'MIRROR_GITHUB=0' publish_release.sh >/dev/null
-reject grep -qF "tags:" .github/workflows/release.yml
+test ! -e .github/workflows/release.yml
 reject grep -qF "types: [published]" .github/workflows/publish-cargo.yml
-grep -F 'os: ubuntu-24.04-arm' .github/workflows/release.yml >/dev/null
-reject grep -qF 'docker/setup-qemu-action' .github/workflows/release.yml
-grep -F -- '--asset-base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"' .github/workflows/release.yml >/dev/null
+grep -F 'linux/arm64' rust/scripts/build_linux_release_target_docker.sh >/dev/null
+grep -F 'linux/amd64' rust/scripts/build_linux_release_target_docker.sh >/dev/null
 
 # A failing command inside a lane must make the aggregate gate fail even
 # though run_all_gates captures each lane's status instead of relying on
@@ -160,12 +159,12 @@ NODE
 [ "$(grep -Fc 'pnpm --dir "$repo_root/ts" run verify:fips-transport' scripts/release-gate.sh)" -eq 1 ]
 
 # Windows packaging must build every binary before copying it into the zip.
-grep -F 'name: Build release binaries (Windows)' .github/workflows/release.yml >/dev/null
-reject grep -F -- '-p git-remote-htree `' .github/workflows/release.yml
-grep -F -- '-p hashtree-cashu-cli' .github/workflows/release.yml >/dev/null
-grep -F -- '-p hashtree-cli' .github/workflows/release.yml >/dev/null
-grep -F -- '--features hashtree-cli/fips-webrtc' .github/workflows/release.yml >/dev/null
-grep -F 'smoke_release_webrtc_unix.sh' .github/workflows/release.yml >/dev/null
+windows_builder=rust/scripts/build_windows_vm_artifacts.mjs
+reject grep -F -- '-p git-remote-htree' "$windows_builder"
+grep -F -- '-p hashtree-cashu-cli' "$windows_builder" >/dev/null
+grep -F -- '-p hashtree-cli --features hashtree-cli/fips-webrtc' "$windows_builder" >/dev/null
+grep -F 'smoke_release_webrtc_windows.ps1' "$windows_builder" >/dev/null
+grep -F 'smoke_release_webrtc_unix.sh' rust/scripts/build_release_artifacts.sh >/dev/null
 grep -F 'WebRTC transport started' rust/scripts/smoke_release_webrtc_windows.ps1 >/dev/null
 
 # No Svelte component exists in this TypeScript workspace, so loading the

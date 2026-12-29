@@ -1,4 +1,4 @@
-# Shared by the official release workflow and the Haps source recipe.
+# Shared by the local release builder and the Haps source recipe.
 param(
     [ValidateSet("x86_64-pc-windows-msvc")]
     [string]$Target = "x86_64-pc-windows-msvc",

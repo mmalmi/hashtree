@@ -263,7 +263,8 @@ auto_build_windows_vm_artifacts() {
     windows_output_dir="$(mktemp -d "${RUST_DIR}/dist/windows-vm-XXXXXX")"
     TEMP_DIRS+=("$windows_output_dir")
 
-    WINDOWS_BUILD_ARGS=("$helper_script" "--output-dir" "$windows_output_dir")
+    WINDOWS_BUILD_ARGS=("$helper_script" "--output-dir" "$windows_output_dir"
+        "--repo-dir" "$(value_from_build_args --repo-dir "$REPO_DIR")")
     if [ -n "$WINDOWS_VM_NAME" ]; then
         WINDOWS_BUILD_ARGS+=("--ssh-host" "$WINDOWS_VM_NAME")
     fi
@@ -282,7 +283,7 @@ auto_build_windows_vm_artifacts() {
 
 auto_build_windows_vm_artifacts
 
-"${SCRIPT_DIR}/build_release_artifacts.sh" "${BUILD_ARGS[@]}"
+HASHTREE_RELEASE_SMOKE=1 "${SCRIPT_DIR}/build_release_artifacts.sh" "${BUILD_ARGS[@]}"
 
 OUTPUT_DIR="$(value_from_build_args --output-dir "${RUST_DIR}/dist/hashtree-${VERSION}")"
 TARGET_DIR="$(value_from_build_args --target-dir "${RUST_DIR}/target")"
@@ -332,7 +333,9 @@ if [ -n "$npub" ] && [ -f "${OUTPUT_DIR}/install.sh" ]; then
     STAGE_ARGS+=(--install-url "$(gateway_release_base_url "$npub" "$TREE_NAME" "$VERSION_PATH")/install.sh")
 fi
 
+python3 "$SCRIPT_DIR/record_release_inputs.py" "$BUILD_REPO_DIR" "$OUTPUT_DIR" "$(value_from_build_args --windows-artifacts-dir)"
 node "${STAGE_ARGS[@]}"
+python3 "$SCRIPT_DIR/bind_release_components.py" "$BUILD_REPO_DIR" "$RELEASE_STAGE_DIR"
 
 HAPS_ARGS=(import-release "$RELEASE_STAGE_DIR" --config "$BUILD_REPO_DIR/haps-release.json" --tag "$VERSION")
 haps "${HAPS_ARGS[@]}" --check

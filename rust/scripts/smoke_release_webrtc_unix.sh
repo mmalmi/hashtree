@@ -33,13 +33,13 @@ output="$({
 set -e
 printf '%s\n' "$output"
 
-if ! grep -F 'WebRTC transport started' <<<"$output" >/dev/null; then
-    echo "Packaged htree did not start its FIPS WebRTC transport" >&2
-    exit 1
-fi
-if grep -F 'built without the webrtc feature' <<<"$output" >/dev/null; then
-    echo "Packaged htree lacks the required FIPS WebRTC feature" >&2
-    exit 1
-fi
-
-echo "Packaged FIPS WebRTC startup smoke passed"
+case "$output" in
+    *"built without the webrtc feature"*)
+        echo "Packaged htree lacks the required FIPS WebRTC feature" >&2
+        exit 1 ;;
+    *"WebRTC transport started"*)
+        echo "Packaged FIPS WebRTC startup smoke passed" ;;
+    *)
+        echo "Packaged htree did not start its FIPS WebRTC transport" >&2
+        exit 1 ;;
+esac

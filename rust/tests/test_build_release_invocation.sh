@@ -20,6 +20,11 @@ LOG_DIR="${TMPDIR}/logs"
 mkdir -p "$BIN_DIR" "$LOG_DIR" "${SOURCE_REPO_DIR}/rust"
 printf 'lockfile\n' >"${SOURCE_REPO_DIR}/rust/Cargo.lock"
 
+printf '{"rust_version":"1.97.1"}\n' >"${SOURCE_REPO_DIR}/rust/release-inputs.json"
+# The fixture packages shell scripts in place of compiled binaries.
+printf '%s\n' '#!/bin/sh' 'test "$1" = lipo' >"$BIN_DIR/xcrun"
+printf '%s\n' '#!/bin/sh' 'case "$*" in *"sh /smoke.sh /release.tar.gz") exit 0 ;; *) exit 1 ;; esac' >"$BIN_DIR/docker"
+chmod +x "$BIN_DIR/xcrun" "$BIN_DIR/docker"
 cat >"${BIN_DIR}/rustup" <<'EOF'
 #!/bin/bash
 set -euo pipefail
@@ -43,6 +48,7 @@ cat >"${BIN_DIR}/cargo" <<'EOF'
 #!/bin/bash
 set -euo pipefail
 
+test "$RUSTUP_TOOLCHAIN" = "1.97.1"
 printf 'env:%s\npkg-config-allow-cross:%s\nargs:%s\n' "${CARGO_TARGET_DIR:-}" "${PKG_CONFIG_ALLOW_CROSS:-}" "$*" >>"${TEST_LOG_DIR}/cargo.log"
 printf 'pwd:%s\n' "$PWD" >>"${TEST_LOG_DIR}/cargo.log"
 
@@ -63,7 +69,7 @@ fi
 release_dir="${CARGO_TARGET_DIR}/${target}/release"
 mkdir -p "$release_dir"
 for binary in git-remote-htree htree-cashu htree; do
-    printf '%s\n' "#!/bin/sh" "echo ${binary}" >"${release_dir}/${binary}"
+    printf '%s\n' "#!/bin/sh" "echo ${binary}" "echo WebRTC transport started" >"${release_dir}/${binary}"
     chmod +x "${release_dir}/${binary}"
 done
 EOF
@@ -93,7 +99,7 @@ fi
 release_dir="${CARGO_TARGET_DIR}/${target}/release"
 mkdir -p "$release_dir"
 for binary in git-remote-htree htree-cashu htree; do
-    printf '%s\n' "#!/bin/sh" "echo ${binary}" >"${release_dir}/${binary}"
+    printf '%s\n' "#!/bin/sh" "echo ${binary}" "echo WebRTC transport started" >"${release_dir}/${binary}"
     chmod +x "${release_dir}/${binary}"
 done
 EOF

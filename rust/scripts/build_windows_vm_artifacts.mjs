@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 
+import { randomUUID } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
@@ -19,10 +20,11 @@ mesh — see ~/.claude/CLAUDE.md) and copy the resulting .exe files into a host
 output directory.
 
 Options:
+  --repo-dir <dir>               Git checkout used for the source archive
   --output-dir <dir>             Host output directory for built .exe files
   --ssh-host <host>              SSH host (default: win11-dev)
   --guest-repo-path <path>       Override the guest repo path used for the build
-                                 (default: C:\\src\\hashtree)
+                                 (default: a new directory for each build)
   -h, --help                     Show this help
 
 Legacy options (accepted, mapped onto the SSH flow):
@@ -34,6 +36,7 @@ Legacy options (accepted, mapped onto the SSH flow):
 export function parseArgs(argv) {
   const args = [...argv]
   const options = {
+    sourceDir: repoDir,
     outputDir: '',
     sshHost: '',
     guestRepoPath: '',
@@ -43,6 +46,10 @@ export function parseArgs(argv) {
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]
     switch (arg) {
+      case '--repo-dir':
+        if (!args[index + 1]) throw new Error('Missing --repo-dir value')
+        options.sourceDir = resolve(args[++index])
+        break
       case '--output-dir':
         options.outputDir = resolve(args[++index] ?? '')
         break
@@ -95,7 +102,7 @@ function run(command, args, { capture = false, env = {}, input } = {}) {
 }
 
 function runShellPipe(cmd) {
-  const result = spawnSync('bash', ['-c', cmd], { stdio: ['ignore', 'inherit', 'inherit'] })
+  const result = spawnSync('bash', ['-o', 'pipefail', '-c', cmd], { stdio: ['ignore', 'inherit', 'inherit'] })
   if (result.status !== 0) {
     throw new Error(`shell pipe failed (exit ${result.status}): ${cmd}`)
   }
@@ -128,7 +135,7 @@ export function windowsBuildScriptLines({ guestRepoPath }) {
     `$guestRepo = '${guestRepoValue.replace(/'/g, "''")}'`,
     '$guestParent = Split-Path $guestRepo',
     'New-Item -ItemType Directory -Force -Path $guestParent | Out-Null',
-    'if (Test-Path $guestRepo) { Remove-Item -Recurse -Force $guestRepo }',
+    'if (Test-Path $guestRepo) { throw "Guest directory already exists" }',
     'New-Item -ItemType Directory -Force -Path $guestRepo | Out-Null',
     '$vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\\Installer\\vswhere.exe"',
     'if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found at $vswhere" }',
@@ -144,6 +151,7 @@ export function windowsBuildScriptLines({ guestRepoPath }) {
 }
 
 export function buildWindowsVmArtifacts({
+  sourceDir = repoDir,
   outputDir,
   sshHost = '',
   guestRepoPath = '',
@@ -154,18 +162,17 @@ export function buildWindowsVmArtifacts({
 
   const host = sshHost || process.env.HASHTREE_WINDOWS_SSH_HOST || 'win11-dev'
   const guestRepo =
-    guestRepoPath || process.env.HASHTREE_WINDOWS_GUEST_REPO_PATH || 'C:\\src\\hashtree'
+    guestRepoPath || process.env.HASHTREE_WINDOWS_GUEST_REPO_PATH || 'C:\\src\\hashtree-' + randomUUID()
   const guestRepoForward = guestRepo.replace(/\\/g, '/')
 
-  if (!existsSync(resolve(repoDir, 'rust'))) {
-    throw new Error(`Expected ${repoDir} to contain a rust workspace directory.`)
+  if (!existsSync(resolve(sourceDir, 'rust'))) {
+    throw new Error(`Expected ${sourceDir} to contain a rust workspace directory.`)
   }
 
   const resolvedOutputDir = resolve(outputDir)
-  rmSync(resolvedOutputDir, { recursive: true, force: true })
   mkdirSync(resolvedOutputDir, { recursive: true })
 
-  // 1. Reset the guest repo dir.
+  // 1. Refuse to overwrite any existing guest checkout.
   runRemotePowerShell(
     host,
     `
@@ -173,14 +180,14 @@ $ErrorActionPreference = 'Stop'
 $guestRepo = ${psQuote(guestRepo)}
 $guestParent = Split-Path $guestRepo
 New-Item -ItemType Directory -Force -Path $guestParent | Out-Null
-if (Test-Path $guestRepo) { Remove-Item -Recurse -Force $guestRepo }
+if (Test-Path $guestRepo) { throw "Guest directory already exists" }
 New-Item -ItemType Directory -Force -Path $guestRepo | Out-Null
 `,
   )
 
   // 2. Push the self-contained Rust workspace via tar over SSH.
   runShellPipe(
-    `tar --exclude=./rust/target --exclude=./rust/dist -cf - -C ${shQuote(repoDir)} rust ` +
+    `git -C ${shQuote(sourceDir)} archive --format=tar HEAD ` +
       `| ssh ${shQuote(host)} tar -xf - -C ${shQuote(guestRepoForward)}`,
   )
 
@@ -193,7 +200,6 @@ New-Item -ItemType Directory -Force -Path $guestRepo | Out-Null
 $ErrorActionPreference = 'Stop'
 $guestRepo = ${psQuote(guestRepo)}
 $guestOut = ${psQuote(guestOutDir)}
-if (Test-Path $guestOut) { Remove-Item -Recurse -Force $guestOut }
 New-Item -ItemType Directory -Force -Path $guestOut | Out-Null
 
 $vswhere = Join-Path \${env:ProgramFiles(x86)} 'Microsoft Visual Studio\\Installer\\vswhere.exe'
@@ -202,24 +208,31 @@ $vsInstall = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Co
 if (-not $vsInstall) { throw "VS x64 toolchain not found via vswhere" }
 $vsDevCmd = Join-Path $vsInstall 'Common7\\Tools\\VsDevCmd.bat'
 if (-not (Test-Path $vsDevCmd)) { throw "VsDevCmd.bat not found at $vsDevCmd" }
-$envLines = cmd /d /s /c ('"' + $vsDevCmd + '" -arch=amd64 -host_arch=amd64 >nul && set')
+$envLines = cmd /d /s /c ('call "' + $vsDevCmd + '" -arch=amd64 -host_arch=amd64 >nul && set')
+if ($LASTEXITCODE -ne 0) { throw "Windows SDK setup failed" }
 foreach ($line in $envLines) {
   if ($line -match '^([^=]+)=(.*)$') { Set-Item -Path ('Env:\\' + $matches[1]) -Value $matches[2] }
 }
 
+$osInfo = Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion'
+@{
+    msvc_tools_version = $env:VCToolsVersion
+    windows_sdk_version = $env:WindowsSDKVersion.TrimEnd('\\')
+    visual_studio_version = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion)
+    windows_build = "$($osInfo.CurrentBuildNumber).$($osInfo.UBR)"
+} | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $guestOut 'windows-sdk.json')
+
 Set-Location (Join-Path $guestRepo 'rust')
 $env:CARGO_NET_GIT_FETCH_WITH_CLI = 'false'
-$lockedFlag = @()
-if (Test-Path (Join-Path $guestRepo 'rust\\Cargo.lock')) { $lockedFlag = @('--locked') }
-
-cargo build --release @lockedFlag --target x86_64-pc-windows-msvc -p hashtree-cli --bin htree
+$env:RUSTUP_TOOLCHAIN = (Get-Content release-inputs.json -Raw | ConvertFrom-Json).rust_version
+cargo build --release --locked --target x86_64-pc-windows-msvc -p hashtree-cli --features hashtree-cli/fips-webrtc
 if ($LASTEXITCODE -ne 0) { throw "htree build failed" }
-cargo build --release @lockedFlag --target x86_64-pc-windows-msvc -p hashtree-cashu-cli --bin htree-cashu
+cargo build --release --locked --target x86_64-pc-windows-msvc -p hashtree-cashu-cli --bin htree-cashu
 if ($LASTEXITCODE -ne 0) { throw "htree-cashu build failed" }
-cargo build --release @lockedFlag --target x86_64-pc-windows-msvc -p git-remote-htree --bin git-remote-htree
-if ($LASTEXITCODE -ne 0) { throw "git-remote-htree build failed" }
 
 $releaseDir = Join-Path $guestRepo 'rust\\target\\x86_64-pc-windows-msvc\\release'
+& pwsh.exe -NoProfile -File scripts/smoke_release_webrtc_windows.ps1 -BinaryPath (Join-Path $releaseDir 'htree.exe')
+if ($LASTEXITCODE -ne 0) { throw "Windows WebRTC smoke failed" }
 foreach ($name in @('htree.exe', 'htree-cashu.exe', 'git-remote-htree.exe')) {
   Copy-Item -Force (Join-Path $releaseDir $name) (Join-Path $guestOut $name)
 }

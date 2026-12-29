@@ -57,6 +57,7 @@ RESULT_PLATFORMS=()
 RESULT_STATUSES=()
 RESULT_NOTES=()
 EXTRA_TEMP_PATHS=()
+TEMP_BREW_TAP=""
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hashtree-install-matrix.XXXXXX")"
 LOG_DIR="${WORK_DIR}/logs"
@@ -64,6 +65,9 @@ mkdir -p "$LOG_DIR"
 
 cleanup() {
     local path
+    if [ -n "${TEMP_BREW_TAP:-}" ]; then
+        XDG_CONFIG_HOME="$WORK_DIR/brew-config" HOMEBREW_NO_AUTO_UPDATE=1 brew untap "$TEMP_BREW_TAP" >/dev/null 2>&1 || true
+    fi
     for path in "${EXTRA_TEMP_PATHS[@]:-}"; do
         if [ "$KEEP_TEMP" -eq 0 ] && [ -n "$path" ] && [ -e "$path" ]; then
             rm -rf "$path"
@@ -587,7 +591,7 @@ EOF
 
 run_brew_smoke() {
     local label="homebrew-host"
-    local had_tap=0 had_formula=0 output log_path tap_repo formula_path formula_version installed_version formula_ref alias_ref
+    local had_formula=0 output log_path tap_repo formula_path formula_version installed_version formula_ref alias_ref
 
     if ! command -v brew >/dev/null 2>&1; then
         record_result "$label" "SKIP" "brew not available"
@@ -601,21 +605,16 @@ run_brew_smoke() {
 
     log_path="$(platform_log_path "$label")"
 
-    if output="$(
-        HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 \
-            brew tap | grep -Fx "$BREW_TAP_NAME" >/dev/null
-    2>&1)"; then
-        had_tap=1
-    else
-        had_tap=0
+    # Always test a fresh clone. Never reset an existing tap or persist test trust.
+    if HOMEBREW_NO_AUTO_UPDATE=1 brew tap | grep -Fx "$BREW_TAP_NAME" >/dev/null; then
+        BREW_TAP_NAME="${BREW_TAP_NAME}-check-$$"
     fi
-
-    if [ "$had_tap" -eq 0 ]; then
-        if ! HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew tap "$BREW_TAP_NAME" "$BREW_TAP_URL" >"$log_path" 2>&1; then
-            record_result "$label" "FAIL" "$(failure_note_from_log "$log_path")"
-            return 0
-        fi
+    local -x XDG_CONFIG_HOME="$WORK_DIR/brew-config"
+    if ! HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew tap "$BREW_TAP_NAME" "$BREW_TAP_URL" >"$log_path" 2>&1; then
+        record_result "$label" "FAIL" "$(failure_note_from_log "$log_path")"
+        return 0
     fi
+    TEMP_BREW_TAP="$BREW_TAP_NAME"
 
     if ! HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew trust --tap "$BREW_TAP_NAME" >>"$log_path" 2>&1; then
         record_result "$label" "FAIL" "$(failure_note_from_log "$log_path")"
@@ -627,15 +626,6 @@ run_brew_smoke() {
         record_result "$label" "FAIL" "$(failure_note_from_log "$log_path")"
         return 0
     fi
-    if ! git -C "$tap_repo" fetch origin >>"$log_path" 2>&1; then
-        record_result "$label" "FAIL" "$(failure_note_from_log "$log_path")"
-        return 0
-    fi
-    if ! git -C "$tap_repo" reset --hard origin/master >>"$log_path" 2>&1; then
-        record_result "$label" "FAIL" "$(failure_note_from_log "$log_path")"
-        return 0
-    fi
-
     formula_path="${tap_repo}/Formula/${BREW_FORMULA}.rb"
     if [ ! -f "$formula_path" ]; then
         record_result "$label" "FAIL" "missing formula at ${formula_path}"
@@ -652,15 +642,12 @@ run_brew_smoke() {
 
     if output="$(
         HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew list --versions "$BREW_FORMULA"
-    2>&1)" && [ -n "$(trim "$output")" ]; then
+    )" && [ -n "$(trim "$output")" ]; then
         had_formula=1
         installed_version="$(printf '%s\n' "$output" | awk 'NR==1 {print $2}')"
     else
         had_formula=0
         if ! HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install "$formula_ref" >"$log_path" 2>&1; then
-            if [ "$had_tap" -eq 0 ]; then
-                HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew untap "$BREW_TAP_NAME" >/dev/null 2>&1 || true
-            fi
             record_result "$label" "FAIL" "$(failure_note_from_log "$log_path")"
             return 0
         fi
@@ -684,10 +671,7 @@ run_brew_smoke() {
     fi
 
     if [ "$had_formula" -eq 0 ]; then
-        HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew uninstall "$BREW_FORMULA" >/dev/null 2>&1 || true
-    fi
-    if [ "$had_tap" -eq 0 ]; then
-        HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew untap "$BREW_TAP_NAME" >/dev/null 2>&1 || true
+        HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew uninstall "$formula_ref" >/dev/null 2>&1 || true
     fi
 }
 

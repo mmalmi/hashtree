@@ -5,8 +5,7 @@ usage() {
     cat <<'EOF'
 Usage: rust/scripts/build_release_artifacts.sh --version <version> [options]
 
-Builds and packages CLI release artifacts in the same layout as the GitHub release
-workflow for the supported local targets, then writes them into a release directory.
+Builds and packages the local CLI release for the requested targets.
 
 Options:
   --version <version>                 Release version label, for example: v0.2.3
@@ -363,6 +362,10 @@ build_target() {
                 echo "Cannot build $target natively on $(uname -s). Use --targets to skip it." >&2
                 exit 1
             fi
+            if [ "${HASHTREE_PINNED_TOOLCHAIN:-}" != "1" ]; then
+                RUSTUP_TOOLCHAIN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["rust_version"])' "$RUST_DIR/release-inputs.json")"
+                export RUSTUP_TOOLCHAIN
+            fi
             require_command "$CARGO_BIN"
             ensure_rust_target "$target"
             host_arch="$(uname -m)"
@@ -567,6 +570,33 @@ if [ "${#TARGETS[@]}" -gt 0 ] && [ -n "${TARGETS[0]}" ]; then
     for target in "${TARGETS[@]}"; do
         build_target "$target"
         package_unix_target "$target"
+        # Standalone repackaging must not execute supplied files. The publisher
+        # explicitly checks every archive, including a package-only release.
+        if [ "$PACKAGE_ONLY" -eq 1 ] && [ "${HASHTREE_RELEASE_SMOKE:-0}" != 1 ]; then
+            continue
+        fi
+        archive="$OUTPUT_DIR/hashtree-${target}.tar.gz"
+        smoke="$SCRIPT_DIR/smoke_release_webrtc_unix.sh"
+        case "$target" in
+            *-apple-darwin)
+                arch="${target%%-*}"
+                if [ "$arch" = aarch64 ]; then arch=arm64; fi
+                xcrun lipo -verify_arch "$arch" "$TARGET_DIR/$target/release/htree"
+                if [ "$(uname -m)" = "$arch" ]; then bash "$smoke" "$archive"; fi
+                ;;
+            *-linux-musl)
+                if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = "${target%%-*}" ]; then
+                    bash "$smoke" "$archive"
+                else
+                    platform=linux/arm64
+                    if [[ "$target" == x86_64-* ]]; then platform=linux/amd64; fi
+                    image="$(python3 "$SCRIPT_DIR/release_inputs.py" linux-image --target "$target")"
+                    "$DOCKER_BIN" run --rm --user 65534:65534 --network none --platform "$platform" \
+                        -v "$archive:/release.tar.gz:ro" -v "$smoke:/smoke.sh:ro" \
+                        "$image" sh /smoke.sh /release.tar.gz
+                fi
+                ;;
+        esac
     done
 fi
 

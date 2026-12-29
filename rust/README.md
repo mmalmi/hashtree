@@ -381,14 +381,14 @@ skips the concurrent gate, and does not change production behavior.
 Publish the canonical repo release and mirror the same staged files to GitHub in one step:
 
 ```bash
-./publish_release.sh --version v<version>
+./publish_release.sh --version v<version> --mirror-github
 ```
 
 The checkout must be clean and `HEAD` must match the requested tag. The wrapper runs `scripts/release-gate.sh`, then wraps `rust/scripts/release_to_htree.sh`, reuses one staged release directory for both outputs, and keeps GitHub from drifting ahead of the hashtree/Homebrew publish path. Before bumping a Rust release version, add the matching `## <version> - YYYY-MM-DD` entry to [`rust/CHANGELOG.md`](CHANGELOG.md); staging now splices that entry into the published notes and fails if the version is missing.
 
-Local publication also requires `IRIS_STACK_GATE_RECEIPT`, the successful [pinned Iris Stack process-gate receipt](https://github.com/irislib/iris-stack/blob/c6035a6343c569d480f407d7f47fc755cb825b64/docs/integration-lab.md) for this exact public Hashtree commit (`IRIS_STACK_HTREE_REV`). The receipt must match the lab and companion product pins and include both CPU and bandwidth samples. The hosted release workflow runs this gate itself before publishing artifacts; the local publisher reuses its matching receipt.
+Build binary releases locally. Provide `IRIS_STACK_GATE_RECEIPT` from the [pinned Iris Stack process gate](https://github.com/irislib/iris-stack/blob/cec9501659b9cf08f9600e3f14987cad6ca1e7d3/docs/integration-lab.md) for the exact public Hashtree commit. The publisher checks the lab and companion product pins and both idle CPU and bandwidth samples before building. Use the Rust version in `rust/release-inputs.json` on macOS and the Windows VM. The `local_build` field in `build-inputs.json` records the SDKs used for the local build. The remaining fields describe the tagged rebuild recipe. Verify the smoke tests before promotion. `--mirror-github` uploads the same staged files to GitHub Releases. It does not start a hosted build.
 
-On macOS this builds the macOS CLI artifacts locally, builds the Linux musl CLI artifacts in target-native Alpine Docker containers, and auto-builds the Windows x64 CLI binaries from the configured Windows build host when available. Release builds resolve external Rust dependencies from the lockfile and do not copy sibling source repositories. You can still override the Windows input explicitly with `--windows-artifacts-dir <shared-dir>`, or skip the VM step with `--skip-windows-vm`.
+On macOS this builds the macOS CLI artifacts locally, builds the Linux musl CLI artifacts in target-native Alpine Docker containers, and auto-builds the Windows x64 CLI binaries from the configured Windows build host when available. Release builds resolve external Rust dependencies from the lockfile and do not copy sibling source repositories. You can still override the Windows input explicitly with `--windows-artifacts-dir <shared-dir>` (include the VM’s `windows-sdk.json` beside the executables), or skip the VM step with `--skip-windows-vm`.
 
 To backfill or verify a tagged release from an exact source snapshot, point the builder at a separate checkout or worktree:
 
