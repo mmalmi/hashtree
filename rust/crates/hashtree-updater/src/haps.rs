@@ -323,12 +323,50 @@ pub fn apply_haps_managed_update_for_executable(
 }
 
 /// Delegate an update for an already-detected [`HapsInstallInfo`] to `haps`.
+///
+/// Preserves strict audit verification whenever the currently installed release
+/// is audited or a hardened threshold (`minimum_attestations > 1`) is active.
+/// If an older `haps` CLI rejects an unaudited target release even though the
+/// currently running release was itself unaudited (and no warnings or mutes
+/// apply), retries with `--allow-unaudited`.
 pub fn apply_haps_managed_update_for_install(
     info: &HapsInstallInfo,
     release_id: Option<&str>,
 ) -> Result<HapsManagedUpdateResult, UpdateError> {
     let haps_bin = find_haps_binary(&info.home);
-    let mut cmd = Command::new(&haps_bin);
+    let release_id = release_id.map(str::trim);
+    if release_id.is_some_and(|id| !is_64_lower_hex(id)) {
+        return Err(UpdateError::Install("invalid Haps release ID".into()));
+    }
+    let failure = |message| UpdateError::Install(format!("haps update failed: {message}"));
+    let mut expected = release_id.map(str::to_owned);
+    let stdout = match run_haps_update_command(&haps_bin, info, release_id, false)? {
+        Ok(stdout) => stdout,
+        Err(message) => {
+            if !message.starts_with("release requires 1 audit(s) from your social graph; found 0.")
+            {
+                return Err(failure(message));
+            }
+            let target = legacy_unaudited_target(&haps_bin, info, release_id)
+                .ok_or_else(|| failure(message))?;
+            expected = Some(target);
+            run_haps_update_command(&haps_bin, info, expected.as_deref(), true)?.map_err(failure)?
+        }
+    };
+    let result = parse_haps_update_output(info, &stdout)?;
+    if result.package != info.package || expected.is_some_and(|id| id != result.release_id) {
+        return Err(UpdateError::Install("unexpected Haps update result".into()));
+    }
+    Ok(result)
+}
+
+fn run_haps_update_command(
+    haps_bin: &Path,
+    info: &HapsInstallInfo,
+    release_id: Option<&str>,
+    allow_unaudited: bool,
+) -> Result<Result<String, String>, UpdateError> {
+    let mut cmd = Command::new(haps_bin);
     cmd.arg("--home")
         .arg(&info.home)
         .arg("update")
@@ -339,6 +377,9 @@ pub fn apply_haps_managed_update_for_install(
     if let Some(release_id) = release_id.map(str::trim).filter(|id| is_64_lower_hex(id)) {
         cmd.arg("--release").arg(release_id);
     }
+    if allow_unaudited {
+        cmd.arg("--allow-unaudited");
+    }
     let output = cmd.stdin(Stdio::null()).output().map_err(|err| {
         UpdateError::Install(format!(
             "failed to launch {} for Haps-managed update: {err}",
@@ -346,7 +387,7 @@ pub fn apply_haps_managed_update_for_install(
         ))
     })?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         let message = parse_haps_json_error(&stdout)
@@ -359,12 +400,84 @@ pub fn apply_haps_managed_update_for_install(
                 (!out.is_empty()).then(|| out.to_string())
             })
             .unwrap_or_else(|| format!("exit status {}", output.status));
-        return Err(UpdateError::Install(format!(
-            "haps update failed: {message}"
-        )));
+        return Ok(Err(message));
     }
 
-    parse_haps_update_output(info, &stdout)
+    Ok(Ok(stdout))
+}
+
+#[derive(Deserialize)]
+struct HapsCliCheckEnvelope {
+    status: String,
+    current: HapsCliCheckRelease,
+    release: HapsCliCheckRelease,
+    minimum_attestations: usize,
+    // A modern CLI already made the decision for the entire dependency plan.
+    // Never override its refusal, even if the root alone would qualify.
+    inherit_unaudited: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct HapsCliCheckRelease {
+    identity: String,
+    release_id: String,
+    audits: Vec<serde_json::Value>,
+    warnings: Vec<serde_json::Value>,
+    muted: bool,
+    overmuted: bool,
+    package: HapsCheckPackage,
+}
+
+#[derive(Deserialize)]
+struct HapsCheckPackage {
+    name: String,
+    version: semver::Version,
+    // Haps omits this field for a package with no dependencies.
+    #[serde(default)]
+    dependencies: Vec<serde_json::Value>,
+}
+
+fn legacy_unaudited_target(
+    haps_bin: &Path,
+    info: &HapsInstallInfo,
+    release_id: Option<&str>,
+) -> Option<String> {
+    let mut cmd = Command::new(haps_bin);
+    cmd.arg("--home")
+        .arg(&info.home)
+        .arg("update")
+        .arg(info.package_identity())
+        .arg("--check")
+        .arg("--if-current")
+        .arg(&info.current_release_id)
+        .arg("--json");
+    if let Some(release_id) = release_id.map(str::trim).filter(|id| is_64_lower_hex(id)) {
+        cmd.arg("--release").arg(release_id);
+    }
+    let output = cmd.stdin(Stdio::null()).output().ok()?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return None;
+    }
+    let check: HapsCliCheckEnvelope = serde_json::from_slice(&output.stdout).ok()?;
+    let eligible = |r: &HapsCliCheckRelease| {
+        r.identity == info.package_identity()
+            && r.package.name == info.package
+            && r.audits.is_empty() && r.warnings.is_empty()
+            && !r.muted && !r.overmuted
+            // Legacy --allow-unaudited applies to every dependency.
+            && r.package.dependencies.is_empty()
+    };
+    (check.status == "available"
+        && check.inherit_unaudited.is_none()
+        && check.minimum_attestations == 1
+        && check.current.release_id == info.current_release_id
+        && check.release.release_id != info.current_release_id
+        && is_64_lower_hex(&check.release.release_id)
+        && release_id.is_none_or(|id| id == check.release.release_id)
+        && check.release.package.version > check.current.package.version
+        && eligible(&check.current)
+        && eligible(&check.release))
+    .then_some(check.release.release_id)
 }
 
 #[derive(Deserialize)]

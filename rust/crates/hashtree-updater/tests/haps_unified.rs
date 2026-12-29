@@ -801,5 +801,96 @@ fn detects_haps_install_slots_and_delegates_updates() {
                 .contains("release requires audit attestation"),
             "unexpected error: {err}"
         );
+
+        // 4. Older `haps` CLI rejecting an unaudited target retries with `--allow-unaudited`
+        // when `--check` confirms the currently running release is unaudited and policy is default.
+        let calls_log = temp.path().join("calls.txt");
+        let row = |id: &str, version: &str| {
+            serde_json::json!({
+                "identity": info.package_identity(), "release_id": id, "audits": [], "warnings": [],
+                "muted": false, "overmuted": false, "package": {"name": "iris-chat", "version": version},
+            })
+        };
+        let check = serde_json::json!({
+            "status":"available", "minimum_attestations":1,
+            "current":row(&old_release,"1.0.0"),"release":row(&new_release,"1.1.0")
+        });
+        let fallback_script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+has_check=0
+has_allow=0
+for arg in "$@"; do
+  [ "$arg" = "--check" ] && has_check=1
+  [ "$arg" = "--allow-unaudited" ] && has_allow=1
+done
+if [ "$has_check" = 1 ]; then
+  cat <<'EOF'
+{check}
+EOF
+  exit 0
+fi
+if [ "$has_allow" = 1 ]; then
+  cat <<'EOF'
+{{"status":"installed","release":{{"release_id":"{new_release}","package":{{"name":"iris-chat","version":"2026.12.16+1","app":"Iris Chat.app","commands":{{"iris-chat":"Iris Chat.app/Contents/MacOS/Iris Chat"}}}}}},"install_dir":"{}","app_path":"{}","command_paths":{{"iris-chat":"{}"}}}}
+EOF
+  exit 0
+fi
+echo '{{"error":{{"code":"operation_failed","message":"release requires 1 audit(s) from your social graph; found 0. bypass with --allow-unaudited"}}}}'
+exit 1
+"#,
+            calls_log.display(),
+            new_slot.display(),
+            new_app.display(),
+            new_cmd.display(),
+        );
+        std::fs::write(&haps_bin, &fallback_script).unwrap();
+        let unaudited_result =
+            apply_haps_managed_update_for_executable(&app_exe, Some(&new_release)).unwrap();
+        assert_eq!(unaudited_result.release_id, new_release);
+        let calls = std::fs::read_to_string(&calls_log).unwrap();
+        let call_lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(
+            call_lines.len(),
+            3,
+            "expected update, --check, retry: {calls}"
+        );
+        assert!(call_lines[1].contains("--check"));
+        assert!(call_lines[2].contains("--allow-unaudited"));
+
+        assert!(call_lines[2].contains(&format!("--release {new_release}")));
+        // Missing evidence, changes in identity or policy, and dependency
+        // closures cannot authorize a legacy blanket override.
+        for (pointer, value) in [
+            ("/current/audits", serde_json::json!([{}])),
+            ("/minimum_attestations", serde_json::json!(2)),
+            ("/release/warnings", serde_json::json!([{}])),
+            ("/release/overmuted", serde_json::json!(true)),
+            ("/current/muted", serde_json::json!(true)),
+            ("/release/identity", serde_json::json!("someone/iris-chat")),
+            ("/release/release_id", serde_json::json!("d".repeat(64))),
+            ("/release/package/version", serde_json::json!("0.9.9")),
+            ("/current/release_id", serde_json::json!("e".repeat(64))),
+            ("/current/audits", serde_json::Value::Null),
+            ("/release/package/dependencies", serde_json::json!([{}])),
+            ("/inherit_unaudited", serde_json::json!(false)),
+        ] {
+            let mut denied = check.clone();
+            if pointer == "/inherit_unaudited" {
+                denied["inherit_unaudited"] = value;
+            } else if pointer == "/release/package/dependencies" {
+                denied["release"]["package"]["dependencies"] = value;
+            } else {
+                *denied.pointer_mut(pointer).unwrap() = value;
+            }
+            std::fs::write(
+                &haps_bin,
+                fallback_script.replace(&check.to_string(), &denied.to_string()),
+            )
+            .unwrap();
+            let err = apply_haps_managed_update_for_executable(&app_exe, Some(&new_release))
+                .expect_err(pointer);
+            assert!(err.to_string().contains("requires 1 audit"), "{err}");
+        }
     }
 }
