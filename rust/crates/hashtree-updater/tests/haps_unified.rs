@@ -801,5 +801,93 @@ fn detects_haps_install_slots_and_delegates_updates() {
                 .contains("release requires audit attestation"),
             "unexpected error: {err}"
         );
+
+        // 4. Older `haps` CLI rejecting an unaudited target retries with `--allow-unaudited`
+        // when `--check` confirms the currently running release is unaudited and policy is default.
+        let calls_log = temp.path().join("calls.txt");
+        let fallback_script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+has_check=0
+has_allow=0
+for arg in "$@"; do
+  [ "$arg" = "--check" ] && has_check=1
+  [ "$arg" = "--allow-unaudited" ] && has_allow=1
+done
+if [ "$has_check" = 1 ]; then
+  cat <<'EOF'
+{{"status":"available","minimum_attestations":1,"current":{{"release_id":"{old_release}","audits":[],"warnings":[],"muted":false,"overmuted":false}},"release":{{"release_id":"{new_release}","audits":[],"warnings":[],"muted":false,"overmuted":false}}}}
+EOF
+  exit 0
+fi
+if [ "$has_allow" = 1 ]; then
+  cat <<'EOF'
+{{"status":"installed","release":{{"release_id":"{new_release}","package":{{"name":"iris-chat","version":"2026.12.16+1","app":"Iris Chat.app","commands":{{"iris-chat":"Iris Chat.app/Contents/MacOS/Iris Chat"}}}}}},"install_dir":"{}","app_path":"{}","command_paths":{{"iris-chat":"{}"}}}}
+EOF
+  exit 0
+fi
+echo '{{"error":{{"code":"operation_failed","message":"release requires 1 audit(s) from your social graph; found 0. bypass with --allow-unaudited"}}}}'
+exit 1
+"#,
+            calls_log.display(),
+            new_slot.display(),
+            new_app.display(),
+            new_cmd.display(),
+        );
+        std::fs::write(&haps_bin, fallback_script).unwrap();
+        let unaudited_result =
+            apply_haps_managed_update_for_executable(&app_exe, Some(&new_release)).unwrap();
+        assert_eq!(unaudited_result.release_id, new_release);
+        let calls = std::fs::read_to_string(&calls_log).unwrap();
+        let call_lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(
+            call_lines.len(),
+            3,
+            "expected update, --check, retry: {calls}"
+        );
+        assert!(call_lines[1].contains("--check"));
+        assert!(call_lines[2].contains("--allow-unaudited"));
+
+        // 5. Audited current release must NOT bypass audits automatically.
+        let audited_current_script = format!(
+            r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--check" ]; then
+    cat <<'EOF'
+{{"status":"available","minimum_attestations":1,"current":{{"release_id":"{old_release}","audits":[{{"id":"audit1"}}],"warnings":[],"muted":false,"overmuted":false}},"release":{{"release_id":"{new_release}","audits":[],"warnings":[],"muted":false,"overmuted":false}}}}
+EOF
+    exit 0
+  fi
+  if [ "$arg" = "--allow-unaudited" ]; then
+    echo "unexpected --allow-unaudited" >&2
+    exit 99
+  fi
+done
+echo '{{"error":{{"code":"operation_failed","message":"release requires 1 audit(s) from your social graph; found 0. bypass with --allow-unaudited"}}}}'
+exit 1
+"#,
+        );
+        std::fs::write(&haps_bin, audited_current_script).unwrap();
+        let err = apply_haps_managed_update_for_executable(&app_exe, Some(&new_release))
+            .expect_err("audited current must not bypass audits");
+        assert!(err.to_string().contains("requires 1 audit"), "{err}");
+
+        // 6. Hardened threshold (> 1) and active warnings must NOT bypass audits.
+        for check_json in [
+            format!(
+                r#"{{"status":"available","minimum_attestations":2,"current":{{"release_id":"{old_release}","audits":[],"warnings":[],"muted":false,"overmuted":false}},"release":{{"release_id":"{new_release}","audits":[],"warnings":[],"muted":false,"overmuted":false}}}}"#
+            ),
+            format!(
+                r#"{{"status":"available","minimum_attestations":1,"current":{{"release_id":"{old_release}","audits":[],"warnings":[],"muted":false,"overmuted":false}},"release":{{"release_id":"{new_release}","audits":[],"warnings":[{{"id":"warn1"}}],"muted":false,"overmuted":false}}}}"#
+            ),
+        ] {
+            let blocked_script = format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--check\" ]; then\n    printf '%s\\n' '{check_json}'\n    exit 0\n  fi\n  if [ \"$arg\" = \"--allow-unaudited\" ]; then\n    echo 'unexpected --allow-unaudited' >&2\n    exit 99\n  fi\ndone\necho '{{\"error\":{{\"code\":\"operation_failed\",\"message\":\"release requires 1 audit(s) from your social graph; found 0. bypass with --allow-unaudited\"}}}}'\nexit 1\n"
+            );
+            std::fs::write(&haps_bin, blocked_script).unwrap();
+            let err = apply_haps_managed_update_for_executable(&app_exe, Some(&new_release))
+                .expect_err("hardened or warned release must not bypass audits");
+            assert!(err.to_string().contains("requires 1 audit"), "{err}");
+        }
     }
 }

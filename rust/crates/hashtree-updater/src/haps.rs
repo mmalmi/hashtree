@@ -323,12 +323,49 @@ pub fn apply_haps_managed_update_for_executable(
 }
 
 /// Delegate an update for an already-detected [`HapsInstallInfo`] to `haps`.
+///
+/// Preserves strict audit verification whenever the currently installed release
+/// is audited or a hardened threshold (`minimum_attestations > 1`) is active.
+/// If an older `haps` CLI rejects an unaudited target release even though the
+/// currently running release was itself unaudited (and no warnings or mutes
+/// apply), retries with `--allow-unaudited`.
 pub fn apply_haps_managed_update_for_install(
     info: &HapsInstallInfo,
     release_id: Option<&str>,
 ) -> Result<HapsManagedUpdateResult, UpdateError> {
     let haps_bin = find_haps_binary(&info.home);
-    let mut cmd = Command::new(&haps_bin);
+    let stdout = match run_haps_update_command(&haps_bin, info, release_id, false)? {
+        Ok(stdout) => stdout,
+        Err(message) => {
+            if is_haps_audit_requirement_error(&message)
+                && current_haps_release_is_unaudited(&haps_bin, info, release_id)
+            {
+                match run_haps_update_command(&haps_bin, info, release_id, true)? {
+                    Ok(stdout) => stdout,
+                    Err(retry_message) => {
+                        return Err(UpdateError::Install(format!(
+                            "haps update failed: {retry_message}"
+                        )));
+                    }
+                }
+            } else {
+                return Err(UpdateError::Install(format!(
+                    "haps update failed: {message}"
+                )));
+            }
+        }
+    };
+
+    parse_haps_update_output(info, &stdout)
+}
+
+fn run_haps_update_command(
+    haps_bin: &Path,
+    info: &HapsInstallInfo,
+    release_id: Option<&str>,
+    allow_unaudited: bool,
+) -> Result<Result<String, String>, UpdateError> {
+    let mut cmd = Command::new(haps_bin);
     cmd.arg("--home")
         .arg(&info.home)
         .arg("update")
@@ -339,6 +376,9 @@ pub fn apply_haps_managed_update_for_install(
     if let Some(release_id) = release_id.map(str::trim).filter(|id| is_64_lower_hex(id)) {
         cmd.arg("--release").arg(release_id);
     }
+    if allow_unaudited {
+        cmd.arg("--allow-unaudited");
+    }
     let output = cmd.stdin(Stdio::null()).output().map_err(|err| {
         UpdateError::Install(format!(
             "failed to launch {} for Haps-managed update: {err}",
@@ -346,7 +386,7 @@ pub fn apply_haps_managed_update_for_install(
         ))
     })?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         let message = parse_haps_json_error(&stdout)
@@ -359,12 +399,87 @@ pub fn apply_haps_managed_update_for_install(
                 (!out.is_empty()).then(|| out.to_string())
             })
             .unwrap_or_else(|| format!("exit status {}", output.status));
-        return Err(UpdateError::Install(format!(
-            "haps update failed: {message}"
-        )));
+        return Ok(Err(message));
     }
 
-    parse_haps_update_output(info, &stdout)
+    Ok(Ok(stdout))
+}
+
+fn is_haps_audit_requirement_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("warning") || lower.contains("muted") || lower.contains("publisher") {
+        return false;
+    }
+    lower.contains("--allow-unaudited")
+        || (lower.contains("audit")
+            && (lower.contains("require")
+                || lower.contains("found 0")
+                || lower.contains("attestation")))
+}
+
+fn default_minimum_attestations() -> usize {
+    1
+}
+
+#[derive(Deserialize)]
+struct HapsCliCheckEnvelope {
+    #[serde(default)]
+    status: String,
+    current: HapsCliCheckRelease,
+    release: HapsCliCheckRelease,
+    #[serde(default = "default_minimum_attestations")]
+    minimum_attestations: usize,
+}
+
+#[derive(Deserialize)]
+struct HapsCliCheckRelease {
+    #[serde(default)]
+    release_id: String,
+    #[serde(default)]
+    audits: Vec<serde_json::Value>,
+    #[serde(default)]
+    warnings: Vec<serde_json::Value>,
+    #[serde(default)]
+    muted: bool,
+    #[serde(default)]
+    overmuted: bool,
+}
+
+fn current_haps_release_is_unaudited(
+    haps_bin: &Path,
+    info: &HapsInstallInfo,
+    release_id: Option<&str>,
+) -> bool {
+    let mut cmd = Command::new(haps_bin);
+    cmd.arg("--home")
+        .arg(&info.home)
+        .arg("update")
+        .arg(info.package_identity())
+        .arg("--check")
+        .arg("--if-current")
+        .arg(&info.current_release_id)
+        .arg("--json");
+    if let Some(release_id) = release_id.map(str::trim).filter(|id| is_64_lower_hex(id)) {
+        cmd.arg("--release").arg(release_id);
+    }
+    let Ok(output) = cmd.stdin(Stdio::null()).output() else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let Ok(parsed) = serde_json::from_str::<HapsCliCheckEnvelope>(stdout.trim()) else {
+        return false;
+    };
+    (parsed.status == "available" || parsed.status == "current")
+        && parsed.minimum_attestations <= 1
+        && (parsed.current.release_id.is_empty()
+            || parsed.current.release_id == info.current_release_id)
+        && parsed.current.audits.is_empty()
+        && parsed.release.warnings.is_empty()
+        && !parsed.release.muted
+        && !parsed.release.overmuted
 }
 
 #[derive(Deserialize)]
