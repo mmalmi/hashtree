@@ -270,12 +270,7 @@ fn is_hex_64(s: &str) -> bool {
 /// An observation of an earlier publication cannot cover a later one that
 /// reused the same tree while advancing causal observations.
 #[must_use]
-pub fn root_reference_covers(
-    seq: u64,
-    cid: &str,
-    candidate_seq: u64,
-    candidate_cid: &str,
-) -> bool {
+pub fn root_reference_covers(seq: u64, cid: &str, candidate_seq: u64, candidate_cid: &str) -> bool {
     if seq == 0 || candidate_seq == 0 || seq == candidate_seq {
         cid_identity_matches(cid, candidate_cid)
     } else {
@@ -337,14 +332,17 @@ fn root_observes(
     }) {
         return true;
     }
-    newer_root.observed.get(candidate_writer).is_some_and(|obs| {
-        root_reference_covers(
-            obs.seq,
-            &obs.root_cid,
-            candidate_root.seq,
-            &candidate_root.root_cid,
-        )
-    })
+    newer_root
+        .observed
+        .get(candidate_writer)
+        .is_some_and(|obs| {
+            root_reference_covers(
+                obs.seq,
+                &obs.root_cid,
+                candidate_root.seq,
+                &candidate_root.root_cid,
+            )
+        })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -565,10 +563,8 @@ pub fn merge_causal_snapshots(
         winning_writes.insert(path, winner);
 
         // Record WriteWrite conflict iff >=2 causal frontier members disagree on content.
-        let causal_frontier: Vec<&WriteCandidate<'_>> = frontier
-            .iter()
-            .filter(|c| c.root.is_causal())
-            .collect();
+        let causal_frontier: Vec<&WriteCandidate<'_>> =
+            frontier.iter().filter(|c| c.root.is_causal()).collect();
         let has_divergent_causal = causal_frontier.len() >= 2
             && causal_frontier
                 .iter()
@@ -640,14 +636,14 @@ pub fn merge_causal_snapshots(
                     });
                 if !tombstone_belongs_to_conflicting_write {
                     conflicts.insert(path.to_string());
-                    let detail = conflict_details
-                        .entry(path.to_string())
-                        .or_insert_with(|| CausalConflict {
+                    let detail = conflict_details.entry(path.to_string()).or_insert_with(|| {
+                        CausalConflict {
                             path: path.to_string(),
                             kind: CausalConflictKind::WriteDelete,
                             entries: Vec::new(),
                             tombstone: None,
-                        });
+                        }
+                    });
                     detail.kind = CausalConflictKind::WriteDelete;
                     insert_conflict_entry(&mut detail.entries, write.conflict_side());
                     detail.tombstone = Some(CausalConflictTombstone {
@@ -798,12 +794,7 @@ mod tests {
     fn three_way_resolution_is_order_independent_and_clears_conflict() {
         let r1 = causal_root("cid-1", 100, 1, &[]);
         let r2 = causal_root("cid-2", 200, 1, &[]);
-        let r3 = causal_root(
-            "cid-3",
-            300,
-            1,
-            &[("w1", 1, "cid-1"), ("w2", 1, "cid-2")],
-        );
+        let r3 = causal_root("cid-3", 300, 1, &[("w1", 1, "cid-1"), ("w2", 1, "cid-2")]);
         let e1 = [entry("plan/1", 1, 10)];
         let e2 = [entry("plan/1", 2, 12)];
         let e3 = [entry("plan/1", 3, 14)];
@@ -885,7 +876,10 @@ mod tests {
         let reverse = merge_causal_snapshots(&["dev-a", "dev-b"], &[sb, sa]);
         assert_eq!(forward, reverse);
         assert_eq!(forward.conflicts, vec!["x"]);
-        assert_eq!(forward.conflict_details[0].kind, CausalConflictKind::WriteWrite);
+        assert_eq!(
+            forward.conflict_details[0].kind,
+            CausalConflictKind::WriteWrite
+        );
         assert_eq!(forward.conflict_details[0].entries.len(), 2);
         assert_eq!(forward.conflict_details[0].entries[0].writer_id, "dev-a");
         assert_eq!(forward.conflict_details[0].entries[1].writer_id, "dev-b");
@@ -919,9 +913,16 @@ mod tests {
         assert_eq!(merged.suppressed_entries[0].entry.source_writer_id, "dev-a");
         assert_eq!(merged.suppressed_paths, vec!["x"]);
         assert_eq!(merged.conflicts, vec!["x"]);
-        assert_eq!(merged.conflict_details[0].kind, CausalConflictKind::WriteDelete);
         assert_eq!(
-            merged.conflict_details[0].tombstone.as_ref().unwrap().writer_id,
+            merged.conflict_details[0].kind,
+            CausalConflictKind::WriteDelete
+        );
+        assert_eq!(
+            merged.conflict_details[0]
+                .tombstone
+                .as_ref()
+                .unwrap()
+                .writer_id,
             "dev-b"
         );
     }

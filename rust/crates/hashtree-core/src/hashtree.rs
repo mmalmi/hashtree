@@ -388,9 +388,8 @@ impl<S: Store> HashTree<S> {
         data: Vec<u8>,
     ) -> Result<(Hash, Vec<u8>, Option<ObjectKey>), HashTreeError> {
         if self.encrypted {
-            let (encrypted, key) =
-                encrypt_leaf_object(&data, self.encryption_mode, self.compress)
-                    .map_err(|e| HashTreeError::Encryption(e.to_string()))?;
+            let (encrypted, key) = encrypt_leaf_object(&data, self.encryption_mode, self.compress)
+                .map_err(|e| HashTreeError::Encryption(e.to_string()))?;
             let hash = sha256(&encrypted);
             Ok((hash, encrypted, Some(key)))
         } else {
@@ -468,11 +467,9 @@ impl<S: Store> HashTree<S> {
             let (data, _) = encode_and_hash(&node)?;
 
             if self.encrypted {
-                let (encrypted, key) = crate::encryption::encrypt_object(
-                    &data,
-                    self.encryption_mode.uncompressed(),
-                )
-                .map_err(|e| HashTreeError::Encryption(e.to_string()))?;
+                let (encrypted, key) =
+                    crate::encryption::encrypt_object(&data, self.encryption_mode.uncompressed())
+                        .map_err(|e| HashTreeError::Encryption(e.to_string()))?;
                 let hash = sha256(&encrypted);
                 self.store
                     .put(hash, encrypted)

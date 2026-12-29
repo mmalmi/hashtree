@@ -5023,6 +5023,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "ops")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_phase_crawl_bulk_projects_staged_blobs_without_refetching() -> io::Result<()> {
         let relay = TestRelay::new();

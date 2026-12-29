@@ -1,12 +1,12 @@
 pub mod causal;
 
 pub use causal::{
-    CONFLICTS_PREFIX, CausalConflict, CausalConflictEntry, CausalConflictKind,
-    CausalConflictTombstone, CausalEntry, CausalMergeResult, CausalObservation, CausalParent,
-    CausalRootRef, CausalSnapshot, CausalTombstone, META_DIR, MergedCausalEntry,
-    MergedCausalTombstone, ROOT_META_PATH, RootRelation, SuppressedCausalEntry, TOMBSTONE_PREFIX,
     causal_relation, cid_identity_matches, merge_causal_snapshots, original_path_from_tombstone,
-    root_reference_covers, tombstone_path,
+    root_reference_covers, tombstone_path, CausalConflict, CausalConflictEntry, CausalConflictKind,
+    CausalConflictTombstone, CausalEntry, CausalMergeResult, CausalObservation, CausalParent,
+    CausalRootRef, CausalSnapshot, CausalTombstone, MergedCausalEntry, MergedCausalTombstone,
+    RootRelation, SuppressedCausalEntry, CONFLICTS_PREFIX, META_DIR, ROOT_META_PATH,
+    TOMBSTONE_PREFIX,
 };
 
 use std::collections::{BTreeMap, BTreeSet};

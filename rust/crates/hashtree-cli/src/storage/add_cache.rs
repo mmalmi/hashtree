@@ -114,11 +114,16 @@ mod tests {
             .is_err());
         symlink(source.join("original/file"), source.join("link"))?;
         assert!(cache.file(&tree, Path::new("link"), None).await.is_err());
-        assert!(
-            DirectoryCache::open(&tree, &source, temp.path(), true, false, &source.join("cache"))
-                .await
-                .is_err()
-        );
+        assert!(DirectoryCache::open(
+            &tree,
+            &source,
+            temp.path(),
+            true,
+            false,
+            &source.join("cache")
+        )
+        .await
+        .is_err());
         assert!(cache
             .file(&tree, Path::new("../source/original/file"), None)
             .await
