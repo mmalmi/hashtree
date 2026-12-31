@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed Haps-managed unaudited update retries (`hashtree-updater 0.3.19`, `tauri-plugin-hashtree-updater 0.3.19`): accept routine/partial-relay stderr notices during `haps update --check --json` (still blocking on total `Feedback refresh unavailable` errors), match zero-audit errors wrapped by unpinned-source context, and honor `inherit_unaudited: true` when retrying after a transient failure on newer Haps clients.
+
 ## 0.5.39 - 2026-12-29
 
 - Haps-managed apps using hashtree-updater 0.3.18 can update an unaudited installation with an older Haps client at the default audit threshold. The retry checks both releases, pins the selected version and publisher, and stops on warnings, mutes, dependencies or missing policy data. Newer clients retain control of the audit decision.

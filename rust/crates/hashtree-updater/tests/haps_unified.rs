@@ -859,6 +859,48 @@ exit 1
         assert!(call_lines[2].contains("--allow-unaudited"));
 
         assert!(call_lines[2].contains(&format!("--release {new_release}")));
+
+        // 5. Routine/partial-relay stderr notices during `--check`, unpinned-source
+        // context prefixes, and modern CLI `inherit_unaudited: true` still retry cleanly.
+        let noisy_stderr_script = fallback_script.replace(
+            "if [ \"$has_check\" = 1 ]; then\n",
+            "if [ \"$has_check\" = 1 ]; then\n  echo 'Some event sources were unavailable; results may be incomplete.' >&2\n",
+        );
+        std::fs::write(&haps_bin, &noisy_stderr_script).unwrap();
+        let noisy_result =
+            apply_haps_managed_update_for_executable(&app_exe, Some(&new_release)).unwrap();
+        assert_eq!(noisy_result.release_id, new_release);
+
+        let unpinned_err_script = noisy_stderr_script.replace(
+            "release requires 1 audit(s) from your social graph; found 0.",
+            "Audit and install requires pinned source. A completed manual audit can be recorded with its provenance: release requires 1 audit(s) from your social graph; found 0.",
+        );
+        std::fs::write(&haps_bin, &unpinned_err_script).unwrap();
+        let unpinned_result =
+            apply_haps_managed_update_for_executable(&app_exe, Some(&new_release)).unwrap();
+        assert_eq!(unpinned_result.release_id, new_release);
+
+        let mut modern_approved = check.clone();
+        modern_approved["inherit_unaudited"] = serde_json::json!(true);
+        std::fs::write(
+            &haps_bin,
+            noisy_stderr_script.replace(&check.to_string(), &modern_approved.to_string()),
+        )
+        .unwrap();
+        let modern_result =
+            apply_haps_managed_update_for_executable(&app_exe, Some(&new_release)).unwrap();
+        assert_eq!(modern_result.release_id, new_release);
+
+        // Total feedback refresh failure on stderr still blocks fallback.
+        let feedback_down_script = fallback_script.replace(
+            "if [ \"$has_check\" = 1 ]; then\n",
+            "if [ \"$has_check\" = 1 ]; then\n  echo 'Feedback refresh unavailable; cached findings may be incomplete.' >&2\n",
+        );
+        std::fs::write(&haps_bin, &feedback_down_script).unwrap();
+        let err = apply_haps_managed_update_for_executable(&app_exe, Some(&new_release))
+            .expect_err("feedback unavailable stderr must block fallback");
+        assert!(err.to_string().contains("requires 1 audit"), "{err}");
+
         // Missing evidence, changes in identity or policy, and dependency
         // closures cannot authorize a legacy blanket override.
         for (pointer, value) in [

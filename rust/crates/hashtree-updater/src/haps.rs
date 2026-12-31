@@ -343,8 +343,7 @@ pub fn apply_haps_managed_update_for_install(
     let stdout = match run_haps_update_command(&haps_bin, info, release_id, false)? {
         Ok(stdout) => stdout,
         Err(message) => {
-            if !message.starts_with("release requires 1 audit(s) from your social graph; found 0.")
-            {
+            if !is_haps_zero_audit_error(&message) {
                 return Err(failure(message));
             }
             let target = legacy_unaudited_target(&haps_bin, info, release_id)
@@ -358,6 +357,15 @@ pub fn apply_haps_managed_update_for_install(
         return Err(UpdateError::Install("unexpected Haps update result".into()));
     }
     Ok(result)
+}
+
+fn is_haps_zero_audit_error(message: &str) -> bool {
+    const ZERO_AUDIT: &str = "release requires 1 audit(s) from your social graph; found 0.";
+    const UNPINNED_SOURCE_PREFIX: &str = "Audit and install requires pinned source. A completed manual audit can be recorded with its provenance: ";
+    message.starts_with(ZERO_AUDIT)
+        || message
+            .strip_prefix(UNPINNED_SOURCE_PREFIX)
+            .is_some_and(|rest| rest.starts_with(ZERO_AUDIT))
 }
 
 fn run_haps_update_command(
@@ -455,7 +463,8 @@ fn legacy_unaudited_target(
         cmd.arg("--release").arg(release_id);
     }
     let output = cmd.stdin(Stdio::null()).output().ok()?;
-    if !output.status.success() || !output.stderr.is_empty() {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() || stderr.contains("Feedback refresh unavailable") {
         return None;
     }
     let check: HapsCliCheckEnvelope = serde_json::from_slice(&output.stdout).ok()?;
@@ -468,7 +477,7 @@ fn legacy_unaudited_target(
             && r.package.dependencies.is_empty()
     };
     (check.status == "available"
-        && check.inherit_unaudited.is_none()
+        && check.inherit_unaudited != Some(false)
         && check.minimum_attestations == 1
         && check.current.release_id == info.current_release_id
         && check.release.release_id != info.current_release_id
