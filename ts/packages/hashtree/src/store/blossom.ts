@@ -156,6 +156,57 @@ const BLOB_BATCH_DOWNLOAD_CONTENT_TYPE = 'application/vnd.hashtree.blob-batch.v1
 const MAX_BLOSSOM_BLOB_BYTES = 64 * 1024 * 1024;
 const MAX_BLOSSOM_BATCH_BYTES = 128 * 1024 * 1024;
 const MAX_COALESCED_BATCH_HASHES = 64;
+const DEFAULT_ROUTE_MAX_ATTEMPTS = 3;
+const MAX_READ_RETRY_AFTER_MS = 2_000;
+const ROUTE_RETRY_DELAYS_MS = [150, 400] as const;
+
+function isRetryableReadStatus(status: number): boolean {
+  return status === 408 || status === 429 || (status >= 500 && status <= 599);
+}
+
+function parseRetryAfterHeaderMs(value: string | null): number | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(MAX_READ_RETRY_AFTER_MS, Math.round(seconds * 1_000));
+  }
+  const timestamp = Date.parse(trimmed);
+  if (Number.isFinite(timestamp)) {
+    return Math.min(MAX_READ_RETRY_AFTER_MS, Math.max(0, timestamp - Date.now()));
+  }
+  return null;
+}
+
+function computeReadRetryDelayMs(attempt: number, retryAfterHeader?: string | null): number {
+  const fromHeader = parseRetryAfterHeaderMs(retryAfterHeader ?? null);
+  if (fromHeader !== null) return fromHeader;
+  const index = Math.min(Math.max(0, attempt - 1), ROUTE_RETRY_DELAYS_MS.length - 1);
+  return ROUTE_RETRY_DELAYS_MS[index]!;
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'),
+    );
+  }
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(
+        signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'),
+      );
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 interface PendingBatchGroup {
   server: BlossomServer;
@@ -183,6 +234,8 @@ async function readResponseBytesBounded(
   response: Response,
   maxBytes: number,
   onChunk?: (bytes: number) => void,
+  onActivity?: () => void,
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
   const headerLength = response.headers?.get?.('content-length');
   let expectedLength = -1;
@@ -204,11 +257,37 @@ async function readResponseBytesBounded(
     let bufferOffset = 0;
     let chunks: Uint8Array[] | null = null;
     let total = 0;
+    let abortReject: ((err: unknown) => void) | undefined;
+    const onAbort = () => {
+      const reason = signal?.reason instanceof Error
+        ? signal.reason
+        : new DOMException('Blossom read aborted', 'AbortError');
+      abortReject?.(reason);
+      void reader.cancel(reason).catch(() => {});
+    };
+    const abortPromise = signal
+      ? new Promise<never>((_, reject) => {
+        abortReject = reject;
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+      })
+      : undefined;
+    abortPromise?.catch(() => {});
     try {
       while (true) {
-        const { done, value } = await reader.read();
+        onActivity?.();
+        const readResult = abortPromise
+          ? await Promise.race([reader.read(), abortPromise])
+          : await reader.read();
+        const { done, value } = readResult;
+        if (signal?.aborted) {
+          throw signal.reason instanceof Error
+            ? signal.reason
+            : new DOMException('Blossom read aborted', 'AbortError');
+        }
         if (done) break;
         if (!value || value.byteLength === 0) continue;
+        onActivity?.();
         total += value.byteLength;
         if (total > maxBytes) {
           await reader.cancel().catch(() => {});
@@ -240,6 +319,7 @@ async function readResponseBytesBounded(
         }
       }
     } finally {
+      if (signal) signal.removeEventListener('abort', onAbort);
       reader.releaseLock();
     }
     if (buffer !== null) {
@@ -260,7 +340,9 @@ async function readResponseBytesBounded(
     return merged;
   }
 
+  onActivity?.();
   const bytes = new Uint8Array(await response.arrayBuffer());
+  onActivity?.();
   if (bytes.length > maxBytes) {
     throw new Error(`Blossom response exceeds maximum size of ${maxBytes} bytes`);
   }
@@ -1592,8 +1674,12 @@ export interface BlossomBlobRouteOptions {
   tier?: number;
   /** Path suffixes to try in order on HTTP 404 (defaults to `['.bin', '']`). */
   suffixes?: readonly string[];
-  /** Optional per-request timeout cap in milliseconds. */
+  /** Optional per-request overall timeout cap in milliseconds. */
   timeoutMs?: number;
+  /** Optional idle cutoff in ms while awaiting headers or the next body chunk. */
+  stallTimeoutMs?: number;
+  /** Max attempts per URL on retryable HTTP (408/429/5xx) or transient network/stall errors (defaults to 3). */
+  maxAttempts?: number;
   /** Retry an HTTP 404 once with `cache: 'reload'` to bypass stale negative caches. */
   retry404Reload?: boolean;
   /** Fetch redirect policy (defaults to `'error'`). */
@@ -1620,8 +1706,8 @@ function normalizeBlossomServerUrl(serverUrl: string): string {
 
 /**
  * Single-server Blossom read route for use directly inside `BlobRouter`.
- * Enforces streaming byte bounds, hardened fetch defaults, 404 suffix fallback,
- * and one-shot SHA-256 verification before handing bytes to the router.
+ * Enforces streaming byte bounds, idle stall cutoffs, bounded transient retries,
+ * hardened fetch defaults, 404 suffix fallback, and one-shot SHA-256 verification.
  */
 export class BlossomBlobRoute implements BlobRoute {
   readonly id: string;
@@ -1630,6 +1716,8 @@ export class BlossomBlobRoute implements BlobRoute {
   readonly serverUrl: string;
   private readonly suffixes: readonly string[];
   private readonly timeoutMs?: number;
+  private readonly stallTimeoutMs?: number;
+  private readonly maxAttempts: number;
   private readonly retry404Reload: boolean;
   private readonly redirect: RequestRedirect;
   private readonly referrerPolicy: ReferrerPolicy;
@@ -1653,7 +1741,16 @@ export class BlossomBlobRoute implements BlobRoute {
     if (options.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs < 1)) {
       throw new RangeError('BlossomBlobRoute timeoutMs must be at least 1ms');
     }
+    if (options.stallTimeoutMs !== undefined && (!Number.isFinite(options.stallTimeoutMs) || options.stallTimeoutMs < 1)) {
+      throw new RangeError('BlossomBlobRoute stallTimeoutMs must be at least 1ms');
+    }
+    const maxAttempts = options.maxAttempts ?? DEFAULT_ROUTE_MAX_ATTEMPTS;
+    if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) {
+      throw new RangeError('BlossomBlobRoute maxAttempts must be an integer of at least 1');
+    }
     this.timeoutMs = options.timeoutMs;
+    this.stallTimeoutMs = options.stallTimeoutMs;
+    this.maxAttempts = maxAttempts;
     this.retry404Reload = options.retry404Reload === true;
     this.redirect = options.redirect ?? 'error';
     this.referrerPolicy = options.referrerPolicy ?? 'no-referrer';
@@ -1689,6 +1786,10 @@ export class BlossomBlobRoute implements BlobRoute {
         : remainingMs;
     }
 
+    const deadlineMs = effectiveTimeoutMs !== undefined && Number.isFinite(effectiveTimeoutMs)
+      ? Date.now() + effectiveTimeoutMs
+      : undefined;
+
     const controller = new AbortController();
     const onOuterAbort = () => {
       if (!controller.signal.aborted) {
@@ -1714,31 +1815,200 @@ export class BlossomBlobRoute implements BlobRoute {
     }
 
     const fetchFn = this.fetchImpl ?? globalThis.fetch;
+    let maxReportedBytes = 0;
+    const makeAttemptOnChunk = context?.onChunk
+      ? () => {
+        let attemptBytes = 0;
+        return (delta: number) => {
+          if (delta <= 0) return;
+          attemptBytes += delta;
+          if (attemptBytes > maxReportedBytes) {
+            const advance = attemptBytes - maxReportedBytes;
+            maxReportedBytes = attemptBytes;
+            context.onChunk!(advance);
+          }
+        };
+      }
+      : undefined;
+
+    let sawNotFound = false;
     try {
       for (let i = 0; i < this.suffixes.length; i += 1) {
         const suffix = this.suffixes[i]!;
         const url = `${this.serverUrl}/${hashHex}${suffix}`;
-        let response = await fetchFn(url, {
-          signal: controller.signal,
-          credentials: 'omit',
-          redirect: this.redirect,
-          referrerPolicy: this.referrerPolicy,
-        });
-        if (response.status === 404 && this.retry404Reload) {
-          cancelResponseBody(response);
-          response = await fetchFn(url, {
-            signal: controller.signal,
-            cache: 'reload',
-            credentials: 'omit',
-            redirect: this.redirect,
-            referrerPolicy: this.referrerPolicy,
-          });
-        }
-        if (response.status === 404) {
-          cancelResponseBody(response);
-          if (i < this.suffixes.length - 1) {
-            continue;
+        let suffixMiss = false;
+
+        for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
+          if (controller.signal.aborted) {
+            throw controller.signal.reason instanceof Error
+              ? controller.signal.reason
+              : new DOMException('Blossom read aborted', 'AbortError');
           }
+
+          const attemptController = new AbortController();
+          const onReadAbort = () => {
+            if (!attemptController.signal.aborted) {
+              attemptController.abort(controller.signal.reason);
+            }
+          };
+          controller.signal.addEventListener('abort', onReadAbort, { once: true });
+          let stallTimer: ReturnType<typeof setTimeout> | undefined;
+          let stalled = false;
+          const resetStall = this.stallTimeoutMs !== undefined
+            ? () => {
+              if (stallTimer !== undefined) clearTimeout(stallTimer);
+              stallTimer = setTimeout(() => {
+                stalled = true;
+                if (!attemptController.signal.aborted) {
+                  attemptController.abort(
+                    new DOMException(`Blossom read stalled after ${this.stallTimeoutMs}ms`, 'TimeoutError'),
+                  );
+                }
+              }, this.stallTimeoutMs);
+            }
+            : undefined;
+          const clearStall = () => {
+            if (stallTimer !== undefined) {
+              clearTimeout(stallTimer);
+              stallTimer = undefined;
+            }
+          };
+
+          const canRetry = () =>
+            attempt < this.maxAttempts
+            && !controller.signal.aborted
+            && (deadlineMs === undefined || deadlineMs - Date.now() > 50);
+
+          let retryDelayMs: number | null = null;
+          try {
+            resetStall?.();
+            let response = await fetchFn(url, {
+              signal: attemptController.signal,
+              credentials: 'omit',
+              redirect: this.redirect,
+              referrerPolicy: this.referrerPolicy,
+            });
+            clearStall();
+            if (response.status === 404 && this.retry404Reload) {
+              cancelResponseBody(response);
+              resetStall?.();
+              response = await fetchFn(url, {
+                signal: attemptController.signal,
+                cache: 'reload',
+                credentials: 'omit',
+                redirect: this.redirect,
+                referrerPolicy: this.referrerPolicy,
+              });
+              clearStall();
+            }
+            if (response.status === 404) {
+              cancelResponseBody(response);
+              sawNotFound = true;
+              suffixMiss = true;
+              break;
+            }
+            if (isRetryableReadStatus(response.status)) {
+              const retryAfter = response.headers?.get?.('retry-after') ?? null;
+              cancelResponseBody(response);
+              if (canRetry()) {
+                retryDelayMs = computeReadRetryDelayMs(attempt, retryAfter);
+              } else {
+                const error = `Blossom server ${this.serverUrl} returned HTTP ${response.status}`;
+                this.logger?.({
+                  timestamp: Date.now(),
+                  operation: 'get',
+                  server: this.serverUrl,
+                  hash: hashHex,
+                  success: false,
+                  error: `${response.status}`,
+                });
+                throw new Error(error);
+              }
+            } else if (!response.ok) {
+              cancelResponseBody(response);
+              // A fallback suffix (e.g. extensionless path on a .bin-canonical CDN)
+              // returning 3xx after an earlier 404 is still a clean miss, not a mirror outage.
+              if (sawNotFound && i > 0 && response.status >= 300 && response.status < 400) {
+                suffixMiss = true;
+                break;
+              }
+              const error = `Blossom server ${this.serverUrl} returned HTTP ${response.status}`;
+              this.logger?.({
+                timestamp: Date.now(),
+                operation: 'get',
+                server: this.serverUrl,
+                hash: hashHex,
+                success: false,
+                error: `${response.status}`,
+              });
+              throw new Error(error);
+            } else {
+              const data = await readResponseBytesBounded(
+                response,
+                maxBytes,
+                makeAttemptOnChunk?.(),
+                resetStall,
+                attemptController.signal,
+              );
+              clearStall();
+              const computed = await sha256(data);
+              if (!hashEquals(computed, request.hash)) {
+                this.logger?.({
+                  timestamp: Date.now(),
+                  operation: 'get',
+                  server: this.serverUrl,
+                  hash: hashHex,
+                  success: false,
+                  error: 'Hash mismatch',
+                });
+                throw new Error(`Blossom server ${this.serverUrl} returned data with a hash mismatch`);
+              }
+
+              this.logger?.({
+                timestamp: Date.now(),
+                operation: 'get',
+                server: this.serverUrl,
+                hash: hashHex,
+                success: true,
+                bytes: data.byteLength,
+              });
+              return blobData(markVerifiedBlobData(hashHex, data));
+            }
+          } catch (error) {
+            clearStall();
+            if (controller.signal.aborted) {
+              throw error;
+            }
+            // When an earlier suffix already returned HTTP 404 and the fallback suffix
+            // fails with a fetch/redirect TypeError (e.g. 308 rejected by redirect: 'error'),
+            // preserve the clean 404 miss instead of cooling down a healthy server.
+            if (sawNotFound && i > 0 && !stalled && isFetchTransportError(error)) {
+              suffixMiss = true;
+              break;
+            }
+            const retryableError = stalled || isFetchTransportError(error);
+            if (retryableError && canRetry()) {
+              retryDelayMs = computeReadRetryDelayMs(attempt);
+            } else {
+              throw error;
+            }
+          } finally {
+            clearStall();
+            controller.signal.removeEventListener('abort', onReadAbort);
+          }
+
+          if (retryDelayMs !== null) {
+            const boundedWait = deadlineMs !== undefined
+              ? Math.min(retryDelayMs, Math.max(0, deadlineMs - Date.now() - 25))
+              : retryDelayMs;
+            await sleepAbortable(boundedWait, controller.signal);
+          }
+        }
+
+        if (suffixMiss && i < this.suffixes.length - 1) {
+          continue;
+        }
+        if (suffixMiss) {
           this.logger?.({
             timestamp: Date.now(),
             operation: 'get',
@@ -1749,43 +2019,6 @@ export class BlossomBlobRoute implements BlobRoute {
           });
           return BLOB_NO_RESULT;
         }
-        if (!response.ok) {
-          cancelResponseBody(response);
-          const error = `Blossom server ${this.serverUrl} returned HTTP ${response.status}`;
-          this.logger?.({
-            timestamp: Date.now(),
-            operation: 'get',
-            server: this.serverUrl,
-            hash: hashHex,
-            success: false,
-            error: `${response.status}`,
-          });
-          throw new Error(error);
-        }
-
-        const data = await readResponseBytesBounded(response, maxBytes, context?.onChunk);
-        const computed = await sha256(data);
-        if (!hashEquals(computed, request.hash)) {
-          this.logger?.({
-            timestamp: Date.now(),
-            operation: 'get',
-            server: this.serverUrl,
-            hash: hashHex,
-            success: false,
-            error: 'Hash mismatch',
-          });
-          throw new Error(`Blossom server ${this.serverUrl} returned data with a hash mismatch`);
-        }
-
-        this.logger?.({
-          timestamp: Date.now(),
-          operation: 'get',
-          server: this.serverUrl,
-          hash: hashHex,
-          success: true,
-          bytes: data.byteLength,
-        });
-        return blobData(markVerifiedBlobData(hashHex, data));
       }
       return BLOB_NO_RESULT;
     } catch (error) {

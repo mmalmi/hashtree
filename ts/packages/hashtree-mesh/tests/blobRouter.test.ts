@@ -10,7 +10,7 @@ import {
   type BlobRouteContext,
   type Hash,
 } from '@hashtree/core';
-import { BlobRouter } from '../src/index.js';
+import { BlobRouter, RoutedStore } from '../src/index.js';
 
 const DATA = new Uint8Array([1, 2, 3]);
 const HASH = await sha256(DATA) as Hash;
@@ -530,5 +530,76 @@ describe('BlobRouter', () => {
     calls.length = 0;
     await expect(router.get(HASH)).resolves.toEqual(DATA);
     expect(calls).toEqual(['slower']);
+  });
+});
+
+describe('RoutedStore', () => {
+  it('serves primary hits directly, coalesces concurrent remote reads, isolates copies, and aborts only when all callers leave', async () => {
+    const primary = new MemoryStore();
+    let routeCalls = 0;
+    let aborts = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+
+    const router = new BlobRouter([
+      route('remote', async (context) => {
+        routeCalls += 1;
+        context?.signal.addEventListener('abort', () => { aborts += 1; });
+        await gate;
+        context?.onChunk?.(DATA.byteLength);
+        return blobData(DATA);
+      }),
+    ], { hedgeDelayMs: 0 });
+
+    const store = new RoutedStore({ primary, router });
+    const leaveEarly = new AbortController();
+    let heard = 0;
+
+    const p1 = store.read(HASH, { signal: new AbortController().signal });
+    const p2 = store.read(HASH, { signal: leaveEarly.signal });
+    const p3 = store.read(HASH, {
+      signal: new AbortController().signal,
+      onChunk: (n) => { heard += n; },
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    leaveEarly.abort(new DOMException('left', 'AbortError'));
+    await expect(p2).rejects.toMatchObject({ name: 'AbortError' });
+    expect(aborts).toBe(0);
+
+    release();
+    const [a, c] = await Promise.all([p1, p3]);
+    expect(routeCalls).toBe(1);
+    expect(heard).toBe(DATA.byteLength);
+    expect(a).toEqual(DATA);
+    expect(c).toEqual(DATA);
+    // Shared callers receive independent buffers.
+    a!.fill(0);
+    expect(c).toEqual(DATA);
+
+    // Subsequent read hits primary cache without touching router.
+    await new Promise((r) => setTimeout(r, 10));
+    const cached = await store.get(HASH);
+    expect(cached).toEqual(DATA);
+    expect(routeCalls).toBe(1);
+
+    // Aborting the sole reader aborts the underlying route fetch.
+    const otherData = new Uint8Array([4, 5, 6, 7]);
+    const otherHash = await sha256(otherData) as Hash;
+    const hangRouter = new BlobRouter([
+      route('hang', (context) => new Promise((_resolve, reject) => {
+        context?.signal.addEventListener('abort', () => {
+          aborts += 1;
+          reject(context.signal.reason);
+        });
+      })),
+    ], { hedgeDelayMs: 0 });
+    const hangStore = new RoutedStore({ primary: new MemoryStore(), router: hangRouter });
+    const sole = new AbortController();
+    const hanging = hangStore.read(otherHash, { signal: sole.signal });
+    await new Promise((r) => setTimeout(r, 10));
+    sole.abort(new DOMException('cancelled', 'AbortError'));
+    await expect(hanging).rejects.toMatchObject({ name: 'AbortError' });
+    expect(aborts).toBe(1);
   });
 });

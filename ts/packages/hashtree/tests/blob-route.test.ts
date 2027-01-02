@@ -209,4 +209,100 @@ describe('BlossomBlobRoute', () => {
       maxBytes: 4,
     })).rejects.toThrow(/exceeds maximum size/i);
   });
+
+  it('retries transient 503 and network errors up to maxAttempts and succeeds when recovered', async () => {
+    const data = new Uint8Array([7, 8, 9, 10]);
+    const hash = await sha256(data) as Hash;
+    let calls = 0;
+    const fetchMock = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response(null, { status: 503, headers: { 'retry-after': '0' } });
+      }
+      if (calls === 2) {
+        throw new TypeError('temporary socket drop');
+      }
+      return new Response(data, { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const route = new BlossomBlobRoute('https://flaky.example.test', {
+      fetch: fetchMock,
+      maxAttempts: 3,
+    });
+    const reply = await route.read(createBlobRequest(hash));
+    expect(reply).toEqual(blobData(data));
+    expect(calls).toBe(3);
+  });
+
+  it('treats 404 on .bin followed by redirect TypeError on bare hash as BLOB_NO_RESULT', async () => {
+    const data = new Uint8Array([11, 22, 33]);
+    const hash = await sha256(data) as Hash;
+    const logged: Array<{ error?: string }> = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith('.bin')) {
+        return new Response(null, { status: 404 });
+      }
+      // Simulates cdn.iris.to returning 308 Permanent Redirect under redirect: 'error'.
+      throw new TypeError('Failed to fetch');
+    }) as unknown as typeof fetch;
+
+    const route = new BlossomBlobRoute('https://cdn.example.test', {
+      fetch: fetchMock,
+      logger: (entry) => logged.push({ error: entry.error }),
+    });
+    await expect(route.read(createBlobRequest(hash))).resolves.toBe(BLOB_NO_RESULT);
+    expect(logged).toEqual([{ error: '404' }]);
+  });
+
+  it('reads slow continuous streams past stallTimeoutMs and aborts when stalled', async () => {
+    vi.useFakeTimers();
+    try {
+      const chunks = Array.from({ length: 6 }, (_, i) => new Uint8Array(64).fill(i + 1));
+      const full = new Uint8Array(chunks.length * 64);
+      chunks.forEach((chunk, i) => full.set(chunk, i * 64));
+      const hash = await sha256(full) as Hash;
+
+      let slowController!: ReadableStreamDefaultController<Uint8Array>;
+      const slowFetch = vi.fn(async () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          slowController = controller;
+        },
+      }), { status: 200 })) as unknown as typeof fetch;
+
+      const slowRoute = new BlossomBlobRoute('https://slow.example.test', {
+        fetch: slowFetch,
+        stallTimeoutMs: 150,
+        maxAttempts: 1,
+      });
+      const slowPromise = slowRoute.read(createBlobRequest(hash));
+      for (const chunk of chunks) {
+        await vi.advanceTimersByTimeAsync(100);
+        slowController.enqueue(chunk);
+      }
+      slowController.close();
+      await expect(slowPromise).resolves.toEqual(blobData(full));
+
+      let stallController!: ReadableStreamDefaultController<Uint8Array>;
+      const stallFetch = vi.fn(async () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          stallController = controller;
+        },
+      }), { status: 200 })) as unknown as typeof fetch;
+
+      const stallRoute = new BlossomBlobRoute('https://stall.example.test', {
+        fetch: stallFetch,
+        stallTimeoutMs: 150,
+        maxAttempts: 1,
+      });
+      const stallPromise = stallRoute.read(createBlobRequest(hash));
+      const rejection = expect(stallPromise).rejects.toThrow(/stalled/i);
+      await vi.advanceTimersByTimeAsync(50);
+      stallController.enqueue(chunks[0]!);
+      await vi.advanceTimersByTimeAsync(200);
+      await rejection;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

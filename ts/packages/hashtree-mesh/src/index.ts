@@ -5,3 +5,8 @@ export type {
   BlobRouterReadOptions,
   BlobRouterResult,
 } from './blobRouter.js';
+export { RoutedStore } from './routedStore.js';
+export type {
+  RoutedStoreConfig,
+  RoutedStoreReadOptions,
+} from './routedStore.js';
